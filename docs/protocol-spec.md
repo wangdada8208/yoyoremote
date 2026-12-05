@@ -1,6 +1,6 @@
 # YoYoRemote Protocol（YRP）规范 v1
 
-> 依据 `protocol-reverse-engineering` skill 的「Custom Protocol Documentation」模板编写。
+> 依据 `reverse-engineer-anything` skill 的协议分析工作流编写。
 > 本规范描述 YoYoRemote 远程控制的报文格式，供实现互操作与抓包分析使用。
 
 ## 1. Overview（概述）

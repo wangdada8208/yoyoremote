@@ -1,9 +1,16 @@
 # UU 远程（NetEase UU Remote）技术方案逆向分析
 
-> 本文档遵循 `protocol-reverse-engineering` skill 的分析工作流
+> 本文档遵循 `reverse-engineer-anything` skill（REA）的分析工作流
 > （Capture → Identify boundaries → Map structure → Identify fields → Document →
 > Validate → Edge cases），对网易 UU 远程的远程控制技术方案进行拆解，并逐项映射到
 > 本仓库的开源复刻实现（YoYoRemote）。
+>
+> **2026-07 更新**：已获取 UU 远程官方安装包（Windows `UURemote_Setup_4.50.0`、
+> Android `uuyc_4.50.0.apk`），正在用 REA 流程对真实客户端做静态逆向。
+>
+> **2026-12 更新**：Windows 安装包已完整下载并解包（NSIS → 148 文件），双端
+> （Android `libstreamer.so` / Windows `streamer.dll`）二进制证据已归档至
+> `.re/evidence/`，结论见第 7 节。
 
 ## 0. 结论先行（TL;DR）
 
@@ -160,8 +167,36 @@ agent 据此调整采集帧率与缩放。
   在真实桌面环境替换后端即可，不影响协议与拓扑复刻。
 - 目标是在**技术方案与前端 UI 上尽可能一致**，先做出可用产品，后续再叠加自定义元素。
 
-## 6. 参考
+## 6. 二进制证据摘要（2026-12，静态逆向）
 
-- skill：`.opencode/skill/protocol-reverse-engineering/`（工作流与规范模板）。
+详细证据归档：`.re/evidence/apk/`、`.re/evidence/installer/`、`.re/evidence/protocol/`。
+
+### 6.1 双端同源串流引擎（nrd-streamer / WebRTC）
+
+- Android `libstreamer.so` 与 Windows `streamer.dll` 出自同一项目
+  `nrd/nrd-streamer`（构建路径字符串佐证：`/builds/nrd/nrd-streamer/webrtc/...` 与
+  `E:\gitlab-runner\...\nrd\nrd-streamer\...`），内含完整 libwebrtc
+  （pc/p2p/audio/video、`ice_server_parsing.cc`）。
+- 信令走 **websocketpp + socket.io**（`?EIO=4&transport=websocket`），房间号
+  `nrd_room_id`；中转实例/协议可服务端下发并支持手动切换
+  （`relay_ins_type`、`relayProtocol`、`forced_relay`、`signal_server_url_list`）。
+- 媒体面存在 **QUIC 通道**（ngtcp2 v1.10.0 + quictls，qlog 埋点），与 P2P/relay 互为兜底。
+
+### 6.2 Windows 端能力矩阵（安装包组件）
+
+单安装包双角色：`GameViewer.exe`（控制端，Qt5 + WebView2）与 `GameViewerServer.exe`
+（被控端）同体分发；配套系统服务 + 守护 + 升级器。内核驱动实现完整远程桌面能力：
+IddDriver 虚拟显示器、ViGEmBus 虚拟手柄、nevaudio 虚拟声卡、uuycinput 虚拟 HID；
+ConPTY 桥支撑远程终端；aria2c 支撑文件传输；nemu-api 联动 MuMu 模拟器。
+
+### 6.3 对 2026-07 推断的修正
+
+此前「链路形态 / 三方拓扑」为公开资料推断；现已被二进制证据证实为
+**房间制 + socket.io 信令 + P2P/中转双模媒体面**，与本文档第 2 节拓扑一致。
+报文级格式（帧头/字段）仍属私有未公开，复刻版协议为等价自研设计。
+
+## 7. 参考
+
+- skill：`.opencode/skill/reverse-engineer-anything/`（REA 工作流与参考文档）。
 - 协议规范：`docs/protocol-spec.md`。
 - 实现入口：`packages/protocol`、`packages/server`、`packages/agent`、`apps/controller`。

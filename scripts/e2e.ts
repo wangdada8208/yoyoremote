@@ -7,6 +7,7 @@
  *   2. controller can start a session against the agent
  *   3. binary media frames flow agent -> server -> controller
  *   4. input events flow controller -> server -> agent and get acked
+ *   5. quality switches flow controller -> agent (quality.set)
  *   5. session teardown propagates to both sides
  *
  * Run: node scripts/e2e.ts
@@ -224,6 +225,24 @@ async function main() {
   agent.send(JSON.stringify({ v: 1, type: "input.ack", sessionId, seq: 1, applied: true }));
   const ack = await Promise.race([ackPromise, sleep(3000).then(() => null)]);
   check("controller received input.ack", ack != null && ack.applied === true, ack);
+
+  // 7b. quality switch flows controller -> agent
+  const qualPromise = new Promise<any>((resolve) => {
+    agent.on("message", function onQual(data: WebSocket.RawData) {
+      let msg: any;
+      try {
+        msg = JSON.parse(data.toString());
+      } catch {
+        return;
+      }
+      if (msg.type !== "quality.set") return;
+      agent.off("message", onQual);
+      resolve(msg);
+    });
+  });
+  ctrl.send(JSON.stringify({ v: 1, type: "session.quality", sessionId, quality: "hd" }));
+  const qual = await Promise.race([qualPromise, sleep(3000).then(() => null)]);
+  check("agent got quality.set", qual != null && qual.quality === "hd", qual);
 
   // 8. session teardown
   const endedPromise = new Promise<any>((resolve) => {

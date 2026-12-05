@@ -11,13 +11,17 @@
   "scripts": {
     "server": "node packages/server/src/index.ts",
     "agent": "node packages/agent/src/index.ts",
-    "test": "node --test test/",
-    "e2e": "node scripts/e2e.ts"
+    "test": "node --test \"test/**/*.test.ts\"",
+    "e2e": "node scripts/e2e.ts",
+    "ui:test": "node scripts/ui-dom-test.mjs"
   },
   "dependencies": {
     "ws": "^8.18.0"
   },
   "engines": {
     "node": ">=22.6.0"
+  },
+  "devDependencies": {
+    "happy-dom": "^21.0.4"
   }
 }

@@ -122,13 +122,15 @@ function handleMessage(msg: ServerToAgentMessage) {
       stopSession(msg.reason);
       break;
     case "session.end":
-      stopSession("ended by server");
+    case "session.ended":
+      // hub reports the session ended on the controller side
+      if (session && session.id === msg.sessionId) stopSession(msg.reason);
       break;
     case "quality.set":
       if (session && session.id === msg.sessionId) {
         session.quality = msg.quality;
         restartCaptureTimer();
-        console.log(`[agent] quality -> ${msg.quality} (${QUALITY_LABEL(msg.quality)})`);
+        console.log(`[agent] quality -> ${msg.quality} (${QUALITY_LABEL[msg.quality]})`);
       }
       break;
     case "input":

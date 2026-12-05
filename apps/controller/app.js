@@ -119,6 +119,7 @@ function enterApp() {
 function connectWs() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/ws/controller?token=${encodeURIComponent(state.token)}`);
+  ws.binaryType = "arraybuffer"; // media frames arrive as ArrayBuffer, not Blob
   state.ws = ws;
 
   ws.onopen = () => {
@@ -250,6 +251,7 @@ function upsertDevice(device) {
 
 function onSessionStarted(session) {
   state.sessionId = session.sessionId;
+  showView("session");
   els.sessionDeviceName.textContent = session.deviceName || "设备";
   els.sessionState.classList.add("live");
   setOverlay("");
@@ -378,6 +380,12 @@ function endSession() {
 }
 
 els.btnEndSession.addEventListener("click", endSession);
+
+els.qualitySelect.addEventListener("change", () => {
+  if (state.sessionId) {
+    send({ v: 1, type: "session.quality", sessionId: state.sessionId, quality: els.qualitySelect.value });
+  }
+});
 
 els.btnFullscreen.addEventListener("click", () => {
   if (document.fullscreenElement) document.exitFullscreen();

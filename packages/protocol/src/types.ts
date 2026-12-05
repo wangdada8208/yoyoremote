@@ -127,6 +127,7 @@ export type ServerToAgentMessage =
   | { v: 1; type: "session.request"; sessionId: string; quality: Quality }
   | { v: 1; type: "session.cancel"; sessionId: string; reason: string }
   | { v: 1; type: "session.end"; sessionId: string }
+  | { v: 1; type: "session.ended"; sessionId: string; reason: string }
   | { v: 1; type: "quality.set"; sessionId: string; quality: Quality }
   | { v: 1; type: "input"; sessionId: string; seq: number; event: InputEvent };
 

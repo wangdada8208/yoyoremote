@@ -1,0 +1,262 @@
+/**
+ * YoYoRemote agent (被控端).
+ *
+ * Connects to the server's /ws/agent endpoint, authenticates with account
+ * credentials, keeps the device online with heartbeats, and runs remote
+ * control sessions: screen capture -> binary media frames, input events ->
+ * local injection, with acks and stats flowing back.
+ *
+ * Usage:
+ *   node packages/agent/src/index.ts --server ws://localhost:8787 \
+ *     --user alice --pass secret [--name my-desktop] [--os linux]
+ */
+import { WebSocket } from "ws";
+import { createCapture, type CaptureAdapter } from "./capture.ts";
+import { createInput, SyntheticInput, type InputAdapter } from "./input.ts";
+import {
+  PROTOCOL_VERSION,
+  QUALITY_PRESETS,
+  encodeVideoFrame,
+  type AgentMessage,
+  type Quality,
+  type ServerToAgentMessage,
+} from "@yoyoremote/protocol";
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+function arg(name: string, fallback: string): string {
+  const i = process.argv.indexOf(`--${name}`);
+  if (i >= 0 && process.argv[i + 1]) return process.argv[i + 1];
+  return process.env[name.toUpperCase()] ?? fallback;
+}
+
+const SERVER = arg("server", "ws://localhost:8787").replace(/\/+$/, "");
+const USER = arg("user", "alice");
+const PASS = arg("pass", "secret");
+const DEVICE_NAME = arg("name", `${osName()}-desktop`);
+const OS = arg("os", osName());
+
+function osName(): string {
+  const p = process.platform;
+  if (p === "linux") return "linux";
+  if (p === "darwin") return "macos";
+  if (p === "win32") return "windows";
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// Session state
+// ---------------------------------------------------------------------------
+
+interface ActiveSession {
+  id: string;
+  quality: Quality;
+  timer: NodeJS.Timeout | null;
+  seq: number;
+  framesSent: number;
+  startedAt: number;
+}
+
+const capture: CaptureAdapter = createCapture();
+const input: InputAdapter = createInput();
+if (input instanceof SyntheticInput) input.attachCapture(capture);
+
+let session: ActiveSession | null = null;
+let inputCount = 0;
+const startedAt = Date.now();
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+const url = `${SERVER}/ws/agent`;
+console.log(`[agent] connecting to ${url} as user=${USER} device=${DEVICE_NAME}`);
+const ws = new WebSocket(url);
+
+function send(msg: AgentMessage | ServerToAgentMessage) {
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+ws.on("open", () => {
+  console.log("[agent] connected, sending hello");
+  send({ v: PROTOCOL_VERSION, type: "hello", username: USER, password: PASS, deviceName: DEVICE_NAME, os: OS });
+});
+
+ws.on("message", (data) => {
+  let msg: ServerToAgentMessage;
+  try {
+    msg = JSON.parse(data.toString());
+  } catch {
+    console.error("[agent] bad JSON from server");
+    return;
+  }
+  handleMessage(msg);
+});
+
+ws.on("close", (code, reason) => {
+  console.error(`[agent] disconnected (${code}): ${reason.toString() || "no reason"}`);
+  stopSession("disconnected");
+  process.exitCode = 1;
+});
+
+ws.on("error", (err) => {
+  console.error("[agent] websocket error:", err.message);
+});
+
+function handleMessage(msg: ServerToAgentMessage) {
+  switch (msg.type) {
+    case "auth.ok":
+      console.log(`[agent] authenticated: deviceId=${msg.deviceId} pairingCode=${msg.pairingCode}`);
+      break;
+    case "auth.fail":
+      console.error(`[agent] auth failed: ${msg.reason}`);
+      ws.close();
+      break;
+    case "session.request":
+      startSession(msg.sessionId, msg.quality);
+      break;
+    case "session.cancel":
+      console.log(`[agent] session cancelled: ${msg.reason}`);
+      stopSession(msg.reason);
+      break;
+    case "session.end":
+      stopSession("ended by server");
+      break;
+    case "quality.set":
+      if (session && session.id === msg.sessionId) {
+        session.quality = msg.quality;
+        restartCaptureTimer();
+        console.log(`[agent] quality -> ${msg.quality} (${QUALITY_LABEL(msg.quality)})`);
+      }
+      break;
+    case "input":
+      handleInput(msg.sessionId, msg.seq, msg.event);
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle
+// ---------------------------------------------------------------------------
+
+const QUALITY_LABEL: Record<Quality, string> = { smooth: "流畅", standard: "标准", hd: "高清", ultra: "极致" };
+
+function startSession(id: string, quality: Quality) {
+  stopSession("replaced");
+  session = { id, quality, timer: null, seq: 0, framesSent: 0, startedAt: Date.now() };
+  const preset = QUALITY_PRESETS[quality];
+  console.log(`[agent] session ${id.slice(0, 8)} started: quality=${quality} (${preset.fps}fps, scale=${preset.scale})`);
+  send({
+    v: PROTOCOL_VERSION,
+    type: "session.ready",
+    sessionId: id,
+    width: Math.round(capture.width * preset.scale),
+    height: Math.round(capture.height * preset.scale),
+    fps: preset.fps,
+  });
+  restartCaptureTimer();
+}
+
+function stopSession(reason: string) {
+  if (!session) return;
+  const id = session.id;
+  if (session.timer) clearInterval(session.timer);
+  session.timer = null;
+  console.log(`[agent] session ${id.slice(0, 8)} ended: ${reason} (frames=${session.framesSent})`);
+  session = null;
+  send({ v: PROTOCOL_VERSION, type: "session.ended", sessionId: id, reason });
+}
+
+function restartCaptureTimer() {
+  if (!session) return;
+  if (session.timer) clearInterval(session.timer);
+  const preset = QUALITY_PRESETS[session.quality];
+  const interval = Math.max(1000 / preset.fps, 1);
+  session.timer = setInterval(() => captureAndSend(), interval);
+}
+
+function captureAndSend() {
+  if (!session) return;
+  const preset = QUALITY_PRESETS[session.quality];
+  const w = Math.round(capture.width * preset.scale);
+  const h = Math.round(capture.height * preset.scale);
+  const full = capture.grab();
+  const rgba = w === capture.width && h === capture.height ? full : downscale(full, capture.width, capture.height, w, h);
+  const buf = encodeVideoFrame({
+    seq: session.seq++,
+    timestampMs: Date.now() % 0x100000000,
+    sessionId: session.id,
+    width: w,
+    height: h,
+    rgba,
+    keyframe: session.framesSent === 0,
+    lowLatency: session.quality === "smooth" || session.quality === "standard",
+  });
+  session.framesSent++;
+  if (ws.readyState === WebSocket.OPEN) ws.send(buf);
+}
+
+function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: number): Uint8Array {
+  const dst = new Uint8Array(dw * dh * 4);
+  const xRatio = sw / dw;
+  const yRatio = sh / dh;
+  for (let y = 0; y < dh; y++) {
+    const sy = Math.min(sh - 1, Math.floor(y * yRatio));
+    for (let x = 0; x < dw; x++) {
+      const sx = Math.min(sw - 1, Math.floor(x * xRatio));
+      const si = (sy * sw + sx) * 4;
+      const di = (y * dw + x) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = src[si + 3];
+    }
+  }
+  return dst;
+}
+
+// ---------------------------------------------------------------------------
+// Input handling
+// ---------------------------------------------------------------------------
+
+function handleInput(sessionId: string, seq: number, event: import("@yoyoremote/protocol").InputEvent) {
+  if (!session || session.id !== sessionId) {
+    send({ v: PROTOCOL_VERSION, type: "input.ack", sessionId, seq, applied: false });
+    return;
+  }
+  const applied = input.apply(event);
+  if (applied) inputCount++;
+  send({ v: PROTOCOL_VERSION, type: "input.ack", sessionId, seq, applied });
+}
+
+// ---------------------------------------------------------------------------
+// Heartbeat + stats
+// ---------------------------------------------------------------------------
+
+// Keep the device marked online on the server.
+setInterval(() => {
+  send({ v: PROTOCOL_VERSION, type: "heartbeat" });
+}, 15_000);
+
+setInterval(() => {
+  const fps = session ? Math.round((session.framesSent / Math.max(1, (Date.now() - session.startedAt) / 1000)) * 10) / 10 : 0;
+  send({
+    v: PROTOCOL_VERSION,
+    type: "stats",
+    fps,
+    inputCount,
+    uptimeMs: Date.now() - startedAt,
+  });
+}, 5000);
+
+// keep the process alive; exit cleanly on SIGINT
+process.on("SIGINT", () => {
+  console.log("\n[agent] shutting down");
+  stopSession("shutdown");
+  ws.close();
+  process.exit(0);
+});

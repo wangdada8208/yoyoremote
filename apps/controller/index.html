@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YoYo Remote — 免费远程桌面</title>
+  <link rel="stylesheet" href="/style.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f7cff'/><path d='M9 12h14v9H9z' fill='white'/><path d='M12 9h8v3h-8z' fill='white'/></svg>" />
+</head>
+<body>
+  <!-- ========== 登录视图 ========== -->
+  <div id="view-login" class="view">
+    <div class="login-card">
+      <div class="logo">
+        <svg viewBox="0 0 48 48" width="56" height="56">
+          <rect width="48" height="48" rx="12" fill="#4f7cff"/>
+          <path d="M13 18h22v14H13z" fill="#fff"/>
+          <path d="M17 14h14v4H17z" fill="#fff"/>
+          <circle cx="24" cy="25" r="3" fill="#4f7cff"/>
+        </svg>
+      </div>
+      <h1>YoYo Remote</h1>
+      <p class="subtitle">免费、开源的远程桌面控制</p>
+      <form id="login-form">
+        <label>用户名
+          <input id="login-username" type="text" autocomplete="username" placeholder="至少 2 个字符" required />
+        </label>
+        <label>密码
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="至少 4 位" required />
+        </label>
+        <div class="row">
+          <button type="submit" class="btn primary" id="btn-login">登 录</button>
+          <button type="button" class="btn" id="btn-register">注 册</button>
+        </div>
+        <p id="login-error" class="error" hidden></p>
+      </form>
+      <p class="hint">没有账号？点「注册」即可创建。注册后直接用同一账号登录。</p>
+    </div>
+  </div>
+
+  <!-- ========== 设备列表视图 ========== -->
+  <div id="view-devices" class="view" hidden>
+    <header class="topbar">
+      <div class="brand">
+        <svg viewBox="0 0 32 32" width="28" height="28">
+          <rect width="32" height="32" rx="8" fill="#4f7cff"/>
+          <path d="M9 12h14v9H9z" fill="#fff"/>
+          <path d="M12 9h8v3h-8z" fill="#fff"/>
+        </svg>
+        <span>YoYo Remote</span>
+      </div>
+      <div class="topbar-right">
+        <span id="whoami" class="whoami"></span>
+        <button class="btn small" id="btn-logout">退出登录</button>
+      </div>
+    </header>
+
+    <main class="devices-main">
+      <div class="devices-head">
+        <h2>我的设备</h2>
+        <div class="connect-code">
+          <label>远程协助码
+            <input id="connect-code-input" type="text" inputmode="numeric" placeholder="6 位验证码" maxlength="6" />
+          </label>
+          <button class="btn primary small" id="btn-connect-code">连接</button>
+        </div>
+      </div>
+      <div id="device-list" class="device-list">
+        <p class="empty">加载中…</p>
+      </div>
+      <p class="hint">在要控制的电脑上运行被控端：<code>node packages/agent/src/index.ts --server ws://localhost:8787 --user 你的账号 --pass 你的密码</code></p>
+    </main>
+  </div>
+
+  <!-- ========== 远程控制视图 ========== -->
+  <div id="view-session" class="view" hidden>
+    <header class="session-bar">
+      <div class="session-title">
+        <span id="session-device-name">设备</span>
+        <span id="session-state" class="state-dot"></span>
+      </div>
+      <div class="session-tools">
+        <label class="quality-label">画质
+          <select id="quality-select">
+            <option value="smooth">流畅</option>
+            <option value="standard" selected>标准</option>
+            <option value="hd">高清</option>
+            <option value="ultra">极致</option>
+          </select>
+        </label>
+        <span class="stats" id="stats-fps">-- fps</span>
+        <span class="stats" id="stats-latency">-- ms</span>
+        <button class="btn small" id="btn-fullscreen">全屏</button>
+        <button class="btn danger small" id="btn-end-session">结束远程</button>
+      </div>
+    </header>
+    <div class="canvas-wrap" id="canvas-wrap">
+      <canvas id="remote-canvas" width="1280" height="720"></canvas>
+      <div id="session-overlay" class="overlay">等待画面…</div>
+    </div>
+    <div class="session-hint">鼠标移动 / 点击 / 滚轮、键盘输入都会发送到被控电脑。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+{
+  "name": "yoyoremote",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "YoYoRemote - 免费远程桌面控制（基于 UU 远程技术方案实现的开源版本）",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "server": "node packages/server/src/index.ts",
+    "agent": "node packages/agent/src/index.ts",
+    "test": "node --test test/",
+    "e2e": "node scripts/e2e.ts"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}

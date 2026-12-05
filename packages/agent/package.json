@@ -1,0 +1,12 @@
+{
+  "name": "@yoyoremote/agent",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@yoyoremote/protocol": "*",
+    "ws": "^8.18.0"
+  }
+}

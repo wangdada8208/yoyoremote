@@ -10,7 +10,8 @@
 >
 > **2026-12 更新**：Windows 安装包已完整下载并解包（NSIS → 148 文件），双端
 > （Android `libstreamer.so` / Windows `streamer.dll`）二进制证据已归档至
-> `.re/evidence/`，结论见第 7 节。
+> `.re/evidence/`，结论见第 6 节。第二批证据（PC+APK 共 180 条 REST 端点、
+> 房间制拓扑、画质档位字符串）见第 6.4 节。
 
 ## 0. 结论先行（TL;DR）
 
@@ -24,12 +25,14 @@ UU 远程本质上是一套「**被控端 Agent + 云端/中转服务器 + 控�
 └────────────┘                        └────────────┘                  └────────────┘
 ```
 
-- **控制平面**：长连接（WebSocket）承载登录、设备列表、会话建立、画质切换、输入事件、
-  心跳与统计。
-- **媒体平面**：被控端采集屏幕 → 编码 → 通过同一条/独立通道转发给控制端；控制端的
-  鼠标/键盘事件反向注入被控端。
-- **画质档位**：流畅 / 标准 / 高清 / 极致 四档，本质是「帧率 + 分辨率缩放 + 码率」的
-  组合预设。
+- **控制平面**：长连接（WebSocket，UU 真实实现为 socket.io EIO=4 信令）承载登录、
+  设备列表、房间建立/加入、画质切换、输入事件、心跳与统计。
+- **媒体平面**：被控端采集屏幕 → 编码 → P2P 优先、服务器中转兜底（UU 另有 QUIC/
+  ngtcp2 通道）转发给控制端；控制端的鼠标/键盘事件反向注入被控端。
+- **画质档位**：产品端 dex 字符串含 `极致省流`、`省流`、`高清`、`超清`、`原画` 及
+  `自动`/`自定义` 选项；本克隆取其中四档落地为
+  `saver(极致省流) / hd(高清) / uhd(超清) / master(原画)`，本质是「帧率 +
+  分辨率缩放 + 码率」的组合预设。
 
 本仓库用纯 TypeScript + `ws` 复刻了同样的三方拓扑与消息划分，媒体平面当前以合成帧
 占位、并预留了 X11/ffmpeg 采集与 xdotool 输入注入的真实桌面适配层（见
@@ -92,18 +95,21 @@ UU 远程本质上是一套「**被控端 Agent + 云端/中转服务器 + 控�
 | agent → server | `hello` | 携凭据/设备名/os 注册 |
 | server → agent | `auth.ok` / `auth.fail` | 注册结果（含 deviceId、配对码） |
 | agent → server | `heartbeat` | 保活 |
-| server → agent | `session.request` | 开始会话（含画质） |
-| agent → server | `session.ready` | 会话就绪（宽/高/fps） |
-| server → agent | `quality.set` | 运行中切换画质 |
+| server → agent | `room.request` | 开始房间（含画质） |
+| agent → server | `room.ready` | 房间就绪（宽/高/fps） |
+| server → agent | `room.quality.set` | 运行中切换画质 |
 | server → agent | `input` | 注入鼠标/键盘事件（含 seq） |
 | agent → server | `input.ack` | 输入已应用（含 applied） |
 | agent → server | `stats` | fps/输入计数/uptime |
 | controller → server | `login` / `devices.list` | 登录 / 拉设备 |
-| controller → server | `session.start` | 按 deviceId 或 code 发起会话 |
-| controller → server | `session.quality` / `session.end` | 切画质 / 结束 |
+| controller → server | `room.join` | 按 deviceId 或 code 加入房间 |
+| controller → server | `room.quality` / `room.end` | 切画质 / 结束 |
 | server → controller | `auth.ok` / `devices` / `device.status` | 登录结果 / 设备列表 / 在线状态推送 |
-| server → controller | `session.started` / `session.ended` | 会话生命周期 |
+| server → controller | `room.joined` / `room.ended` | 房间生命周期 |
 | server → controller | `input.ack`（含 rttMs）/ `stats` / `error` | 输入回执 / 统计 / 错误 |
+
+> 消息族命名对齐 UU 远程真实客户端的**房间制**模型（REST `/room/create`、
+> `/room/join/by_device`、信令房间号 `nrd_room_id`），证据见第 6.4 节。
 
 ## 3. 媒体平面拆解
 
@@ -119,7 +125,7 @@ UU 远程本质上是一套「**被控端 Agent + 云端/中转服务器 + 控�
 | 6 | 2 | Flags | bit0 关键帧，bit1 低延迟 |
 | 8 | 4 | Seq | 单调帧序号 |
 | 12 | 4 | Timestamp | 采集时间戳 ms（2^32 回绕） |
-| 16 | 4 | SessionId | 所属会话（FNV-1a 32 位哈希） |
+| 16 | 4 | RoomId | 所属房间（FNV-1a 32 位哈希） |
 | 20 | 4 | Width | 宽（像素） |
 | 24 | 4 | Height | 高（像素） |
 | 28 | 4 | PayloadLen | 载荷长度（= w*h*4） |
@@ -128,7 +134,7 @@ UU 远程本质上是一套「**被控端 Agent + 云端/中转服务器 + 控�
 设计要点：
 - **固定头**便于解析器/抓包 dissector 快速定界（符合 skill 的「固定头 + 可变载荷」）。
 - **magic + version** 保证兼容性与误判防护（参考 skill 的 magic/version 模式）。
-- **sessionId 哈希**让控制端能在多路复用通道里区分会话。
+- **roomId 哈希**让控制端能在多路复用通道里区分房间（对齐 UU 信令的 `nrd_room_id` 房间制）。
 - 当前用合成帧占位，保证端到端链路可跑通；真实桌面接入时只需替换 `capture.ts` 的
   采集后端（X11/ffmpeg）与 `input.ts` 的注入后端（xdotool），协议层不变。
 
@@ -136,13 +142,14 @@ UU 远程本质上是一套「**被控端 Agent + 云端/中转服务器 + 控�
 
 | 档位 | label | fps | scale |
 | --- | --- | --- | --- |
-| smooth | 流畅 | 5 | 0.5 |
-| standard | 标准 | 10 | 0.75 |
-| hd | 高清 | 15 | 1 |
-| ultra | 极致 | 24 | 1 |
+| saver | 极致省流 | 5 | 0.5 |
+| hd | 高清 | 10 | 0.75 |
+| uhd | 超清 | 15 | 1 |
+| master | 原画 | 24 | 1 |
 
-与 UU 远程的四档命名一致；档位通过 `session.quality` 在会话建立与运行中下发给 agent，
-agent 据此调整采集帧率与缩放。
+档位命名对齐 UU 远程客户端 dex 字符串中的真实档位（`极致省流`/`高清`/`超清`/`原画`；
+产品端另有 `自动`、`自定义` 选项与会员专属档 `省流`，本克隆暂不实现）。
+档位通过 `room.quality` 在房间建立与运行中下发给 agent，agent 据此调整采集帧率与缩放。
 
 ## 4. 复刻实现与 UU 方案的对应关系
 
@@ -150,10 +157,10 @@ agent 据此调整采集帧率与缩放。
 | --- | --- |
 | 三方拓扑（agent/server/controller） | `packages/agent`、`packages/server`、`apps/controller` |
 | 控制平面长连接 | `packages/server/src/hub.ts`（WebSocket 升级路由 + 角色分发） |
-| 账号/设备/会话 | `store.ts`、`auth.ts`、`sessions.ts` |
+| 账号/设备/会话 | `store.ts`、`auth.ts`、`rooms.ts`（房间制会话编排） |
 | 媒体平面帧转发 | `hub.ts` 的 `onBinaryFrame`（agent → controller 原样中继） |
 | 输入注入 + ack + RTT | `hub.ts` 的 `pendingInput` + `input.ack` |
-| 画质档位 | `types.ts` 的 `QUALITY_PRESETS` + `session.quality` |
+| 画质档位 | `types.ts` 的 `QUALITY_PRESETS`（极致省流/高清/超清/原画）+ `room.quality` |
 | 屏幕采集 | `agent/src/capture.ts`（合成帧 + X11/ffmpeg 适配 stub） |
 | 输入注入 | `agent/src/input.ts`（合成 + xdotool 适配 stub） |
 | 控制端 UI | `apps/controller/`（登录/设备列表/canvas 会话/画质/全屏/统计） |
@@ -194,6 +201,37 @@ ConPTY 桥支撑远程终端；aria2c 支撑文件传输；nemu-api 联动 MuMu 
 此前「链路形态 / 三方拓扑」为公开资料推断；现已被二进制证据证实为
 **房间制 + socket.io 信令 + P2P/中转双模媒体面**，与本文档第 2 节拓扑一致。
 报文级格式（帧头/字段）仍属私有未公开，复刻版协议为等价自研设计。
+
+### 6.4 REST API 与房间制拓扑（第二批证据，2026-12）
+
+来源：PC `GameViewer.exe` / `GameViewerServer.exe` 与 APK DEX 字符串提取
+（归档于 `.re/evidence/protocol/04-rest-api-and-config.md`，该目录不入库）。
+
+- **域名**：`api.nrd.nie.163.com`（主），另有 `api-dcdn` / `api-event` /
+  `api-ipv4` / `api-pre`（预发）变体。
+- **端点规模**：PC + Android 合并去重共 **180** 条（`/api/v1/...`、
+  `/api/v2/...`），覆盖 room、device、user、guest（远程协助）、transport
+  （RPC）、cloud_pc、message、tool、keymapping、campaign、security 等域。
+- **房间制拓扑**（端点命名归纳，佐证本文协议采用房间制命名）：
+  - `/api/v1/room/create`、`/room/join/by_device`、`/room/join/share`、
+    `/room/clear/by_device/`
+  - `/api/v2/room/join/share/by_code`、`/v2/room/join/share/by_confirmation`、
+    `/v2/room/share/confirmation`、`/v2/room/share/control_mode`
+  - 远程协助（Guest）：`/guest/create`、`/guest/room/create`、
+    `/guest/qrcode/abstract`、`/guest/room/share/confirmation`
+  - 登录：`/login/by_mobile`、`/login/by_qrcode`、`/login/by_uu_token`、
+    `/qrcode/gen/login`、`/qrcode/login/status`、`/user/info`、`/user/logout`
+  - 设备：`/device/list`、`/device/controllable`、`/device/%s/detail`、
+    `/device/%s/reboot`、`/device/wake_on_lan/*`、`/device/share/*`
+  - 传输 RPC：`/transport/rpc/response`、`/transport/%s/rpc/request`
+  - 遥测/事件：`/streamer_event_log`、`/event/report/batch`
+- **画质/帧率档位**（dex 字符串）：`极致省流`、`省流`、`高清`、`超清`、
+  `原画`，另有 `自动`、`自定义` 选项；会员文案含「领取后可享最高原画画质」
+  「领取后可使用安全中转通道提升流畅度」等。
+- **对克隆的落地**：YRP 协议消息族采用房间制命名（`room.join` /
+  `room.request` / `room.joined` / `room.quality` / `room.end` …，字段
+  `roomId`）；画质预设对齐产品四档 `saver(极致省流) / hd(高清) /
+  uhd(超清) / master(原画)`。断开提示文案对齐「远程控制已断开」。
 
 ## 7. 参考
 

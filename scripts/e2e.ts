@@ -145,17 +145,17 @@ async function main() {
   );
 
   // 5. controller starts a session
-  ctrl.send(JSON.stringify({ v: 1, type: "session.start", deviceId }));
-  const sessionReq = await nextMessage(agent, (m) => m.type === "session.request");
-  check("agent got session.request", sessionReq.type === "session.request", sessionReq);
-  const sessionId: string = sessionReq.sessionId;
+  ctrl.send(JSON.stringify({ v: 1, type: "room.join", deviceId }));
+  const sessionReq = await nextMessage(agent, (m) => m.type === "room.request");
+  check("agent got room.request", sessionReq.type === "room.request", sessionReq);
+  const roomId: string = sessionReq.roomId;
 
-  // agent replies session.ready
+  // agent replies room.ready
   agent.send(
-    JSON.stringify({ v: 1, type: "session.ready", sessionId, width: 640, height: 360, fps: 10 }),
+    JSON.stringify({ v: 1, type: "room.ready", roomId, width: 640, height: 360, fps: 10 }),
   );
-  const started = await nextMessage(ctrl, (m) => m.type === "session.started");
-  check("controller got session.started", started.type === "session.started", started);
+  const started = await nextMessage(ctrl, (m) => m.type === "room.joined");
+  check("controller got room.joined", started.type === "room.joined", started);
 
   // 6. media frames flow
   const framePromise = new Promise<any>((resolve) => {
@@ -168,7 +168,7 @@ async function main() {
   const frame = encodeVideoFrame({
     seq: 1,
     timestampMs: Date.now(),
-    sessionId,
+    roomId,
     width: 4,
     height: 4,
     rgba: new Uint8Array(4 * 4 * 4).fill(0xff),
@@ -200,7 +200,7 @@ async function main() {
     JSON.stringify({
       v: 1,
       type: "input",
-      sessionId,
+      roomId,
       seq: 1,
       event: { kind: "mouse.move", x: 100, y: 200 },
     }),
@@ -222,7 +222,7 @@ async function main() {
       resolve(msg);
     });
   });
-  agent.send(JSON.stringify({ v: 1, type: "input.ack", sessionId, seq: 1, applied: true }));
+  agent.send(JSON.stringify({ v: 1, type: "input.ack", roomId, seq: 1, applied: true }));
   const ack = await Promise.race([ackPromise, sleep(3000).then(() => null)]);
   check("controller received input.ack", ack != null && ack.applied === true, ack);
 
@@ -235,12 +235,12 @@ async function main() {
       } catch {
         return;
       }
-      if (msg.type !== "quality.set") return;
+      if (msg.type !== "room.quality.set") return;
       agent.off("message", onQual);
       resolve(msg);
     });
   });
-  ctrl.send(JSON.stringify({ v: 1, type: "session.quality", sessionId, quality: "hd" }));
+  ctrl.send(JSON.stringify({ v: 1, type: "room.quality", roomId, quality: "hd" }));
   const qual = await Promise.race([qualPromise, sleep(3000).then(() => null)]);
   check("agent got quality.set", qual != null && qual.quality === "hd", qual);
 
@@ -253,14 +253,14 @@ async function main() {
       } catch {
         return;
       }
-      if (msg.type !== "session.ended") return;
+      if (msg.type !== "room.ended") return;
       agent.off("message", onEnded);
       resolve(msg);
     });
   });
-  ctrl.send(JSON.stringify({ v: 1, type: "session.end", sessionId }));
+  ctrl.send(JSON.stringify({ v: 1, type: "room.end", roomId }));
   const ended = await Promise.race([endedPromise, sleep(3000).then(() => null)]);
-  check("agent got session.ended", ended != null, ended);
+  check("agent got room.ended", ended != null, ended);
 
   // cleanup
   agent.close();

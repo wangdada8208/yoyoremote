@@ -8,14 +8,20 @@
 YRP 是 YoYoRemote 远程桌面系统的通信协议，采用**双平面**设计：
 
 - **控制平面（Control Plane）**：基于 WebSocket 的 **JSON 文本帧**，承载登录、设备
-  目录、会话编排、画质切换、输入事件、心跳与统计。
+  目录、房间（会话）编排、画质切换、输入事件、心跳与统计。
 - **媒体平面（Media Plane）**：基于 WebSocket 的 **二进制帧**，承载被控端采集的屏幕
   视频帧（固定头 + RGBA 载荷）。
 
-拓扑为三方：`控制端 ⇄ 服务器 ⇄ 被控端`。服务器负责账号、设备目录与会话编排，并充当
+拓扑为三方：`控制端 ⇄ 服务器 ⇄ 被控端`。服务器负责账号、设备目录与房间编排，并充当
 媒体/输入的中转节点。
 
-## 2. Transport（传输层）
+> **命名依据（逆向证据）**：UU 远程真实客户端采用**房间制**模型——REST 端点
+> `/api/v1/room/create`、`/room/join/by_device`、`/v2/room/join/share/by_code` 等，
+> 串流信令房间号 `nrd_room_id`（websocketpp + socket.io EIO=4）。本协议的
+> `room.*` 消息族与 `roomId` 字段即对齐该模型，详见
+> `docs/uuremote-analysis.md` 第 6 节二进制证据摘要。
+
+## 2. 传输层
 
 | 项 | 值 |
 | --- | --- |
@@ -48,9 +54,9 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 | --- | --- | --- |
 | `hello` | `username`, `password`, `deviceName`, `os` | 注册/认证请求 |
 | `heartbeat` | — | 保活心跳 |
-| `session.ready` | `sessionId`, `width`, `height`, `fps` | 会话就绪，上报采集参数 |
-| `session.ended` | `sessionId`, `reason` | 会话结束（被动） |
-| `input.ack` | `sessionId`, `seq`, `applied` | 输入事件已应用回执 |
+| `room.ready` | `roomId`, `width`, `height`, `fps` | 房间就绪，上报采集参数 |
+| `room.ended` | `roomId`, `reason` | 房间结束（被动） |
+| `input.ack` | `roomId`, `seq`, `applied` | 输入事件已应用回执 |
 | `stats` | `fps`, `inputCount`, `uptimeMs` | 周期统计 |
 
 ### 3.2 服务器 → 被控端（ServerToAgentMessage）
@@ -59,11 +65,12 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 | --- | --- | --- |
 | `auth.ok` | `token`, `deviceId`, `pairingCode` | 认证成功 |
 | `auth.fail` | `reason` | 认证失败 |
-| `session.request` | `sessionId`, `quality` | 开始会话（初始画质） |
-| `session.cancel` | `sessionId`, `reason` | 取消会话 |
-| `session.end` | `sessionId` | 结束会话 |
-| `quality.set` | `sessionId`, `quality` | 运行中切换画质 |
-| `input` | `sessionId`, `seq`, `event` | 注入输入事件（`event` 见 §4） |
+| `room.request` | `roomId`, `quality` | 开始房间（初始画质） |
+| `room.cancel` | `roomId`, `reason` | 取消房间 |
+| `room.end` | `roomId` | 结束房间 |
+| `room.ended` | `roomId`, `reason` | 房间已结束（含原因） |
+| `room.quality.set` | `roomId`, `quality` | 运行中切换画质 |
+| `input` | `roomId`, `seq`, `event` | 注入输入事件（`event` 见 §4） |
 
 ### 3.3 控制端 → 服务器（ControllerMessage）
 
@@ -71,10 +78,10 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 | --- | --- | --- |
 | `login` | `token` | 用 bearer token 登录 |
 | `devices.list` | — | 拉取设备列表 |
-| `session.start` | `deviceId?` 或 `code?` | 发起会话（二选一） |
-| `input` | `sessionId`, `seq`, `event` | 发送输入事件 |
-| `session.quality` | `sessionId`, `quality` | 切换画质 |
-| `session.end` | `sessionId` | 结束会话 |
+| `room.join` | `deviceId?` 或 `code?` | 加入房间（二选一） |
+| `input` | `roomId`, `seq`, `event` | 发送输入事件 |
+| `room.quality` | `roomId`, `quality` | 切换画质 |
+| `room.end` | `roomId` | 结束房间 |
 
 ### 3.4 服务器 → 控制端（ServerToControllerMessage）
 
@@ -84,9 +91,9 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 | `auth.fail` | `reason` | 登录失败 |
 | `devices` | `items: DeviceInfo[]` | 设备列表 |
 | `device.status` | `device: DeviceInfo` | 单设备在线状态推送 |
-| `session.started` | `session: SessionMeta` | 会话建立 |
-| `session.ended` | `sessionId`, `reason` | 会话结束 |
-| `input.ack` | `sessionId`, `seq`, `applied`, `rttMs` | 输入回执（含往返时延） |
+| `room.joined` | `room: RoomMeta` | 房间建立 |
+| `room.ended` | `roomId`, `reason` | 房间结束 |
+| `input.ack` | `roomId`, `seq`, `applied`, `rttMs` | 输入回执（含往返时延） |
 | `stats` | `fps`, `inputCount` | 统计 |
 | `error` | `code`, `message` | 错误（`code` 见 §6） |
 
@@ -103,15 +110,15 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 | `lastSeen` | number | 最后心跳时间戳（ms） |
 | `pairingCode` | string | 6 位快速配对码（每次 agent 连接轮换） |
 
-**SessionMeta**
+**RoomMeta**
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `sessionId` | string | 会话 ID（UUID） |
+| `roomId` | string | 房间 ID（UUID） |
 | `deviceId` | string | 目标设备 ID |
 | `deviceName` | string | 目标设备名 |
 | `width` / `height` | number | 采集分辨率 |
-| `quality` | string | 画质档位（见 §5） |
+| `quality` | string | 画质档位（见 §4.1） |
 
 ## 4. 输入事件（InputEvent）
 
@@ -126,16 +133,18 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 
 `seq` 为控制端单调递增序号，用于 `input.ack` 对齐与 RTT 测量。
 
-## 4.1 画质档位（Quality）
+### 4.1 画质档位（Quality）
 
-`session.quality` 取以下枚举之一，对应 `QUALITY_PRESETS`：
+`room.quality` / `room.quality.set` 取以下枚举之一，对应 `QUALITY_PRESETS`
+（档位命名对齐 UU 远程客户端 dex 字符串中的真实档位：极致省流/高清/超清/原画；
+产品端另有「自动」「自定义」选项与会员专属档，本克隆暂不实现）：
 
 | id | label | fps | scale |
 | --- | --- | --- | --- |
-| `smooth` | 流畅 | 5 | 0.5 |
-| `standard` | 标准 | 10 | 0.75 |
-| `hd` | 高清 | 15 | 1 |
-| `ultra` | 极致 | 24 | 1 |
+| `saver` | 极致省流 | 5 | 0.5 |
+| `hd` | 高清 | 10 | 0.75 |
+| `uhd` | 超清 | 15 | 1 |
+| `master` | 原画 | 24 | 1 |
 
 ## 5. 媒体平面帧格式（二进制）
 
@@ -149,7 +158,7 @@ WebSocket 文本/二进制帧的天然分帧特性被用作消息边界：一条
 | 6 | 2 | Flags | bit0 关键帧（KEYFRAME），bit1 低延迟（LOW_LATENCY） |
 | 8 | 4 | Seq | 单调帧序号（uint32） |
 | 12 | 4 | Timestamp | 采集时间戳 ms（uint32，2^32 回绕） |
-| 16 | 4 | SessionId | 所属会话 ID 的 FNV-1a 32 位哈希 |
+| 16 | 4 | RoomId | 所属房间 ID 的 FNV-1a 32 位哈希 |
 | 20 | 4 | Width | 帧宽（像素，uint32） |
 | 24 | 4 | Height | 帧高（像素，uint32） |
 | 28 | 4 | PayloadLen | 载荷字节数（= Width·Height·4，uint32） |
@@ -169,7 +178,7 @@ type    = u8@5
 flags   = u16be@6
 seq     = u32be@8
 ts      = u32be@12
-session = u32be@16
+room    = u32be@16
 w       = u32be@20
 h       = u32be@24
 plen    = u32be@28
@@ -177,19 +186,19 @@ if len < 32 + plen: reject
 payload = bytes[32 .. 32+plen)
 ```
 
-## 5. 会话与编排流程
+## 6. 房间与编排流程
 
 1. **注册/登录**：被控端 `hello`（凭据）→ 服务器校验 → `auth.ok`（deviceId、配对码）。
    控制端经 HTTP `/api/login` 取 token，再经 WS `login` 上线。
 2. **设备目录**：控制端 `devices.list` → `devices`；设备上下线经 `device.status` 推送。
-3. **建立会话**：控制端 `session.start`（deviceId 或 code）→ 服务器定位 agent →
-   `session.request` → agent `session.ready` → 服务器 `session.started`（含 SessionMeta）。
-4. **媒体流**：agent 采集屏幕 → 编码为 §4 二进制帧 → 服务器原样中继 → 控制端解码渲染。
+3. **加入房间**：控制端 `room.join`（deviceId 或 code）→ 服务器定位 agent →
+   `room.request` → agent `room.ready` → 服务器 `room.joined`（含 RoomMeta）。
+4. **媒体流**：agent 采集屏幕 → 编码为 §5 二进制帧 → 服务器原样中继 → 控制端解码渲染。
 5. **输入**：控制端 `input`（seq + event）→ 服务器中继 → agent 注入 → `input.ack` →
    服务器回控制端 `input.ack`（含 rttMs）。
-6. **画质/结束**：`session.quality` 运行中切换；`session.end` 任一侧发起即双向 teardown。
+6. **画质/结束**：`room.quality` 运行中切换；`room.end` 任一侧发起即双向 teardown。
 
-## 6. 错误处理
+## 7. 错误处理
 
 服务器向控制端下发 `error` 消息，`code` 取值：
 
@@ -199,12 +208,12 @@ payload = bytes[32 .. 32+plen)
 | `unauthorized` | 未登录 / token 无效 |
 | `device_not_found` | 设备不存在或配对码错误 |
 | `device_offline` | 设备不在线 |
-| `session_not_found` | 会话不存在 |
+| `room_not_found` | 房间不存在 |
 | `internal` | 内部错误 |
 
-## 7. 互操作性备注
+## 8. 互操作性备注
 
 - 控制平面为 JSON，字段向前兼容建议只增不改；`v` 用于大版本协商。
 - 媒体帧固定头便于编写抓包 dissector（参见 skill 附带的 Wireshark Lua 模板）。
 - 编解码参考实现：`packages/protocol/src/frame.ts`（`encodeVideoFrame` /
-  `decodeHeader` / `sessionIdHash`）。
+  `decodeHeader` / `roomIdHash`）。

@@ -5,7 +5,7 @@
  * big-endian header (see packages/protocol/src/frame.ts):
  *
  *   0  magic "YRM1" | 4 version | 5 type | 6 flags(u16) | 8 seq(u32)
- *   12 timestamp(u32) | 16 sessionIdHash(u32) | 20 width(u32) | 24 height(u32)
+ *   12 timestamp(u32) | 16 roomIdHash(u32) | 20 width(u32) | 24 height(u32)
  *   28 payloadLen(u32) | 32.. RGBA payload
  */
 "use strict";
@@ -65,7 +65,7 @@ const state = {
   token: localStorage.getItem("yoyo_token") || "",
   username: localStorage.getItem("yoyo_user") || "",
   ws: null,
-  sessionId: null,
+  roomId: null,
   devices: [],
   ctx: els.canvas.getContext("2d", { alpha: false }),
   canvasW: 0,
@@ -127,7 +127,7 @@ function fmtDuration(ms) {
 }
 
 function tickSession() {
-  if (state.sessionId) {
+  if (state.roomId) {
     els.sessionDuration.textContent = fmtDuration(Date.now() - state.sessionStart);
   }
   state.timerId = setTimeout(tickSession, 1000);
@@ -252,7 +252,7 @@ function connectWs() {
   };
 
   ws.onclose = () => {
-    if (state.sessionId) endSessionLocal("连接已断开");
+    if (state.roomId) endSessionLocal("远程控制已断开");
     setTimeout(() => {
       if (state.token && els.viewLogin.hidden) connectWs();
     }, 2000);
@@ -277,11 +277,11 @@ function handleControl(msg) {
     case "device.status":
       upsertDevice(msg.device);
       break;
-    case "session.started":
-      onSessionStarted(msg.session);
+    case "room.joined":
+      onSessionStarted(msg.room);
       break;
-    case "session.ended":
-      if (!state.sessionId || msg.sessionId === state.sessionId) endSessionLocal(msg.reason || "会话已结束");
+    case "room.ended":
+      if (!state.roomId || msg.roomId === state.roomId) endSessionLocal(msg.reason || "会话已结束");
       break;
     case "stats":
       if (typeof msg.fps === "number") els.statsFps.textContent = `${msg.fps.toFixed(1)} fps`;
@@ -342,7 +342,7 @@ function renderDevices() {
     btn.className = "btn primary small";
     btn.textContent = "远程控制";
     btn.disabled = !d.online;
-    btn.addEventListener("click", () => send({ v: 1, type: "session.start", deviceId: d.id }));
+    btn.addEventListener("click", () => send({ v: 1, type: "room.join", deviceId: d.id }));
 
     card.append(icon, info, status, btn);
     list.appendChild(card);
@@ -364,7 +364,7 @@ let sessionTimer = null;
 let sessionStart = 0;
 
 function onSessionStarted(session) {
-  state.sessionId = session.sessionId;
+  state.roomId = session.roomId;
   showView("session");
   els.sessionDeviceName.textContent = session.deviceName || "设备";
   els.sessionState.classList.add("live");
@@ -382,7 +382,7 @@ function onSessionStarted(session) {
 }
 
 function endSessionLocal(reason) {
-  state.sessionId = null;
+  state.roomId = null;
   els.sessionState.classList.remove("live");
   els.statsFps.textContent = "-- fps";
   els.statsLatency.textContent = "-- ms";
@@ -395,7 +395,7 @@ function endSessionLocal(reason) {
   }
   setOverlay(reason || "会话已结束");
   setTimeout(() => {
-    if (!state.sessionId) showView("devices");
+    if (!state.roomId) showView("devices");
   }, 1200);
 }
 
@@ -404,7 +404,7 @@ function endSessionLocal(reason) {
 // ---------------------------------------------------------------------------
 
 function handleFrame(buf) {
-  if (!state.sessionId) return;
+  if (!state.roomId) return;
   const view = new DataView(buf);
   if (buf.byteLength < 32) return;
   if (view.getUint32(0, false) !== 0x59524d31) return; // "YRM1"
@@ -441,8 +441,8 @@ function canvasToRemote(ev) {
 }
 
 function sendInput(event) {
-  if (!state.sessionId || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-  state.ws.send(JSON.stringify({ v: 1, type: "input", sessionId: state.sessionId, seq: ++state.inputSeq, event }));
+  if (!state.roomId || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+  state.ws.send(JSON.stringify({ v: 1, type: "input", roomId: state.roomId, seq: ++state.inputSeq, event }));
 }
 
 els.canvas.addEventListener("mousemove", (ev) => {
@@ -478,11 +478,11 @@ els.canvas.addEventListener(
 els.canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && state.sessionId) {
+  if (ev.key === "Escape" && state.roomId) {
     endSession();
     return;
   }
-  if (!state.sessionId || !state.inputEnabled.keyboard) return;
+  if (!state.roomId || !state.inputEnabled.keyboard) return;
   sendInput({
     kind: "key.down",
     code: ev.code,
@@ -493,7 +493,7 @@ window.addEventListener("keydown", (ev) => {
 });
 
 window.addEventListener("keyup", (ev) => {
-  if (!state.sessionId || !state.inputEnabled.keyboard) return;
+  if (!state.roomId || !state.inputEnabled.keyboard) return;
   sendInput({
     kind: "key.up",
     code: ev.code,
@@ -507,7 +507,7 @@ function send(msg) {
 }
 
 function endSession() {
-  if (state.sessionId) send({ v: 1, type: "session.end", sessionId: state.sessionId });
+  if (state.roomId) send({ v: 1, type: "room.end", roomId: state.roomId });
   endSessionLocal("已结束远程");
 }
 
@@ -567,8 +567,8 @@ document.addEventListener("click", () => {
 });
 
 els.qualitySelect.addEventListener("change", () => {
-  if (state.sessionId) {
-    send({ v: 1, type: "session.quality", sessionId: state.sessionId, quality: els.qualitySelect.value });
+  if (state.roomId) {
+    send({ v: 1, type: "room.quality", roomId: state.roomId, quality: els.qualitySelect.value });
   }
 });
 
@@ -630,7 +630,7 @@ els.btnConnectCode.addEventListener("click", () => {
     toast("请输入 6 位数字验证码");
     return;
   }
-  send({ v: 1, type: "session.start", code });
+  send({ v: 1, type: "room.join", code });
   setOverlay("正在连接设备…");
   showView("session");
 });

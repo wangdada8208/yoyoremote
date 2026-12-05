@@ -7,8 +7,8 @@
 
 export const PROTOCOL_VERSION = 1;
 
-/** Quality presets for a remote-control session (mirrors UU 远程 画质档位). */
-export type Quality = "smooth" | "standard" | "hd" | "ultra";
+/** Quality presets (mirror UU 远程 画质档位: 极致省流/高清/超清/原画, per APK dex strings). */
+export type Quality = "saver" | "hd" | "uhd" | "master";
 
 export interface QualitySpec {
   id: Quality;
@@ -19,10 +19,10 @@ export interface QualitySpec {
 }
 
 export const QUALITY_PRESETS: Record<Quality, QualitySpec> = {
-  smooth: { id: "smooth", label: "流畅", fps: 5, scale: 0.5 },
-  standard: { id: "standard", label: "标准", fps: 10, scale: 0.75 },
-  hd: { id: "hd", label: "高清", fps: 15, scale: 1 },
-  ultra: { id: "ultra", label: "极致", fps: 24, scale: 1 },
+  saver: { id: "saver", label: "极致省流", fps: 5, scale: 0.5 },
+  hd: { id: "hd", label: "高清", fps: 10, scale: 0.75 },
+  uhd: { id: "uhd", label: "超清", fps: 15, scale: 1 },
+  master: { id: "master", label: "原画", fps: 24, scale: 1 },
 };
 
 export function isQuality(v: unknown): v is Quality {
@@ -98,8 +98,8 @@ export interface DeviceInfo {
   pairingCode: string;
 }
 
-export interface SessionMeta {
-  sessionId: string;
+export interface RoomMeta {
+  roomId: string;
   deviceId: string;
   deviceName: string;
   width: number;
@@ -116,37 +116,37 @@ export type AgentMessage =
   | { v: 1; type: "auth.ok"; token: string; deviceId: string; pairingCode: string }
   | { v: 1; type: "auth.fail"; reason: string }
   | { v: 1; type: "heartbeat" }
-  | { v: 1; type: "session.ready"; sessionId: string; width: number; height: number; fps: number }
-  | { v: 1; type: "session.ended"; sessionId: string; reason: string }
-  | { v: 1; type: "input.ack"; sessionId: string; seq: number; applied: boolean }
+  | { v: 1; type: "room.ready"; roomId: string; width: number; height: number; fps: number }
+  | { v: 1; type: "room.ended"; roomId: string; reason: string }
+  | { v: 1; type: "input.ack"; roomId: string; seq: number; applied: boolean }
   | { v: 1; type: "stats"; fps: number; inputCount: number; uptimeMs: number };
 
 export type ServerToAgentMessage =
   | { v: 1; type: "auth.ok"; token: string; deviceId: string; pairingCode: string }
   | { v: 1; type: "auth.fail"; reason: string }
-  | { v: 1; type: "session.request"; sessionId: string; quality: Quality }
-  | { v: 1; type: "session.cancel"; sessionId: string; reason: string }
-  | { v: 1; type: "session.end"; sessionId: string }
-  | { v: 1; type: "session.ended"; sessionId: string; reason: string }
-  | { v: 1; type: "quality.set"; sessionId: string; quality: Quality }
-  | { v: 1; type: "input"; sessionId: string; seq: number; event: InputEvent };
+  | { v: 1; type: "room.request"; roomId: string; quality: Quality }
+  | { v: 1; type: "room.cancel"; roomId: string; reason: string }
+  | { v: 1; type: "room.end"; roomId: string }
+  | { v: 1; type: "room.ended"; roomId: string; reason: string }
+  | { v: 1; type: "room.quality.set"; roomId: string; quality: Quality }
+  | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent };
 
 export type ControllerMessage =
   | { v: 1; type: "login"; token: string }
   | { v: 1; type: "devices.list" }
-  | { v: 1; type: "session.start"; deviceId?: string; code?: string }
-  | { v: 1; type: "input"; sessionId: string; seq: number; event: InputEvent }
-  | { v: 1; type: "session.quality"; sessionId: string; quality: Quality }
-  | { v: 1; type: "session.end"; sessionId: string };
+  | { v: 1; type: "room.join"; deviceId?: string; code?: string }
+  | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent }
+  | { v: 1; type: "room.quality"; roomId: string; quality: Quality }
+  | { v: 1; type: "room.end"; roomId: string };
 
 export type ServerToControllerMessage =
   | { v: 1; type: "auth.ok"; user: { username: string } }
   | { v: 1; type: "auth.fail"; reason: string }
   | { v: 1; type: "devices"; items: DeviceInfo[] }
   | { v: 1; type: "device.status"; device: DeviceInfo }
-  | { v: 1; type: "session.started"; session: SessionMeta }
-  | { v: 1; type: "session.ended"; sessionId: string; reason: string }
-  | { v: 1; type: "input.ack"; sessionId: string; seq: number; applied: boolean; rttMs: number }
+  | { v: 1; type: "room.joined"; room: RoomMeta }
+  | { v: 1; type: "room.ended"; roomId: string; reason: string }
+  | { v: 1; type: "input.ack"; roomId: string; seq: number; applied: boolean; rttMs: number }
   | { v: 1; type: "stats"; fps: number; inputCount: number }
   | { v: 1; type: "error"; code: string; message: string };
 
@@ -162,6 +162,6 @@ export const ErrorCodes = {
   UNAUTHORIZED: "unauthorized",
   DEVICE_NOT_FOUND: "device_not_found",
   DEVICE_OFFLINE: "device_offline",
-  SESSION_NOT_FOUND: "session_not_found",
+  ROOM_NOT_FOUND: "room_not_found",
   INTERNAL: "internal",
 } as const;

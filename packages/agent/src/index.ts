@@ -148,27 +148,29 @@ function handleMessage(msg: ServerToAgentMessage) {
       console.error(`[agent] auth failed: ${msg.reason}`);
       ws.close();
       break;
-    case "session.request":
-      startSession(msg.sessionId, msg.quality);
+    case "room.request":
+      startSession(msg.roomId, msg.quality);
       break;
-    case "session.cancel":
+    case "room.cancel":
       console.log(`[agent] session cancelled: ${msg.reason}`);
       stopSession(msg.reason);
       break;
-    case "session.end":
-    case "session.ended":
-      // hub reports the session ended on the controller side
-      if (session && session.id === msg.sessionId) stopSession(msg.reason);
+    case "room.end":
+      if (session && session.id === msg.roomId) stopSession("ended by controller");
       break;
-    case "quality.set":
-      if (session && session.id === msg.sessionId) {
+    case "room.ended":
+      // hub reports the session ended on the controller side
+      if (session && session.id === msg.roomId) stopSession(msg.reason);
+      break;
+    case "room.quality.set":
+      if (session && session.id === msg.roomId) {
         session.quality = msg.quality;
         restartCaptureTimer();
         console.log(`[agent] quality -> ${msg.quality} (${QUALITY_LABEL[msg.quality]})`);
       }
       break;
     case "input":
-      handleInput(msg.sessionId, msg.seq, msg.event);
+      handleInput(msg.roomId, msg.seq, msg.event);
       break;
     default:
       break;
@@ -179,7 +181,7 @@ function handleMessage(msg: ServerToAgentMessage) {
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
-const QUALITY_LABEL: Record<Quality, string> = { smooth: "流畅", standard: "标准", hd: "高清", ultra: "极致" };
+const QUALITY_LABEL: Record<Quality, string> = { saver: "极致省流", hd: "高清", uhd: "超清", master: "原画" };
 
 function startSession(id: string, quality: Quality) {
   stopSession("replaced");
@@ -188,8 +190,8 @@ function startSession(id: string, quality: Quality) {
   console.log(`[agent] session ${id.slice(0, 8)} started: quality=${quality} (${preset.fps}fps, scale=${preset.scale})`);
   send({
     v: PROTOCOL_VERSION,
-    type: "session.ready",
-    sessionId: id,
+    type: "room.ready",
+    roomId: id,
     width: Math.round(capture.width * preset.scale),
     height: Math.round(capture.height * preset.scale),
     fps: preset.fps,
@@ -204,7 +206,7 @@ function stopSession(reason: string) {
   session.timer = null;
   console.log(`[agent] session ${id.slice(0, 8)} ended: ${reason} (frames=${session.framesSent})`);
   session = null;
-  send({ v: PROTOCOL_VERSION, type: "session.ended", sessionId: id, reason });
+  send({ v: PROTOCOL_VERSION, type: "room.ended", roomId: id, reason });
 }
 
 function restartCaptureTimer() {
@@ -225,12 +227,12 @@ function captureAndSend() {
   const buf = encodeVideoFrame({
     seq: session.seq++,
     timestampMs: Date.now() % 0x100000000,
-    sessionId: session.id,
+    roomId: session.id,
     width: w,
     height: h,
     rgba,
     keyframe: session.framesSent === 0,
-    lowLatency: session.quality === "smooth" || session.quality === "standard",
+    lowLatency: session.quality === "saver" || session.quality === "hd",
   });
   session.framesSent++;
   if (ws.readyState === WebSocket.OPEN) ws.send(buf);
@@ -259,14 +261,14 @@ function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: numb
 // Input handling
 // ---------------------------------------------------------------------------
 
-function handleInput(sessionId: string, seq: number, event: import("@yoyoremote/protocol").InputEvent) {
-  if (!session || session.id !== sessionId) {
-    send({ v: PROTOCOL_VERSION, type: "input.ack", sessionId, seq, applied: false });
+function handleInput(roomId: string, seq: number, event: import("@yoyoremote/protocol").InputEvent) {
+  if (!session || session.id !== roomId) {
+    send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
     return;
   }
   const applied = input.apply(event);
   if (applied) inputCount++;
-  send({ v: PROTOCOL_VERSION, type: "input.ack", sessionId, seq, applied });
+  send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied });
 }
 
 // ---------------------------------------------------------------------------

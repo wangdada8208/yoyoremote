@@ -27,8 +27,8 @@ yoyoremote/
 ├── packages/
 │   ├── protocol/            # 共享协议：类型 + 二进制帧 codec
 │   │   └── src/{types,frame,index}.ts
-│   ├── server/              # 服务器：store/auth/sessions/hub + HTTP/WS 入口
-│   │   └── src/{store,auth,sessions,hub,index}.ts
+│   ├── server/              # 服务器：store/auth/rooms/hub + HTTP/WS 入口
+│   │   └── src/{store,auth,rooms,hub,index}.ts
 │   └── agent/               # 被控端：capture/input 适配 + WS 客户端
 │       └── src/{index,capture,input}.ts
 ├── scripts/
@@ -79,8 +79,8 @@ node scripts/smoke.ts   # 真实 agent 注册/在线验证
   `ServerToAgentMessage`、`ControllerMessage`、`ServerToControllerMessage`。
 - **媒体平面**：被控端采集屏幕 → 32 字节固定头 + RGBA 载荷的二进制帧 → 服务器原样
   中继 → 控制端解码渲染。
-- **画质档位**：流畅(5fps/0.5x) / 标准(10fps/0.75x) / 高清(15fps/1x) / 极致(24fps/1x)，
-  会话建立与运行中均可切换。
+- **画质档位**：极致省流(5fps/0.5x) / 高清(10fps/0.75x) / 超清(15fps/1x) / 原画(24fps/1x)
+  （命名对齐 UU 远程客户端真实档位），房间建立与运行中均可切换。
 - **输入注入**：控制端鼠标/键盘/滚轮事件编码为协议 `InputEvent`，带单调 `seq`，
   agent 注入后回 `input.ack`，服务器据此测量 RTT。
 - **可靠性**：agent 断线后指数退避自动重连并重新注册设备；同设备重复上线会踢掉

@@ -11,7 +11,7 @@
  * | 6      | 2    | Flags      | bit0 keyframe, bit1 low-latency              |
  * | 8      | 4    | Seq        | Monotonic frame sequence number              |
  * | 12     | 4    | Timestamp  | Capture timestamp, ms (wraps at 2^32)        |
- * | 16     | 4    | SessionId  | Owning session id                            |
+ * | 16     | 4    | RoomId     | Owning room id (FNV-1a 32-bit hash)         |
  * | 20     | 4    | Width      | Frame width in pixels                        |
  * | 24     | 4    | Height     | Frame height in pixels                       |
  * | 28     | 4    | PayloadLen | Payload length in bytes (= w*h*4 for RGBA)   |
@@ -35,7 +35,7 @@ export const FrameFlags = {
 export interface VideoFrameInput {
   seq: number;
   timestampMs: number;
-  sessionId: string;
+  roomId: string;
   width: number;
   height: number;
   rgba: Uint8Array;
@@ -49,7 +49,7 @@ export interface DecodedHeader {
   flags: number;
   seq: number;
   timestampMs: number;
-  sessionId: number;
+  roomId: number;
   width: number;
   height: number;
   payloadLen: number;
@@ -73,7 +73,7 @@ export function encodeVideoFrame(input: VideoFrameInput): Buffer {
   buf.writeUInt16BE(flags, 6);
   buf.writeUInt32BE(seq >>> 0, 8);
   buf.writeUInt32BE(timestampMs >>> 0, 12);
-  buf.writeUInt32BE(sessionIdHash(input.sessionId), 16);
+  buf.writeUInt32BE(roomIdHash(input.roomId), 16);
   buf.writeUInt32BE(width, 20);
   buf.writeUInt32BE(height, 24);
   buf.writeUInt32BE(expected, 28);
@@ -93,19 +93,19 @@ export function decodeHeader(buf: Uint8Array): DecodedHeader | null {
   const flags = view.getUint16(6, false);
   const seq = view.getUint32(8, false);
   const timestampMs = view.getUint32(12, false);
-  const sessionId = view.getUint32(16, false);
+  const roomId = view.getUint32(16, false);
   const width = view.getUint32(20, false);
   const height = view.getUint32(24, false);
   const payloadLen = view.getUint32(28, false);
   if (buf.length < HEADER_SIZE + payloadLen) return null;
-  return { version, type, flags, seq, timestampMs, sessionId, width, height, payloadLen, payloadOffset: HEADER_SIZE };
+  return { version, type, flags, seq, timestampMs, roomId, width, height, payloadLen, payloadOffset: HEADER_SIZE };
 }
 
-/** Stable 32-bit hash of a session id string (FNV-1a). */
-export function sessionIdHash(sessionId: string): number {
+/** Stable 32-bit hash of a room id string (FNV-1a). */
+export function roomIdHash(roomId: string): number {
   let h = 0x811c9dc5;
-  for (let i = 0; i < sessionId.length; i++) {
-    h ^= sessionId.charCodeAt(i);
+  for (let i = 0; i < roomId.length; i++) {
+    h ^= roomId.charCodeAt(i);
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return h >>> 0;

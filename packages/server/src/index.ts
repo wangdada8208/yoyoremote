@@ -9,7 +9,7 @@ import { dirname, join, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store } from "./store.ts";
 import { Auth } from "./auth.ts";
-import { SessionManager } from "./sessions.ts";
+import { RoomManager } from "./rooms.ts";
 import { Hub } from "./hub.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -20,7 +20,7 @@ const HOST = process.env.HOST ?? "0.0.0.0";
 
 const store = new Store();
 const auth = new Auth(store);
-const sessions = new SessionManager();
+const rooms = new RoomManager();
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -157,7 +157,7 @@ async function readJson(req: http.IncomingMessage): Promise<Record<string, unkno
 
 // ---- wire everything ------------------------------------------------------
 
-const hub = new Hub(server, store, auth, sessions);
+const hub = new Hub(server, store, auth, rooms);
 void hub; // hub attaches its own upgrade handler
 
 server.listen(Number(PORT), HOST, () => {

@@ -62,12 +62,12 @@ ws.on("message", (data, isBinary) => {
     const list = msg.items ?? msg.devices ?? [msg.device];
     for (const d of list) if (d && d.name === "SessionBox") deviceId = d.id;
   }
-  if (msg.type === "session.started") {
-    console.log("session started:", msg.session);
+  if (msg.type === "room.joined") {
+    console.log("room joined:", msg.room);
     // send some input once frames are flowing
     setTimeout(() => {
-      ws.send(JSON.stringify({ v: 1, type: "input", sessionId: msg.session.sessionId, seq: 1, event: { kind: "mouse.move", x: 64, y: 32 } }));
-      ws.send(JSON.stringify({ v: 1, type: "input", sessionId: msg.session.sessionId, seq: 2, event: { kind: "key.down", code: "KeyA", key: "a", modifiers: { ctrl: false, shift: false, alt: false, meta: false } } }));
+      ws.send(JSON.stringify({ v: 1, type: "input", roomId: msg.room.roomId, seq: 1, event: { kind: "mouse.move", x: 64, y: 32 } }));
+      ws.send(JSON.stringify({ v: 1, type: "input", roomId: msg.room.roomId, seq: 2, event: { kind: "key.down", code: "KeyA", key: "a", modifiers: { ctrl: false, shift: false, alt: false, meta: false } } }));
     }, 500);
   }
   if (msg.type === "input.ack") {
@@ -80,7 +80,7 @@ async function main() {
   // wait for device list, then start session
   for (let i = 0; i < 20 && !deviceId; i++) await sleep(200);
   if (!deviceId) throw new Error("device not found");
-  ws.send(JSON.stringify({ v: 1, type: "session.start", deviceId }));
+  ws.send(JSON.stringify({ v: 1, type: "room.join", deviceId }));
 
   // wait for frames + ack
   const deadline = Date.now() + 8000;

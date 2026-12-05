@@ -1,6 +1,6 @@
 /**
  * WebSocket hub: agent connections (/ws/agent) and controller connections
- * (/ws/controller), plus session pairing and media/input relay.
+ * (/ws/controller), plus room pairing and media/input relay.
  *
  * Control plane: JSON messages (see packages/protocol/src/types.ts).
  * Media plane:   binary frames relayed agent -> server -> controller.
@@ -18,11 +18,11 @@ import {
 } from "@yoyoremote/protocol";
 import type { Store, DeviceRecord } from "./store.ts";
 import type { Auth } from "./auth.ts";
-import type { SessionManager, Session } from "./sessions.ts";
+import type { RoomManager, Room } from "./rooms.ts";
 
 interface ControllerState {
   username: string;
-  sessionId: string | null;
+  roomId: string | null;
 }
 
 type RoleSocket = WebSocket & { __role?: "agent" | "controller"; __device?: DeviceRecord };
@@ -33,22 +33,22 @@ export class Hub {
   private agents = new Map<string, RoleSocket>();
   /** controller socket -> state */
   private controllers = new Map<RoleSocket, ControllerState>();
-  /** input event key `${sessionId}:${seq}` -> send timestamp, for RTT measurement */
+  /** input event key `${roomId}:${seq}` -> send timestamp, for RTT measurement */
   private pendingInput = new Map<string, number>();
 
   private store: Store;
   private auth: Auth;
-  private sessions: SessionManager;
+  private rooms: RoomManager;
 
   constructor(
     server: import("node:http").Server,
     store: Store,
     auth: Auth,
-    sessions: SessionManager,
+    rooms: RoomManager,
   ) {
     this.store = store;
     this.auth = auth;
-    this.sessions = sessions;
+    this.rooms = rooms;
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
@@ -122,42 +122,42 @@ export class Hub {
         break;
       }
       case "input.ack": {
-        const session = this.sessions.byAgent(ws);
-        const ctrl = session?.controller;
-        const key = session ? `${session.id}:${msg.seq}` : "";
+        const room = this.rooms.byAgent(ws);
+        const ctrl = room?.controller;
+        const key = room ? `${room.id}:${msg.seq}` : "";
         const sentAt = this.pendingInput.get(key);
         if (sentAt !== undefined) this.pendingInput.delete(key);
         const rttMs = sentAt !== undefined ? Date.now() - sentAt : -1;
         if (ctrl && ctrl.readyState === ctrl.OPEN) {
-          ctrl.send(JSON.stringify({ v: 1, type: "input.ack", sessionId: session?.id ?? "", seq: msg.seq, applied: msg.applied, rttMs }));
+          ctrl.send(JSON.stringify({ v: 1, type: "input.ack", roomId: room?.id ?? "", seq: msg.seq, applied: msg.applied, rttMs }));
         }
         break;
       }
       case "stats": {
-        const session = this.sessions.byAgent(ws);
-        const ctrl = session?.controller;
+        const room = this.rooms.byAgent(ws);
+        const ctrl = room?.controller;
         if (ctrl && ctrl.readyState === ctrl.OPEN) {
           ctrl.send(JSON.stringify({ v: 1, type: "stats", fps: msg.fps, inputCount: msg.inputCount }));
         }
         break;
       }
-      case "session.ready": {
-        const session = this.sessions.get(msg.sessionId);
-        if (!session || session.agent !== ws) break;
-        const ctrl = session.controller;
+      case "room.ready": {
+        const room = this.rooms.get(msg.roomId);
+        if (!room || room.agent !== ws) break;
+        const ctrl = room.controller;
         if (ctrl && ctrl.readyState === ctrl.OPEN) {
           this.send(ctrl, {
             v: 1,
-            type: "session.started",
-            session: this.sessions.meta(session, msg.width, msg.height),
+            type: "room.joined",
+            room: this.rooms.meta(room, msg.width, msg.height),
           });
         }
-        console.log(`[hub] session ${session.id.slice(0, 8)} ready: ${msg.width}x${msg.height} @${msg.fps}fps`);
+        console.log(`[hub] room ${room.id.slice(0, 8)} ready: ${msg.width}x${msg.height} @${msg.fps}fps`);
         break;
       }
-      case "session.ended": {
-        // agent reports the session finished on its side
-        this.sessions.end(msg.sessionId, msg.reason);
+      case "room.ended": {
+        // agent reports the room finished on its side
+        this.rooms.end(msg.roomId, msg.reason);
         break;
       }
       default:
@@ -177,7 +177,7 @@ export class Hub {
           ws.close(4001, "auth failed");
           return;
         }
-        this.controllers.set(ws, { username, sessionId: null });
+        this.controllers.set(ws, { username, roomId: null });
         this.send(ws, { v: 1, type: "auth.ok", user: { username } });
         this.sendDevices(ws, username);
         break;
@@ -186,7 +186,7 @@ export class Hub {
         if (state) this.sendDevices(ws, state.username);
         break;
       }
-      case "session.start": {
+      case "room.join": {
         if (!state) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
@@ -198,45 +198,45 @@ export class Hub {
         if (!agentWs || agentWs.readyState !== agentWs.OPEN) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
         }
-        if (state.sessionId) this.sessions.end(state.sessionId, "replaced by new session");
-        const quality = msg.quality && isQuality(msg.quality) ? msg.quality : "standard";
-        const session = this.sessions.create(device.id, device.name, state.username, quality);
-        this.sessions.attachController(session, ws);
-        this.sessions.attachAgent(session, agentWs);
-        state.sessionId = session.id;
-        this.send(agentWs, { v: 1, type: "session.request", sessionId: session.id, quality });
-        console.log(`[hub] session ${session.id.slice(0, 8)} -> ${device.name}`);
+        if (state.roomId) this.rooms.end(state.roomId, "replaced by new room");
+        const quality = msg.quality && isQuality(msg.quality) ? msg.quality : "hd";
+        const room = this.rooms.create(device.id, device.name, state.username, quality);
+        this.rooms.attachController(room, ws);
+        this.rooms.attachAgent(room, agentWs);
+        state.roomId = room.id;
+        this.send(agentWs, { v: 1, type: "room.request", roomId: room.id, quality });
+        console.log(`[hub] room ${room.id.slice(0, 8)} -> ${device.name}`);
         break;
       }
-      case "session.quality": {
-        const session = this.sessions.get(msg.sessionId);
-        if (!session || session.controller !== ws || !isQuality(msg.quality)) return;
-        session.quality = msg.quality;
-        if (session.agent && session.agent.readyState === session.agent.OPEN) {
-          this.send(session.agent, { v: 1, type: "quality.set", sessionId: session.id, quality: msg.quality });
+      case "room.quality": {
+        const room = this.rooms.get(msg.roomId);
+        if (!room || room.controller !== ws || !isQuality(msg.quality)) return;
+        room.quality = msg.quality;
+        if (room.agent && room.agent.readyState === room.agent.OPEN) {
+          this.send(room.agent, { v: 1, type: "room.quality.set", roomId: room.id, quality: msg.quality });
         }
         break;
       }
       case "input": {
-        const session = this.sessions.get(msg.sessionId);
-        if (!session || session.controller !== ws) return;
-        if (!session.agent || session.agent.readyState !== session.agent.OPEN) return;
+        const room = this.rooms.get(msg.roomId);
+        if (!room || room.controller !== ws) return;
+        if (!room.agent || room.agent.readyState !== room.agent.OPEN) return;
         if (!isInputEvent(msg.event)) return;
-        this.sessions.countInput(session);
-        const key = `${session.id}:${msg.seq}`;
+        this.rooms.countInput(room);
+        const key = `${room.id}:${msg.seq}`;
         this.pendingInput.set(key, Date.now());
         if (this.pendingInput.size > 4096) {
           const oldest = this.pendingInput.keys().next().value;
           if (oldest !== undefined) this.pendingInput.delete(oldest);
         }
-        this.send(session.agent, { v: 1, type: "input", sessionId: session.id, seq: msg.seq, event: msg.event });
+        this.send(room.agent, { v: 1, type: "input", roomId: room.id, seq: msg.seq, event: msg.event });
         break;
       }
-      case "session.end": {
-        const session = this.sessions.get(msg.sessionId);
-        if (session && (session.controller === ws || session.agent === ws)) {
-          this.sessions.end(session.id, "ended by controller");
-          if (state) state.sessionId = null;
+      case "room.end": {
+        const room = this.rooms.get(msg.roomId);
+        if (room && (room.controller === ws || room.agent === ws)) {
+          this.rooms.end(room.id, "ended by controller");
+          if (state) state.roomId = null;
         }
         break;
       }
@@ -251,9 +251,9 @@ export class Hub {
     if (ws.__role !== "agent" || !ws.__device) return;
     const header = decodeHeader(buf);
     if (!header) return;
-    const session = this.sessions.byAgent(ws);
-    if (!session) return; // no active session for this agent
-    const ctrl = session.controller;
+    const room = this.rooms.byAgent(ws);
+    if (!room) return; // no active room for this agent
+    const ctrl = room.controller;
     if (ctrl && ctrl.readyState === ctrl.OPEN) {
       // forward the frame verbatim; the controller decodes the header itself
       ctrl.send(buf, { binary: true });
@@ -262,7 +262,7 @@ export class Hub {
 
   // --- helpers ---------------------------------------------------------------
 
-  private resolveDevice(msg: Extract<ControllerMessage, { type: "session.start" }>): DeviceRecord | null {
+  private resolveDevice(msg: Extract<ControllerMessage, { type: "room.join" }>): DeviceRecord | null {
     if (msg.deviceId) return this.store.getDeviceById(msg.deviceId);
     if (msg.code) {
       for (const [, ws] of this.agents) {
@@ -312,8 +312,8 @@ export class Hub {
     const cState = this.controllers.get(ws);
     if (cState) {
       this.controllers.delete(ws);
-      if (cState.sessionId) this.sessions.end(cState.sessionId, "controller disconnected");
-      this.sessions.detachController(ws);
+      if (cState.roomId) this.rooms.end(cState.roomId, "controller disconnected");
+      this.rooms.detachController(ws);
       return;
     }
     const device = ws.__device;
@@ -323,7 +323,7 @@ export class Hub {
       this.store.markOffline(device.id);
       const fresh = this.store.getDeviceById(device.id);
       if (fresh) this.broadcastDeviceStatus(fresh);
-      this.sessions.detachAgent(ws);
+      this.rooms.detachAgent(ws);
       console.log(`[hub] agent offline: ${device.name}`);
     }
   }

@@ -4,9 +4,9 @@
  */
 import { randomUUID } from "node:crypto";
 import type { WebSocket } from "ws";
-import type { Quality, SessionMeta, InputEvent } from "@yoyoremote/protocol";
+import type { Quality, RoomMeta, InputEvent } from "@yoyoremote/protocol";
 
-export interface Session {
+export interface Room {
   id: string;
   deviceId: string;
   deviceName: string;
@@ -19,15 +19,15 @@ export interface Session {
   inputCount: number;
 }
 
-export class SessionManager {
-  private sessions = new Map<string, Session>();
+export class RoomManager {
+  private rooms = new Map<string, Room>();
   /** deviceId -> currently active session id (one session per device) */
   private byDevice = new Map<string, string>();
 
-  create(deviceId: string, deviceName: string, owner: string, quality: Quality = "standard"): Session {
+  create(deviceId: string, deviceName: string, owner: string, quality: Quality = "hd"): Room {
     const existing = this.byDevice.get(deviceId);
     if (existing) this.end(existing, "replaced by new session");
-    const s: Session = {
+    const s: Room = {
       id: randomUUID(),
       deviceId,
       deviceName,
@@ -39,38 +39,38 @@ export class SessionManager {
       frameCount: 0,
       inputCount: 0,
     };
-    this.sessions.set(s.id, s);
+    this.rooms.set(s.id, s);
     this.byDevice.set(deviceId, s.id);
     return s;
   }
 
-  get(id: string): Session | null {
-    return this.sessions.get(id) ?? null;
+  get(id: string): Room | null {
+    return this.rooms.get(id) ?? null;
   }
 
-  byAgent(agentSocket: WebSocket): Session | null {
-    for (const s of this.sessions.values()) {
+  byAgent(agentSocket: WebSocket): Room | null {
+    for (const s of this.rooms.values()) {
       if (s.agent === agentSocket) return s;
     }
     return null;
   }
 
-  getByDevice(deviceId: string): Session | null {
+  getByDevice(deviceId: string): Room | null {
     const id = this.byDevice.get(deviceId);
-    return id ? this.sessions.get(id) ?? null : null;
+    return id ? this.rooms.get(id) ?? null : null;
   }
 
-  attachController(s: Session, ws: WebSocket) {
+  attachController(s: Room, ws: WebSocket) {
     s.controller = ws;
   }
 
-  attachAgent(s: Session, ws: WebSocket) {
+  attachAgent(s: Room, ws: WebSocket) {
     s.agent = ws;
   }
 
-  meta(s: Session, width: number, height: number): SessionMeta {
+  meta(s: Room, width: number, height: number): RoomMeta {
     return {
-      sessionId: s.id,
+      roomId: s.id,
       deviceId: s.deviceId,
       deviceName: s.deviceName,
       width,
@@ -79,23 +79,23 @@ export class SessionManager {
     };
   }
 
-  countFrames(s: Session) {
+  countFrames(s: Room) {
     s.frameCount++;
   }
 
-  countInput(s: Session) {
+  countInput(s: Room) {
     s.inputCount++;
   }
 
   end(id: string, reason: string) {
-    const s = this.sessions.get(id);
+    const s = this.rooms.get(id);
     if (!s) return;
-    this.sessions.delete(id);
+    this.rooms.delete(id);
     if (this.byDevice.get(s.deviceId) === id) this.byDevice.delete(s.deviceId);
     // notify both sides
     for (const ws of [s.controller, s.agent]) {
       if (ws && ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ v: 1, type: "session.ended", sessionId: id, reason }));
+        ws.send(JSON.stringify({ v: 1, type: "room.ended", roomId: id, reason }));
       }
     }
     s.controller = null;
@@ -104,14 +104,14 @@ export class SessionManager {
 
   /** Remove a controller socket from all sessions it was attached to. */
   detachController(ws: WebSocket) {
-    for (const s of [...this.sessions.values()]) {
+    for (const s of [...this.rooms.values()]) {
       if (s.controller === ws) this.end(s.id, "controller disconnected");
     }
   }
 
   /** Remove an agent socket from all sessions it was attached to. */
   detachAgent(ws: WebSocket) {
-    for (const s of [...this.sessions.values()]) {
+    for (const s of [...this.rooms.values()]) {
       if (s.agent === ws) this.end(s.id, "agent disconnected");
     }
   }

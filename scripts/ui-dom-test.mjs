@@ -10,7 +10,7 @@
  *   3. agent device card appears with its 6-digit pairing code
  *   4. click 远程控制 -> session view, canvas sized, video frames render
  *   5. input events round-trip and latency shows up in the stats bar
- *   6. quality switch sends session.quality and the session keeps streaming
+ *   6. quality switch sends room.quality and the session keeps streaming
  *   7. Escape ends the session, UI returns to the device list, frames stop
  *   8. reconnect via the 6-digit connect-code path, then end again
  *
@@ -297,10 +297,10 @@ async function main() {
 
     // start a session
     ctrlBtn.click();
-    const startMsg = sent.find((m) => m.type === "session.start");
-    check("session.start sent with deviceId", !!startMsg?.deviceId, JSON.stringify(sent.at(-1)));
+    const startMsg = sent.find((m) => m.type === "room.join");
+    check("room.join sent with deviceId", !!startMsg?.deviceId, JSON.stringify(sent.at(-1)));
     await waitFor("session view visible", () => !$("#view-session").hidden);
-    await waitFor("session overlay hidden (session.started)", () => $("#session-overlay").hidden);
+    await waitFor("session overlay hidden (room.joined)", () => $("#session-overlay").hidden);
     check("session device name shown", $("#session-device-name").textContent.includes("UI Test Box"));
 
     // frames render
@@ -321,10 +321,10 @@ async function main() {
 
     // quality switch
     const framesBefore = frames.length;
-    $("#quality-select").value = "ultra";
+    $("#quality-select").value = "master";
     $("#quality-select").dispatchEvent(new win.Event("change", { bubbles: true }));
-    const qMsg = sent.find((m) => m.type === "session.quality");
-    check("session.quality sent with new value", qMsg?.quality === "ultra", JSON.stringify(qMsg));
+    const qMsg = sent.find((m) => m.type === "room.quality");
+    check("room.quality sent with new value", qMsg?.quality === "master", JSON.stringify(qMsg));
     await sleep(1500);
     check("session keeps streaming after quality switch", frames.length > framesBefore, `${framesBefore} -> ${frames.length}`);
 

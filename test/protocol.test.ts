@@ -7,7 +7,7 @@ import {
   FrameFlags,
   encodeVideoFrame,
   decodeHeader,
-  sessionIdHash,
+  roomIdHash,
   isQuality,
   isInputEvent,
   QUALITY_PRESETS,
@@ -19,18 +19,18 @@ test("PROTOCOL_VERSION is 1", () => {
 });
 
 test("quality presets match UU 远程 档位", () => {
-  assert.deepEqual(Object.keys(QUALITY_PRESETS), ["smooth", "standard", "hd", "ultra"]);
-  assert.equal(QUALITY_PRESETS.smooth.label, "流畅");
-  assert.equal(QUALITY_PRESETS.standard.label, "标准");
+  assert.deepEqual(Object.keys(QUALITY_PRESETS), ["saver", "hd", "uhd", "master"]);
+  assert.equal(QUALITY_PRESETS.saver.label, "极致省流");
   assert.equal(QUALITY_PRESETS.hd.label, "高清");
-  assert.equal(QUALITY_PRESETS.ultra.label, "极致");
-  assert.ok(QUALITY_PRESETS.smooth.fps < QUALITY_PRESETS.ultra.fps);
+  assert.equal(QUALITY_PRESETS.uhd.label, "超清");
+  assert.equal(QUALITY_PRESETS.master.label, "原画");
+  assert.ok(QUALITY_PRESETS.saver.fps < QUALITY_PRESETS.master.fps);
 });
 
 test("isQuality accepts only preset ids", () => {
-  assert.ok(isQuality("smooth"));
-  assert.ok(isQuality("ultra"));
-  assert.ok(!isQuality("turbo"));
+  assert.ok(isQuality("saver"));
+  assert.ok(isQuality("master"));
+  assert.ok(!isQuality("ultra"));
   assert.ok(!isQuality(42));
   assert.ok(!isQuality(null));
 });
@@ -57,7 +57,7 @@ test("video frame encode/decode round-trip", () => {
   const frame = encodeVideoFrame({
     seq: 42,
     timestampMs: 1_700_000_000_123,
-    sessionId: "sess-abc",
+    roomId: "sess-abc",
     width: 8,
     height: 8,
     rgba,
@@ -74,7 +74,7 @@ test("video frame encode/decode round-trip", () => {
   assert.equal(header.height, 8);
   assert.equal(header.type, FrameType.VIDEO_RGBA);
   assert.equal(header.flags & FrameFlags.KEYFRAME, FrameFlags.KEYFRAME);
-  assert.equal(header.sessionId, sessionIdHash("sess-abc"));
+  assert.equal(header.roomId, roomIdHash("sess-abc"));
   assert.equal(header.payloadOffset, HEADER_SIZE);
 
   const payload = frame.subarray(header.payloadOffset, header.payloadOffset + header.payloadLen);
@@ -86,7 +86,7 @@ test("encodeVideoFrame rejects mismatched payload length", () => {
     encodeVideoFrame({
       seq: 1,
       timestampMs: 0,
-      sessionId: "s",
+      roomId: "s",
       width: 4,
       height: 4,
       rgba: new Uint8Array(10), // wrong: needs 64
@@ -98,7 +98,7 @@ test("decodeHeader rejects bad magic and truncated frames", () => {
   const good = encodeVideoFrame({
     seq: 1,
     timestampMs: 0,
-    sessionId: "s",
+    roomId: "s",
     width: 2,
     height: 2,
     rgba: new Uint8Array(16),
@@ -110,10 +110,10 @@ test("decodeHeader rejects bad magic and truncated frames", () => {
   assert.equal(decodeHeader(good.subarray(0, HEADER_SIZE + 2)), null);
 });
 
-test("sessionIdHash is stable and 32-bit", () => {
-  const h1 = sessionIdHash("session-xyz");
-  const h2 = sessionIdHash("session-xyz");
+test("roomIdHash is stable and 32-bit", () => {
+  const h1 = roomIdHash("session-xyz");
+  const h2 = roomIdHash("session-xyz");
   assert.equal(h1, h2);
   assert.ok(h1 >= 0 && h1 <= 0xffffffff);
-  assert.notEqual(h1, sessionIdHash("session-abc"));
+  assert.notEqual(h1, roomIdHash("session-abc"));
 });

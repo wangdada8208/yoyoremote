@@ -14,6 +14,7 @@ import {
   ErrorCodes,
   isQuality,
   isInputEvent,
+  isRoomCommand,
   decodeHeader,
 } from "@yoyoremote/protocol";
 import type { Store, DeviceRecord } from "./store.ts";
@@ -160,6 +161,15 @@ export class Hub {
         this.rooms.end(msg.roomId, msg.reason);
         break;
       }
+      case "room.command.ack": {
+        // agent acknowledges a room command (mute/privacy/lock/...); relay to controller
+        const room = this.rooms.byAgent(ws);
+        const ctrl = room?.controller;
+        if (ctrl && ctrl.readyState === ctrl.OPEN) {
+          ctrl.send(JSON.stringify({ v: 1, type: "room.command.ack", roomId: room?.id ?? "", command: msg.command, applied: msg.applied }));
+        }
+        break;
+      }
       default:
         break;
     }
@@ -214,6 +224,15 @@ export class Hub {
         room.quality = msg.quality;
         if (room.agent && room.agent.readyState === room.agent.OPEN) {
           this.send(room.agent, { v: 1, type: "room.quality.set", roomId: room.id, quality: msg.quality });
+        }
+        break;
+      }
+      case "room.command": {
+        // controller -> agent toolbar command (mute/mic/privacy_screen/lock/power/channel/view_only)
+        const room = this.rooms.get(msg.roomId);
+        if (!room || room.controller !== ws || !isRoomCommand(msg.command)) return;
+        if (room.agent && room.agent.readyState === room.agent.OPEN) {
+          this.send(room.agent, { v: 1, type: "room.command.set", roomId: room.id, command: msg.command });
         }
         break;
       }

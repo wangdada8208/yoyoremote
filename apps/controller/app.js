@@ -58,6 +58,18 @@ const els = {
   popoverMore: $("#popover-more"),
   btnKeyboard: $("#btn-keyboard"),
   btnMouse: $("#btn-mouse"),
+  btnAudio: $("#btn-audio"),
+  btnMic: $("#btn-mic"),
+  btnPrivacy: $("#btn-privacy"),
+  btnLock: $("#btn-lock"),
+  btnPower: $("#btn-power"),
+  popoverPower: $("#popover-power"),
+  itemViewOnly: $("#item-view-only"),
+  confirmModal: $("#confirm-modal"),
+  confirmTitle: $("#confirm-title"),
+  confirmMsg: $("#confirm-msg"),
+  confirmOk: $("#confirm-ok"),
+  confirmCancel: $("#confirm-cancel"),
   toast: $("#toast"),
 };
 
@@ -75,6 +87,11 @@ const state = {
   lastRtt: -1,
   inputSeq: 0,
   inputEnabled: { keyboard: true, mouse: true },
+  // 会话工具栏命令状态（对齐 UU 远程会话工具条）
+  viewOnly: false,
+  audioOn: false,
+  micOn: false,
+  privacyOn: false,
   sessionStart: 0,
   timerId: null,
   toastId: null,
@@ -294,6 +311,9 @@ function handleControl(msg) {
         updateStatsPanel();
       }
       break;
+    case "room.command.ack":
+      onCommandAck(msg.command, msg.applied);
+      break;
     default:
       break;
   }
@@ -377,8 +397,27 @@ function onSessionStarted(session) {
   state.byteWindow = [];
   sessionStart = Date.now();
   state.sessionStart = sessionStart;
+  resetToolbar();
   if (!sessionTimer) sessionTimer = setTimeout(tickSession, 1000);
   updateStatsPanel();
+}
+
+/** 会话开始时把工具栏命令状态复位（观看模式/声音/麦克风/隐私屏均默认关）。 */
+function resetToolbar() {
+  state.viewOnly = false;
+  state.audioOn = false;
+  state.micOn = false;
+  state.privacyOn = false;
+  state.inputEnabled.keyboard = true;
+  state.inputEnabled.mouse = true;
+  els.btnKeyboard.classList.add("active");
+  els.btnMouse.classList.add("active");
+  els.btnAudio.classList.remove("active");
+  els.btnMic.classList.remove("active");
+  els.btnPrivacy.classList.remove("active");
+  if (els.itemViewOnly) els.itemViewOnly.classList.remove("on");
+  els.popoverPower.hidden = true;
+  els.confirmModal.hidden = true;
 }
 
 function endSessionLocal(reason) {
@@ -442,7 +481,8 @@ function canvasToRemote(ev) {
 
 function sendInput(event) {
   if (!state.roomId || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-  state.ws.send(JSON.stringify({ v: 1, type: "input", roomId: state.roomId, seq: ++state.inputSeq, event }));
+  if (state.viewOnly) return; // 观看模式：本地拦截，不发送任何输入
+  send({ v: 1, type: "input", roomId: state.roomId, seq: ++state.inputSeq, event });
 }
 
 els.canvas.addEventListener("mousemove", (ev) => {
@@ -512,6 +552,81 @@ function endSession() {
 }
 
 // ---------------------------------------------------------------------------
+// room commands (session toolbar) + confirm modal
+// ---------------------------------------------------------------------------
+
+const COMMAND_LABELS = {
+  view_only: "观看模式",
+  mute: "声音",
+  mic: "麦克风",
+  privacy_screen: "隐私屏",
+  lock: "锁屏",
+  power: "电源操作",
+};
+
+function sendCommand(command) {
+  if (!state.roomId) return;
+  send({ v: 1, type: "room.command", roomId: state.roomId, command });
+}
+
+/** 自定义确认弹窗（替代 window.confirm，UI 测试禁止 alert/confirm） */
+function confirmAction({ title = "提示", message, okText = "确定", onOk }) {
+  els.confirmTitle.textContent = title;
+  els.confirmMsg.textContent = message;
+  els.confirmOk.textContent = okText;
+  els.confirmModal.hidden = false;
+  const close = () => {
+    els.confirmModal.hidden = true;
+    els.confirmOk.removeEventListener("click", onConfirm);
+    els.confirmCancel.removeEventListener("click", close);
+  };
+  const onConfirm = () => {
+    close();
+    onOk();
+  };
+  els.confirmOk.addEventListener("click", onConfirm);
+  els.confirmCancel.addEventListener("click", close);
+}
+
+/** 远端确认后的 UI 状态同步（room.command.ack） */
+function onCommandAck(command, applied) {
+  if (!applied) {
+    toast(`${COMMAND_LABELS[command.kind] || "操作"}失败：远端未接受`);
+    return;
+  }
+  switch (command.kind) {
+    case "view_only":
+      state.viewOnly = command.on;
+      els.btnKeyboard.classList.toggle("active", !command.on);
+      els.btnMouse.classList.toggle("active", !command.on);
+      if (els.itemViewOnly) els.itemViewOnly.classList.toggle("on", command.on);
+      toast(command.on ? "已进入观看模式（不发送键鼠输入）" : "已退出观看模式");
+      break;
+    case "mute":
+      state.audioOn = !command.on;
+      els.btnAudio.classList.toggle("active", state.audioOn);
+      toast(state.audioOn ? "远端声音已开启" : "远端声音已静音");
+      break;
+    case "mic":
+      state.micOn = command.on;
+      els.btnMic.classList.toggle("active", state.micOn);
+      toast(state.micOn ? "麦克风已开启" : "麦克风已关闭");
+      break;
+    case "privacy_screen":
+      state.privacyOn = command.on;
+      els.btnPrivacy.classList.toggle("active", state.privacyOn);
+      toast(state.privacyOn ? "隐私屏已开启（远端屏幕熄灭）" : "隐私屏已关闭");
+      break;
+    case "lock":
+      toast("已发送锁屏指令");
+      break;
+    case "power":
+      toast("远端电源指令已接受");
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // session toolbar wiring
 // ---------------------------------------------------------------------------
 
@@ -548,22 +663,25 @@ for (const b of els.displayModeSeg.querySelectorAll(".seg-btn")) {
 els.btnControlCenter.addEventListener("click", (ev) => {
   ev.stopPropagation();
   els.popoverMore.hidden = true;
+  els.popoverPower.hidden = true;
   els.popoverControl.hidden = !els.popoverControl.hidden;
 });
 
 els.btnMore.addEventListener("click", (ev) => {
   ev.stopPropagation();
   els.popoverControl.hidden = true;
+  els.popoverPower.hidden = true;
   els.popoverMore.hidden = !els.popoverMore.hidden;
 });
 
-for (const pop of [els.popoverControl, els.popoverMore]) {
+for (const pop of [els.popoverControl, els.popoverMore, els.popoverPower]) {
   pop.addEventListener("click", (ev) => ev.stopPropagation());
 }
 
 document.addEventListener("click", () => {
   els.popoverControl.hidden = true;
   els.popoverMore.hidden = true;
+  els.popoverPower.hidden = true;
 });
 
 els.qualitySelect.addEventListener("change", () => {
@@ -590,9 +708,6 @@ els.btnMouse.addEventListener("click", () => {
 for (const [id, name] of [
   ["btn-annotate", "标注"],
   ["btn-taskmgr", "任务管理器"],
-  ["btn-privacy", "隐私屏"],
-  ["btn-lock", "锁屏"],
-  ["btn-power", "电源操作"],
 ]) {
   const el = document.getElementById(id);
   if (el) {
@@ -600,12 +715,76 @@ for (const [id, name] of [
   }
 }
 
-for (const item of document.querySelectorAll(".pop-item")) {
+// 隐私屏：切换远端显示器熄灭
+els.btnPrivacy.addEventListener("click", () => {
+  if (!state.roomId) return;
+  sendCommand({ kind: "privacy_screen", on: !state.privacyOn });
+});
+
+// 锁屏：一次性指令
+els.btnLock.addEventListener("click", () => {
+  confirmAction({
+    title: "锁屏",
+    message: "确定要锁定远端电脑屏幕吗？远端需要重新输入密码才能继续使用。",
+    onOk: () => sendCommand({ kind: "lock" }),
+  });
+});
+
+// 电源菜单：关机 / 重启 / 睡眠 / 定时关机
+els.btnPower.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  els.popoverControl.hidden = true;
+  els.popoverMore.hidden = true;
+  els.popoverPower.hidden = !els.popoverPower.hidden;
+});
+
+els.popoverPower.addEventListener("click", (ev) => ev.stopPropagation());
+
+for (const item of els.popoverPower.querySelectorAll("[data-power]")) {
   item.addEventListener("click", () => {
-    const name = item.dataset.name || item.textContent.trim();
-    toast(`${name}：即将上线`);
+    const action = item.dataset.power;
+    const after = item.dataset.after ? Number(item.dataset.after) : undefined;
+    els.popoverPower.hidden = true;
+    const names = { shutdown: "关机", restart: "重启", sleep: "睡眠" };
+    let message;
+    if (after !== undefined) {
+      const h = Math.floor(after / 60);
+      const m = after % 60;
+      message = `定时关机已启动，将在${String(h).padStart(2, "0")}小时${String(m).padStart(2, "0")}分钟后自动关机`;
+    } else {
+      message = `确定要${names[action]}吗？`;
+    }
+    confirmAction({
+      title: after !== undefined ? "定时关机" : `${names[action]}远端电脑`,
+      message,
+      okText: "确定",
+      onOk: () => sendCommand({ kind: "power", action, ...(after !== undefined ? { afterMinutes: after } : {}) }),
+    });
   });
 }
+
+// 声音开关（远端声音转发：静音/恢复）
+els.btnAudio.addEventListener("click", () => {
+  sendCommand({ kind: "mute", on: state.audioOn });
+});
+
+// 麦克风开关
+els.btnMic.addEventListener("click", () => {
+  sendCommand({ kind: "mic", on: !state.micOn });
+});
+
+for (const item of document.querySelectorAll(".pop-item")) {
+  item.addEventListener("click", () => {
+    if (item.dataset.soon) {
+      toast(`${item.dataset.soon}：即将上线`);
+    }
+  });
+}
+
+// 观看模式：远端只收画面，不接收键鼠输入
+els.itemViewOnly.addEventListener("click", () => {
+  sendCommand({ kind: "view_only", on: !state.viewOnly });
+});
 
 // ---------------------------------------------------------------------------
 // login view / navigation wiring

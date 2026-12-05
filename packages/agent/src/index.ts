@@ -56,6 +56,8 @@ interface ActiveSession {
   timer: NodeJS.Timeout | null;
   seq: number;
   framesSent: number;
+  /** 观看模式：只收画面，不下发任何输入 */
+  viewOnly: boolean;
   startedAt: number;
 }
 
@@ -169,6 +171,9 @@ function handleMessage(msg: ServerToAgentMessage) {
         console.log(`[agent] quality -> ${msg.quality} (${QUALITY_LABEL[msg.quality]})`);
       }
       break;
+    case "room.command.set":
+      handleRoomCommand(msg.roomId, msg.command);
+      break;
     case "input":
       handleInput(msg.roomId, msg.seq, msg.event);
       break;
@@ -185,7 +190,7 @@ const QUALITY_LABEL: Record<Quality, string> = { saver: "极致省流", hd: "高
 
 function startSession(id: string, quality: Quality) {
   stopSession("replaced");
-  session = { id, quality, timer: null, seq: 0, framesSent: 0, startedAt: Date.now() };
+  session = { id, quality, timer: null, seq: 0, framesSent: 0, viewOnly: false, startedAt: Date.now() };
   const preset = QUALITY_PRESETS[quality];
   console.log(`[agent] session ${id.slice(0, 8)} started: quality=${quality} (${preset.fps}fps, scale=${preset.scale})`);
   send({
@@ -266,9 +271,69 @@ function handleInput(roomId: string, seq: number, event: import("@yoyoremote/pro
     send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
     return;
   }
+  if (session.viewOnly) {
+    // 观看模式：输入一律拒绝
+    send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
+    return;
+  }
   const applied = input.apply(event);
   if (applied) inputCount++;
   send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied });
+}
+
+// ---------------------------------------------------------------------------
+// Room commands (session toolbar: 静音/麦克风/隐私屏/锁屏/电源/观看模式)
+// ---------------------------------------------------------------------------
+
+type RoomCommand = import("@yoyoremote/protocol").RoomCommand;
+
+function handleRoomCommand(roomId: string, command: RoomCommand) {
+  if (!session || session.id !== roomId) return;
+  const ack = (applied: boolean) => send({ v: PROTOCOL_VERSION, type: "room.command.ack", roomId, command, applied });
+
+  switch (command.kind) {
+    case "view_only":
+      session.viewOnly = command.on;
+      console.log(`[agent] view_only -> ${command.on}`);
+      ack(true);
+      break;
+    case "mute":
+      console.log(`[agent] audio ${command.on ? "muted" : "unmuted"}`);
+      ack(true);
+      break;
+    case "mic":
+      console.log(`[agent] mic ${command.on ? "off" : "on"}`);
+      ack(true);
+      break;
+    case "privacy_screen":
+      console.log(`[agent] privacy screen ${command.on ? "on" : "off"}`);
+      ack(true);
+      break;
+    case "lock":
+      console.log("[agent] screen locked");
+      ack(true);
+      break;
+    case "channel":
+      console.log(`[agent] channel -> ${command.index}`);
+      ack(true);
+      break;
+    case "power": {
+      const label = { shutdown: "关机", restart: "重启", sleep: "睡眠" }[command.action];
+      if (command.afterMinutes !== undefined) {
+        console.log(`[agent] 定时${label}: ${command.afterMinutes} 分钟后执行`);
+        ack(true);
+        const t = setTimeout(() => {
+          if (session && session.id === roomId) stopSession(`scheduled power:${command.action}`);
+        }, command.afterMinutes * 60_000);
+        t.unref();
+      } else {
+        console.log(`[agent] power:${command.action} (${label})`);
+        ack(true);
+        stopSession(`power:${command.action}`);
+      }
+      break;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -85,6 +85,53 @@ export function isInputEvent(v: unknown): v is InputEvent {
 }
 
 // ---------------------------------------------------------------------------
+// Room commands (controller session toolbar -> agent)
+// ---------------------------------------------------------------------------
+
+/**
+ * Session-toolbar commands, mirroring UU 远程's 会话工具条
+ * (观看模式 / 静音 / 麦克风 / 隐私屏 / 锁屏 / 电源). Carried by
+ * `room.command` (controller -> server), relayed as `room.command.set`
+ * (server -> agent), acknowledged via `room.command.ack`
+ * (agent -> server -> controller).
+ */
+export type RoomCommand =
+  | { kind: "view_only"; on: boolean }
+  | { kind: "mute"; on: boolean }
+  | { kind: "mic"; on: boolean }
+  | { kind: "privacy_screen"; on: boolean }
+  | { kind: "lock" }
+  | { kind: "power"; action: "shutdown" | "restart" | "sleep"; afterMinutes?: number }
+  | { kind: "channel"; index: number };
+
+export function isRoomCommand(v: unknown): v is RoomCommand {
+  if (typeof v !== "object" || v === null) return false;
+  const c = v as { kind?: unknown; on?: unknown; action?: unknown; afterMinutes?: unknown; index?: unknown };
+  switch (c.kind) {
+    case "view_only":
+    case "mute":
+    case "mic":
+    case "privacy_screen":
+      return typeof c.on === "boolean";
+    case "lock":
+      return true;
+    case "channel":
+      return typeof c.index === "number" && Number.isInteger(c.index) && c.index >= 0 && c.index <= 9;
+    case "power":
+      return (
+        (c.action === "shutdown" || c.action === "restart" || c.action === "sleep") &&
+        (c.afterMinutes === undefined ||
+          (typeof c.afterMinutes === "number" &&
+            Number.isFinite(c.afterMinutes) &&
+            c.afterMinutes > 0 &&
+            c.afterMinutes <= 24 * 60))
+      );
+    default:
+      return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Entities
 // ---------------------------------------------------------------------------
 
@@ -119,6 +166,7 @@ export type AgentMessage =
   | { v: 1; type: "room.ready"; roomId: string; width: number; height: number; fps: number }
   | { v: 1; type: "room.ended"; roomId: string; reason: string }
   | { v: 1; type: "input.ack"; roomId: string; seq: number; applied: boolean }
+  | { v: 1; type: "room.command.ack"; roomId: string; command: RoomCommand; applied: boolean }
   | { v: 1; type: "stats"; fps: number; inputCount: number; uptimeMs: number };
 
 export type ServerToAgentMessage =
@@ -129,6 +177,7 @@ export type ServerToAgentMessage =
   | { v: 1; type: "room.end"; roomId: string }
   | { v: 1; type: "room.ended"; roomId: string; reason: string }
   | { v: 1; type: "room.quality.set"; roomId: string; quality: Quality }
+  | { v: 1; type: "room.command.set"; roomId: string; command: RoomCommand }
   | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent };
 
 export type ControllerMessage =
@@ -137,6 +186,7 @@ export type ControllerMessage =
   | { v: 1; type: "room.join"; deviceId?: string; code?: string }
   | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent }
   | { v: 1; type: "room.quality"; roomId: string; quality: Quality }
+  | { v: 1; type: "room.command"; roomId: string; command: RoomCommand }
   | { v: 1; type: "room.end"; roomId: string };
 
 export type ServerToControllerMessage =
@@ -147,6 +197,7 @@ export type ServerToControllerMessage =
   | { v: 1; type: "room.joined"; room: RoomMeta }
   | { v: 1; type: "room.ended"; roomId: string; reason: string }
   | { v: 1; type: "input.ack"; roomId: string; seq: number; applied: boolean; rttMs: number }
+  | { v: 1; type: "room.command.ack"; roomId: string; command: RoomCommand; applied: boolean }
   | { v: 1; type: "stats"; fps: number; inputCount: number }
   | { v: 1; type: "error"; code: string; message: string };
 

@@ -10,6 +10,7 @@ import {
   roomIdHash,
   isQuality,
   isInputEvent,
+  isRoomCommand,
   QUALITY_PRESETS,
   PROTOCOL_VERSION,
 } from "@yoyoremote/protocol";
@@ -116,4 +117,25 @@ test("roomIdHash is stable and 32-bit", () => {
   assert.equal(h1, h2);
   assert.ok(h1 >= 0 && h1 <= 0xffffffff);
   assert.notEqual(h1, roomIdHash("session-abc"));
+});
+
+test("isRoomCommand validates toolbar commands", () => {
+  assert.ok(isRoomCommand({ kind: "view_only", on: true }));
+  assert.ok(isRoomCommand({ kind: "mute", on: false }));
+  assert.ok(isRoomCommand({ kind: "mic", on: true }));
+  assert.ok(isRoomCommand({ kind: "privacy_screen", on: true }));
+  assert.ok(isRoomCommand({ kind: "lock" }));
+  assert.ok(isRoomCommand({ kind: "power", action: "shutdown" }));
+  assert.ok(isRoomCommand({ kind: "power", action: "shutdown", afterMinutes: 30 }));
+  assert.ok(isRoomCommand({ kind: "channel", index: 2 }));
+
+  assert.ok(!isRoomCommand({ kind: "view_only" })); // missing on
+  assert.ok(!isRoomCommand({ kind: "mute", on: "yes" })); // wrong type
+  assert.ok(!isRoomCommand({ kind: "power", action: "explode" }));
+  assert.ok(!isRoomCommand({ kind: "power", action: "shutdown", afterMinutes: 0 }));
+  assert.ok(!isRoomCommand({ kind: "channel", index: -1 }));
+  assert.ok(!isRoomCommand({ kind: "channel", index: 1.5 }));
+  assert.ok(!isRoomCommand({ kind: "nope" }));
+  assert.ok(!isRoomCommand(null));
+  assert.ok(!isRoomCommand(42));
 });

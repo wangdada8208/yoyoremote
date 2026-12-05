@@ -325,6 +325,23 @@ async function main() {
     $("#quality-select").dispatchEvent(new win.Event("change", { bubbles: true }));
     const qMsg = sent.find((m) => m.type === "room.quality");
     check("room.quality sent with new value", qMsg?.quality === "master", JSON.stringify(qMsg));
+
+    // toolbar commands (mute / privacy / lock / view-only) emit room.command
+    sent.length = 0;
+    $("#btn-audio").click();
+    $("#btn-privacy").click();
+    $("#btn-lock").click(); // opens custom confirm modal
+    $("#confirm-ok").click(); // confirm -> sends lock command
+    $("#popover-more").hidden = false;
+    $("#item-view-only").click();
+    const cmds = sent.filter((m) => m.type === "room.command");
+    const kinds = cmds.map((m) => m.command?.kind);
+    check(
+      "toolbar buttons send room.command (mute/privacy/lock/view_only)",
+      kinds.includes("mute") && kinds.includes("privacy_screen") && kinds.includes("lock") && kinds.includes("view_only"),
+      JSON.stringify(kinds),
+    );
+    $("#popover-more").hidden = true;
     await sleep(1500);
     check("session keeps streaming after quality switch", frames.length > framesBefore, `${framesBefore} -> ${frames.length}`);
 

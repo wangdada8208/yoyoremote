@@ -19,24 +19,46 @@ const els = {
   loginForm: $("#login-form"),
   loginUsername: $("#login-username"),
   loginPassword: $("#login-password"),
-  btnLogin: $("#btn-login"),
-  btnRegister: $("#btn-register"),
   loginError: $("#login-error"),
   whoami: $("#whoami"),
+  meAvatar: $("#me-avatar"),
+  meUsername: $("#me-username"),
+  whoamiAvatar: $("#whoami-avatar"),
   btnLogout: $("#btn-logout"),
+  deviceCount: $("#device-count"),
   deviceList: $("#device-list"),
   connectCodeInput: $("#connect-code-input"),
   btnConnectCode: $("#btn-connect-code"),
   sessionDeviceName: $("#session-device-name"),
   sessionState: $("#session-state"),
-  qualitySelect: $("#quality-select"),
+  netQuality: $("#net-quality"),
+  netQualityText: $("#net-quality-text"),
+  sessionDuration: $("#session-duration"),
   statsFps: $("#stats-fps"),
   statsLatency: $("#stats-latency"),
+  btnStatsToggle: $("#btn-stats-toggle"),
+  statsPanel: $("#stats-panel"),
+  panelFps: $("#panel-fps"),
+  panelLatency: $("#panel-latency"),
+  panelBitrate: $("#panel-bitrate"),
+  panelResolution: $("#panel-resolution"),
+  chkStats: $("#chk-stats"),
   btnFullscreen: $("#btn-fullscreen"),
+  btnSessionBack: $("#btn-session-back"),
   btnEndSession: $("#btn-end-session"),
+  btnEndSessionBottom: $("#btn-end-session-bottom"),
   canvasWrap: $("#canvas-wrap"),
   canvas: $("#remote-canvas"),
   overlay: $("#session-overlay"),
+  btnControlCenter: $("#btn-control-center"),
+  popoverControl: $("#popover-control"),
+  qualitySelect: $("#quality-select"),
+  displayModeSeg: $("#display-mode-seg"),
+  btnMore: $("#btn-more"),
+  popoverMore: $("#popover-more"),
+  btnKeyboard: $("#btn-keyboard"),
+  btnMouse: $("#btn-mouse"),
+  toast: $("#toast"),
 };
 
 const state = {
@@ -49,12 +71,17 @@ const state = {
   canvasW: 0,
   canvasH: 0,
   fpsWindow: [],
-  lastRtt: 0,
+  byteWindow: [],
+  lastRtt: -1,
   inputSeq: 0,
+  inputEnabled: { keyboard: true, mouse: true },
+  sessionStart: 0,
+  timerId: null,
+  toastId: null,
 };
 
 // ---------------------------------------------------------------------------
-// views
+// views / panes / toast
 // ---------------------------------------------------------------------------
 
 function showView(name) {
@@ -63,13 +90,93 @@ function showView(name) {
   els.viewSession.hidden = name !== "session";
 }
 
+function showPane(name) {
+  for (const item of document.querySelectorAll(".nav-item")) {
+    item.classList.toggle("active", item.dataset.pane === name);
+  }
+  for (const pane of document.querySelectorAll(".pane")) {
+    pane.hidden = pane.id !== `pane-${name}`;
+  }
+}
+
 function setOverlay(text) {
   els.overlay.textContent = text;
   els.overlay.hidden = !text;
 }
 
+function toast(msg) {
+  if (!els.toast) return;
+  els.toast.textContent = msg;
+  els.toast.hidden = false;
+  if (state.toastId) clearTimeout(state.toastId);
+  state.toastId = setTimeout(() => {
+    els.toast.hidden = true;
+    state.toastId = null;
+  }, 1800);
+}
+
 // ---------------------------------------------------------------------------
-// auth
+// session clock + network quality
+// ---------------------------------------------------------------------------
+
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function tickSession() {
+  if (state.sessionId) {
+    els.sessionDuration.textContent = fmtDuration(Date.now() - state.sessionStart);
+  }
+  state.timerId = setTimeout(tickSession, 1000);
+}
+
+function updateNetQuality() {
+  const el = els.netQuality;
+  el.classList.remove("good", "normal", "bad");
+  if (state.lastRtt < 0) {
+    els.netQualityText.textContent = "--";
+    return;
+  }
+  const rtt = Math.round(state.lastRtt);
+  let label;
+  if (state.lastRtt < 150) {
+    label = "优";
+    el.classList.add("good");
+  } else if (state.lastRtt < 400) {
+    label = "一般";
+    el.classList.add("normal");
+  } else {
+    label = "弱";
+    el.classList.add("bad");
+  }
+  els.netQualityText.textContent = `${label} ${rtt}ms`;
+}
+
+// ---------------------------------------------------------------------------
+// stats panel
+// ---------------------------------------------------------------------------
+
+function updateStatsPanel() {
+  const fps = state.fpsWindow.length;
+  const now = performance.now();
+  while (state.byteWindow.length && now - state.byteWindow[0].t > 1000) state.byteWindow.shift();
+  const bytes = state.byteWindow.reduce((sum, b) => sum + b.bytes, 0);
+  els.panelFps.textContent = `${fps} fps`;
+  els.panelLatency.textContent = state.lastRtt >= 0 ? `${Math.round(state.lastRtt)} ms` : "-- ms";
+  els.panelBitrate.textContent = `${Math.round((bytes * 8) / 1000)} kbps`;
+  els.panelResolution.textContent = state.canvasW ? `${state.canvasW}×${state.canvasH}` : "--";
+}
+
+function setStatsPanel(open) {
+  els.statsPanel.hidden = !open;
+  els.chkStats.checked = open;
+}
+
+// ---------------------------------------------------------------------------
+// auth / device list
 // ---------------------------------------------------------------------------
 
 async function api(path, body) {
@@ -108,7 +215,11 @@ async function doLogin(register) {
 
 function enterApp() {
   els.whoami.textContent = state.username;
+  els.meUsername.textContent = state.username;
+  els.meAvatar.textContent = state.username.slice(0, 1).toUpperCase();
+  if (els.whoamiAvatar) els.whoamiAvatar.textContent = state.username.slice(0, 1).toUpperCase();
   showView("devices");
+  showPane("devices");
   connectWs();
 }
 
@@ -179,10 +290,9 @@ function handleControl(msg) {
       if (typeof msg.rttMs === "number" && msg.rttMs >= 0) {
         state.lastRtt = msg.rttMs;
         els.statsLatency.textContent = `${Math.round(msg.rttMs)} ms`;
+        updateNetQuality();
+        updateStatsPanel();
       }
-      break;
-    case "error":
-      setOverlay(msg.message || "出错了");
       break;
     default:
       break;
@@ -195,6 +305,7 @@ function handleControl(msg) {
 
 function renderDevices() {
   const list = els.deviceList;
+  els.deviceCount.textContent = String(state.devices.length);
   list.innerHTML = "";
   if (!state.devices.length) {
     const p = document.createElement("p");
@@ -249,6 +360,9 @@ function upsertDevice(device) {
 // session
 // ---------------------------------------------------------------------------
 
+let sessionTimer = null;
+let sessionStart = 0;
+
 function onSessionStarted(session) {
   state.sessionId = session.sessionId;
   showView("session");
@@ -260,6 +374,11 @@ function onSessionStarted(session) {
   els.canvas.width = state.canvasW;
   els.canvas.height = state.canvasH;
   state.fpsWindow = [];
+  state.byteWindow = [];
+  sessionStart = Date.now();
+  state.sessionStart = sessionStart;
+  if (!sessionTimer) sessionTimer = setTimeout(tickSession, 1000);
+  updateStatsPanel();
 }
 
 function endSessionLocal(reason) {
@@ -267,6 +386,13 @@ function endSessionLocal(reason) {
   els.sessionState.classList.remove("live");
   els.statsFps.textContent = "-- fps";
   els.statsLatency.textContent = "-- ms";
+  els.netQuality.classList.remove("good", "normal", "bad");
+  els.netQualityText.textContent = "--";
+  els.sessionDuration.textContent = "00:00";
+  if (sessionTimer) {
+    clearTimeout(sessionTimer);
+    sessionTimer = null;
+  }
   setOverlay(reason || "会话已结束");
   setTimeout(() => {
     if (!state.sessionId) showView("devices");
@@ -297,7 +423,9 @@ function handleFrame(buf) {
   const now = performance.now();
   state.fpsWindow.push(now);
   while (state.fpsWindow.length && now - state.fpsWindow[0] > 1000) state.fpsWindow.shift();
+  state.byteWindow.push({ t: now, bytes: payloadLen });
   els.statsFps.textContent = `${state.fpsWindow.length} fps`;
+  updateStatsPanel();
 }
 
 // ---------------------------------------------------------------------------
@@ -318,17 +446,20 @@ function sendInput(event) {
 }
 
 els.canvas.addEventListener("mousemove", (ev) => {
+  if (!state.inputEnabled.mouse) return;
   const { x, y } = canvasToRemote(ev);
   sendInput({ kind: "mouse.move", x, y });
 });
 
 els.canvas.addEventListener("mousedown", (ev) => {
   ev.preventDefault();
+  if (!state.inputEnabled.mouse) return;
   const { x, y } = canvasToRemote(ev);
   sendInput({ kind: "mouse.down", button: ev.button, x, y });
 });
 
 window.addEventListener("mouseup", (ev) => {
+  if (!state.inputEnabled.mouse) return;
   const { x, y } = canvasToRemote(ev);
   sendInput({ kind: "mouse.up", button: ev.button, x, y });
 });
@@ -337,6 +468,7 @@ els.canvas.addEventListener(
   "wheel",
   (ev) => {
     ev.preventDefault();
+    if (!state.inputEnabled.mouse) return;
     const { x, y } = canvasToRemote(ev);
     sendInput({ kind: "mouse.wheel", deltaX: ev.deltaX, deltaY: ev.deltaY, x, y });
   },
@@ -350,7 +482,7 @@ window.addEventListener("keydown", (ev) => {
     endSession();
     return;
   }
-  if (!state.sessionId) return;
+  if (!state.sessionId || !state.inputEnabled.keyboard) return;
   sendInput({
     kind: "key.down",
     code: ev.code,
@@ -361,7 +493,7 @@ window.addEventListener("keydown", (ev) => {
 });
 
 window.addEventListener("keyup", (ev) => {
-  if (!state.sessionId) return;
+  if (!state.sessionId || !state.inputEnabled.keyboard) return;
   sendInput({
     kind: "key.up",
     code: ev.code,
@@ -379,7 +511,60 @@ function endSession() {
   endSessionLocal("已结束远程");
 }
 
+// ---------------------------------------------------------------------------
+// session toolbar wiring
+// ---------------------------------------------------------------------------
+
 els.btnEndSession.addEventListener("click", endSession);
+els.btnEndSessionBottom.addEventListener("click", endSession);
+els.btnSessionBack.addEventListener("click", endSession);
+
+els.btnFullscreen.addEventListener("click", () => {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else els.canvasWrap.requestFullscreen?.();
+});
+
+document.addEventListener("fullscreenchange", () => {
+  const on = Boolean(document.fullscreenElement);
+  els.btnFullscreen.textContent = on ? "退出全屏" : "全屏";
+  for (const b of els.displayModeSeg.querySelectorAll(".seg-btn")) {
+    b.classList.toggle("active", b.dataset.mode === (on ? "fullscreen" : "fit"));
+  }
+});
+
+for (const b of els.displayModeSeg.querySelectorAll(".seg-btn")) {
+  b.addEventListener("click", () => {
+    for (const other of els.displayModeSeg.querySelectorAll(".seg-btn")) {
+      other.classList.toggle("active", other === b);
+    }
+    if (b.dataset.mode === "fullscreen") {
+      if (!document.fullscreenElement) els.canvasWrap.requestFullscreen?.();
+    } else if (document.fullscreenElement) {
+      document.exitFullscreen();
+    }
+  });
+}
+
+els.btnControlCenter.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  els.popoverMore.hidden = true;
+  els.popoverControl.hidden = !els.popoverControl.hidden;
+});
+
+els.btnMore.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  els.popoverControl.hidden = true;
+  els.popoverMore.hidden = !els.popoverMore.hidden;
+});
+
+for (const pop of [els.popoverControl, els.popoverMore]) {
+  pop.addEventListener("click", (ev) => ev.stopPropagation());
+}
+
+document.addEventListener("click", () => {
+  els.popoverControl.hidden = true;
+  els.popoverMore.hidden = true;
+});
 
 els.qualitySelect.addEventListener("change", () => {
   if (state.sessionId) {
@@ -387,20 +572,50 @@ els.qualitySelect.addEventListener("change", () => {
   }
 });
 
-els.btnFullscreen.addEventListener("click", () => {
-  if (document.fullscreenElement) document.exitFullscreen();
-  else els.canvasWrap.requestFullscreen?.();
+els.chkStats.addEventListener("change", () => setStatsPanel(els.chkStats.checked));
+els.btnStatsToggle.addEventListener("click", () => setStatsPanel(els.statsPanel.hidden));
+
+els.btnKeyboard.addEventListener("click", () => {
+  state.inputEnabled.keyboard = !state.inputEnabled.keyboard;
+  els.btnKeyboard.classList.toggle("active", state.inputEnabled.keyboard);
+  toast(state.inputEnabled.keyboard ? "键盘输入已开启" : "键盘输入已关闭");
 });
 
+els.btnMouse.addEventListener("click", () => {
+  state.inputEnabled.mouse = !state.inputEnabled.mouse;
+  els.btnMouse.classList.toggle("active", state.inputEnabled.mouse);
+  toast(state.inputEnabled.mouse ? "鼠标控制已开启" : "鼠标控制已关闭");
+});
+
+for (const [id, name] of [
+  ["btn-annotate", "标注"],
+  ["btn-taskmgr", "任务管理器"],
+  ["btn-privacy", "隐私屏"],
+  ["btn-lock", "锁屏"],
+  ["btn-power", "电源操作"],
+]) {
+  const el = document.getElementById(id);
+  if (el) {
+    el.addEventListener("click", () => toast(`${name}：该功能未接入协议`));
+  }
+}
+
+for (const item of document.querySelectorAll(".pop-item")) {
+  item.addEventListener("click", () => {
+    const name = item.dataset.name || item.textContent.trim();
+    toast(`${name}：即将上线`);
+  });
+}
+
 // ---------------------------------------------------------------------------
-// login view wiring
+// login view / navigation wiring
 // ---------------------------------------------------------------------------
 
 els.loginForm.addEventListener("submit", (ev) => {
   ev.preventDefault();
   doLogin(false);
 });
-els.btnRegister.addEventListener("click", () => doLogin(true));
+$("#btn-register").addEventListener("click", () => doLogin(true));
 els.btnLogout.addEventListener("click", () => {
   localStorage.removeItem("yoyo_token");
   localStorage.removeItem("yoyo_user");
@@ -412,13 +627,19 @@ els.btnLogout.addEventListener("click", () => {
 els.btnConnectCode.addEventListener("click", () => {
   const code = els.connectCodeInput.value.trim();
   if (!/^\d{6}$/.test(code)) {
-    alert("请输入 6 位数字验证码");
+    toast("请输入 6 位数字验证码");
     return;
   }
   send({ v: 1, type: "session.start", code });
   setOverlay("正在连接设备…");
   showView("session");
 });
+
+for (const item of document.querySelectorAll(".nav-item")) {
+  item.addEventListener("click", () => {
+    if (!item.disabled) showPane(item.dataset.pane);
+  });
+}
 
 // ---------------------------------------------------------------------------
 // boot

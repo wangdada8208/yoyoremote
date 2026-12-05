@@ -92,7 +92,7 @@ export class Hub {
         const account = this.store.verifyAccount(msg.username, msg.password);
         if (!account) {
           this.send(ws, { v: 1, type: "auth.fail", reason: "用户名或密码错误" });
-          ws.close();
+          ws.close(4001, "auth failed");
           return;
         }
         const device = this.store.registerDevice(account.username, msg.deviceName, msg.os);
@@ -174,7 +174,7 @@ export class Hub {
         const username = this.auth.resolve(msg.token);
         if (!username) {
           this.send(ws, { v: 1, type: "auth.fail", reason: "token 无效或已过期" });
-          ws.close();
+          ws.close(4001, "auth failed");
           return;
         }
         this.controllers.set(ws, { username, sessionId: null });

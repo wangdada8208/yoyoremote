@@ -73,37 +73,71 @@ const startedAt = Date.now();
 
 const url = `${SERVER}/ws/agent`;
 console.log(`[agent] connecting to ${url} as user=${USER} device=${DEVICE_NAME}`);
-const ws = new WebSocket(url);
+
+let ws: WebSocket | null = null;
+let shuttingDown = false;
+let reconnectDelay = 1000;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 function send(msg: AgentMessage | ServerToAgentMessage) {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
-ws.on("open", () => {
-  console.log("[agent] connected, sending hello");
-  send({ v: PROTOCOL_VERSION, type: "hello", username: USER, password: PASS, deviceName: DEVICE_NAME, os: OS });
-});
+function connect() {
+  ws = new WebSocket(url);
 
-ws.on("message", (data) => {
-  let msg: ServerToAgentMessage;
-  try {
-    msg = JSON.parse(data.toString());
-  } catch {
-    console.error("[agent] bad JSON from server");
-    return;
-  }
-  handleMessage(msg);
-});
+  ws.on("open", () => {
+    reconnectDelay = 1000; // reset backoff after a successful connection
+    console.log("[agent] connected, sending hello");
+    send({ v: PROTOCOL_VERSION, type: "hello", username: USER, password: PASS, deviceName: DEVICE_NAME, os: OS });
+  });
 
-ws.on("close", (code, reason) => {
-  console.error(`[agent] disconnected (${code}): ${reason.toString() || "no reason"}`);
-  stopSession("disconnected");
-  process.exitCode = 1;
-});
+  ws.on("message", (data) => {
+    let msg: ServerToAgentMessage;
+    try {
+      msg = JSON.parse(data.toString());
+    } catch {
+      console.error("[agent] bad JSON from server");
+      return;
+    }
+    handleMessage(msg);
+  });
 
-ws.on("error", (err) => {
-  console.error("[agent] websocket error:", err.message);
-});
+  ws.on("close", (code, reason) => {
+    ws = null;
+    console.error(`[agent] disconnected (${code}): ${reason.toString() || "no reason"}`);
+    stopSession("disconnected");
+    if (shuttingDown) return;
+    if (code === 4001) {
+      // auth rejected (bad credentials) — retrying won't help
+      console.error("[agent] authentication failed, exiting");
+      process.exit(1);
+    }
+    if (code === 4000) {
+      // replaced by a newer agent connection — don't fight for the device
+      console.error("[agent] replaced by a newer connection, exiting");
+      process.exit(0);
+    }
+    scheduleReconnect();
+  });
+
+  ws.on("error", (err) => {
+    console.error("[agent] websocket error:", err.message);
+  });
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (shuttingDown) return;
+    console.log(`[agent] reconnecting in ${reconnectDelay}ms`);
+    connect();
+  }, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
+}
+
+connect();
 
 function handleMessage(msg: ServerToAgentMessage) {
   switch (msg.type) {
@@ -258,7 +292,9 @@ setInterval(() => {
 // keep the process alive; exit cleanly on SIGINT
 process.on("SIGINT", () => {
   console.log("\n[agent] shutting down");
+  shuttingDown = true;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
   stopSession("shutdown");
-  ws.close();
+  if (ws) ws.close();
   process.exit(0);
 });

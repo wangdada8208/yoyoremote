@@ -296,6 +296,262 @@ export interface GamepadState { type: "gamepad.state"; roomId: string; buttons: 
 export type InputShortcutKind = "ctrl_alt_del" | "lock" | "alt_tab" | "win_d" | "task_mgr";
 export interface InputShortcut { type: "input.shortcut"; roomId: string; shortcut: InputShortcutKind }
 
+// ---------------------------------------------------------------------------
+// V3 control-plane payloads (additive-only on top of v2; v stays 1)
+// Flat JSON messages, relayed verbatim by roomId. Kept in the same flat
+// envelope and merged into V2Message / V2_MESSAGE_TYPES for 100% backward
+// compatibility; V3_MESSAGE_TYPES is an alias of the merged set.
+// ---------------------------------------------------------------------------
+
+/** Capability negotiation: agent -> controller, reports platform + codec support. */
+export interface CapabilitiesReport {
+  type: "capabilities.report";
+  roomId: string;
+  platform: string;
+  codecs: string[];
+  maxFps: number;
+  abilities: Record<string, boolean>;
+}
+
+/** Codec selection: controller -> agent, picks the capture/encode path. */
+export interface CodecSelect {
+  type: "codec.select";
+  roomId: string;
+  codec: "tile" | "jpeg" | "h264";
+  customFps?: number;
+  customBitrateKbps?: number;
+  chroma?: "4:2:0" | "4:4:4";
+}
+
+/** TCP port forwarding (uuyc-mux equivalent): controller -> agent, open a tunnel. */
+export interface TunnelOpen {
+  type: "tunnel.open";
+  roomId: string;
+  tunnelId: string;
+  targetHost: string;
+  targetPort: number;
+}
+
+/** TCP port forwarding: agent -> controller, tunnel established. */
+export interface TunnelOpened {
+  type: "tunnel.opened";
+  roomId: string;
+  tunnelId: string;
+  targetHost: string;
+  targetPort: number;
+}
+
+/** TCP port forwarding: both, close a tunnel. */
+export interface TunnelClose {
+  type: "tunnel.close";
+  roomId: string;
+  tunnelId: string;
+  reason?: string;
+}
+
+/** TCP port forwarding: agent -> controller, tunnel failure. */
+export interface TunnelError {
+  type: "tunnel.error";
+  roomId: string;
+  tunnelId: string;
+  code: string;
+  message: string;
+}
+
+/** Audio streaming configuration: both, enable/disable + sample params. */
+export interface AudioConfig {
+  type: "audio.config";
+  roomId: string;
+  enabled: boolean;
+  sampleRateHz?: number;
+  channels?: number;
+  bitrateKbps?: number;
+}
+
+/** One cloud-keymapping binding. */
+export interface KeymapBinding {
+  key: string;
+  action: "tap" | "hold" | "gamepad";
+  x?: number;
+  y?: number;
+  padBit?: number;
+}
+
+/** A cloud-keymapping profile. */
+export interface KeymapProfile {
+  id: string;
+  name: string;
+  bindings: KeymapBinding[];
+  updatedAt: number;
+}
+
+/** Cloud keymapping sync: both, push the full profile to the peer. */
+export interface KeymapSync {
+  type: "keymap.sync";
+  roomId: string;
+  profile: KeymapProfile;
+}
+
+/** QoS delay root-cause classification (UU delay_reason). */
+export type DelayReason =
+  | "healthy"
+  | "high_rtt"
+  | "encoder_slow"
+  | "decoder_slow"
+  | "packet_loss"
+  | "relay_congested";
+
+/** QoS & delay root-cause diagnostics: agent -> controller. */
+export interface QosReport {
+  type: "qos.report";
+  roomId: string;
+  rttMs: number;
+  jitterMs: number;
+  lossRate: number;
+  encodeMs: number;
+  decodeMs: number;
+  fps: number;
+  bitrateKbps: number;
+  delayReason: DelayReason;
+}
+
+/** Shared device preferences entity. */
+export interface DevicePreferences {
+  disconnectLock: boolean;
+  autoUnlock: boolean;
+  privacyEnhanced: boolean;
+  defaultQuality: Quality;
+  defaultCodec: "tile" | "jpeg" | "h264";
+  customFps: number;
+  customBitrateKbps: number;
+}
+
+/** Shared device group entity. */
+export interface DeviceGroup {
+  id: string;
+  name: string;
+  deviceIds: string[];
+  createdAt: number;
+}
+
+export function isCapabilitiesReport(v: unknown): v is CapabilitiesReport {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; platform?: unknown; codecs?: unknown; maxFps?: unknown; abilities?: unknown };
+  return m.type === "capabilities.report" && typeof m.roomId === "string" && typeof m.platform === "string"
+    && Array.isArray(m.codecs) && m.codecs.every((c) => typeof c === "string")
+    && typeof m.maxFps === "number" && typeof m.abilities === "object" && m.abilities !== null;
+}
+
+export function isCodecSelect(v: unknown): v is CodecSelect {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; codec?: unknown; customFps?: unknown; customBitrateKbps?: unknown; chroma?: unknown };
+  return m.type === "codec.select" && typeof m.roomId === "string"
+    && (m.codec === "tile" || m.codec === "jpeg" || m.codec === "h264")
+    && (m.customFps === undefined || typeof m.customFps === "number")
+    && (m.customBitrateKbps === undefined || typeof m.customBitrateKbps === "number")
+    && (m.chroma === undefined || m.chroma === "4:2:0" || m.chroma === "4:4:4");
+}
+
+export function isTunnelOpen(v: unknown): v is TunnelOpen {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; tunnelId?: unknown; targetHost?: unknown; targetPort?: unknown };
+  return m.type === "tunnel.open" && typeof m.roomId === "string" && typeof m.tunnelId === "string"
+    && typeof m.targetHost === "string" && typeof m.targetPort === "number";
+}
+
+export function isTunnelOpened(v: unknown): v is TunnelOpened {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; tunnelId?: unknown; targetHost?: unknown; targetPort?: unknown };
+  return m.type === "tunnel.opened" && typeof m.roomId === "string" && typeof m.tunnelId === "string"
+    && typeof m.targetHost === "string" && typeof m.targetPort === "number";
+}
+
+export function isTunnelClose(v: unknown): v is TunnelClose {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; tunnelId?: unknown; reason?: unknown };
+  return m.type === "tunnel.close" && typeof m.roomId === "string" && typeof m.tunnelId === "string"
+    && (m.reason === undefined || typeof m.reason === "string");
+}
+
+export function isTunnelError(v: unknown): v is TunnelError {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; tunnelId?: unknown; code?: unknown; message?: unknown };
+  return m.type === "tunnel.error" && typeof m.roomId === "string" && typeof m.tunnelId === "string"
+    && typeof m.code === "string" && typeof m.message === "string";
+}
+
+export function isAudioConfig(v: unknown): v is AudioConfig {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; enabled?: unknown; sampleRateHz?: unknown; channels?: unknown; bitrateKbps?: unknown };
+  return m.type === "audio.config" && typeof m.roomId === "string" && typeof m.enabled === "boolean"
+    && (m.sampleRateHz === undefined || typeof m.sampleRateHz === "number")
+    && (m.channels === undefined || typeof m.channels === "number")
+    && (m.bitrateKbps === undefined || typeof m.bitrateKbps === "number");
+}
+
+function isKeymapBinding(v: unknown): v is KeymapBinding {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { key?: unknown; action?: unknown; x?: unknown; y?: unknown; padBit?: unknown };
+  return typeof m.key === "string"
+    && (m.action === "tap" || m.action === "hold" || m.action === "gamepad")
+    && (m.x === undefined || typeof m.x === "number")
+    && (m.y === undefined || typeof m.y === "number")
+    && (m.padBit === undefined || typeof m.padBit === "number");
+}
+
+function isKeymapProfile(v: unknown): v is KeymapProfile {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { id?: unknown; name?: unknown; bindings?: unknown; updatedAt?: unknown };
+  return typeof m.id === "string" && typeof m.name === "string"
+    && Array.isArray(m.bindings) && m.bindings.every(isKeymapBinding)
+    && typeof m.updatedAt === "number";
+}
+
+export function isKeymapSync(v: unknown): v is KeymapSync {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; profile?: unknown };
+  return m.type === "keymap.sync" && typeof m.roomId === "string" && isKeymapProfile(m.profile);
+}
+
+export function isDelayReason(v: unknown): v is DelayReason {
+  return typeof v === "string" && v in DELAY_REASONS;
+}
+
+export const DELAY_REASONS: Record<DelayReason, true> = {
+  healthy: true,
+  high_rtt: true,
+  encoder_slow: true,
+  decoder_slow: true,
+  packet_loss: true,
+  relay_congested: true,
+};
+
+export function isQosReport(v: unknown): v is QosReport {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { type?: unknown; roomId?: unknown; rttMs?: unknown; jitterMs?: unknown; lossRate?: unknown; encodeMs?: unknown; decodeMs?: unknown; fps?: unknown; bitrateKbps?: unknown; delayReason?: unknown };
+  return m.type === "qos.report" && typeof m.roomId === "string"
+    && typeof m.rttMs === "number" && typeof m.jitterMs === "number" && typeof m.lossRate === "number"
+    && typeof m.encodeMs === "number" && typeof m.decodeMs === "number" && typeof m.fps === "number"
+    && typeof m.bitrateKbps === "number" && isDelayReason(m.delayReason);
+}
+
+export function isDevicePreferences(v: unknown): v is DevicePreferences {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { disconnectLock?: unknown; autoUnlock?: unknown; privacyEnhanced?: unknown; defaultQuality?: unknown; defaultCodec?: unknown; customFps?: unknown; customBitrateKbps?: unknown };
+  return typeof m.disconnectLock === "boolean" && typeof m.autoUnlock === "boolean" && typeof m.privacyEnhanced === "boolean"
+    && isQuality(m.defaultQuality)
+    && (m.defaultCodec === "tile" || m.defaultCodec === "jpeg" || m.defaultCodec === "h264")
+    && typeof m.customFps === "number" && typeof m.customBitrateKbps === "number";
+}
+
+export function isDeviceGroup(v: unknown): v is DeviceGroup {
+  if (typeof v !== "object" || v === null) return false;
+  const m = v as { id?: unknown; name?: unknown; deviceIds?: unknown; createdAt?: unknown };
+  return typeof m.id === "string" && typeof m.name === "string"
+    && Array.isArray(m.deviceIds) && m.deviceIds.every((d) => typeof d === "string")
+    && typeof m.createdAt === "number";
+}
+
 /** Union of all v2 control-plane payloads (flat, relayed by roomId). */
 export type V2Message =
   | RtcOffer | RtcAnswer | RtcIce | RtcStateMsg
@@ -306,9 +562,14 @@ export type V2Message =
   | FileListReq | FileListRes | FileOffer | FileAccept | FileComplete | FileCancel | FileError
   | PtyOpen | PtyOpened | PtyData | PtyResize | PtyClose
   | MediaFeedback
-  | GamepadState | InputShortcut;
+  | GamepadState | InputShortcut
+  | CapabilitiesReport | CodecSelect
+  | TunnelOpen | TunnelOpened | TunnelClose | TunnelError
+  | AudioConfig
+  | KeymapSync
+  | QosReport;
 
-/** All v2 `type` string literals. */
+/** All v2+v3 `type` string literals (additive-only; v stays 1). */
 export const V2_MESSAGE_TYPES = [
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
   "e2ee.hello", "e2ee.ack",
@@ -320,7 +581,16 @@ export const V2_MESSAGE_TYPES = [
   "pty.open", "pty.opened", "pty.data", "pty.resize", "pty.close",
   "media.feedback",
   "gamepad.state", "input.shortcut",
+  // v3 additions (additive-only)
+  "capabilities.report", "codec.select",
+  "tunnel.open", "tunnel.opened", "tunnel.close", "tunnel.error",
+  "audio.config",
+  "keymap.sync",
+  "qos.report",
 ] as const;
+
+/** Alias of the merged v2+v3 message type set. */
+export const V3_MESSAGE_TYPES = V2_MESSAGE_TYPES;
 
 const V2_TYPE_SET = new Set<string>(V2_MESSAGE_TYPES);
 
@@ -333,6 +603,12 @@ const AGENT_TO_SERVER = new Set<string>([
   "clipboard.sync",
   "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
   "pty.opened", "pty.data", "pty.close",
+  // v3 additions
+  "capabilities.report",
+  "tunnel.opened", "tunnel.close", "tunnel.error",
+  "audio.config",
+  "keymap.sync",
+  "qos.report",
 ]);
 const SERVER_TO_AGENT = new Set<string>([
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
@@ -343,6 +619,11 @@ const SERVER_TO_AGENT = new Set<string>([
   "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
   "pty.open", "pty.data", "pty.resize", "pty.close",
   "media.feedback", "gamepad.state", "input.shortcut",
+  // v3 additions
+  "codec.select",
+  "tunnel.open", "tunnel.close",
+  "audio.config",
+  "keymap.sync",
 ]);
 const SERVER_TO_CONTROLLER = new Set<string>([
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
@@ -352,6 +633,12 @@ const SERVER_TO_CONTROLLER = new Set<string>([
   "clipboard.sync",
   "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
   "pty.opened", "pty.data", "pty.close",
+  // v3 additions
+  "capabilities.report",
+  "tunnel.opened", "tunnel.close", "tunnel.error",
+  "audio.config",
+  "keymap.sync",
+  "qos.report",
 ]);
 const CONTROLLER_TO_SERVER = new Set<string>([
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
@@ -362,6 +649,11 @@ const CONTROLLER_TO_SERVER = new Set<string>([
   "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
   "pty.open", "pty.data", "pty.resize", "pty.close",
   "media.feedback", "gamepad.state", "input.shortcut",
+  // v3 additions
+  "codec.select",
+  "tunnel.open", "tunnel.close",
+  "audio.config",
+  "keymap.sync",
 ]);
 
 /** Type guard: is this a v2 control-plane message (by type string)? */

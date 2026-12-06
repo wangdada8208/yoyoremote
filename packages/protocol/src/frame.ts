@@ -45,6 +45,11 @@
  *                      [u8 ver=1][u16 ivLen][iv][u16 tagLen=16][tag][ct];
  *                      ct = encrypted inner YRM1 frame (incl. its header).
  *                      flags.ENCRYPTED set.
+ *  - TUNNEL_DATA (8):  TCP-over-room tunnel chunk (uuyc-mux equivalent):
+ *                      header u32@20 = tunnelIdHash (FNV-1a of tunnelId),
+ *                      header u32@24 = 0;
+ *                      payload = [u32 seq][u8 flags][data].
+ *                      flags bit0 (TUNNEL_FLAG_FIN) = EOF / stream close.
  */
 
 import { deflateRawSync, inflateRawSync } from "node:zlib";
@@ -64,6 +69,7 @@ export const FrameType = {
   AUDIO_OPUS: 5,
   FILE_CHUNK: 6,
   E2EE_WRAPPED: 7,
+  TUNNEL_DATA: 8,
 } as const;
 
 export type FrameTypeValue = (typeof FrameType)[keyof typeof FrameType];
@@ -74,6 +80,15 @@ export const FrameFlags = {
   COMPRESSED: 1 << 2,
   ENCRYPTED: 1 << 3,
 } as const;
+
+/** TUNNEL_DATA payload flags (distinct namespace inside the chunk header). */
+export const TunnelFlags = {
+  /** bit0: EOF — no more chunks on this tunnel stream. */
+  FIN: 1 << 0,
+} as const;
+
+/** Alias for the frozen contract name TUNNEL_FLAG_FIN. */
+export const TUNNEL_FLAG_FIN = TunnelFlags.FIN;
 
 /** Payload tile compression used inside VIDEO_TILE_DIFF frames. */
 export const TileCodec = {
@@ -164,6 +179,40 @@ export interface E2eeWrappedPayload {
   tag: Uint8Array;
   /** Ciphertext of the inner YRM1 frame. */
   ciphertext: Uint8Array;
+}
+
+/** One chunk of a room TCP tunnel (uuyc-mux equivalent). Wire layout:
+ *  YRM1 header width = tunnelIdHash(tunnelId), height = 0;
+ *  payload = [u32 seq][u8 flags][data]. */
+export interface TunnelChunkPayload {
+  /** Per-stream monotonically increasing chunk sequence number (u32 on wire). */
+  seq: number;
+  /** Chunk flags (TUNNEL_FLAG_FIN / TunnelFlags.FIN = bit0 = EOF/close). */
+  flags: number;
+  /** Chunk bytes (may be empty, e.g. a bare FIN). */
+  data: Uint8Array;
+}
+
+/** Input for encodeAudioOpusFrame — header width = channels, height = sampleRateHz. */
+export interface AudioOpusFrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  channels: number;
+  sampleRateHz: number;
+  opusPacket: Uint8Array;
+}
+
+/** Input for encodeH264Frame — header w/h = video dims, payload = one access unit. */
+export interface H264FrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  width: number;
+  height: number;
+  nalUnit: Uint8Array;
+  keyframe?: boolean;
+  lowLatency?: boolean;
 }
 
 const FILE_CHUNK_HEADER_LEN = 4 + 4 + 2; // offHi + offLo + flags
@@ -577,4 +626,103 @@ export function roomIdHash(roomId: string): number {
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return h >>> 0;
+}
+
+/** Stable 32-bit FNV-1a hash of a tunnel id (same algorithm as roomIdHash). */
+export function tunnelIdHash(tunnelId: string): number {
+  return roomIdHash(tunnelId);
+}
+
+// ---------------------------------------------------------------------------
+// TUNNEL_DATA payload codec (uuyc-mux equivalent)
+// ---------------------------------------------------------------------------
+
+/** Encode a TUNNEL_DATA payload: [u32 seq][u8 flags][data].
+ *  Pair with encodeMediaFrame(type = FrameType.TUNNEL_DATA,
+ *  width = tunnelIdHash(tunnelId), height = 0). */
+export function encodeTunnelChunkPayload(input: TunnelChunkPayload): Buffer {
+  const { seq, flags, data } = input;
+  if (!Number.isInteger(seq) || seq < 0 || seq > 0xffffffff) {
+    throw new Error(`tunnel chunk seq ${seq} out of u32 range`);
+  }
+  const flagsU8 = flags & 0xff;
+  const buf = Buffer.allocUnsafe(5 + data.length);
+  buf.writeUInt32BE(seq, 0);
+  buf.writeUInt8(flagsU8, 4);
+  Buffer.from(data.buffer ?? data, data.byteOffset, data.length).copy(buf, 5);
+  return buf;
+}
+
+/** Decode a TUNNEL_DATA payload; null when truncated (< 5 bytes). */
+export function decodeTunnelChunkPayload(buf: Uint8Array): TunnelChunkPayload | null {
+  if (buf.length < 5) return null;
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const seq = view.getUint32(0, false);
+  const flags = view.getUint8(4);
+  return { seq, flags, data: buf.subarray(5) };
+}
+
+/** Extract tunnelIdHash (frame.width) from a decoded TUNNEL_DATA frame
+ *  header and parse its payload. Returns null when the frame is not
+ *  TUNNEL_DATA or its payload is malformed/truncated. */
+export function decodeTunnelFrame(frame: DecodedMediaFrame): {
+  tunnelIdHash: number;
+  chunk: TunnelChunkPayload;
+} | null {
+  if (frame.type !== FrameType.TUNNEL_DATA) return null;
+  const chunk = decodeTunnelChunkPayload(frame.payload);
+  if (!chunk) return null;
+  return { tunnelIdHash: frame.width, chunk };
+}
+
+// ---------------------------------------------------------------------------
+// AUDIO_OPUS frame codec
+// ---------------------------------------------------------------------------
+
+/** Encode one Opus audio packet: header width = channels (u32@20),
+ *  height = sampleRateHz (u32@24), payload = one Opus packet. */
+export function encodeAudioOpusFrame(input: AudioOpusFrameInput): Buffer {
+  return encodeMediaFrame({
+    type: FrameType.AUDIO_OPUS,
+    payload: input.opusPacket,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: input.channels,
+    height: input.sampleRateHz,
+  });
+}
+
+/** Decode one Opus audio packet; null when the frame is not AUDIO_OPUS. */
+export function decodeAudioOpusFrame(frame: DecodedMediaFrame): {
+  channels: number;
+  sampleRateHz: number;
+  opusPacket: Uint8Array;
+} | null {
+  if (frame.type !== FrameType.AUDIO_OPUS) return null;
+  return {
+    channels: frame.width,
+    sampleRateHz: frame.height,
+    opusPacket: frame.payload,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// H264 frame codec
+// ---------------------------------------------------------------------------
+
+/** Encode one H264 access unit (Annex-B or AVCC): header w/h = video dims,
+ *  payload = one NAL unit / access unit. */
+export function encodeH264Frame(input: H264FrameInput): Buffer {
+  return encodeMediaFrame({
+    type: FrameType.VIDEO_H264,
+    payload: input.nalUnit,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: input.width,
+    height: input.height,
+    keyframe: input.keyframe,
+    lowLatency: input.lowLatency,
+  });
 }

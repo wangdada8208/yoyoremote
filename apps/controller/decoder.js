@@ -23,6 +23,7 @@
     AUDIO_OPUS: 5,
     FILE_CHUNK: 6,
     E2EE_WRAPPED: 7,
+    TUNNEL_DATA: 8,
   };
 
   var FrameFlags = {
@@ -32,9 +33,26 @@
     ENCRYPTED: 1 << 3,
   };
 
+  /** TUNNEL_DATA payload flags. */
+  var TunnelFlags = {
+    FIN: 1 << 0,
+  };
+
   var HEADER_SIZE = 32;
   var FILE_CHUNK_FLAG_LAST = 1 << 0;
   var FILE_CHUNK_FLAG_SHA256 = 1 << 1;
+  /** TUNNEL_DATA payload header: tunnelIdHash(u32) + seqHi(u32) + seqLo(u32) + flags(u16). */
+  var TUNNEL_HEADER_SIZE = 12;
+
+  /** Feature probe: real WebCodecs VideoDecoder path (false in happy-dom etc). */
+  function lookupCtor(name) {
+    try {
+      if (typeof globalThis !== "undefined" && globalThis[name]) return globalThis[name];
+    } catch (e) { /* non-browser sandbox */ }
+    return null;
+  }
+
+  var WEB_CODECS_AVAILABLE = !!(lookupCtor("VideoDecoder") && lookupCtor("EncodedVideoChunk"));
 
   function decodeHeader(buf) {
     if (!buf || buf.byteLength < HEADER_SIZE) return null;
@@ -80,6 +98,273 @@
       last: (flags & FILE_CHUNK_FLAG_LAST) !== 0,
       sha256: sha256,
       data: p.subarray(off),
+    };
+  }
+
+  /**
+   * Decode a TUNNEL_DATA frame (type 8) into `{ tunnelIdHash, seq, fin, data }`.
+   *
+   * Payload layout: u32 tunnelIdHash | u32 seqHi | u32 seqLo | u16 flags | bytes.
+   * `data` is a zero-copy view over the frame payload.
+   */
+  function decodeTunnelChunk(frame) {
+    var p = frame && frame.payload;
+    if (!p || p.byteLength < TUNNEL_HEADER_SIZE) return null;
+    var view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+    return {
+      tunnelIdHash: view.getUint32(0, false),
+      seq: view.getUint32(4, false) * 0x100000000 + view.getUint32(8, false),
+      fin: (view.getUint16(10, false) & TunnelFlags.FIN) !== 0,
+      data: p.subarray(TUNNEL_HEADER_SIZE),
+    };
+  }
+
+  /**
+   * Annex-B -> NAL unit boundaries (3- or 4-byte start codes). Views, no copy.
+   */
+  function splitAnnexB(bytes) {
+    var nals = [];
+    var len = bytes.length;
+    var i = 0;
+    var start = -1;
+    while (i + 2 < len) {
+      var isThree = bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1;
+      var isFour =
+        !isThree && bytes[i] === 0 && bytes[i + 1] === 0 && i + 2 < len && bytes[i + 2] === 0;
+      if (isThree || isFour) {
+        if (start >= 0) nals.push(bytes.subarray(start, i));
+        start = i + (isFour ? 4 : 3);
+        i = start;
+        continue;
+      }
+      i++;
+    }
+    if (start >= 0 && start < len) nals.push(bytes.subarray(start));
+    return nals;
+  }
+
+  /** NAL unit type = low 5 bits of the unit's last byte. */
+  function nalType(nal) {
+    return nal.length ? nal[nal.length - 1] & 0x1f : -1;
+  }
+
+  /** SPS (7) / PPS (8) units in an access unit, used for decoderConfig. */
+  function extractParamSets(bytes) {
+    var sets = [];
+    var nals = splitAnnexB(bytes);
+    for (var i = 0; i < nals.length; i++) {
+      var t = nalType(nals[i]);
+      if (t === 7 || t === 8) sets.push(nals[i]);
+    }
+    return sets;
+  }
+
+  /** True when the access unit carries an IDR slice (type 5). */
+  function hasIdr(bytes) {
+    var nals = splitAnnexB(bytes);
+    for (var i = 0; i < nals.length; i++) {
+      if (nalType(nals[i]) === 5) return true;
+    }
+    return false;
+  }
+
+  // ---------------------------------------------------------------------------
+  // H.264 WebCodecs decoder front-end
+  //
+  // Degrades gracefully: without WebCodecs the handle reports
+  // `available === false` and every method is a safe no-op, so callers need no
+  // feature checks of their own (e.g. happy-dom test runs).
+  // ---------------------------------------------------------------------------
+
+  function createH264Decoder(opts) {
+    opts = opts || {};
+    if (!WEB_CODECS_AVAILABLE) {
+      return {
+        available: false,
+        decode: function () { return false; },
+        reset: function () {},
+        destroy: function () {},
+      };
+    }
+
+    var canvas = opts.canvas || null;
+    var ctx = canvas && canvas.getContext ? canvas.getContext("2d", { alpha: false }) : null;
+    var onFrame = typeof opts.onFrame === "function" ? opts.onFrame : null;
+    var onStatus = typeof opts.onStatus === "function" ? opts.onStatus : null;
+    var decoder = null;
+    var destroyed = false;
+    var configuredWidth = 0;
+    var configuredHeight = 0;
+
+    function emit(status) {
+      if (!onStatus) return;
+      try { onStatus(status); } catch (e) { /* consumer bugs must not break decoding */ }
+    }
+
+    function configure(d, w, h) {
+      var cfg = { codec: "avc1.42E01E" };
+      if (w > 0 && h > 0) {
+        cfg.codedWidth = w;
+        cfg.codedHeight = h;
+      }
+      d.configure(cfg);
+      configuredWidth = w;
+      configuredHeight = h;
+    }
+
+    function ensure(w, h) {
+      if (decoder || destroyed) return decoder;
+      try {
+        decoder = new VideoDecoder({
+          output: function (frame) {
+            try {
+              if (ctx && frame && typeof ctx.drawImage === "function") ctx.drawImage(frame, 0, 0);
+            } catch (e) { /* renderer gone mid-frame */ }
+            try { if (frame && frame.close) frame.close(); } catch (e) {}
+            if (onFrame) { try { onFrame(); } catch (e) {} }
+          },
+          error: function (err) {
+            emit("error");
+            try { if (decoder) decoder.reset(); } catch (e) {}
+            decoder = null;
+            if (err) emit(String(err && err.message ? err.message : err));
+          },
+        });
+        configure(decoder, w, h);
+        emit("ready");
+      } catch (e) {
+        // A description-free config is the last resort before giving up.
+        try {
+          if (!decoder) decoder = new VideoDecoder({ output: function () {}, error: function () {} });
+          configure(decoder, 0, 0);
+        } catch (e2) {
+          emit("unsupported");
+          decoder = null;
+        }
+      }
+      return decoder;
+    }
+
+    return {
+      get available() { return true; },
+
+      /** Feed one Annex-B access unit; true when the chunk was queued. */
+      decode: function (frame) {
+        if (destroyed || !frame || !frame.payload || !frame.payload.byteLength) return false;
+        var key = !!(frame.flags & FrameFlags.KEYFRAME) || hasIdr(frame.payload);
+        var w = frame.width || configuredWidth;
+        var h = frame.height || configuredHeight;
+        var d = key ? ensure(w, h) : decoder;
+        if (!d) return false;
+        try {
+          d.decode(
+            new EncodedVideoChunk({
+              type: key ? "key" : "delta",
+              timestamp: (frame.timestampMs != null ? frame.timestampMs : 0) * 1000,
+              data: frame.payload,
+            }),
+          );
+          return true;
+        } catch (e) {
+          emit("decode-error");
+          return false;
+        }
+      },
+
+      reset: function () {
+        if (!decoder) return;
+        try { decoder.reset(); } catch (e) {}
+      },
+
+      destroy: function () {
+        destroyed = true;
+        if (!decoder) return;
+        try { decoder.close(); } catch (e) {}
+        decoder = null;
+      },
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Web Audio API playback (Opus payloads) with mute / volume control
+  // ---------------------------------------------------------------------------
+
+
+  var AUDIO_CONTEXT_AVAILABLE = !!(lookupCtor("AudioContext") || lookupCtor("webkitAudioContext"));
+
+  function createAudioPlayer(opts) {
+    opts = opts || {};
+    var Ctor = lookupCtor("AudioContext") || lookupCtor("webkitAudioContext");
+    var supported = !!Ctor;
+    var ctx = null;
+    var gain = null;
+    var muted = false;
+    var volume = 1;
+    var onPacket = typeof opts.onPacket === "function" ? opts.onPacket : null;
+
+    function ensureCtx() {
+      if (ctx || !supported) return ctx;
+      try {
+        ctx = new Ctor();
+        gain = ctx.createGain();
+        gain.gain.value = muted ? 0 : volume;
+        gain.connect(ctx.destination);
+      } catch (e) {
+        ctx = null;
+        gain = null;
+        supported = false;
+      }
+      return ctx;
+    }
+
+    return {
+      get supported() { return supported; },
+      get muted() { return muted; },
+      get volume() { return volume; },
+
+      /** Queue one Opus packet for decode + playback. True when accepted. */
+      play: function (payload) {
+        if (!supported || muted || !payload) return false;
+        var c = ensureCtx();
+        if (!c || typeof c.decodeAudioData !== "function") return false;
+        try {
+          var u8 = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
+          var ab = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+          c.decodeAudioData(
+            ab,
+            function (buffer) {
+              try {
+                var src = c.createBufferSource();
+                src.buffer = buffer;
+                src.connect(gain);
+                src.start();
+              } catch (e) { /* playback errors are non-fatal */ }
+              if (onPacket) { try { onPacket(buffer); } catch (e) {} }
+            },
+            function () {},
+          );
+          return true;
+        } catch (e) {
+          return false;
+        }
+      },
+
+      setMuted: function (next) {
+        muted = !!next;
+        if (gain) gain.gain.value = muted ? 0 : volume;
+      },
+
+      setVolume: function (next) {
+        volume = Math.max(0, Math.min(1, Number(next) || 0));
+        if (gain && !muted) gain.gain.value = volume;
+      },
+
+      close: function () {
+        if (!ctx) return;
+        try { ctx.close(); } catch (e) {}
+        ctx = null;
+        gain = null;
+      },
     };
   }
 
@@ -203,7 +488,21 @@
     this.ctx = this.canvas && this.canvas.getContext ? this.canvas.getContext("2d", { alpha: false }) : null;
     this.onDecoded = typeof opts.onDecoded === "function" ? opts.onDecoded : null;
     this.onFileChunk = typeof opts.onFileChunk === "function" ? opts.onFileChunk : null;
+    this.onTunnelChunk = typeof opts.onTunnelChunk === "function" ? opts.onTunnelChunk : null;
+    this.onAudioPacket = typeof opts.onAudioPacket === "function" ? opts.onAudioPacket : null;
     this.e2ee = opts.e2ee || null;
+
+    // Real WebCodecs H.264 decode path; safe no-op when unavailable.
+    this._h264 = createH264Decoder({
+      canvas: this.canvas,
+      onFrame: null,
+      onStatus: opts.onH264Status,
+    });
+    this.h264Available = this._h264.available;
+
+    // Web Audio Opus playback; safe no-op when unavailable.
+    this._audio = createAudioPlayer({ onPacket: this.onAudioPacket });
+    this.audioSupported = this._audio.supported;
 
     this.width = 0;
     this.height = 0;
@@ -232,6 +531,17 @@
     if (frame.type === FrameType.FILE_CHUNK) {
       var chunk = decodeFileChunk(frame);
       if (chunk && this.onFileChunk) this.onFileChunk(chunk);
+      return frame;
+    }
+
+    if (frame.type === FrameType.TUNNEL_DATA) {
+      var tunnel = decodeTunnelChunk(frame);
+      if (tunnel && this.onTunnelChunk) this.onTunnelChunk(tunnel);
+      return frame;
+    }
+
+    if (frame.type === FrameType.AUDIO_OPUS) {
+      if (this._audio && this._audio.supported) this._audio.play(frame.payload);
       return frame;
     }
 
@@ -269,6 +579,16 @@
       case FrameType.VIDEO_JPEG:
         this.lastCodec = wasEncrypted ? "JPEG·E2EE" : "JPEG";
         handled = this._drawJpeg(frame);
+        break;
+      case FrameType.VIDEO_H264:
+        // Real WebCodecs path when the platform provides it; the badge says
+        // H.264·HW (hardware/software decode) or H.264·E2EE when wrapped.
+        this.lastCodec = wasEncrypted
+          ? "H.264·E2EE"
+          : this._h264.available
+            ? "H.264·HW"
+            : "H.264";
+        handled = this._decodeH264(frame);
         break;
       default:
         return null;
@@ -355,6 +675,35 @@
       .catch(function () {});
   };
 
+  /**
+   * H.264 (Annex-B). Decoded through WebCodecs `VideoDecoder` when available;
+   * otherwise a safe no-op that still advances the frame counter so metrics and
+   * the codec badge stay live.
+   */
+  FrameDecoder.prototype._decodeH264 = function (frame) {
+    if (this._h264 && this._h264.available) {
+      return this._h264.decode(frame);
+    }
+    this.frames++;
+    return false;
+  };
+
+  /** Release decoder + audio resources; call when the stream ends. */
+  FrameDecoder.prototype.dispose = function () {
+    if (this._h264) this._h264.destroy();
+    if (this._audio) this._audio.close();
+  };
+
+  /** Mute/unmute remote audio without tearing down the context. */
+  FrameDecoder.prototype.setAudioMuted = function (muted) {
+    if (this._audio) this._audio.setMuted(muted);
+  };
+
+  /** Remote audio volume, 0..1. */
+  FrameDecoder.prototype.setAudioVolume = function (volume) {
+    if (this._audio) this._audio.setVolume(volume);
+  };
+
   FrameDecoder.prototype._drawJpeg = function (frame) {
     var self = this;
     this._resizeFor(frame.width, frame.height);
@@ -385,11 +734,16 @@
     FILE_CHUNK_FLAG_SHA256: FILE_CHUNK_FLAG_SHA256,
     decodeHeader: decodeHeader,
     decodeFileChunk: decodeFileChunk,
+    decodeTunnelChunk: decodeTunnelChunk,
     FrameDecoder: FrameDecoder,
     E2eeSession: E2eeSession,
     b64enc: b64enc,
     b64dec: b64dec,
     cryptoAvailable: !!subtle,
+    webCodecsAvailable: WEB_CODECS_AVAILABLE,
+    audioContextAvailable: AUDIO_CONTEXT_AVAILABLE,
+    createH264Decoder: createH264Decoder,
+    createAudioPlayer: createAudioPlayer,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

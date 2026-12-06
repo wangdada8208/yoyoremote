@@ -790,3 +790,78 @@ html, body {
   cursor: pointer;
 }
 .pad-btn:active { background: var(--accent); }
+
+/* ---------- v3 pro: 端口映射 / 键位映射 / 测速 / 设备组 ---------- */
+
+/* 端口映射抽屉 */
+.drawer-tunnel { width: 340px; }
+.tunnel-form { display: flex; gap: 6px; margin-bottom: 8px; }
+.tunnel-form input { flex: 1; min-width: 0; }
+.tunnel-form input[type="number"] { flex: 0 0 84px; }
+.tunnel-status { font-size: 12px; color: var(--text-dim); margin-bottom: 6px; min-height: 16px; }
+.tunnel-list { display: flex; flex-direction: column; gap: 6px; }
+.tunnel-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+}
+.tunnel-row .tunnel-target { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tunnel-row .tunnel-bytes { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.tunnel-row .btn { padding: 3px 10px; font-size: 12px; }
+
+/* 键位映射 */
+.keymap-form { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.keymap-form label { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+.keymap-form input { flex: 1; min-width: 0; }
+.keymap-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 9px; border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 12px;
+}
+.keymap-row .keymap-key { font-weight: 600; min-width: 56px; }
+.keymap-row .keymap-target { flex: 1; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 测速 */
+.speed-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+.speed-card {
+  padding: 8px; border-radius: 8px; text-align: center;
+  background: rgba(255, 255, 255, 0.04);
+}
+.speed-card .speed-value { font-size: 16px; font-weight: 700; }
+.speed-card .speed-label { font-size: 11px; color: var(--text-dim); margin-top: 2px; }
+.speed-result { margin-top: 8px; font-size: 12px; color: var(--text-dim); min-height: 16px; }
+
+/* 设备组 */
+.group-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.group-pill {
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-dim);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.group-pill.active { border-color: var(--accent); background: rgba(79, 124, 255, 0.18); color: var(--text); }
+.group-pill.add { border-style: dashed; }
+
+/* HUD 诊断行 */
+.hud-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hud-chip {
+  font-size: 10px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-dim);
+  background: rgba(255, 255, 255, 0.04);
+}
+.hud-chip.ok { color: #4ade80; border-color: rgba(74, 222, 128, 0.35); }
+.hud-chip.warn { color: #fbbf24; border-color: rgba(251, 191, 36, 0.35); }
+.hud-chip.bad { color: #f87171; border-color: rgba(248, 113, 113, 0.35); }
+
+.ability-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 10px; padding: 1px 7px; border-radius: 999px;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  color: #60a5fa; background: rgba(96, 165, 250, 0.1);
+}
+

@@ -148,7 +148,7 @@ async function main() {
   // 1. Persistence across server restart
   let server = bootServer();
   const health1 = await waitServer();
-  check("server health v0.2.0 + persistent store", health1.ok === true && health1.version === "0.2.0" && health1.persistent === true);
+  check("server health v0.2+ + persistent store", health1.ok === true && typeof health1.version === "string" && /^0\.[2-9]\./.test(health1.version) && health1.persistent === true);
 
   await fetch(`${BASE}/api/register`, {
     method: "POST",

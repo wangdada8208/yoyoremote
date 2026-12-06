@@ -36,7 +36,7 @@ import { E2eeSession } from "./e2ee.ts";
 import { H264Encoder } from "./h264.ts";
 import { AudioStreamer } from "./audio.ts";
 import { detectCapabilities, capabilitiesDigest } from "./capabilities.ts";
-import { TunnelEngine, FRAME_TYPE_TUNNEL_DATA, TUNNEL_FLAG_FIN } from "./tunnel.ts";
+import { TunnelEngine } from "./tunnel.ts";
 import { QosEngine } from "./qos.ts";
 import {
   PROTOCOL_VERSION,
@@ -44,11 +44,14 @@ import {
   FrameType,
   FILE_CHUNK_FLAG_LAST,
   FILE_CHUNK_FLAG_SHA256,
+  TUNNEL_FLAG_FIN,
   encodeMediaFrame,
   decodeMediaFrame,
   decodeFileChunkFrame,
+  decodeTunnelFrame,
   encodeFileChunkPayload,
   transferIdHash,
+  tunnelIdHash,
   type AgentMessage,
   type InputEvent,
   type Quality,
@@ -148,31 +151,41 @@ let audioBitrateKbps = 128;
 const hostCapabilities = detectCapabilities();
 log(`[caps] ${capabilitiesDigest(hostCapabilities)}`);
 
-// Tunnel registry: tunnelId -> engine; hash -> engine for binary routing.
+// Tunnel registry: tunnelId -> engine; hash -> { engine, tunnelId } for binary routing.
 const tunnelsById = new Map<string, TunnelEngine>();
-const tunnelsByHash = new Map<number, TunnelEngine>();
+const tunnelsByHash = new Map<number, { engine: TunnelEngine; tunnelId: string }>();
 
-function tunnelEngineFor(tunnelId: string, roomId: string): TunnelEngine {
+function tunnelEngineFor(tunnelId: string, _roomId: string): TunnelEngine {
   const existing = tunnelsById.get(tunnelId);
   if (existing) return existing;
   const engine = new TunnelEngine(
     {
       sendBinary: (buf) => sendBinary(buf),
-      sendError: (rid, tid, code, message) =>
-        send({ v: PROTOCOL_VERSION, type: "tunnel.error", roomId: rid, tunnelId: tid, code, message } as never),
+      sendOpened: (rid, tid, targetHost, targetPort) =>
+        send({ v: PROTOCOL_VERSION, type: "tunnel.opened", roomId: rid, tunnelId: tid, targetHost, targetPort }),
+      sendClosed: (rid, tid, reason) => {
+        tunnelsById.delete(tid);
+        tunnelsByHash.delete(tunnelRouteHash(tid));
+        send({ v: PROTOCOL_VERSION, type: "tunnel.close", roomId: rid, tunnelId: tid, reason });
+      },
+      sendError: (rid, tid, code, message) => {
+        tunnelsById.delete(tid);
+        tunnelsByHash.delete(tunnelRouteHash(tid));
+        send({ v: PROTOCOL_VERSION, type: "tunnel.error", roomId: rid, tunnelId: tid, code, message });
+      },
       log: (msg) => log(`[tunnel] ${msg}`),
     },
     ALLOW_LAN_TUNNEL,
   );
   tunnelsById.set(tunnelId, engine);
   const h = tunnelRouteHash(tunnelId);
-  tunnelsByHash.set(h, engine);
+  tunnelsByHash.set(h, { engine, tunnelId });
   return engine;
 }
 
-/** Tunnel routing key: must equal transferIdHash(tunnelId) written into frame width by tunnel.ts. */
+/** Tunnel routing key: matches tunnelIdHash(tunnelId) written into frame width by tunnel.ts. */
 function tunnelRouteHash(tunnelId: string): number {
-  return transferIdHash(tunnelId);
+  return tunnelIdHash(tunnelId);
 }
 
 const audioStreamer = new AudioStreamer();
@@ -315,8 +328,8 @@ function handleBinary(buf: Buffer) {
   if (!session) return;
   const frame = decodeMediaFrame(buf);
   if (!frame) return;
-  if (frame.type === FRAME_TYPE_TUNNEL_DATA) {
-    handleTunnelData(buf);
+  if (frame.type === FrameType.TUNNEL_DATA) {
+    handleTunnelFrame(frame);
     return;
   }
   if (frame.type !== FrameType.FILE_CHUNK) return;
@@ -341,28 +354,22 @@ function handleBinary(buf: Buffer) {
 }
 
 // --- TUNNEL_DATA (type=8) -----------------------------------------------------
-// Wire layout (matches packages/protocol yrp v3 TUNNEL_DATA):
-//   YRP header (32B, magic "YRP1", ver, type=8, flags=0, seq, ts, roomHash)
-//   payload = [u32be tunnelIdHash][u8 flags(0=DATA,1=FIN)][bytes...]
-const TUNNEL_HEADER_LEN = 32;
-
-function handleTunnelData(buf: Buffer) {
-  if (!session) return;
-  // YRP frame payload = [u32be tunnelIdHash][payload...] where payload =
-  // [u32be seq][u8 flags(0=DATA,1=FIN)][bytes...].
-  if (buf.length < TUNNEL_HEADER_LEN + 4) return;
-  const tunnelIdHash = buf.readUInt32BE(TUNNEL_HEADER_LEN);
-  const payload = buf.subarray(TUNNEL_HEADER_LEN + 4);
-  // Look up the live tunnel by hash; the engine re-derives it from the id.
-  const tunnel = tunnelsByHash.get(tunnelIdHash);
-  if (!tunnel) return;
-  const flags = payload.readUInt8(4);
-  if (flags & 1) {
-    tunnel.close();
-    tunnelsByHash.delete(tunnelIdHash);
+// Wire layout (frozen YRP v3):
+//   YRM1 header (32B, type=8, width=tunnelIdHash)
+//   payload = [u32be seq][u8 flags(bit0=FIN)][bytes...]
+function handleTunnelFrame(frame: ReturnType<typeof decodeMediaFrame>) {
+  if (!session || !frame) return;
+  const parsed = decodeTunnelFrame(frame);
+  if (!parsed) return;
+  const entry = tunnelsByHash.get(parsed.tunnelIdHash);
+  if (!entry) return;
+  if ((parsed.chunk.flags & TUNNEL_FLAG_FIN) !== 0) {
+    entry.engine.close(entry.tunnelId);
+    tunnelsByHash.delete(parsed.tunnelIdHash);
+    tunnelsById.delete(entry.tunnelId);
     return;
   }
-  tunnel.handleData(payload.subarray(5));
+  entry.engine.handleData(Buffer.from(parsed.chunk.data), entry.tunnelId);
 }
 
 // ---------------------------------------------------------------------------
@@ -407,15 +414,20 @@ function handleMessage(msg: Record<string, unknown>) {
       handleInput(String(msg.roomId), Number(msg.seq), msg.event as InputEvent);
       break;
 
-    // --- v2: ABR feedback ---
+    // --- v2: ABR feedback + v3 QoS feed ---
     case "media.feedback": {
       if (!session) break;
+      const rttMs = typeof msg.rttMs === "number" ? msg.rttMs : undefined;
+      const decodeMs = typeof msg.decodeMs === "number" ? msg.decodeMs : undefined;
+      const lossRate = typeof msg.lossRate === "number" ? msg.lossRate : undefined;
+      const fps = typeof msg.fps === "number" ? msg.fps : undefined;
+      qos.feed({ rttMs, decodeMs, lossRate, fps });
       const changed = abr.feed(
         {
-          rttMs: typeof msg.rttMs === "number" ? msg.rttMs : undefined,
-          decodeMs: typeof msg.decodeMs === "number" ? msg.decodeMs : undefined,
-          lossRate: typeof msg.lossRate === "number" ? msg.lossRate : undefined,
-          fps: typeof msg.fps === "number" ? msg.fps : undefined,
+          rttMs,
+          decodeMs,
+          lossRate,
+          fps,
           targetFps: typeof msg.targetFps === "number" ? msg.targetFps : undefined,
           targetBitrateKbps: typeof msg.targetBitrateKbps === "number" ? msg.targetBitrateKbps : undefined,
         },
@@ -616,85 +628,92 @@ function handleMessage(msg: Record<string, unknown>) {
     // --- v2: Extended input ---
     // --- v3: keymap.sync (store active keymap profile) --------------------
     case "keymap.sync": {
-      const roomId = String(msg.roomId ?? "");
+      const roomId = String(msg.roomId ?? session?.id ?? "");
       if (!roomId) return;
-      const profiles = msg.profiles as Record<string, { map?: Record<string, string | null> }> | undefined;
-      if (!profiles || typeof profiles !== "object") {
-        send({ v: PROTOCOL_VERSION, type: "keymap.error", roomId, code: "BAD_REQUEST", message: "invalid profiles" } as never);
+      const single = msg.profile as { id?: string; name?: string; bindings?: Array<{ key: string; action: string; x?: number; y?: number; padBit?: number }>; updatedAt?: number } | undefined;
+      if (single && typeof single === "object" && Array.isArray(single.bindings)) {
+        const map: Record<string, string | null> = {};
+        for (const b of single.bindings) {
+          if (b && typeof b.key === "string") map[b.key] = b.key;
+        }
+        const name = String(single.name ?? single.id ?? "default");
+        const entry = { name, map };
+        keymaps.set(name, entry);
+        activeKeymap = entry;
+        send({ v: PROTOCOL_VERSION, type: "keymap.sync", roomId, profile: single });
         return;
       }
-      for (const [name, profile] of Object.entries(profiles)) {
-        keymaps.set(name, { name, map: profile?.map ?? {} });
+      const profiles = msg.profiles as Record<string, { map?: Record<string, string | null> }> | undefined;
+      if (profiles && typeof profiles === "object") {
+        for (const [name, profile] of Object.entries(profiles)) {
+          keymaps.set(name, { name, map: profile?.map ?? {} });
+        }
+        const activeName = msg.active as string | undefined;
+        activeKeymap = activeName && keymaps.has(activeName) ? keymaps.get(activeName)! : null;
+        send({
+          v: PROTOCOL_VERSION,
+          type: "keymap.sync",
+          roomId,
+          profile: { id: activeName ?? "default", name: activeName ?? "default", bindings: [], updatedAt: Date.now() },
+        });
       }
-      const activeName = msg.active as string | undefined;
-      activeKeymap = activeName && keymaps.has(activeName) ? keymaps.get(activeName)! : null;
-      send({ v: PROTOCOL_VERSION, type: "keymap.ack", roomId, active: activeName ?? null, count: keymaps.size } as never);
       return;
     }
 
     // --- v3: codec.select (tile|rgba|h264) + customFps/customBitrateKbps ---
     case "codec.select": {
-      const roomId = String(msg.roomId ?? "");
+      const roomId = String(msg.roomId ?? session?.id ?? "");
       if (!roomId) return;
       const codec = String(msg.codec ?? "tile");
-      if (codec !== "tile" && codec !== "rgba" && codec !== "h264") {
-        send({ v: PROTOCOL_VERSION, type: "codec.error", roomId, code: "BAD_REQUEST", message: "unknown codec" } as never);
-        return;
-      }
+      if (codec !== "tile" && codec !== "rgba" && codec !== "h264") return;
       const fps = msg.customFps != null ? Number(msg.customFps) : null;
       const bitrate = msg.customBitrateKbps != null ? Number(msg.customBitrateKbps) : null;
-      if (fps != null && (fps < 1 || fps > 144)) {
-        send({ v: PROTOCOL_VERSION, type: "codec.error", roomId, code: "BAD_REQUEST", message: "customFps out of range (1..144)" } as never);
-        return;
-      }
+      if (fps != null && (fps < 1 || fps > 144)) return;
       if (session && session.id === roomId) {
+        if (session.codec === "h264" && codec !== "h264") h264.stop();
         session.codec = codec;
         session.customFps = fps;
         session.customBitrateKbps = bitrate;
+        encoder.forceKeyframe();
         restartCaptureTimer();
       }
-      send({ v: PROTOCOL_VERSION, type: "codec.ack", roomId, codec, customFps: fps, customBitrateKbps: bitrate } as never);
       return;
     }
 
     // --- v3: audio.config (enabled, sampleRateHz?, channels?, bitrateKbps?) --
     case "audio.config": {
-      const roomId = String(msg.roomId ?? "");
+      const roomId = String(msg.roomId ?? session?.id ?? "");
       if (!roomId) return;
       const enabled = Boolean(msg.enabled);
       const sampleRateHz = msg.sampleRateHz != null ? Number(msg.sampleRateHz) : 48000;
       const channels = msg.channels != null ? Number(msg.channels) : 2;
       const bitrateKbps = msg.bitrateKbps != null ? Number(msg.bitrateKbps) : 128;
-      if (!Number.isFinite(sampleRateHz) || !Number.isFinite(channels) || !Number.isFinite(bitrateKbps)) {
-        send({ v: PROTOCOL_VERSION, type: "audio.error", roomId, code: "BAD_REQUEST", message: "invalid audio params" } as never);
-        return;
-      }
+      if (!Number.isFinite(sampleRateHz) || !Number.isFinite(channels) || !Number.isFinite(bitrateKbps)) return;
       if (session && session.id === roomId) session.audioEnabled = enabled;
       audioEnabled = enabled;
       audioSampleRate = sampleRateHz;
       audioChannels = channels;
       audioBitrateKbps = bitrateKbps;
       audioStreamer.configure({ enabled, sampleRateHz, channels, bitrateKbps });
-      send({ v: PROTOCOL_VERSION, type: "audio.ack", roomId, enabled, sampleRateHz, channels, bitrateKbps } as never);
+      send({ v: PROTOCOL_VERSION, type: "audio.config", roomId, enabled, sampleRateHz, channels, bitrateKbps });
       return;
     }
     // --- v3: TCP tunnel (uuyc-mux style, node:net) -------------------------
     case "tunnel.open": {
-      const roomId = String(msg.roomId ?? "");
+      const roomId = String(msg.roomId ?? session?.id ?? "");
       const tunnelId = String(msg.tunnelId ?? "");
       const targetHost = String(msg.targetHost ?? "");
       const targetPort = Number(msg.targetPort);
       if (!tunnelId || !targetHost || !Number.isInteger(targetPort)) {
-        send({ v: PROTOCOL_VERSION, type: "tunnel.error", roomId, tunnelId, code: "BAD_REQUEST", message: "invalid tunnel params" } as never);
+        send({ v: PROTOCOL_VERSION, type: "tunnel.error", roomId, tunnelId, code: "BAD_REQUEST", message: "invalid tunnel params" });
         return;
       }
       tunnelEngineFor(tunnelId, roomId).open({ roomId, tunnelId, targetHost, targetPort });
       return;
     }
     case "tunnel.close": {
-      const roomId = String(msg.roomId ?? "");
       const tunnelId = String(msg.tunnelId ?? "");
-      tunnelsById.get(tunnelId)?.close();
+      tunnelsById.get(tunnelId)?.close(tunnelId);
       const h = tunnelRouteHash(tunnelId);
       tunnelsByHash.delete(h);
       tunnelsById.delete(tunnelId);
@@ -799,6 +818,13 @@ function startSession(roomId: string, quality: Quality) {
     v: PROTOCOL_VERSION,
     type: "capabilities.report",
     roomId,
+    platform: hostCapabilities.platform,
+    codecs: hostCapabilities.codecPolicy.supported,
+    hwEncoders: Object.entries(hostCapabilities.encoders)
+      .filter(([k, v]) => k !== "preferred" && v === true)
+      .map(([k]) => k),
+    maxFps: hostCapabilities.codecPolicy.maxFps,
+    abilities: hostCapabilities.abilities,
     capabilities: hostCapabilities,
   });
   restartCaptureTimer();
@@ -812,6 +838,9 @@ function stopSession(reason: string) {
   for (const p of ptys.values()) closePty(p);
   ptys.clear();
   e2ee = null;
+  h264.stop();
+  audioStreamer.stop();
+  qos.reset();
   for (const t of tunnelsById.values()) t.closeAll();
   tunnelsById.clear();
   tunnelsByHash.clear();
@@ -843,6 +872,7 @@ function captureAndSend() {
   const effectiveCodec = session.codec ?? CODEC;
   let wireBuf: Buffer;
   let keyframe: boolean;
+  const t0 = performance.now();
   if (effectiveCodec === "h264") {
     // v3 H.264 pipeline: ffmpeg libx264 or deterministic Annex-B fallback.
     const encoded = h264.encodeFrame(rgba, w, h, session.customBitrateKbps ?? undefined);
@@ -873,7 +903,7 @@ function captureAndSend() {
       seq,
       timestampMs,
       roomId: session.id,
-      codec: CODEC,
+      codec: effectiveCodec === "rgba" ? "rgba" : "tile",
       deflate: eff.compress,
       lowLatency,
       keyframeEvery: eff.keyframeEvery,
@@ -885,7 +915,7 @@ function captureAndSend() {
   }
 
   session.framesSent++;
-  qos.recordBytes(wireBuf.length);
+  qos.feed({ encodeMs: performance.now() - t0, bytesSent: wireBuf.length });
   sendBinary(wireBuf);
 }
 
@@ -1007,11 +1037,23 @@ setInterval(() => {
 
 setInterval(() => {
   if (!session || !qos.shouldEmit()) return;
+  const r = qos.report();
+  const elapsedSec = Math.max(0.5, (Date.now() - session.startedAt) / 1000);
+  const fps = r.fps || Math.round((session.framesSent / elapsedSec) * 10) / 10;
+  const bitrateKbps = Math.round((r.bytesSent * 8) / (elapsedSec * 1000));
   send({
     v: PROTOCOL_VERSION,
     type: "qos.report",
     roomId: session.id,
-    report: qos.report(),
+    rttMs: Math.round(r.rttMs * 10) / 10,
+    jitterMs: 0,
+    lossRate: Math.round(r.lossRate * 1000) / 1000,
+    encodeMs: Math.round(r.encodeMs * 10) / 10,
+    decodeMs: Math.round(r.decodeMs * 10) / 10,
+    fps,
+    bitrateKbps,
+    delayReason: r.delayReason,
+    report: r,
   });
 }, 2000).unref();
 

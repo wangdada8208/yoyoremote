@@ -47,7 +47,7 @@ export class AudioStreamer {
   private cfg: AudioConfig = { enabled: false };
   private proc: ChildProcess | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private seq = 0;
+  private _seq = 0;
   private sampleRate = 48000;
   private channels = 2;
   private emitter: ((f: AudioFrame) => void) | null = null;
@@ -135,7 +135,7 @@ export class AudioStreamer {
 
   private sendFrame(payload: Buffer): void {
     if (!this.emitter) return;
-    const seq = this.seq();
+    const seq = this.nextSeq();
     const head = Buffer.alloc(8);
     head.writeUInt32BE(seq >>> 0, 0);
     head.writeUInt16BE(this.channels & 0xffff, 4);
@@ -151,7 +151,7 @@ export class AudioStreamer {
     });
   }
 
-  private seq(): number {
-    return (this.seq = (this.seq + 1) >>> 0);
+  private nextSeq(): number {
+    return (this._seq = (this._seq + 1) >>> 0);
   }
 }

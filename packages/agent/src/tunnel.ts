@@ -15,15 +15,21 @@
  */
 
 import * as net from "node:net";
-import { transferIdHash, encodeMediaFrame } from "@yoyoremote/protocol";
+import {
+  FrameType,
+  TUNNEL_FLAG_FIN,
+  tunnelIdHash,
+  encodeTunnelChunkPayload,
+  encodeMediaFrame,
+} from "@yoyoremote/protocol";
 
-export const FRAME_TYPE_TUNNEL_DATA = 8;
-export const TUNNEL_FLAG_FIN = 1;
+export const FRAME_TYPE_TUNNEL_DATA = FrameType.TUNNEL_DATA;
+export { TUNNEL_FLAG_FIN };
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
-/** Stable 32-bit transfer-id hash for a tunnel (re-exports protocol transferIdHash). */
-export const tunnelTransferIdHash = transferIdHash;
+/** Stable 32-bit transfer-id hash for a tunnel (re-exports protocol tunnelIdHash). */
+export const tunnelTransferIdHash = tunnelIdHash;
 
 export interface TunnelOpenRequest {
   roomId: string;
@@ -35,6 +41,10 @@ export interface TunnelOpenRequest {
 export interface TunnelEngineDeps {
   /** send a binary frame over the agent WS (already YRP-framed) */
   sendBinary: (buf: Buffer) => void;
+  /** report tunnel.opened on control plane */
+  sendOpened?: (roomId: string, tunnelId: string, targetHost: string, targetPort: number) => void;
+  /** report tunnel.close on control plane */
+  sendClosed?: (roomId: string, tunnelId: string, reason?: string) => void;
   /** report a control-plane error to the controller */
   sendError: (roomId: string, tunnelId: string, code: string, message: string) => void;
   /** log hook */
@@ -97,7 +107,7 @@ export class TunnelEngine {
 
     const sock = net.connect(targetPort, targetHost, () => {
       session.socket = sock;
-      this.deps.sendBinary(this.frame(session, 0, "opened", Buffer.alloc(0)));
+      this.deps.sendOpened?.(roomId, tunnelId, targetHost, targetPort);
     });
 
     sock.on("data", (chunk: Buffer) => {
@@ -114,6 +124,7 @@ export class TunnelEngine {
       if (!session.closed) {
         session.closed = true;
         this.deps.sendBinary(this.frame(session, TUNNEL_FLAG_FIN, "closed", Buffer.alloc(0)));
+        this.deps.sendClosed?.(roomId, tunnelId, "remote closed");
         this.sessions.delete(tunnelId);
       }
     });
@@ -122,9 +133,9 @@ export class TunnelEngine {
     this.current = session;
   }
 
-  /** Handle inbound binary TUNNEL_DATA from the controller (payload already stripped of seq/flags header by caller). */
-  handleData(body: Buffer): void {
-    const session = this.current;
+  /** Handle inbound binary TUNNEL_DATA from the controller. */
+  handleData(body: Buffer, tunnelId?: string): void {
+    const session = tunnelId ? this.sessions.get(tunnelId) : this.current;
     if (!session || session.closed) return;
     if (session.socket && !session.socket.destroyed) {
       session.socket.write(body);
@@ -154,18 +165,14 @@ export class TunnelEngine {
   }
 
   private frame(session: TunnelSession, flags: number, kind: string, body: Buffer): Buffer {
-    // Build the [u32be seq][u8 flags][bytes] payload.
     const seq = session.seq++;
-    const payload = Buffer.alloc(5 + body.length);
-    payload.writeUInt32BE(seq >>> 0, 0);
-    payload.writeUInt8(flags & 0xff, 4);
-    body.copy(payload, 5);
+    const payload = encodeTunnelChunkPayload({ seq: seq >>> 0, flags: flags & 0xff, data: body });
     this.log?.(`tunnel ${kind} ${session.tunnelId} seq=${seq} bytes=${body.length}`);
     return encodeMediaFrame({
       roomId: session.roomId,
-      type: FRAME_TYPE_TUNNEL_DATA,
+      type: FrameType.TUNNEL_DATA,
       payload,
-      width: tunnelTransferIdHash(session.tunnelId),
+      width: tunnelIdHash(session.tunnelId),
       height: 0,
       seq,
     });

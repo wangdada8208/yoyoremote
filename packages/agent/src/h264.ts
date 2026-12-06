@@ -188,6 +188,12 @@ export class H264Encoder {
     this.proc.on("error", () => {
       this.proc = null;
     });
+    this.proc.stdin?.on("error", () => {
+      this.proc = null;
+    });
+    this.proc.on("exit", () => {
+      this.proc = null;
+    });
     this.proc.stdout?.on("data", (d: Buffer) => {
       this.chunkQueue.push(d);
       this.drain();
@@ -200,12 +206,18 @@ export class H264Encoder {
     const buf = Buffer.concat(this.chunkQueue);
     this.chunkQueue = [];
     const units = splitAUs(buf);
-    for (const u of units) {
-      this.pendingFrames.push(u);
+    if (units.length > 0) {
+      for (const u of units) {
+        this.pendingFrames.push(u);
+      }
+    } else if (buf.length >= 4 && buf[0] === 0 && buf[1] === 0 && (buf[2] === 1 || (buf[2] === 0 && buf[3] === 1))) {
+      // Non-SPS P-frame / IDR slice chunk from zerolatency ffmpeg.
+      this.pendingFrames.push(buf);
     }
     while (this.pendingFrames.length && this.onFrame) {
       const annexb = this.pendingFrames.shift()!;
-      this.onFrame({ annexb, keyframe: true, width: this.width, height: this.height });
+      const isKey = annexb.length >= 5 && (((annexb[4] & 0x1f) === 7) || ((annexb[4] & 0x1f) === 5));
+      this.onFrame({ annexb, keyframe: isKey, width: this.width, height: this.height });
     }
   }
 
@@ -220,7 +232,7 @@ export class H264Encoder {
       this.width = width;
       this.height = height;
       this.bitrateKbps = bitrateKbps;
-      this.start(width, height);
+      if (this.mode === "ffmpeg") this.start(width, height);
     }
     const isKey = this.frameIndex === 0 || this.sinceKey >= this.keyframeEvery;
     this.sinceKey = isKey ? 0 : this.sinceKey + 1;

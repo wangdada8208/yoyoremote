@@ -16,22 +16,13 @@ export interface ToolProbe {
 }
 
 export interface HostCapabilities {
-  /** detected external tools */
-  tools: {
-    ffmpeg: ToolProbe;
-    encoders: {
-      libx264: boolean;
-      h264_nvenc: boolean;
-      h264_vaapi: boolean;
-      /** preferred encoder when present */
-      preferred: "h264_nvenc" | "h264_vaapi" | "libx264" | null;
-    };
-    xrandr: ToolProbe;
-    xdotool: ToolProbe;
-    wl_copy: ToolProbe;
-    xclip: ToolProbe;
-    parec: ToolProbe;
-    pactl: ToolProbe;
+  ffmpeg: ToolProbe;
+  encoders: {
+    libx264: boolean;
+    h264_nvenc: boolean;
+    h264_vaapi: boolean;
+    /** preferred encoder when present */
+    preferred: "h264_nvenc" | "h264_vaapi" | "libx264" | null;
   };
   platform: string;
   arch: string;

@@ -20,6 +20,14 @@ export class Auth {
     this.store = store;
   }
 
+  /** Mint a fresh login token for an already-authenticated username
+   *  (used by the QR login confirm flow). */
+  issueToken(username: string): string {
+    const token = randomBytes(24).toString("hex");
+    this.tokens.set(token, { username, expiresAt: Date.now() + TOKEN_TTL_MS });
+    return token;
+  }
+
   /** Returns a token on success, or an error string. */
   login(username: string, password: string): { ok: true; token: string } | { ok: false; error: string } {
     const acc = this.store.verifyAccount(username, password);

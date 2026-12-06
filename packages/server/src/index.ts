@@ -70,7 +70,7 @@ async function handleApi(
     return json(res, 200, {
       ok: true,
       service: "yoyoremote",
-      version: "0.2.0",
+      version: "0.3.0",
       persistent: store.persistent,
       uptimeMs: Date.now() - STARTED_AT,
     });
@@ -248,6 +248,164 @@ async function handleApi(
     const deviceId = searchParams.get("deviceId") ?? undefined;
     const items = store.queryAudit({ limit, kind, deviceId }).filter((e) => e.actor === username || e.actor === "-");
     return json(res, 200, { ok: true, items });
+  }
+
+  // ------------------------- UU-aligned REST v3 -------------------------
+  // Device groups (auth required)
+  if (pathname === "/api/v1/device/groups/of/my" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const groups = store.listGroups(username).map((g) => ({
+      id: g.id,
+      name: g.name,
+      deviceIds: g.deviceIds,
+      createdAt: g.createdAt,
+    }));
+    return json(res, 200, { ok: true, groups });
+  }
+
+  if (pathname === "/api/v1/device/groups" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const name = typeof body.name === "string" ? body.name : "";
+    if (!name.trim()) return json(res, 400, { ok: false, error: "\u5206\u7ec4\u540d\u79f0\u4e0d\u80fd\u4e3a\u7a7a" });
+    const deviceIds = Array.isArray(body.deviceIds) ? (body.deviceIds as string[]).filter((x) => typeof x === "string") : [];
+    const group = store.createGroup(username, name, deviceIds);
+    return json(res, 200, { ok: true, group: { id: group.id, name: group.name, deviceIds: group.deviceIds, createdAt: group.createdAt } });
+  }
+
+  const groupMatch = pathname.match(/^\/api\/v1\/device\/groups\/([^/]+)$/);
+  if (groupMatch) {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    if (req.method === "PATCH") {
+      const body = (await readJson(req)) ?? {};
+      const patch: { name?: string; deviceIds?: string[] } = {};
+      if (typeof body.name === "string") patch.name = body.name;
+      if (Array.isArray(body.deviceIds)) patch.deviceIds = (body.deviceIds as string[]).filter((x) => typeof x === "string");
+      const group = store.updateGroup(username, groupMatch[1], patch);
+      if (!group) return json(res, 404, { ok: false, error: "\u5206\u7ec4\u4e0d\u5b58\u5728" });
+      return json(res, 200, { ok: true, group: { id: group.id, name: group.name, deviceIds: group.deviceIds, createdAt: group.createdAt } });
+    }
+    if (req.method === "DELETE") {
+      const ok = store.deleteGroup(username, groupMatch[1]);
+      if (!ok) return json(res, 404, { ok: false, error: "\u5206\u7ec4\u4e0d\u5b58\u5728" });
+      return json(res, 200, { ok: true });
+    }
+  }
+
+  // Device preferences (auth + owner check)
+  const prefsMatch = pathname.match(/^\/api\/v1\/device\/([^/]+)\/preferences$/);
+  if (prefsMatch) {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const device = store.getDeviceById(prefsMatch[1]);
+    if (!device || device.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "\u8bbe\u5907\u4e0d\u5b58\u5728" });
+    }
+    if (req.method === "PATCH") {
+      const body = (await readJson(req)) ?? {};
+      const updated = store.updateDevicePreferences(device.id, {
+        disconnectLock: typeof body.disconnectLock === "boolean" ? body.disconnectLock : undefined,
+        autoUnlock: typeof body.autoUnlock === "boolean" ? body.autoUnlock : undefined,
+        privacyEnhanced: typeof body.privacyEnhanced === "boolean" ? body.privacyEnhanced : undefined,
+        defaultQuality: body.defaultQuality,
+        defaultCodec: typeof body.defaultCodec === "string" ? body.defaultCodec : undefined,
+        customFps: typeof body.customFps === "number" ? body.customFps : undefined,
+        customBitrateKbps: typeof body.customBitrateKbps === "number" ? body.customBitrateKbps : undefined,
+      });
+      return json(res, 200, { ok: true, preferences: updated });
+    }
+    return json(res, 200, { ok: true, preferences: store.getDevicePreferences(device.id) });
+  }
+
+  // Cloud keymaps (auth required)
+  if (pathname === "/api/v1/keymapping/list" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    return json(res, 200, { ok: true, keymaps: store.listKeymaps(username) });
+  }
+
+  if (pathname === "/api/v1/keymapping/add" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) return json(res, 400, { ok: false, error: "\u6620\u5c04\u540d\u79f0\u4e0d\u80fd\u4e3a\u7a7a" });
+    const profile = store.saveKeymap(username, {
+      id: typeof body.id === "string" ? body.id : undefined,
+      name,
+      bindings: body.bindings ?? {},
+    });
+    return json(res, 200, { ok: true, keymap: profile });
+  }
+
+  const keymapMatch = pathname.match(/^\/api\/v1\/keymapping\/([^/]+)$/);
+  if (keymapMatch && req.method === "DELETE") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const ok = store.deleteKeymap(username, keymapMatch[1]);
+    if (!ok) return json(res, 404, { ok: false, error: "\u6620\u5c04\u4e0d\u5b58\u5728" });
+    return json(res, 200, { ok: true });
+  }
+
+  // Network speed probe: accept up to 2 MiB binary/text body, measure receive time.
+  if (pathname === "/api/v1/network/speed" && req.method === "POST") {
+    const started = process.hrtime.bigint();
+    const chunks: Buffer[] = [];
+    let receivedBytes = 0;
+    const MAX = 2 * 1024 * 1024;
+    for await (const c of req) {
+      const b = c as Buffer;
+      receivedBytes += b.length;
+      if (receivedBytes <= MAX) chunks.push(b);
+    }
+    const elapsedNs = Number(process.hrtime.bigint() - started);
+    const elapsedMs = elapsedNs / 1e6;
+    const countedBytes = Math.min(receivedBytes, MAX);
+    const mbps = elapsedMs > 0 ? (countedBytes * 8) / (elapsedMs / 1000) / 1e6 : 0;
+    json(res, 200, {
+      ok: true,
+      receivedBytes: countedBytes,
+      elapsedMs: Math.round(elapsedMs * 1000) / 1000,
+      mbps: Math.round(mbps * 100) / 100,
+    });
+    return;
+  }
+
+  // QR-code login (mirrors UU /api/v1/qrcode/* flow)
+  if (pathname === "/api/v1/qrcode/gen/login" && req.method === "POST") {
+    const ticket = store.createQrTicket();
+    return json(res, 200, { ok: true, ticket: ticket.ticket, expiresAt: ticket.expiresAt });
+  }
+
+  if (pathname === "/api/v1/qrcode/login/status" && req.method === "GET") {
+    const ticket = searchParams.get("ticket") ?? "";
+    const t = store.getQrTicket(ticket);
+    if (!t) return json(res, 404, { ok: false, error: "\u4e8c\u7ef4\u7801\u65e0\u6548\u6216\u5df2\u8fc7\u671f" });
+    if (t.status === "confirmed") {
+      return json(res, 200, { ok: true, status: "confirmed", token: t.token, username: t.username });
+    }
+    return json(res, 200, { ok: true, status: t.status });
+  }
+
+  if (pathname === "/api/v1/qrcode/login/action" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const ticketId = typeof body.ticket === "string" ? body.ticket : "";
+    const action = typeof body.action === "string" ? body.action : "";
+    if (action !== "confirm") return json(res, 400, { ok: false, error: "\u65e0\u6548\u7684\u64cd\u4f5c" });
+    const existing = store.getQrTicket(ticketId);
+    if (!existing) return json(res, 404, { ok: false, error: "\u4e8c\u7ef4\u7801\u65e0\u6548\u6216\u5df2\u8fc7\u671f" });
+    if (existing.status !== "pending") {
+      return json(res, 409, { ok: false, error: "\u4e8c\u7ef4\u7801\u5df2\u88ab\u5904\u7406\u6216\u5df2\u8fc7\u671f" });
+    }
+    const token = auth.issueToken(username);
+    const confirmed = store.confirmQrTicket(ticketId, username, token);
+    if (!confirmed) return json(res, 409, { ok: false, error: "\u4e8c\u7ef4\u7801\u5df2\u88ab\u5904\u7406\u6216\u5df2\u8fc7\u671f" });
+    return json(res, 200, { ok: true, status: "confirmed", token, username });
   }
 
   return json(res, 404, { ok: false, error: "Not Found" });

@@ -66,6 +66,30 @@ const CONTROLLER_ONLY_V2 = new Set<string>([
   "input.shortcut",
 ]);
 
+/** v3 controller -> agent control messages relayed by roomId (server-side whitelist;
+ *  protocol package v3 is merged in parallel, so keep these local). */
+const V3_AGENT_MESSAGES = new Set<string>([
+  "codec.select",
+  "tunnel.open",
+  "tunnel.close",
+  "audio.config",
+  "keymap.sync",
+]);
+
+/** v3 agent -> controller control messages relayed by roomId. */
+const V3_CONTROLLER_MESSAGES = new Set<string>([
+  "capabilities.report",
+  "tunnel.opened",
+  "tunnel.close",
+  "tunnel.error",
+  "audio.config",
+  "keymap.sync",
+  "qos.report",
+]);
+
+/** v3 binary tunnel frames (type 8). */
+const TUNNEL_FRAME_TYPE = 8;
+
 export interface RelayStats {
   bytesPerSec: number;
   framesPerSec: number;
@@ -84,6 +108,11 @@ export class RelayHub {
   private pendingInput = new Map<string, number>();
   /** guestId -> parked guest socket awaiting room.confirm.reply */
   private pendingGuestSockets = new Map<string, { ws: RoleSocket; name: string; code: string }>();
+  /** active v3 tunnels: `${roomId}:${tunnelId}` -> metadata */
+  private activeTunnels = new Map<string, { roomId: string; tunnelId: string; openedAt: number }>();
+  /** relay byte counters for tunnel frames */
+  private tunnelBytes = 0;
+  private tunnelFrames = 0;
 
   private store: Store;
   private auth: Auth;
@@ -216,6 +245,8 @@ export class RelayHub {
       default: {
         if (isAgentV2Message(msg)) {
           this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);
+        } else if (typeof msg.type === "string" && V3_CONTROLLER_MESSAGES.has(msg.type)) {
+          this.onAgentV3Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
       }
@@ -327,6 +358,8 @@ export class RelayHub {
       default: {
         if (isControllerV2Message(msg)) {
           this.onV2Message(ws, msg as unknown as Record<string, unknown>);
+        } else if (typeof msg.type === "string" && V3_AGENT_MESSAGES.has(msg.type)) {
+          this.onControllerV3Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
       }
@@ -502,15 +535,49 @@ export class RelayHub {
     this.broadcastMembers(room);
   }
 
+  // --- v3 relay: flat control messages routed by roomId -------------------
+
+  /** Agent -> controllers: capabilities.report / tunnel.opened / tunnel.close /
+   *  tunnel.error / audio.config / keymap.sync / qos.report. */
+  private onAgentV3Message(ws: WebSocket, msg: Record<string, unknown>) {
+    const room = this.rooms.byAgent(ws);
+    if (!room) return;
+    const type = typeof msg.type === "string" ? msg.type : "";
+    const tunnelId = typeof msg.tunnelId === "string" ? msg.tunnelId : "";
+    if (type === "tunnel.close" && tunnelId) {
+      this.activeTunnels.delete(`${room.id}:${tunnelId}`);
+    }
+    this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+  }
+
+  /** Controllers -> agent: codec.select / tunnel.open / tunnel.close /
+   *  audio.config / keymap.sync. */
+  private onControllerV3Message(ws: WebSocket, msg: Record<string, unknown>) {
+    const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : this.controllers.get(ws)?.roomId ?? "";
+    const room = roomId ? this.rooms.get(roomId) : null;
+    if (!room || !room.agent || !this.isOpen(room.agent)) return;
+    const type = typeof msg.type === "string" ? msg.type : "";
+    const tunnelId = typeof msg.tunnelId === "string" ? msg.tunnelId : "";
+    // Mutating v3 control messages require the sender to hold room control.
+    const MUTATING_V3 = new Set(["tunnel.open", "codec.select", "audio.config", "keymap.sync"]);
+    if (MUTATING_V3.has(type) && !this.rooms.isController(room, ws)) return;
+    if (type === "tunnel.open" && tunnelId) {
+      this.activeTunnels.set(`${room.id}:${tunnelId}`, { roomId: room.id, tunnelId, openedAt: Date.now() });
+    } else if (type === "tunnel.close" && tunnelId) {
+      this.activeTunnels.delete(`${room.id}:${tunnelId}`);
+    }
+    this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+  }
+
   // --- binary media relay -------------------------------------------------
 
   private onBinaryFrame(ws: RoleSocket, buf: Buffer) {
     const header = decodeHeader(buf);
     if (!header) return;
 
-    // Controller -> Agent binary frames: FILE_CHUNK uploads only.
+    // Controller -> Agent binary frames: FILE_CHUNK uploads and v3 TUNNEL_DATA.
     if (ws.__role === "controller") {
-      if (header.type !== FrameType.FILE_CHUNK) return;
+      if (header.type !== FrameType.FILE_CHUNK && header.type !== TUNNEL_FRAME_TYPE) return;
       const state = this.controllers.get(ws);
       const room = state?.roomId ? this.rooms.get(state.roomId) : null;
       if (!room || !room.agent || !this.isOpen(room.agent)) return;
@@ -518,6 +585,10 @@ export class RelayHub {
       room.agent.send(buf, { binary: true });
       this.stats.bytes += buf.length;
       this.stats.frames++;
+      if (header.type === TUNNEL_FRAME_TYPE) {
+        this.tunnelBytes += buf.length;
+        this.tunnelFrames++;
+      }
       return;
     }
 
@@ -527,8 +598,10 @@ export class RelayHub {
     if (!room) return;
 
     const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
+    const isTunnel = header.type === TUNNEL_FRAME_TYPE;
     const neverDrop =
       isKeyframe ||
+      isTunnel ||
       header.type === FrameType.FILE_CHUNK ||
       header.type === FrameType.AUDIO_OPUS ||
       header.type === FrameType.E2EE_WRAPPED;
@@ -547,6 +620,10 @@ export class RelayHub {
 
     this.stats.bytes += buf.length;
     this.stats.frames++;
+    if (isTunnel) {
+      this.tunnelBytes += buf.length;
+      this.tunnelFrames++;
+    }
     room.frameCount++;
     if (delivered === 0) this.stats.dropped++;
   }
@@ -569,6 +646,9 @@ export class RelayHub {
       connectedControllers: this.controllers.size,
       activeRooms: this.rooms.countRooms(),
       registeredDevices: this.store.countDevices(),
+      activeTunnels: this.activeTunnels.size,
+      tunnelBytes: this.tunnelBytes,
+      tunnelFrames: this.tunnelFrames,
       relay: this.getStats(),
     };
   }

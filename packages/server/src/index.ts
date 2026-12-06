@@ -92,6 +92,12 @@ async function handleApi(
         `yoyoremote_relay_frames_total ${m.relay.totalFrames}`,
         "# TYPE yoyoremote_relay_dropped_frames_total counter",
         `yoyoremote_relay_dropped_frames_total ${m.relay.droppedFrames}`,
+        "# TYPE yoyoremote_active_tunnels gauge",
+        `yoyoremote_active_tunnels ${m.activeTunnels}`,
+        "# TYPE yoyoremote_tunnel_bytes_total counter",
+        `yoyoremote_tunnel_bytes_total ${m.tunnelBytes}`,
+        "# TYPE yoyoremote_tunnel_frames_total counter",
+        `yoyoremote_tunnel_frames_total ${m.tunnelFrames}`,
       ];
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
       res.end(lines.join("\n") + "\n");
@@ -252,7 +258,7 @@ async function handleApi(
 
   // ------------------------- UU-aligned REST v3 -------------------------
   // Device groups (auth required)
-  if (pathname === "/api/v1/device/groups/of/my" && req.method === "GET") {
+  if ((pathname === "/api/v1/device/groups/of/my" || pathname === "/api/v1/device/groups") && req.method === "GET") {
     const username = requireAuth(req, res);
     if (!username) return;
     const groups = store.listGroups(username).map((g) => ({
@@ -350,6 +356,17 @@ async function handleApi(
     return json(res, 200, { ok: true });
   }
 
+  // Network echo / RTT probe (mirrors UU /api/v1/echo_server)
+  if (pathname === "/api/v1/echo_server" && req.method === "GET") {
+    return json(res, 200, {
+      ok: true,
+      serverTimeMs: Date.now(),
+      nodes: [
+        { id: "self-hosted-primary", region: "local", host: req.headers.host ?? `127.0.0.1:${PORT}`, protocol: "ws" },
+      ],
+    });
+  }
+
   // Network speed probe: accept up to 2 MiB binary/text body, measure receive time.
   if (pathname === "/api/v1/network/speed" && req.method === "POST") {
     const started = process.hrtime.bigint();
@@ -377,7 +394,12 @@ async function handleApi(
   // QR-code login (mirrors UU /api/v1/qrcode/* flow)
   if (pathname === "/api/v1/qrcode/gen/login" && req.method === "POST") {
     const ticket = store.createQrTicket();
-    return json(res, 200, { ok: true, ticket: ticket.ticket, expiresAt: ticket.expiresAt });
+    return json(res, 200, {
+      ok: true,
+      ticket: ticket.ticket,
+      qrPayload: `yoyoremote://qr-login?ticket=${ticket.ticket}`,
+      expiresAt: ticket.expiresAt,
+    });
   }
 
   if (pathname === "/api/v1/qrcode/login/status" && req.method === "GET") {

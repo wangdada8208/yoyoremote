@@ -37,6 +37,71 @@ export interface DeviceRecord {
   online: boolean;
   lastSeen: number;
   token: string;
+  /** v3: per-device user preferences (migrated on load) */
+  preferences: DevicePreferences;
+}
+
+/** Per-device user preferences (v3). */
+export interface DevicePreferences {
+  /** refuse automatic disconnect of this device */
+  disconnectLock: boolean;
+  /** skip the owner-confirmation prompt when pairing */
+  autoUnlock: boolean;
+  /** enhanced privacy screen mode */
+  privacyEnhanced: boolean;
+  /** preferred stream quality preset */
+  defaultQuality: "auto" | "saver" | "hd" | "uhd" | "master";
+  /** preferred codec id (e.g. "tile" | "jpeg" | "h264") */
+  defaultCodec: string;
+  /** custom frame rate cap (0 = preset default) */
+  customFps: number;
+  /** custom bitrate cap in kbps (0 = preset default) */
+  customBitrateKbps: number;
+}
+
+export const DEFAULT_DEVICE_PREFERENCES: DevicePreferences = {
+  disconnectLock: false,
+  autoUnlock: false,
+  privacyEnhanced: false,
+  defaultQuality: "hd",
+  defaultCodec: "tile",
+  customFps: 0,
+  customBitrateKbps: 0,
+};
+
+/** Fill missing/invalid preference fields from defaults (safe migration). */
+export function migratePreferences(p: Partial<DevicePreferences> | undefined | null): DevicePreferences {
+  const d = DEFAULT_DEVICE_PREFERENCES;
+  const quality = p?.defaultQuality;
+  return {
+    disconnectLock: typeof p?.disconnectLock === "boolean" ? p.disconnectLock : d.disconnectLock,
+    autoUnlock: typeof p?.autoUnlock === "boolean" ? p.autoUnlock : d.autoUnlock,
+    privacyEnhanced: typeof p?.privacyEnhanced === "boolean" ? p.privacyEnhanced : d.privacyEnhanced,
+    defaultQuality: quality === "auto" || quality === "saver" || quality === "hd" || quality === "uhd" || quality === "master" ? quality : d.defaultQuality,
+    defaultCodec: typeof p?.defaultCodec === "string" && p.defaultCodec.trim() ? p.defaultCodec.trim().slice(0, 32) : d.defaultCodec,
+    customFps: typeof p?.customFps === "number" && Number.isFinite(p.customFps) && p.customFps >= 0 ? Math.floor(p.customFps) : d.customFps,
+    customBitrateKbps:
+      typeof p?.customBitrateKbps === "number" && Number.isFinite(p.customBitrateKbps) && p.customBitrateKbps >= 0 ? Math.floor(p.customBitrateKbps) : d.customBitrateKbps,
+  };
+}
+
+/** Named device group owned by one account (v3, UU-aligned). */
+export interface DeviceGroup {
+  id: string;
+  name: string;
+  ownerId: string; // username
+  deviceIds: string[];
+  createdAt: number;
+}
+
+/** Cloud-synced keymapping profile (v3). */
+export interface KeymapProfile {
+  id: string;
+  ownerId: string; // username
+  name: string;
+  /** arbitrary binding structure owned by the client */
+  bindings: unknown;
+  updatedAt: number;
 }
 
 export interface GuestInvite {
@@ -73,17 +138,24 @@ interface StoreShape {
   devices: DeviceRecord[];
   guestInvites: GuestInvite[];
   audit: AuditEvent[];
+  deviceGroups: DeviceGroup[];
+  keymaps: KeymapProfile[];
 }
 
 const GUEST_TTL_MS = 30 * 60 * 1000;
 const AUDIT_MAX = 2000;
+/** QR-login ticket TTL: 5 minutes. */
+export const QR_TICKET_TTL_MS = 5 * 60 * 1000;
+const KEYMAP_MAX_PER_OWNER = 100;
 
 function hashPassword(password: string, salt: string): string {
   return scryptSync(password, salt, 32).toString("hex");
 }
 
 export class Store {
-  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [] };
+  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [], deviceGroups: [], keymaps: [] };
+  /** QR login tickets live in memory only (short TTL, never persisted). */
+  private qrTickets = new Map<string, QrTicket>();
   private saveTimer: NodeJS.Timeout | null = null;
   private file: string | null = null;
 
@@ -100,6 +172,8 @@ export class Store {
             devices: parsed.devices ?? [],
             guestInvites: parsed.guestInvites ?? [],
             audit: parsed.audit ?? [],
+            deviceGroups: parsed.deviceGroups ?? [],
+            keymaps: parsed.keymaps ?? [],
           };
           // migrate legacy device records
           for (const d of this.data.devices) {
@@ -107,6 +181,7 @@ export class Store {
             d.tags ??= [];
             d.mac ??= "";
             d.lastWol ??= 0;
+            d.preferences = migratePreferences(d.preferences);
           }
         } catch {
           // corrupted store -> start fresh but keep a backup
@@ -167,6 +242,7 @@ export class Store {
         online: false,
         lastSeen: 0,
         token: "",
+        preferences: { ...DEFAULT_DEVICE_PREFERENCES },
       };
       this.data.devices.push(device);
     }
@@ -243,6 +319,129 @@ export class Store {
     return this.data.devices.length;
   }
 
+  // --- device preferences (v3) ----------------------------------------------
+
+  /** Read a device's preferences (owner check is the caller's job). */
+  getDevicePreferences(id: string): DevicePreferences | null {
+    const d = this.getDeviceById(id);
+    return d ? d.preferences : null;
+  }
+
+  /** Merge-patch device preferences; invalid/unknown fields are ignored. */
+  updateDevicePreferences(id: string, patch: Partial<DevicePreferences>): DevicePreferences | null {
+    const d = this.getDeviceById(id);
+    if (!d) return null;
+    const p = d.preferences;
+    if (typeof patch.disconnectLock === "boolean") p.disconnectLock = patch.disconnectLock;
+    if (typeof patch.autoUnlock === "boolean") p.autoUnlock = patch.autoUnlock;
+    if (typeof patch.privacyEnhanced === "boolean") p.privacyEnhanced = patch.privacyEnhanced;
+    const q = patch.defaultQuality;
+    if (q === "auto" || q === "saver" || q === "hd" || q === "uhd" || q === "master") p.defaultQuality = q;
+    if (typeof patch.defaultCodec === "string" && patch.defaultCodec.trim()) p.defaultCodec = patch.defaultCodec.trim().slice(0, 32);
+    if (typeof patch.customFps === "number" && Number.isFinite(patch.customFps) && patch.customFps >= 0 && patch.customFps <= 240) {
+      p.customFps = Math.floor(patch.customFps);
+    }
+    if (typeof patch.customBitrateKbps === "number" && Number.isFinite(patch.customBitrateKbps) && patch.customBitrateKbps >= 0 && patch.customBitrateKbps <= 500_000) {
+      p.customBitrateKbps = Math.floor(patch.customBitrateKbps);
+    }
+    this.scheduleSave();
+    return d.preferences;
+  }
+
+  // --- device groups (v3) ---------------------------------------------------
+
+  /** List all groups owned by `owner` (newest first). */
+  listGroups(owner: string): DeviceGroup[] {
+    return this.data.deviceGroups.filter((g) => g.ownerId === owner).slice().reverse();
+  }
+
+  /** Create a group; deviceIds are filtered to devices owned by `owner`. */
+  createGroup(owner: string, name: string, deviceIds: string[]): DeviceGroup {
+    const group: DeviceGroup = {
+      id: randomUUID(),
+      name: typeof name === "string" && name.trim() ? name.trim().slice(0, 64) : "未命名分组",
+      ownerId: owner,
+      deviceIds: this.ownedDeviceIds(owner, deviceIds),
+      createdAt: Date.now(),
+    };
+    this.data.deviceGroups.push(group);
+    this.scheduleSave();
+    return group;
+  }
+
+  /** Patch name and/or deviceIds of a group owned by `owner`. Null when not found. */
+  updateGroup(owner: string, id: string, patch: { name?: string; deviceIds?: string[] }): DeviceGroup | null {
+    const g = this.data.deviceGroups.find((x) => x.id === id && x.ownerId === owner);
+    if (!g) return null;
+    if (typeof patch.name === "string" && patch.name.trim()) g.name = patch.name.trim().slice(0, 64);
+    if (Array.isArray(patch.deviceIds)) g.deviceIds = this.ownedDeviceIds(owner, patch.deviceIds);
+    this.scheduleSave();
+    return g;
+  }
+
+  /** Delete a group owned by `owner`. True when one was removed. */
+  deleteGroup(owner: string, id: string): boolean {
+    const idx = this.data.deviceGroups.findIndex((x) => x.id === id && x.ownerId === owner);
+    if (idx < 0) return false;
+    this.data.deviceGroups.splice(idx, 1);
+    this.scheduleSave();
+    return true;
+  }
+
+  private ownedDeviceIds(owner: string, deviceIds: unknown): string[] {
+    if (!Array.isArray(deviceIds)) return [];
+    const owned = new Set(this.data.devices.filter((d) => d.ownerId === owner).map((d) => d.id));
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const id of deviceIds) {
+      if (typeof id === "string" && owned.has(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+    return out.slice(0, 256);
+  }
+
+  // --- cloud keymaps (v3) ----------------------------------------------------
+
+  /** List keymapping profiles owned by `owner` (most recently updated first). */
+  listKeymaps(owner: string): KeymapProfile[] {
+    return this.data.keymaps.filter((k) => k.ownerId === owner).slice().sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** Insert or update a keymapping profile (upsert by id when present and owned). */
+  saveKeymap(owner: string, profile: { id?: string; name: string; bindings?: unknown }): KeymapProfile {
+    const name = typeof profile.name === "string" && profile.name.trim() ? profile.name.trim().slice(0, 64) : "未命名映射";
+    const bindings = profile.bindings ?? {};
+    const existing = typeof profile.id === "string" ? this.data.keymaps.find((k) => k.id === profile.id && k.ownerId === owner) : undefined;
+    if (existing) {
+      existing.name = name;
+      existing.bindings = bindings;
+      existing.updatedAt = Date.now();
+      this.scheduleSave();
+      return existing;
+    }
+    const created: KeymapProfile = { id: randomUUID(), ownerId: owner, name, bindings, updatedAt: Date.now() };
+    this.data.keymaps.push(created);
+    // cap profiles per owner (keep the most recently updated)
+    const mine = this.data.keymaps.filter((k) => k.ownerId === owner);
+    if (mine.length > KEYMAP_MAX_PER_OWNER) {
+      const keep = new Set(mine.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, KEYMAP_MAX_PER_OWNER).map((k) => k.id));
+      this.data.keymaps = this.data.keymaps.filter((k) => k.ownerId !== owner || keep.has(k.id));
+    }
+    this.scheduleSave();
+    return created;
+  }
+
+  /** Delete a keymapping profile owned by `owner`. True when one was removed. */
+  deleteKeymap(owner: string, id: string): boolean {
+    const idx = this.data.keymaps.findIndex((k) => k.id === id && k.ownerId === owner);
+    if (idx < 0) return false;
+    this.data.keymaps.splice(idx, 1);
+    this.scheduleSave();
+    return true;
+  }
+
   // --- guest invites ------------------------------------------------------
 
   createGuestInvite(deviceId: string, ownerId: string, opts?: { requiresConfirmation?: boolean; ttlMs?: number }): GuestInvite {
@@ -281,6 +480,51 @@ export class Store {
     if (inv) {
       inv.used = true;
       this.scheduleSave();
+    }
+  }
+
+  // --- QR login tickets (v3, in-memory only) --------------------------------
+
+  /** Mint a fresh pending QR-login ticket with a 5-minute TTL. */
+  createQrTicket(): QrTicket {
+    const now = Date.now();
+    this.sweepQrTickets(now);
+    const ticket: QrTicket = {
+      ticket: randomBytes(16).toString("hex"),
+      createdAt: now,
+      expiresAt: now + QR_TICKET_TTL_MS,
+      status: "pending",
+    };
+    this.qrTickets.set(ticket.ticket, ticket);
+    return ticket;
+  }
+
+  /** Look up a ticket; lazily marks it expired. Null for unknown tickets. */
+  getQrTicket(ticket: string): QrTicket | null {
+    if (!ticket) return null;
+    const t = this.qrTickets.get(ticket);
+    if (!t) return null;
+    if (t.status === "pending" && t.expiresAt < Date.now()) t.status = "expired";
+    return t;
+  }
+
+  /**
+   * Confirm a pending ticket on behalf of `username` with a freshly minted
+   * login token. Null when the ticket is unknown, already consumed, or expired.
+   */
+  confirmQrTicket(ticket: string, username: string, token: string): QrTicket | null {
+    const t = this.getQrTicket(ticket);
+    if (!t || t.status !== "pending" || !username || !token) return null;
+    t.status = "confirmed";
+    t.username = username;
+    t.token = token;
+    t.confirmedAt = Date.now();
+    return t;
+  }
+
+  private sweepQrTickets(now: number) {
+    for (const [k, t] of this.qrTickets) {
+      if (t.expiresAt < now - QR_TICKET_TTL_MS) this.qrTickets.delete(k);
     }
   }
 

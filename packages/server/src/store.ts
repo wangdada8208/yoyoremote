@@ -1,10 +1,17 @@
 /**
- * JSON file-backed store for accounts, devices and sessions.
- * Keeps state across restarts so the demo works like a real service.
+ * JSON file-backed persistent store for accounts, devices, guest invite
+ * tokens and session audit logs. State survives restarts so the service
+ * behaves like a real deployment.
+ *
+ * Data dir is controlled by env `YOYO_DATA_DIR`:
+ *   - unset  -> in-memory only (tests never pollute the repo)
+ *   - "memory" -> in-memory only
+ *   - <path> -> persisted at <path>/store.json (atomic tmp+rename writes)
  */
 import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { normalizeMac } from "./wol.ts";
 
 export interface Account {
   username: string;
@@ -18,46 +25,102 @@ export interface DeviceRecord {
   ownerId: string; // username
   name: string;
   os: string;
+  /** free-form user notes */
+  notes: string;
+  /** user-defined tags */
+  tags: string[];
+  /** WoL MAC address (uppercase colon-separated); empty when unknown */
+  mac: string;
+  /** last WoL attempt timestamp */
+  lastWol: number;
   pairingCode: string;
   online: boolean;
   lastSeen: number;
   token: string;
 }
 
-export interface SessionRecord {
-  id: string;
+export interface GuestInvite {
+  token: string;
+  code: string; // 6-digit guest assistance code
   deviceId: string;
-  owner: string;
+  ownerId: string;
   createdAt: number;
+  expiresAt: number;
+  used: boolean;
+  /** owner-confirmation flow requested */
+  requiresConfirmation: boolean;
+}
+
+export interface AuditEvent {
+  id: string;
+  at: number;
+  kind: string; // "login" | "session.start" | "session.end" | "guest.create" | ...
+  actor: string; // username or "-"
+  deviceId?: string;
+  detail?: string;
+}
+
+export interface AuditQuery {
+  limit?: number;
+  before?: number;
+  kind?: string;
+  deviceId?: string;
 }
 
 interface StoreShape {
+  version: number;
   accounts: Account[];
   devices: DeviceRecord[];
+  guestInvites: GuestInvite[];
+  audit: AuditEvent[];
 }
 
-const DATA_DIR = process.env.YOYO_DATA_DIR ?? join(process.cwd(), ".data");
-const STORE_FILE = join(DATA_DIR, "store.json");
+const GUEST_TTL_MS = 30 * 60 * 1000;
+const AUDIT_MAX = 2000;
 
 function hashPassword(password: string, salt: string): string {
   return scryptSync(password, salt, 32).toString("hex");
 }
 
 export class Store {
-  private data: StoreShape = { accounts: [], devices: [] };
+  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [] };
   private saveTimer: NodeJS.Timeout | null = null;
+  private file: string | null = null;
 
   constructor() {
-    if (existsSync(STORE_FILE)) {
-      try {
-        this.data = JSON.parse(readFileSync(STORE_FILE, "utf8"));
-      } catch {
-        // corrupted store -> start fresh but keep a backup
+    const dir = process.env.YOYO_DATA_DIR;
+    if (dir && dir !== "memory") {
+      this.file = join(dir, "store.json");
+      if (existsSync(this.file)) {
         try {
-          renameSync(STORE_FILE, STORE_FILE + ".corrupt." + Date.now());
-        } catch {}
+          const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+          this.data = {
+            version: 1,
+            accounts: parsed.accounts ?? [],
+            devices: parsed.devices ?? [],
+            guestInvites: parsed.guestInvites ?? [],
+            audit: parsed.audit ?? [],
+          };
+          // migrate legacy device records
+          for (const d of this.data.devices) {
+            d.notes ??= "";
+            d.tags ??= [];
+            d.mac ??= "";
+            d.lastWol ??= 0;
+          }
+        } catch {
+          // corrupted store -> start fresh but keep a backup
+          try {
+            renameSync(this.file, this.file + ".corrupt." + Date.now());
+          } catch {}
+        }
       }
     }
+  }
+
+  /** True when the store persists to disk (false for memory-only mode). */
+  get persistent(): boolean {
+    return this.file !== null;
   }
 
   // --- accounts -----------------------------------------------------------
@@ -88,7 +151,7 @@ export class Store {
 
   // --- devices ------------------------------------------------------------
 
-  registerDevice(owner: string, name: string, os: string): DeviceRecord {
+  registerDevice(owner: string, name: string, os: string, extra?: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord {
     let device = this.data.devices.find((d) => d.ownerId === owner && d.name === name);
     if (!device) {
       device = {
@@ -96,12 +159,24 @@ export class Store {
         ownerId: owner,
         name,
         os,
+        notes: "",
+        tags: [],
+        mac: "",
+        lastWol: 0,
         pairingCode: "",
         online: false,
         lastSeen: 0,
         token: "",
       };
       this.data.devices.push(device);
+    }
+    if (extra) {
+      if (typeof extra.notes === "string") device.notes = extra.notes;
+      if (Array.isArray(extra.tags)) device.tags = extra.tags.filter((t) => typeof t === "string").slice(0, 32);
+      if (typeof extra.mac === "string" && extra.mac.trim()) {
+        const mac = normalizeMac(extra.mac);
+        if (mac) device.mac = mac;
+      }
     }
     device.token = randomBytes(24).toString("hex");
     device.pairingCode = String(100000 + Math.floor(Math.random() * 900000));
@@ -140,12 +215,98 @@ export class Store {
     if (d) {
       d.online = true;
       d.lastSeen = Date.now();
+      this.scheduleSave();
     }
+  }
+
+  recordWol(id: string) {
+    const d = this.getDeviceById(id);
+    if (d) {
+      d.lastWol = Date.now();
+      this.scheduleSave();
+    }
+  }
+
+  updateDevice(id: string, patch: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord | null {
+    const d = this.getDeviceById(id);
+    if (!d) return null;
+    if (typeof patch.notes === "string") d.notes = patch.notes.slice(0, 1024);
+    if (Array.isArray(patch.tags)) d.tags = patch.tags.filter((t) => typeof t === "string").slice(0, 32);
+    if (typeof patch.mac === "string") {
+      d.mac = patch.mac.trim() ? normalizeMac(patch.mac) : "";
+    }
+    this.scheduleSave();
+    return d;
+  }
+
+  countDevices(): number {
+    return this.data.devices.length;
+  }
+
+  // --- guest invites ------------------------------------------------------
+
+  createGuestInvite(deviceId: string, ownerId: string, opts?: { requiresConfirmation?: boolean; ttlMs?: number }): GuestInvite {
+    let code = "";
+    do {
+      code = String(100000 + Math.floor(Math.random() * 900000));
+    } while (this.data.guestInvites.some((g) => g.code === code && g.expiresAt > Date.now()));
+    const ttl = opts?.ttlMs ?? GUEST_TTL_MS;
+    const invite: GuestInvite = {
+      token: randomBytes(16).toString("hex"),
+      code,
+      deviceId,
+      ownerId,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + ttl,
+      used: false,
+      requiresConfirmation: opts?.requiresConfirmation ?? false,
+    };
+    this.data.guestInvites.push(invite);
+    // prune dead invites
+    this.data.guestInvites = this.data.guestInvites.filter((g) => g.expiresAt > Date.now() - GUEST_TTL_MS);
+    this.scheduleSave();
+    return invite;
+  }
+
+  getGuestInvite(codeOrToken: string): GuestInvite | null {
+    if (!codeOrToken) return null;
+    const inv = this.data.guestInvites.find((g) => g.code === codeOrToken || g.token === codeOrToken);
+    if (!inv) return null;
+    if (inv.expiresAt < Date.now() || inv.used) return null;
+    return inv;
+  }
+
+  markGuestInviteUsed(codeOrToken: string) {
+    const inv = this.data.guestInvites.find((g) => g.code === codeOrToken || g.token === codeOrToken);
+    if (inv) {
+      inv.used = true;
+      this.scheduleSave();
+    }
+  }
+
+  // --- audit logs ---------------------------------------------------------
+
+  audit(kind: string, actor: string, opts?: { deviceId?: string; detail?: string }): AuditEvent {
+    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind, actor, ...opts };
+    this.data.audit.push(ev);
+    if (this.data.audit.length > AUDIT_MAX) this.data.audit.splice(0, this.data.audit.length - AUDIT_MAX);
+    this.scheduleSave();
+    return ev;
+  }
+
+  queryAudit(q: AuditQuery): AuditEvent[] {
+    let rows = this.data.audit;
+    if (q.kind) rows = rows.filter((e) => e.kind === q.kind);
+    if (q.deviceId) rows = rows.filter((e) => e.deviceId === q.deviceId);
+    if (q.before !== undefined) rows = rows.filter((e) => e.at < q.before!);
+    const limit = Math.min(Math.max(q.limit ?? 100, 1), AUDIT_MAX);
+    return rows.slice(-limit).reverse(); // newest first
   }
 
   // --- persistence ----------------------------------------------------------
 
   private scheduleSave() {
+    if (!this.file) return; // memory-only
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
@@ -155,13 +316,19 @@ export class Store {
   }
 
   saveNow() {
+    if (!this.file) return;
     try {
-      mkdirSync(dirname(STORE_FILE), { recursive: true });
-      const tmp = STORE_FILE + ".tmp";
+      mkdirSync(dirname(this.file), { recursive: true });
+      const tmp = this.file + ".tmp";
       writeFileSync(tmp, JSON.stringify(this.data, null, 2));
-      renameSync(tmp, STORE_FILE);
+      renameSync(tmp, this.file);
     } catch (err) {
       console.error("[store] save failed:", err);
     }
   }
+}
+
+/** Random 6-digit code (kept exported for tests/tools). */
+export function randomCode(): string {
+  return String(100000 + Math.floor(Math.random() * 900000));
 }

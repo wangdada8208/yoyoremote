@@ -20,7 +20,8 @@ test("PROTOCOL_VERSION is 1", () => {
 });
 
 test("quality presets match UU 远程 档位", () => {
-  assert.deepEqual(Object.keys(QUALITY_PRESETS), ["saver", "hd", "uhd", "master"]);
+  assert.deepEqual(Object.keys(QUALITY_PRESETS), ["auto", "saver", "hd", "uhd", "master"]);
+  assert.equal(QUALITY_PRESETS.auto.label, "自动");
   assert.equal(QUALITY_PRESETS.saver.label, "极致省流");
   assert.equal(QUALITY_PRESETS.hd.label, "高清");
   assert.equal(QUALITY_PRESETS.uhd.label, "超清");

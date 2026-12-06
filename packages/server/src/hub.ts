@@ -1,52 +1,97 @@
 /**
  * WebSocket hub: agent connections (/ws/agent) and controller connections
- * (/ws/controller), plus room pairing and media/input relay.
+ * (/ws/controller), room pairing, multi-viewer membership, guest assistance,
+ * flat-by-roomId v2 signaling relay, and zero-knowledge binary media fan-out
+ * with per-socket backpressure drop policy.
  *
  * Control plane: JSON messages (see packages/protocol/src/types.ts).
- * Media plane:   binary frames relayed agent -> server -> controller.
+ * Media plane:   binary frames relayed agent -> server -> every controller
+ *                (and FILE_CHUNK uploads controller -> server -> agent).
+ *
+ * Drop policy under backpressure (ws.bufferedAmount > threshold):
+ *   - video frames that are NOT keyframes are dropped
+ *   - KEYFRAME / FILE_CHUNK / AUDIO_OPUS / E2EE_WRAPPED are never dropped
  */
-import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
+import type { Server } from "node:http";
 import {
+  decodeHeader,
+  FrameType,
+  FrameFlags,
   type AgentMessage,
   type ControllerMessage,
-  type DeviceInfo,
   ErrorCodes,
   isQuality,
   isInputEvent,
   isRoomCommand,
-  decodeHeader,
+  isAgentV2Message,
+  isControllerV2Message,
 } from "@yoyoremote/protocol";
 import type { Store, DeviceRecord } from "./store.ts";
 import type { Auth } from "./auth.ts";
-import type { RoomManager, Room } from "./rooms.ts";
+import { RoomRegistry, type Room } from "./rooms.ts";
 
 interface ControllerState {
   username: string;
+  socketId: string;
   roomId: string | null;
+  memberId: string | null;
+  memberName: string;
 }
 
-type RoleSocket = WebSocket & { __role?: "agent" | "controller"; __device?: DeviceRecord };
+type RoleSocket = WebSocket & {
+  __role?: "agent" | "controller";
+  __device?: DeviceRecord;
+  __socketId?: string;
+};
 
-export class Hub {
+const BACKPRESSURE_BYTES = 2 * 1024 * 1024; // 2 MiB bufferedAmount threshold
+const STATS_INTERVAL_MS = 1000;
+
+/** v2 controller -> agent messages that mutate host state (controller-only). */
+const CONTROLLER_ONLY_V2 = new Set<string>([
+  "display.select",
+  "clipboard.sync",
+  "file.list.req",
+  "file.offer",
+  "file.accept",
+  "file.complete",
+  "file.cancel",
+  "file.error",
+  "pty.open",
+  "pty.data",
+  "pty.resize",
+  "pty.close",
+  "gamepad.state",
+  "input.shortcut",
+]);
+
+export interface RelayStats {
+  bytesPerSec: number;
+  framesPerSec: number;
+  totalBytes: number;
+  totalFrames: number;
+  droppedFrames: number;
+}
+
+export class RelayHub {
   readonly wss: WebSocketServer;
   /** deviceId -> live agent socket */
   private agents = new Map<string, RoleSocket>();
   /** controller socket -> state */
   private controllers = new Map<RoleSocket, ControllerState>();
-  /** input event key `${roomId}:${seq}` -> send timestamp, for RTT measurement */
+  /** input key `${roomId}:${seq}` -> send timestamp, for RTT */
   private pendingInput = new Map<string, number>();
+  /** guestId -> parked guest socket awaiting room.confirm.reply */
+  private pendingGuestSockets = new Map<string, { ws: RoleSocket; name: string; code: string }>();
 
   private store: Store;
   private auth: Auth;
-  private rooms: RoomManager;
+  private rooms: RoomRegistry;
 
-  constructor(
-    server: import("node:http").Server,
-    store: Store,
-    auth: Auth,
-    rooms: RoomManager,
-  ) {
+  private stats = { bytes: 0, frames: 0, lastBytesPerSec: 0, lastFramesPerSec: 0, totalBytes: 0, totalFrames: 0, dropped: 0 };
+
+  constructor(server: Server, store: Store, auth: Auth, rooms: RoomRegistry) {
     this.store = store;
     this.auth = auth;
     this.rooms = rooms;
@@ -60,6 +105,7 @@ export class Hub {
       }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         (ws as RoleSocket).__role = pathname === "/ws/agent" ? "agent" : "controller";
+        (ws as RoleSocket).__socketId = Math.random().toString(36).slice(2, 10);
         this.wss.emit("connection", ws, req);
       });
     });
@@ -83,6 +129,9 @@ export class Hub {
       ws.on("close", bye);
       ws.on("error", bye);
     });
+
+    const statsTimer = setInterval(() => this.flushStats(), STATS_INTERVAL_MS);
+    statsTimer.unref?.();
   }
 
   // --- agent side ---------------------------------------------------------
@@ -96,8 +145,9 @@ export class Hub {
           ws.close(4001, "auth failed");
           return;
         }
-        const device = this.store.registerDevice(account.username, msg.deviceName, msg.os);
-        // replace any stale socket for the same device
+        const device = this.store.registerDevice(account.username, msg.deviceName, msg.os, {
+          mac: typeof msg.mac === "string" ? msg.mac : undefined,
+        });
         const stale = this.agents.get(device.id);
         if (stale && stale !== ws) {
           try {
@@ -106,6 +156,7 @@ export class Hub {
         }
         ws.__device = device;
         this.agents.set(device.id, ws);
+        this.store.audit("agent.online", account.username, { deviceId: device.id, detail: device.name });
         this.send(ws, {
           v: 1,
           type: "auth.ok",
@@ -118,64 +169,60 @@ export class Hub {
         break;
       }
       case "heartbeat": {
-        if (!ws.__device) break;
-        this.store.touch(ws.__device.id);
+        if (ws.__device) this.store.touch(ws.__device.id);
         break;
       }
       case "input.ack": {
         const room = this.rooms.byAgent(ws);
-        const ctrl = room?.controller;
-        const key = room ? `${room.id}:${msg.seq}` : "";
+        if (!room) break;
+        const key = `${room.id}:${msg.seq}`;
         const sentAt = this.pendingInput.get(key);
         if (sentAt !== undefined) this.pendingInput.delete(key);
         const rttMs = sentAt !== undefined ? Date.now() - sentAt : -1;
+        const ctrl = room.controller;
         if (ctrl && ctrl.readyState === ctrl.OPEN) {
-          ctrl.send(JSON.stringify({ v: 1, type: "input.ack", roomId: room?.id ?? "", seq: msg.seq, applied: msg.applied, rttMs }));
+          ctrl.send(JSON.stringify({ v: 1, type: "input.ack", roomId: room.id, seq: msg.seq, applied: msg.applied, rttMs }));
         }
         break;
       }
       case "stats": {
         const room = this.rooms.byAgent(ws);
-        const ctrl = room?.controller;
-        if (ctrl && ctrl.readyState === ctrl.OPEN) {
-          ctrl.send(JSON.stringify({ v: 1, type: "stats", fps: msg.fps, inputCount: msg.inputCount }));
-        }
+        if (!room) break;
+        this.sendToMembers(room, { v: 1, type: "stats", fps: msg.fps, inputCount: msg.inputCount });
         break;
       }
       case "room.ready": {
         const room = this.rooms.get(msg.roomId);
         if (!room || room.agent !== ws) break;
-        const ctrl = room.controller;
-        if (ctrl && ctrl.readyState === ctrl.OPEN) {
-          this.send(ctrl, {
-            v: 1,
-            type: "room.joined",
-            room: this.rooms.meta(room, msg.width, msg.height),
-          });
-        }
+        this.sendToMembers(room, {
+          v: 1,
+          type: "room.joined",
+          room: this.rooms.meta(room, msg.width, msg.height),
+        });
+        this.broadcastMembers(room);
         console.log(`[hub] room ${room.id.slice(0, 8)} ready: ${msg.width}x${msg.height} @${msg.fps}fps`);
         break;
       }
       case "room.ended": {
-        // agent reports the room finished on its side
         this.rooms.end(msg.roomId, msg.reason);
         break;
       }
       case "room.command.ack": {
-        // agent acknowledges a room command (mute/privacy/lock/...); relay to controller
         const room = this.rooms.byAgent(ws);
-        const ctrl = room?.controller;
-        if (ctrl && ctrl.readyState === ctrl.OPEN) {
-          ctrl.send(JSON.stringify({ v: 1, type: "room.command.ack", roomId: room?.id ?? "", command: msg.command, applied: msg.applied }));
+        if (!room) break;
+        this.sendToMembers(room, { v: 1, type: "room.command.ack", roomId: room.id, command: msg.command, applied: msg.applied });
+        break;
+      }
+      default: {
+        if (isAgentV2Message(msg)) {
+          this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
       }
-      default:
-        break;
     }
   }
 
-  // --- controller side ------------------------------------------------------
+  // --- controller side ----------------------------------------------------
 
   private onControllerMessage(ws: RoleSocket, msg: ControllerMessage) {
     const state = this.controllers.get(ws);
@@ -187,7 +234,8 @@ export class Hub {
           ws.close(4001, "auth failed");
           return;
         }
-        this.controllers.set(ws, { username, roomId: null });
+        this.controllers.set(ws, { username, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: username });
+        this.store.audit("controller.login", username);
         this.send(ws, { v: 1, type: "auth.ok", user: { username } });
         this.sendDevices(ws, username);
         break;
@@ -200,7 +248,7 @@ export class Hub {
         if (!state) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
-        const device = this.resolveDevice(msg);
+        const device = this.resolveDevice(state.username, msg);
         if (!device) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "设备不存在或验证码错误" });
         }
@@ -208,12 +256,26 @@ export class Hub {
         if (!agentWs || agentWs.readyState !== agentWs.OPEN) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
         }
+
+        // Multi-viewer join: if joinExisting is requested and room exists, attach as viewer.
+        const existingRoom = this.rooms.getByDevice(device.id);
+        if (msg.joinExisting && existingRoom) {
+          const member = this.rooms.addViewer(existingRoom, ws, state.memberName);
+          state.roomId = existingRoom.id;
+          state.memberId = member.id;
+          this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(existingRoom, 0, 0) });
+          this.broadcastMembers(existingRoom);
+          return;
+        }
+
         if (state.roomId) this.rooms.end(state.roomId, "replaced by new room");
         const quality = msg.quality && isQuality(msg.quality) ? msg.quality : "hd";
         const room = this.rooms.create(device.id, device.name, state.username, quality);
-        this.rooms.attachController(room, ws);
+        const member = this.rooms.addController(room, ws, state.memberName);
         this.rooms.attachAgent(room, agentWs);
         state.roomId = room.id;
+        state.memberId = member.id;
+        this.store.audit("room.start", state.username, { deviceId: device.id, detail: `room=${room.id} quality=${quality}` });
         this.send(agentWs, { v: 1, type: "room.request", roomId: room.id, quality });
         console.log(`[hub] room ${room.id.slice(0, 8)} -> ${device.name}`);
         break;
@@ -228,7 +290,6 @@ export class Hub {
         break;
       }
       case "room.command": {
-        // controller -> agent toolbar command (mute/mic/privacy_screen/lock/power/channel/view_only)
         const room = this.rooms.get(msg.roomId);
         if (!room || room.controller !== ws || !isRoomCommand(msg.command)) return;
         if (room.agent && room.agent.readyState === room.agent.OPEN) {
@@ -241,7 +302,7 @@ export class Hub {
         if (!room || room.controller !== ws) return;
         if (!room.agent || room.agent.readyState !== room.agent.OPEN) return;
         if (!isInputEvent(msg.event)) return;
-        this.rooms.countInput(room);
+        room.inputCount++;
         const key = `${room.id}:${msg.seq}`;
         this.pendingInput.set(key, Date.now());
         if (this.pendingInput.size > 4096) {
@@ -254,41 +315,302 @@ export class Hub {
       case "room.end": {
         const room = this.rooms.get(msg.roomId);
         if (room && (room.controller === ws || room.agent === ws)) {
+          this.store.audit("room.end", state?.username ?? "-", { deviceId: room.deviceId, detail: `room=${room.id}` });
           this.rooms.end(room.id, "ended by controller");
-          if (state) state.roomId = null;
+          if (state) {
+            state.roomId = null;
+            state.memberId = null;
+          }
         }
         break;
       }
-      default:
+      default: {
+        if (isControllerV2Message(msg)) {
+          this.onV2Message(ws, msg as unknown as Record<string, unknown>);
+        }
         break;
-    }
-  }
-
-  // --- binary media relay (agent -> controller) -----------------------------
-
-  private onBinaryFrame(ws: RoleSocket, buf: Buffer) {
-    if (ws.__role !== "agent" || !ws.__device) return;
-    const header = decodeHeader(buf);
-    if (!header) return;
-    const room = this.rooms.byAgent(ws);
-    if (!room) return; // no active room for this agent
-    const ctrl = room.controller;
-    if (ctrl && ctrl.readyState === ctrl.OPEN) {
-      // forward the frame verbatim; the controller decodes the header itself
-      ctrl.send(buf, { binary: true });
-    }
-  }
-
-  // --- helpers ---------------------------------------------------------------
-
-  private resolveDevice(msg: Extract<ControllerMessage, { type: "room.join" }>): DeviceRecord | null {
-    if (msg.deviceId) return this.store.getDeviceById(msg.deviceId);
-    if (msg.code) {
-      for (const [, ws] of this.agents) {
-        if (ws.__device && ws.__device.pairingCode === msg.code) return this.store.getDeviceById(ws.__device.id);
       }
     }
+  }
+
+  // --- v2 relay: flat control messages routed by roomId -------------------
+
+  private onV2Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = String(msg.type ?? "");
+    const state = this.controllers.get(ws);
+    const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : state?.roomId ?? "";
+    const room = roomId ? this.rooms.get(roomId) : null;
+
+    switch (type) {
+      case "guest.create": {
+        if (!state) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+        }
+        const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room?.deviceId;
+        if (!deviceId) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "缺少目标设备" });
+        }
+        const inv = this.store.createGuestInvite(deviceId, state.username, {
+          requiresConfirmation: Boolean(msg.confirmRequired),
+        });
+        this.store.audit("guest.create", state.username, { deviceId, detail: `code=${inv.code} confirm=${inv.requiresConfirmation}` });
+        this.send(ws, {
+          v: 1,
+          type: "guest.created",
+          guestId: inv.token,
+          code: inv.code,
+          token: inv.token,
+          expiresAt: inv.expiresAt,
+          confirmRequired: inv.requiresConfirmation,
+        });
+        return;
+      }
+
+      case "guest.join": {
+        const key = String(msg.token ?? msg.code ?? "");
+        const inv = this.store.getGuestInvite(key);
+        if (!inv) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "邀请码无效或已过期" });
+        }
+        const agentWs = this.agents.get(inv.deviceId);
+        if (!agentWs || agentWs.readyState !== agentWs.OPEN) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
+        }
+        let targetRoom = this.rooms.getByDevice(inv.deviceId);
+        const guestName = String(msg.name ?? state?.username ?? "guest");
+        if (!targetRoom) {
+          const dev = this.store.getDeviceById(inv.deviceId);
+          targetRoom = this.rooms.create(inv.deviceId, dev?.name ?? "remote", inv.ownerId, "hd");
+          this.rooms.attachAgent(targetRoom, agentWs);
+          this.send(agentWs, { v: 1, type: "room.request", roomId: targetRoom.id, quality: "hd" });
+        }
+        if (inv.requiresConfirmation) {
+          const req = this.rooms.requestConfirm(targetRoom.id, guestName, inv.code);
+          this.pendingGuestSockets.set(req.guestId, { ws, name: guestName, code: inv.code });
+          const confirmMsg = {
+            v: 1,
+            type: "room.confirm.request",
+            roomId: targetRoom.id,
+            guestId: req.guestId,
+            from: guestName,
+            code: inv.code,
+            guestName,
+            fromName: guestName,
+          };
+          if (targetRoom.agent && this.isOpen(targetRoom.agent)) this.send(targetRoom.agent, confirmMsg);
+          this.sendToMembers(targetRoom, confirmMsg);
+          return;
+        }
+        this.store.markGuestInviteUsed(inv.token);
+        this.attachGuest(targetRoom, ws, guestName);
+        return;
+      }
+
+      case "room.confirm.reply": {
+        this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined);
+        return;
+      }
+
+      case "room.control_mode": {
+        if (!room) return;
+        const member = this.rooms.memberOf(room, ws);
+        if (!member) return;
+        const mode = msg.mode === "view" ? "view" : "control";
+        if (mode === "control") {
+          const targetId = typeof msg.controllerId === "string" && msg.controllerId ? msg.controllerId : member.id;
+          // Current active controller can transfer to anyone; or anyone can claim if nobody holds control.
+          if (room.controller === ws || room.controller === null) {
+            this.rooms.setControl(room, targetId);
+          } else {
+            return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "无权切换控制权" });
+          }
+        } else if (room.controller === ws) {
+          // Current controller steps down to viewer.
+          member.role = "viewer";
+          room.controller = null;
+          room.controllerId = null;
+        }
+        this.broadcastMembers(room);
+        this.sendToMembers(room, {
+          v: 1,
+          type: "room.control_mode",
+          roomId: room.id,
+          controllerId: room.controllerId,
+          mode: room.controllerId ? "control" : "view",
+        });
+        return;
+      }
+
+      default: {
+        if (!room || !room.agent || !this.isOpen(room.agent)) return;
+        if (CONTROLLER_ONLY_V2.has(type) && !this.rooms.isController(room, ws)) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
+        }
+        // Flat relay controller -> agent (ensure roomId & v:1 are stamped).
+        this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+        return;
+      }
+    }
+  }
+
+  private onAgentV2Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = String(msg.type ?? "");
+    if (type === "room.confirm.reply") {
+      this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined);
+      return;
+    }
+    const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
+    if (!room) return;
+    this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+  }
+
+  private handleConfirmReply(guestId: string, approved: boolean, reason?: string) {
+    const req = this.rooms.resolveConfirm(guestId);
+    if (!req) return;
+    const room = this.rooms.get(req.roomId);
+    const parked = this.pendingGuestSockets.get(guestId);
+    this.pendingGuestSockets.delete(guestId);
+
+    if (room && room.agent && this.isOpen(room.agent)) {
+      this.send(room.agent, { v: 1, type: "room.confirm.reply", roomId: room.id, guestId, approved, reason });
+    }
+    if (!parked) return;
+    if (approved && room) {
+      this.store.markGuestInviteUsed(req.code);
+      this.attachGuest(room, parked.ws, parked.name);
+    } else {
+      this.send(parked.ws, {
+        v: 1,
+        type: "error",
+        code: ErrorCodes.PERMISSION_DENIED,
+        message: reason || "远端拒绝了协助请求",
+      });
+    }
+  }
+
+  private attachGuest(room: Room, ws: RoleSocket, guestName: string) {
+    let state = this.controllers.get(ws);
+    if (!state) {
+      state = { username: guestName, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: guestName };
+      this.controllers.set(ws, state);
+    }
+    const member = room.controller === null ? this.rooms.addController(room, ws, guestName) : this.rooms.addViewer(room, ws, guestName);
+    state.roomId = room.id;
+    state.memberId = member.id;
+    state.memberName = guestName;
+    this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(room, 0, 0) });
+    this.broadcastMembers(room);
+  }
+
+  // --- binary media relay -------------------------------------------------
+
+  private onBinaryFrame(ws: RoleSocket, buf: Buffer) {
+    const header = decodeHeader(buf);
+    if (!header) return;
+
+    // Controller -> Agent binary frames: FILE_CHUNK uploads only.
+    if (ws.__role === "controller") {
+      if (header.type !== FrameType.FILE_CHUNK) return;
+      const state = this.controllers.get(ws);
+      const room = state?.roomId ? this.rooms.get(state.roomId) : null;
+      if (!room || !room.agent || !this.isOpen(room.agent)) return;
+      if (!this.rooms.isController(room, ws)) return;
+      room.agent.send(buf, { binary: true });
+      this.stats.bytes += buf.length;
+      this.stats.frames++;
+      return;
+    }
+
+    // Agent -> Controllers binary fan-out.
+    if (ws.__role !== "agent" || !ws.__device) return;
+    const room = this.rooms.byAgent(ws);
+    if (!room) return;
+
+    const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
+    const neverDrop =
+      isKeyframe ||
+      header.type === FrameType.FILE_CHUNK ||
+      header.type === FrameType.AUDIO_OPUS ||
+      header.type === FrameType.E2EE_WRAPPED;
+    let delivered = 0;
+
+    for (const m of room.members.values()) {
+      const sock = m.ws as RoleSocket;
+      if (sock.readyState !== sock.OPEN) continue;
+      if (sock.bufferedAmount > BACKPRESSURE_BYTES && !neverDrop) {
+        this.stats.dropped++;
+        continue;
+      }
+      sock.send(buf, { binary: true });
+      delivered++;
+    }
+
+    this.stats.bytes += buf.length;
+    this.stats.frames++;
+    room.frameCount++;
+    if (delivered === 0) this.stats.dropped++;
+  }
+
+  // --- observability ------------------------------------------------------
+
+  getStats(): RelayStats {
+    return {
+      bytesPerSec: this.stats.lastBytesPerSec || this.stats.bytes,
+      framesPerSec: this.stats.lastFramesPerSec || this.stats.frames,
+      totalBytes: this.stats.totalBytes + this.stats.bytes,
+      totalFrames: this.stats.totalFrames + this.stats.frames,
+      droppedFrames: this.stats.dropped,
+    };
+  }
+
+  getMetrics() {
+    return {
+      onlineAgents: this.agents.size,
+      connectedControllers: this.controllers.size,
+      activeRooms: this.rooms.countRooms(),
+      registeredDevices: this.store.countDevices(),
+      relay: this.getStats(),
+    };
+  }
+
+  private flushStats() {
+    this.stats.lastBytesPerSec = this.stats.bytes;
+    this.stats.lastFramesPerSec = this.stats.frames;
+    this.stats.totalBytes += this.stats.bytes;
+    this.stats.totalFrames += this.stats.frames;
+    this.stats.bytes = 0;
+    this.stats.frames = 0;
+  }
+
+  // --- helpers ------------------------------------------------------------
+
+  private resolveDevice(username: string, msg: { deviceId?: string; code?: string }): DeviceRecord | null {
+    if (msg.deviceId) {
+      const d = this.store.getDeviceById(msg.deviceId);
+      if (d && d.ownerId === username) return d;
+      return null;
+    }
+    if (msg.code) {
+      return this.store.findDeviceByCode(msg.code);
+    }
     return null;
+  }
+
+  private sendToMembers(room: Room, obj: unknown) {
+    const raw = JSON.stringify(obj);
+    for (const m of room.members.values()) {
+      if (this.isOpen(m.ws)) m.ws.send(raw);
+    }
+  }
+
+  private broadcastMembers(room: Room) {
+    this.sendToMembers(room, {
+      v: 1,
+      type: "room.members",
+      roomId: room.id,
+      members: this.rooms.membersList(room),
+      controllerId: room.controllerId,
+    });
   }
 
   private broadcastDeviceStatus(device: DeviceRecord) {
@@ -301,7 +623,7 @@ export class Hub {
       pairingCode: device.pairingCode,
     };
     for (const [ws, state] of this.controllers) {
-      if (state.username === device.ownerId && this.isOPEN(ws)) {
+      if (state.username === device.ownerId && this.isOpen(ws)) {
         this.send(ws, { v: 1, type: "device.status", device: info });
       }
     }
@@ -319,37 +641,39 @@ export class Hub {
     this.send(ws, { v: 1, type: "devices", items });
   }
 
-  private isOPEN(ws: unknown): ws is WebSocket {
+  private isOpen(ws: unknown): ws is WebSocket {
     return !!ws && typeof (ws as WebSocket).readyState === "number" && (ws as WebSocket).readyState === WebSocket.OPEN;
   }
 
-  private send(ws: RoleSocket, obj: unknown) {
-    if (this.isOPEN(ws)) ws.send(JSON.stringify(obj));
+  private send(sock: RoleSocket, obj: unknown) {
+    if (this.isOpen(sock)) sock.send(JSON.stringify(obj));
   }
 
-  private onClose(ws: RoleSocket) {
-    const cState = this.controllers.get(ws);
+  private onClose(sock: RoleSocket) {
+    // Clean up any pending guest request held by this socket.
+    for (const [gid, entry] of this.pendingGuestSockets) {
+      if (entry.ws === sock) this.pendingGuestSockets.delete(gid);
+    }
+    const cState = this.controllers.get(sock);
     if (cState) {
-      this.controllers.delete(ws);
-      if (cState.roomId) this.rooms.end(cState.roomId, "controller disconnected");
-      this.rooms.detachController(ws);
+      this.controllers.delete(sock);
+      const affected = this.rooms.roomsOfController(sock);
+      this.rooms.detachController(sock);
+      for (const r of affected) {
+        if (this.rooms.get(r.id)) this.broadcastMembers(r);
+      }
       return;
     }
-    const device = ws.__device;
+    const device = sock.__device;
     if (device) {
-      // only delete if this socket is still the registered one
-      if (this.agents.get(device.id) === ws) this.agents.delete(device.id);
+      if (this.agents.get(device.id) === sock) this.agents.delete(device.id);
       this.store.markOffline(device.id);
       const fresh = this.store.getDeviceById(device.id);
       if (fresh) this.broadcastDeviceStatus(fresh);
-      this.rooms.detachAgent(ws);
+      this.rooms.detachAgent(sock);
       console.log(`[hub] agent offline: ${device.name}`);
     }
   }
-
-  private sendToController(username: string, obj: unknown) {
-    for (const [ws, state] of this.controllers) {
-      if (state.username === username && this.isOPEN(ws)) ws.send(JSON.stringify(obj));
-    }
-  }
 }
+
+export { RelayHub as Hub };

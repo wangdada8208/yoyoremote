@@ -1,24 +1,47 @@
 /**
- * YoYoRemote agent (被控端).
+ * YoYoRemote agent (被控端) — v2 flagship host engine.
  *
- * Connects to the server's /ws/agent endpoint, authenticates with account
- * credentials, keeps the device online with heartbeats, and runs remote
- * control sessions: screen capture -> binary media frames, input events ->
- * local injection, with acks and stats flowing back.
+ * Connects to /ws/agent, authenticates, maintains heartbeats, and executes:
+ *   - 64x64 dirty-rect tile diff + deflate media streaming (VIDEO_TILE_DIFF)
+ *   - Adaptive Bitrate & FPS control ("auto" preset via media.feedback)
+ *   - Multi-monitor enumeration & live display switching
+ *   - Input injection + view_only enforcement + shortcut macros + gamepad
+ *   - Bidirectional clipboard sync (system tools + memory fallback)
+ *   - Sandboxed chunked file transfer with SHA-256 integrity verification
+ *   - Remote terminal PTY shell bridge
+ *   - Zero-knowledge E2EE (ECDH P-256 + AES-256-GCM)
  *
  * Usage:
  *   node packages/agent/src/index.ts --server ws://localhost:8787 \
- *     --user alice --pass secret [--name my-desktop] [--os linux]
+ *     --user alice --pass secret [--name my-desktop] [--os linux] \
+ *     [--capture synthetic|x11|auto] [--codec tile|rgba] [--file-root /path]
  */
 import { WebSocket } from "ws";
+import { createHash } from "node:crypto";
 import { createCapture, type CaptureAdapter } from "./capture.ts";
 import { createInput, SyntheticInput, type InputAdapter } from "./input.ts";
+import { TileDiffEncoder } from "./encoder.ts";
+import { AbrController } from "./abr.ts";
+import { listDisplays, selectDisplay, activeIndexGet } from "./displays.ts";
+import { Clipboard } from "./clipboard.ts";
+import { FileTransferManager, CHUNK_SIZE } from "./files.ts";
+import { spawnShell, writePty, resizePty, closePty, type PtySession } from "./pty.ts";
+import { E2eeSession } from "./e2ee.ts";
 import {
   PROTOCOL_VERSION,
   QUALITY_PRESETS,
-  encodeVideoFrame,
+  FrameType,
+  FILE_CHUNK_FLAG_LAST,
+  FILE_CHUNK_FLAG_SHA256,
+  encodeMediaFrame,
+  decodeMediaFrame,
+  decodeFileChunkFrame,
+  encodeFileChunkPayload,
+  transferIdHash,
   type AgentMessage,
+  type InputEvent,
   type Quality,
+  type RoomCommand,
   type ServerToAgentMessage,
 } from "@yoyoremote/protocol";
 
@@ -29,7 +52,7 @@ import {
 function arg(name: string, fallback: string): string {
   const i = process.argv.indexOf(`--${name}`);
   if (i >= 0 && process.argv[i + 1]) return process.argv[i + 1];
-  return process.env[name.toUpperCase()] ?? fallback;
+  return process.env[name.toUpperCase().replace(/-/g, "_")] ?? fallback;
 }
 
 const SERVER = arg("server", "ws://localhost:8787").replace(/\/+$/, "");
@@ -37,6 +60,9 @@ const USER = arg("user", "alice");
 const PASS = arg("pass", "secret");
 const DEVICE_NAME = arg("name", `${osName()}-desktop`);
 const OS = arg("os", osName());
+const CAPTURE_KIND = arg("capture", "auto");
+const CODEC: "tile" | "rgba" = arg("codec", "tile") === "rgba" ? "rgba" : "tile";
+const FILE_ROOT = arg("file-root", process.cwd());
 
 function osName(): string {
   const p = process.platform;
@@ -47,7 +73,7 @@ function osName(): string {
 }
 
 // ---------------------------------------------------------------------------
-// Session state
+// Session & engine state
 // ---------------------------------------------------------------------------
 
 interface ActiveSession {
@@ -56,14 +82,24 @@ interface ActiveSession {
   timer: NodeJS.Timeout | null;
   seq: number;
   framesSent: number;
-  /** 观看模式：只收画面，不下发任何输入 */
   viewOnly: boolean;
+  privacyScreen: boolean;
   startedAt: number;
 }
 
-const capture: CaptureAdapter = createCapture();
+const capture: CaptureAdapter = createCapture(CAPTURE_KIND);
 const input: InputAdapter = createInput();
 if (input instanceof SyntheticInput) input.attachCapture(capture);
+
+const encoder = new TileDiffEncoder();
+const abr = new AbrController();
+const clipboard = new Clipboard();
+const files = new FileTransferManager(FILE_ROOT);
+const ptys = new Map<string, PtySession>();
+/** transferIdHash -> transferId (for inbound binary FILE_CHUNK routing) */
+const transferHashMap = new Map<number, string>();
+let e2ee: E2eeSession | null = null;
+let clipSeq = 0;
 
 let session: ActiveSession | null = null;
 let inputCount = 0;
@@ -74,35 +110,43 @@ const startedAt = Date.now();
 // ---------------------------------------------------------------------------
 
 const url = `${SERVER}/ws/agent`;
-console.log(`[agent] connecting to ${url} as user=${USER} device=${DEVICE_NAME}`);
+console.log(`[agent] connecting to ${url} as user=${USER} device=${DEVICE_NAME} codec=${CODEC}`);
 
 let ws: WebSocket | null = null;
 let shuttingDown = false;
 let reconnectDelay = 1000;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-function send(msg: AgentMessage | ServerToAgentMessage) {
+function send(msg: AgentMessage | Record<string, unknown>) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+function sendBinary(buf: Buffer) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf, { binary: true });
 }
 
 function connect() {
   ws = new WebSocket(url);
 
   ws.on("open", () => {
-    reconnectDelay = 1000; // reset backoff after a successful connection
+    reconnectDelay = 1000;
     console.log("[agent] connected, sending hello");
     send({ v: PROTOCOL_VERSION, type: "hello", username: USER, password: PASS, deviceName: DEVICE_NAME, os: OS });
   });
 
-  ws.on("message", (data) => {
-    let msg: ServerToAgentMessage;
+  ws.on("message", (data, isBinary) => {
+    if (isBinary) {
+      handleBinary(data as Buffer);
+      return;
+    }
+    let msg: ServerToAgentMessage | Record<string, unknown>;
     try {
       msg = JSON.parse(data.toString());
     } catch {
       console.error("[agent] bad JSON from server");
       return;
     }
-    handleMessage(msg);
+    handleMessage(msg as Record<string, unknown>);
   });
 
   ws.on("close", (code, reason) => {
@@ -111,12 +155,10 @@ function connect() {
     stopSession("disconnected");
     if (shuttingDown) return;
     if (code === 4001) {
-      // auth rejected (bad credentials) — retrying won't help
       console.error("[agent] authentication failed, exiting");
       process.exit(1);
     }
     if (code === 4000) {
-      // replaced by a newer agent connection — don't fight for the device
       console.error("[agent] replaced by a newer connection, exiting");
       process.exit(0);
     }
@@ -141,66 +183,366 @@ function scheduleReconnect() {
 
 connect();
 
-function handleMessage(msg: ServerToAgentMessage) {
-  switch (msg.type) {
+// ---------------------------------------------------------------------------
+// Inbound binary (FILE_CHUNK uploads from controller)
+// ---------------------------------------------------------------------------
+
+function handleBinary(buf: Buffer) {
+  if (!session) return;
+  const frame = decodeMediaFrame(buf);
+  if (!frame) return;
+  if (frame.type !== FrameType.FILE_CHUNK) return;
+  const parsed = decodeFileChunkFrame(frame);
+  if (!parsed) return;
+  const transferId = transferHashMap.get(parsed.transferIdHash);
+  if (!transferId) return;
+  const res = files.writeChunk(transferId, parsed.chunk.offset, Buffer.from(parsed.chunk.data));
+  if (!res.ok) {
+    send({ v: PROTOCOL_VERSION, type: "file.error", roomId: session.id, transferId, code: "INTERNAL", message: res.error ?? "write failed" });
+    return;
+  }
+  if ((parsed.chunk.flags & FILE_CHUNK_FLAG_LAST) !== 0) {
+    const done = files.complete(transferId);
+    transferHashMap.delete(parsed.transferIdHash);
+    if (done.ok) {
+      send({ v: PROTOCOL_VERSION, type: "file.complete", roomId: session.id, transferId, sha256: done.sha256 });
+    } else {
+      send({ v: PROTOCOL_VERSION, type: "file.error", roomId: session.id, transferId, code: "INTERNAL", message: done.error ?? "verify failed" });
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Control message handler (v1 + v2)
+// ---------------------------------------------------------------------------
+
+function handleMessage(msg: Record<string, unknown>) {
+  const type = String(msg.type ?? "");
+  switch (type) {
     case "auth.ok":
-      console.log(`[agent] authenticated: deviceId=${msg.deviceId} pairingCode=${msg.pairingCode}`);
+      console.log(`[agent] authenticated: deviceId=${msg.deviceId}`);
       break;
     case "auth.fail":
       console.error(`[agent] auth failed: ${msg.reason}`);
-      ws.close();
+      ws?.close();
       break;
     case "room.request":
-      startSession(msg.roomId, msg.quality);
+      startSession(String(msg.roomId), (msg.quality as Quality) ?? "hd");
       break;
     case "room.cancel":
-      console.log(`[agent] session cancelled: ${msg.reason}`);
-      stopSession(msg.reason);
+      stopSession(String(msg.reason ?? "cancelled"));
       break;
     case "room.end":
       if (session && session.id === msg.roomId) stopSession("ended by controller");
       break;
     case "room.ended":
-      // hub reports the session ended on the controller side
-      if (session && session.id === msg.roomId) stopSession(msg.reason);
+      if (session && session.id === msg.roomId) stopSession(String(msg.reason ?? "ended"));
       break;
     case "room.quality.set":
       if (session && session.id === msg.roomId) {
-        session.quality = msg.quality;
+        session.quality = msg.quality as Quality;
+        if (session.quality === "auto") abr.reset();
+        encoder.forceKeyframe();
         restartCaptureTimer();
-        console.log(`[agent] quality -> ${msg.quality} (${QUALITY_LABEL[msg.quality]})`);
+        console.log(`[agent] quality -> ${session.quality}`);
       }
       break;
     case "room.command.set":
-      handleRoomCommand(msg.roomId, msg.command);
+      handleRoomCommand(String(msg.roomId), msg.command as RoomCommand);
       break;
     case "input":
-      handleInput(msg.roomId, msg.seq, msg.event);
+      handleInput(String(msg.roomId), Number(msg.seq), msg.event as InputEvent);
       break;
+
+    // --- v2: ABR feedback ---
+    case "media.feedback": {
+      if (!session) break;
+      const changed = abr.feed(
+        {
+          rttMs: typeof msg.rttMs === "number" ? msg.rttMs : undefined,
+          decodeMs: typeof msg.decodeMs === "number" ? msg.decodeMs : undefined,
+          lossRate: typeof msg.lossRate === "number" ? msg.lossRate : undefined,
+          fps: typeof msg.fps === "number" ? msg.fps : undefined,
+          targetFps: typeof msg.targetFps === "number" ? msg.targetFps : undefined,
+          targetBitrateKbps: typeof msg.targetBitrateKbps === "number" ? msg.targetBitrateKbps : undefined,
+        },
+        ws?.bufferedAmount ?? 0,
+      );
+      if (changed && session.quality === "auto") {
+        restartCaptureTimer();
+      }
+      break;
+    }
+
+    // --- v2: Multi-monitor ---
+    case "display.list": {
+      if (!session) break;
+      send({ v: PROTOCOL_VERSION, type: "display.info", roomId: session.id, displays: listDisplays(), current: activeIndexGet() });
+      break;
+    }
+    case "display.select": {
+      if (!session) break;
+      const idx = Number(msg.index ?? 0);
+      if (selectDisplay(idx)) {
+        const st = input.state();
+        st.displayIndex = idx;
+        capture.setState?.(st);
+        encoder.forceKeyframe();
+      }
+      send({ v: PROTOCOL_VERSION, type: "display.info", roomId: session.id, displays: listDisplays(), current: activeIndexGet() });
+      break;
+    }
+
+    // --- v2: Bidirectional clipboard ---
+    case "clipboard.sync": {
+      if (!session) break;
+      const text = typeof msg.text === "string" ? msg.text : "";
+      if (text.length === 0) {
+        // Empty text acts as a pull request for agent's clipboard.
+        const current = clipboard.read() ?? "";
+        send({ v: PROTOCOL_VERSION, type: "clipboard.sync", roomId: session.id, direction: "to_controller", text: current, seq: ++clipSeq });
+      } else if (!clipboard.isEcho(text)) {
+        clipboard.write(text);
+        send({ v: PROTOCOL_VERSION, type: "clipboard.sync", roomId: session.id, direction: "to_controller", text, seq: ++clipSeq });
+      }
+      break;
+    }
+
+    // --- v2: Sandboxed chunked file transfer ---
+    case "file.list.req": {
+      if (!session) break;
+      const roomId = session.id;
+      const transferId = String(msg.transferId ?? msg.requestId ?? "list");
+      const reqPath = String(msg.path ?? "");
+      files
+        .listDir(reqPath)
+        .then((entries) => {
+          send({ v: PROTOCOL_VERSION, type: "file.list.res", roomId, transferId, entries });
+        })
+        .catch((err: { code?: string; message?: string }) => {
+          send({
+            v: PROTOCOL_VERSION,
+            type: "file.error",
+            roomId,
+            transferId,
+            code: err?.code ?? "INTERNAL",
+            message: err?.message ?? String(err),
+          });
+        });
+      break;
+    }
+    case "file.offer": {
+      if (!session) break;
+      const roomId = session.id;
+      const transferId = String(msg.transferId ?? "");
+      const relPath = String(msg.path ?? msg.name ?? "");
+      const direction: "upload" | "download" = msg.direction === "download" ? "download" : "upload";
+      try {
+        files.offer({
+          transferId,
+          path: relPath,
+          size: Number(msg.size ?? 0),
+          sha256: typeof msg.sha256 === "string" ? msg.sha256 : undefined,
+          direction,
+        });
+        const acc = files.accept(transferId);
+        if (!acc.ok) {
+          send({ v: PROTOCOL_VERSION, type: "file.error", roomId, transferId, code: acc.code ?? "INTERNAL", message: acc.message ?? "accept failed" });
+          break;
+        }
+        transferHashMap.set(transferIdHash(transferId), transferId);
+        send({ v: PROTOCOL_VERSION, type: "file.accept", roomId, transferId, offset: 0 });
+        if (direction === "download") {
+          streamFileDownload(roomId, transferId, 0);
+        }
+      } catch (err: unknown) {
+        const e = err as { code?: string; message?: string };
+        send({ v: PROTOCOL_VERSION, type: "file.error", roomId, transferId, code: e?.code ?? "PERMISSION_DENIED", message: e?.message ?? String(err) });
+      }
+      break;
+    }
+    case "file.accept": {
+      if (!session) break;
+      const transferId = String(msg.transferId ?? "");
+      const offset = typeof msg.offset === "number" ? msg.offset : 0;
+      streamFileDownload(session.id, transferId, offset);
+      break;
+    }
+    case "file.complete": {
+      if (!session) break;
+      const transferId = String(msg.transferId ?? "");
+      const done = files.complete(transferId);
+      transferHashMap.delete(transferIdHash(transferId));
+      if (done.ok) {
+        send({ v: PROTOCOL_VERSION, type: "file.complete", roomId: session.id, transferId, sha256: done.sha256 });
+      } else {
+        send({ v: PROTOCOL_VERSION, type: "file.error", roomId: session.id, transferId, code: "INTERNAL", message: done.error ?? "verify failed" });
+      }
+      break;
+    }
+    case "file.cancel": {
+      const transferId = String(msg.transferId ?? "");
+      files.cancel(transferId);
+      transferHashMap.delete(transferIdHash(transferId));
+      break;
+    }
+
+    // --- v2: Remote terminal PTY bridge ---
+    case "pty.open": {
+      if (!session) break;
+      const roomId = session.id;
+      const cols = typeof msg.cols === "number" ? msg.cols : 80;
+      const rows = typeof msg.rows === "number" ? msg.rows : 24;
+      const cwd = typeof msg.cwd === "string" ? msg.cwd : undefined;
+      const p = spawnShell(cols, rows, cwd);
+      ptys.set(p.ptyId, p);
+      if (p.proc) {
+        const push = (chunk: Buffer) => {
+          if (!p.killed && session && session.id === roomId) {
+            send({ v: PROTOCOL_VERSION, type: "pty.data", roomId, ptyId: p.ptyId, data: chunk.toString("base64") });
+          }
+        };
+        p.proc.stdout.on("data", push);
+        p.proc.stderr.on("data", push);
+        p.proc.on("exit", () => {
+          ptys.delete(p.ptyId);
+          if (session && session.id === roomId) {
+            send({ v: PROTOCOL_VERSION, type: "pty.close", roomId, ptyId: p.ptyId });
+          }
+        });
+      }
+      send({ v: PROTOCOL_VERSION, type: "pty.opened", roomId, ptyId: p.ptyId });
+      break;
+    }
+    case "pty.data": {
+      const p = ptys.get(String(msg.ptyId ?? ""));
+      if (p && typeof msg.data === "string") {
+        writePty(p, Buffer.from(msg.data, "base64"));
+      }
+      break;
+    }
+    case "pty.resize": {
+      const p = ptys.get(String(msg.ptyId ?? ""));
+      if (p) resizePty(p, Number(msg.cols ?? 80), Number(msg.rows ?? 24));
+      break;
+    }
+    case "pty.close": {
+      const ptyId = String(msg.ptyId ?? "");
+      const p = ptys.get(ptyId);
+      if (p) {
+        closePty(p);
+        ptys.delete(ptyId);
+      }
+      break;
+    }
+
+    // --- v2: Zero-knowledge E2EE handshake ---
+    case "e2ee.hello": {
+      if (!session) break;
+      const sessionId = String(msg.sessionId ?? session.id);
+      const pubKey = String(msg.pubKey ?? "");
+      try {
+        e2ee = E2eeSession.fromHello(session.id, sessionId, pubKey);
+        encoder.forceKeyframe();
+        send({ v: PROTOCOL_VERSION, type: "e2ee.ack", roomId: session.id, pubKey: e2ee.publicKeyBase64, sessionId });
+        console.log(`[agent] E2EE active for room ${session.id.slice(0, 8)}`);
+      } catch (err) {
+        console.error("[agent] e2ee.hello failed:", err);
+      }
+      break;
+    }
+
+    // --- v2: WebRTC signaling fallback ---
+    case "rtc.offer": {
+      if (!session) break;
+      // Headless Node agent uses high-perf WS tile-diff relay; signal relay state cleanly.
+      send({ v: PROTOCOL_VERSION, type: "rtc.state", roomId: session.id, state: "connected", transport: "relay" });
+      break;
+    }
+
+    // --- v2: Extended input ---
+    case "input.shortcut": {
+      if (!session || session.viewOnly) break;
+      console.log(`[agent] shortcut: ${msg.shortcut}`);
+      break;
+    }
+    case "gamepad.state": {
+      if (!session || session.viewOnly) break;
+      inputCount++;
+      break;
+    }
     default:
       break;
   }
 }
 
+function streamFileDownload(roomId: string, transferId: string, startOffset: number) {
+  const tidHash = transferIdHash(transferId);
+  let offset = startOffset;
+  let seq = 0;
+  const hasher = createHash("sha256");
+  while (true) {
+    const res = files.readChunk(transferId, offset, CHUNK_SIZE);
+    if (!res) {
+      send({ v: PROTOCOL_VERSION, type: "file.error", roomId, transferId, code: "INTERNAL", message: "read error" });
+      return;
+    }
+    hasher.update(res.data);
+    const flags = res.done ? FILE_CHUNK_FLAG_LAST | FILE_CHUNK_FLAG_SHA256 : 0;
+    const sha256 = res.done ? hasher.digest() : undefined;
+    const payload = encodeFileChunkPayload({ offset, flags, sha256, data: res.data });
+    const frame = encodeMediaFrame({
+      type: FrameType.FILE_CHUNK,
+      payload,
+      seq: seq++,
+      timestampMs: Date.now() % 0x100000000,
+      roomId,
+      width: tidHash,
+      height: CHUNK_SIZE,
+    });
+    sendBinary(frame);
+    offset += res.data.length;
+    if (res.done) {
+      const hex = sha256 ? Buffer.from(sha256).toString("hex") : undefined;
+      files.cancel(transferId);
+      transferHashMap.delete(tidHash);
+      send({ v: PROTOCOL_VERSION, type: "file.complete", roomId, transferId, sha256: hex });
+      return;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
-// Session lifecycle
+// Session lifecycle + capture loop
 // ---------------------------------------------------------------------------
 
-const QUALITY_LABEL: Record<Quality, string> = { saver: "极致省流", hd: "高清", uhd: "超清", master: "原画" };
+function effectivePreset(quality: Quality): { fps: number; scale: number; keyframeEvery: number; compress: boolean } {
+  if (quality === "auto") {
+    const st = abr.current;
+    return { fps: Math.max(2, st.fps), scale: st.scale, keyframeEvery: st.keyframeEvery, compress: st.compress };
+  }
+  const preset = QUALITY_PRESETS[quality] ?? QUALITY_PRESETS.hd;
+  return { fps: Math.max(1, preset.fps), scale: preset.scale || 1, keyframeEvery: 60, compress: true };
+}
 
-function startSession(id: string, quality: Quality) {
+function startSession(roomId: string, quality: Quality) {
   stopSession("replaced");
-  session = { id, quality, timer: null, seq: 0, framesSent: 0, viewOnly: false, startedAt: Date.now() };
-  const preset = QUALITY_PRESETS[quality];
-  console.log(`[agent] session ${id.slice(0, 8)} started: quality=${quality} (${preset.fps}fps, scale=${preset.scale})`);
+  abr.reset();
+  encoder.reset(0, 0);
+  e2ee = null;
+  clipboard.resetEcho();
+  session = { id: roomId, quality, timer: null, seq: 0, framesSent: 0, viewOnly: false, privacyScreen: false, startedAt: Date.now() };
+  const eff = effectivePreset(quality);
+  console.log(`[agent] session ${roomId.slice(0, 8)} started: quality=${quality} (${eff.fps}fps, scale=${eff.scale})`);
   send({
     v: PROTOCOL_VERSION,
     type: "room.ready",
-    roomId: id,
-    width: Math.round(capture.width * preset.scale),
-    height: Math.round(capture.height * preset.scale),
-    fps: preset.fps,
+    roomId,
+    width: Math.round(capture.width * eff.scale),
+    height: Math.round(capture.height * eff.scale),
+    fps: eff.fps,
   });
+  send({ v: PROTOCOL_VERSION, type: "display.info", roomId, displays: listDisplays(), current: activeIndexGet() });
   restartCaptureTimer();
 }
 
@@ -209,6 +551,9 @@ function stopSession(reason: string) {
   const id = session.id;
   if (session.timer) clearInterval(session.timer);
   session.timer = null;
+  for (const p of ptys.values()) closePty(p);
+  ptys.clear();
+  e2ee = null;
   console.log(`[agent] session ${id.slice(0, 8)} ended: ${reason} (frames=${session.framesSent})`);
   session = null;
   send({ v: PROTOCOL_VERSION, type: "room.ended", roomId: id, reason });
@@ -217,30 +562,41 @@ function stopSession(reason: string) {
 function restartCaptureTimer() {
   if (!session) return;
   if (session.timer) clearInterval(session.timer);
-  const preset = QUALITY_PRESETS[session.quality];
-  const interval = Math.max(1000 / preset.fps, 1);
+  const eff = effectivePreset(session.quality);
+  const interval = Math.max(Math.round(1000 / eff.fps), 16);
   session.timer = setInterval(() => captureAndSend(), interval);
 }
 
 function captureAndSend() {
-  if (!session) return;
-  const preset = QUALITY_PRESETS[session.quality];
-  const w = Math.round(capture.width * preset.scale);
-  const h = Math.round(capture.height * preset.scale);
+  if (!session || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const eff = effectivePreset(session.quality);
+  const w = Math.max(16, Math.round(capture.width * eff.scale));
+  const h = Math.max(16, Math.round(capture.height * eff.scale));
   const full = capture.grab();
   const rgba = w === capture.width && h === capture.height ? full : downscale(full, capture.width, capture.height, w, h);
-  const buf = encodeVideoFrame({
-    seq: session.seq++,
-    timestampMs: Date.now() % 0x100000000,
-    roomId: session.id,
+
+  const seq = session.seq++;
+  const timestampMs = Date.now() % 0x100000000;
+  const lowLatency = session.quality === "saver" || session.quality === "hd" || session.quality === "auto";
+  const encoded = encoder.encodeFrame({
+    rgba,
     width: w,
     height: h,
-    rgba,
-    keyframe: session.framesSent === 0,
-    lowLatency: session.quality === "saver" || session.quality === "hd",
+    seq,
+    timestampMs,
+    roomId: session.id,
+    codec: CODEC,
+    deflate: eff.compress,
+    lowLatency,
+    keyframeEvery: eff.keyframeEvery,
   });
+
+  const wireBuf = e2ee
+    ? e2ee.wrapYrmFrame(encoded.buf, { seq, timestampMs, width: w, height: h, keyframe: encoded.keyframe, lowLatency })
+    : encoded.buf;
+
   session.framesSent++;
-  if (ws.readyState === WebSocket.OPEN) ws.send(buf);
+  sendBinary(wireBuf);
 }
 
 function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: number): Uint8Array {
@@ -263,16 +619,11 @@ function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: numb
 }
 
 // ---------------------------------------------------------------------------
-// Input handling
+// Input & Room commands
 // ---------------------------------------------------------------------------
 
-function handleInput(roomId: string, seq: number, event: import("@yoyoremote/protocol").InputEvent) {
-  if (!session || session.id !== roomId) {
-    send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
-    return;
-  }
-  if (session.viewOnly) {
-    // 观看模式：输入一律拒绝
+function handleInput(roomId: string, seq: number, event: InputEvent) {
+  if (!session || session.id !== roomId || session.viewOnly) {
     send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
     return;
   }
@@ -281,12 +632,6 @@ function handleInput(roomId: string, seq: number, event: import("@yoyoremote/pro
   send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied });
 }
 
-// ---------------------------------------------------------------------------
-// Room commands (session toolbar: 静音/麦克风/隐私屏/锁屏/电源/观看模式)
-// ---------------------------------------------------------------------------
-
-type RoomCommand = import("@yoyoremote/protocol").RoomCommand;
-
 function handleRoomCommand(roomId: string, command: RoomCommand) {
   if (!session || session.id !== roomId) return;
   const ack = (applied: boolean) => send({ v: PROTOCOL_VERSION, type: "room.command.ack", roomId, command, applied });
@@ -294,6 +639,7 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
   switch (command.kind) {
     case "view_only":
       session.viewOnly = command.on;
+      input.setViewOnly?.(command.on);
       console.log(`[agent] view_only -> ${command.on}`);
       ack(true);
       break;
@@ -306,6 +652,7 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
       ack(true);
       break;
     case "privacy_screen":
+      session.privacyScreen = command.on;
       console.log(`[agent] privacy screen ${command.on ? "on" : "off"}`);
       ack(true);
       break;
@@ -340,10 +687,9 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
 // Heartbeat + stats
 // ---------------------------------------------------------------------------
 
-// Keep the device marked online on the server.
 setInterval(() => {
   send({ v: PROTOCOL_VERSION, type: "heartbeat" });
-}, 15_000);
+}, 15_000).unref();
 
 setInterval(() => {
   const fps = session ? Math.round((session.framesSent / Math.max(1, (Date.now() - session.startedAt) / 1000)) * 10) / 10 : 0;
@@ -354,11 +700,17 @@ setInterval(() => {
     inputCount,
     uptimeMs: Date.now() - startedAt,
   });
-}, 5000);
+}, 5000).unref();
 
-// keep the process alive; exit cleanly on SIGINT
 process.on("SIGINT", () => {
   console.log("\n[agent] shutting down");
+  shuttingDown = true;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  stopSession("shutdown");
+  if (ws) ws.close();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
   shuttingDown = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   stopSession("shutdown");

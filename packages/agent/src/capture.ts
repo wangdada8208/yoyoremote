@@ -1,11 +1,18 @@
 /**
  * Screen capture adapters.
  *
- * The synthetic adapter renders an animated fake desktop (gradient, windows,
- * clock, cursor, typed keys) so the whole pipeline is exercisable without a
- * real display. The X11 adapter is a stub that documents how a real capture
- * (ffmpeg x11grab -> RGBA) would plug in.
+ * SyntheticCapture renders a crisp, interactive fake desktop (top bar, live
+ * clock, cursor with click ripples, window boxes, telemetry sparkline,
+ * display indicator) that visually responds to injected mouse/keyboard
+ * events - the whole control loop is observable without a real display.
+ *
+ * X11Capture spawns `ffmpeg -f x11grab` and reads raw RGBA frames from its
+ * stdout when DISPLAY and ffmpeg are available.
+ *
+ * Selection: `--capture synthetic|x11|auto` CLI flag or YOYO_CAPTURE env,
+ * default `auto` (real X11 when possible, clean fallback to synthetic).
  */
+import { spawn, spawnSync } from "node:child_process";
 
 export interface CaptureAdapter {
   readonly width: number;
@@ -25,90 +32,22 @@ export interface RemoteState {
   typed: string;
   /** scroll offset in "pixels" */
   scrollY: number;
+  /** which display index is selected (0 = primary) */
+  displayIndex?: number;
+  /** active window index to highlight (-1 = none) */
+  activeWindow?: number;
 }
 
-// ---------------------------------------------------------------------------
-// Synthetic adapter
-// ---------------------------------------------------------------------------
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
 
-const W = 1280;
-const H = 720;
+/** 5x7 bitmap font (uppercase + digits + a few symbols). 1 = on pixel. */
+const FONT: Record<string, number[][]> = buildFont();
 
-export class SyntheticCapture implements CaptureAdapter {
-  readonly width = W;
-  readonly height = H;
-  private state: RemoteState = { mouseX: W / 2, mouseY: H / 2, mouseDown: false, typed: "", scrollY: 0 };
-  private t = 0;
-
-  setState(s: RemoteState): void {
-    this.state = s;
-  }
-
-  grab(): Uint8Array {
-    this.t += 1;
-    const { mouseX, mouseY, mouseDown, typed, scrollY } = this.state;
-    const buf = new Uint8Array(W * H * 4);
-
-    // --- background: slow horizontal gradient ------------------------------
-    const phase = (this.t % 240) / 240;
-    for (let y = 0; y < H; y++) {
-      const row = y * W * 4;
-      for (let x = 0; x < W; x++) {
-        const i = row + x * 4;
-        const gx = Math.floor((255 * x) / W);
-        const gy = Math.floor((120 * y) / H);
-        buf[i] = (gx + Math.floor(phase * 40)) & 0xff;
-        buf[i + 1] = gy + 40;
-        buf[i + 2] = 90 + ((x + y + this.t) % 30);
-        buf[i + 3] = 255;
-      }
-    }
-
-    // --- fake "desktop" elements ------------------------------------------
-    this.fillRect(buf, 60, 60 - (scrollY % 40), 520, 320, 24, 26, 32); // window 1
-    this.fillRect(buf, 60, 60 - (scrollY % 40), 520, 28, 40, 44, 56); // title bar
-    this.fillRect(buf, 640, 120 - (scrollY % 40), 560, 420, 30, 32, 40); // window 2
-    this.fillRect(buf, 640, 120 - (scrollY % 40), 560, 28, 52, 58, 72);
-    this.fillRect(buf, 120, 460 - (scrollY % 40), 400, 180, 200, 60, 60); // accent box
-
-    // --- clock (changes every frame -> proves liveness) --------------------
-    const now = new Date();
-    const clock = [now.getHours(), now.getMinutes(), now.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
-    this.drawText(buf, clock, 980, 40, 34, 255, 255, 255);
-
-    // --- typed text ---------------------------------------------------------
-    if (typed) {
-      const shown = typed.slice(-40);
-      this.drawText(buf, shown, 80, 640, 26, 180, 255, 180);
-    }
-
-    // --- cursor -------------------------------------------------------------
-    const cx = Math.max(0, Math.min(W - 1, Math.round(mouseX)));
-    const cy = Math.max(0, Math.min(H - 1, Math.round(mouseY)));
-    this.drawCursor(buf, cx, cy, mouseDown);
-
-    return buf;
-  }
-
-  close(): void {}
-
-  // --- tiny software raster helpers ----------------------------------------
-
-  private fillRect(buf: Uint8Array, x: number, y: number, w: number, h: number, r: number, g: number, b: number) {
-    for (let yy = Math.max(0, y); yy < Math.min(H, y + h); yy++) {
-      for (let xx = Math.max(0, x); xx < Math.min(W, x + w); xx++) {
-        const i = (yy * W + xx) * 4;
-        buf[i] = r;
-        buf[i + 1] = g;
-        buf[i + 2] = b;
-        buf[i + 3] = 255;
-      }
-    }
-  }
-
-  /** 5x7 bitmap font, uppercase letters + digits + a few symbols. */
-  private static readonly FONT: Record<string, string[]> = {
-    A: [".##..", "#..#.", "####", "#..#.", "#..#."],
+function buildFont(): Record<string, number[][]> {
+  const src: Record<string, string[]> = {
+    A: [".##.", "#..#", "####", "#..#", "#..#"],
     B: ["###.", "#..#", "###.", "#..#", "###."],
     C: [".###", "#...", "#...", "#...", ".###"],
     D: ["###.", "#..#", "#..#", "#..#", "###."],
@@ -122,13 +61,13 @@ export class SyntheticCapture implements CaptureAdapter {
     L: ["#...", "#...", "#...", "#...", "####"],
     M: ["#...#", "##.##", "#.#.#", "#...#", "#...#"],
     N: ["#..#", "##.#", "#.##", "#..#", "#..#"],
-    O: [".##..", "#..#", "#..#", "#..#", ".##.."],
+    O: [".##.", "#..#", "#..#", "#..#", ".##."],
     P: ["###.", "#..#", "###.", "#...", "#..."],
-    Q: [".##..", "#..#", "#.#.", "#..#.", ".##.#"],
+    Q: [".##.", "#..#", "#.#.", "#..#.", ".##.#"],
     R: ["###.", "#..#", "###.", "#.#.", "#..#"],
     S: [".###", "#...", ".##.", "...#", "###."],
     T: ["####", ".#.", ".#.", ".#.", ".#."],
-    U: ["#..#", "#..#", "#..#", "#..#", ".##.."],
+    U: ["#..#", "#..#", "#..#", "#..#", ".##."],
     V: ["#...#", "#...#", "#...#", ".#.#.", "..#.."],
     W: ["#...#", "#...#", "#.#.#", "##.##", "#...#"],
     X: ["#..#", ".#.#.", "..#..", ".#.#.", "#..#"],
@@ -137,27 +76,246 @@ export class SyntheticCapture implements CaptureAdapter {
     "0": [".##.", "#..#", "#..#", "#..#", ".##."],
     "1": [".#.", "##.", ".#.", ".#.", "###"],
     "2": ["###", "..#", ".##.", "#...", "####"],
-    "3": ["###", "..#", ".##.", "..#", "###"],
+    "3": ["###", "..#", ".##.", "...#", "###."],
     "4": ["#.#", "#.#", "####", "..#", "..#"],
-    "5": ["####", "#...", "###.", "..#", "###."],
+    "5": ["####", "#...", "###.", "...#", "###."],
     "6": [".##.", "#...", "###.", "#..#", ".##."],
     "7": ["####", "..#", ".#.", ".#.", ".#."],
     "8": [".##.", "#..#", ".##.", "#..#", ".##."],
-    "9": [".##.", "#..#", ".###", "..#", ".##."],
-    ":": ["#", ".", "#", ".", "#"],
+    "9": [".##.", "#..#", ".###", "...#", ".##."],
+    ":": [".", "#", ".", "#", "."],
     ".": [".", ".", ".", ".", "#"],
     "-": ["...", "...", "###", "...", "..."],
+    "/": ["...#", "..#.", ".#..", "#...", "...."],
+    "(": ["..#", ".#.", ".#.", ".#.", "..#"],
+    ")": ["#..", ".#.", ".#.", ".#.", "#.."],
+    "%": ["#..#", "...#", ".#..", "#...", "#..#"],
     " ": ["..", "..", "..", "..", ".."],
   };
+  const out: Record<string, number[][]> = {};
+  for (const [ch, rows] of Object.entries(src)) {
+    out[ch] = rows.map((r) => [...r].map((c) => (c === "#" ? 1 : 0)));
+  }
+  return out;
+}
 
-  private drawText(buf: Uint8Array, text: string, x: number, y: number, scale: number, r: number, g: number, b: number) {
+// ---------------------------------------------------------------------------
+// Synthetic adapter: interactive fake desktop (1280x720)
+// ---------------------------------------------------------------------------
+
+const W = 1280;
+const H = 720;
+
+export class SyntheticCapture implements CaptureAdapter {
+  readonly width = W;
+  readonly height = H;
+  private state: RemoteState = {
+    mouseX: W / 2,
+    mouseY: H / 2,
+    mouseDown: false,
+    typed: "",
+    scrollY: 0,
+    displayIndex: 0,
+    activeWindow: 0,
+  };
+  private t = 0;
+  private ripples: { x: number; y: number; born: number }[] = [];
+  private lastDown = false;
+  private spark = new Float32Array(96);
+  private sparkHead = 0;
+
+  setState(s: RemoteState): void {
+    this.state = s;
+    if (s.mouseDown && !this.lastDown) {
+      this.ripples.push({ x: s.mouseX, y: s.mouseY, born: this.t });
+      if (this.ripples.length > 6) this.ripples.shift();
+    }
+    this.lastDown = s.mouseDown;
+  }
+
+  grab(): Uint8Array {
+    this.t += 1;
+    const { mouseX, mouseY, mouseDown, typed, scrollY, displayIndex, activeWindow } = this.state;
+    const buf = new Uint8Array(W * H * 4);
+    const di = clamp(displayIndex ?? 0, 0, 9);
+    const aw = activeWindow ?? 0;
+
+    // wallpaper: diagonal gradient, animated
+    for (let y = 0; y < H; y++) {
+      const row = y * W * 4;
+      for (let x = 0; x < W; x++) {
+        const i = row + x * 4;
+        const d = (x + y) % 97;
+        buf[i] = (28 + Math.floor((x / W) * 34) + ((di * 13) % 40)) & 0xff;
+        buf[i + 1] = (34 + Math.floor((y / H) * 30) + ((di * 7) % 24)) & 0xff;
+        buf[i + 2] = clamp(56 + d * 0.35 + (this.t % 60) * 0.3, 0, 255);
+        buf[i + 3] = 255;
+      }
+    }
+
+    // top menu bar
+    this.rect(buf, 0, 0, W, 30, 14, 16, 22);
+    this.text(buf, `YOYOREMOTE DISPLAY ${di + 1}`, 12, 8, 2, 140, 220, 255);
+    this.text(buf, "FILE VIEW SESSION HELP", 260, 8, 2, 170, 175, 185);
+
+    // live clock
+    const now = new Date();
+    const clock = [now.getHours(), now.getMinutes(), now.getSeconds()]
+      .map((n) => String(n).padStart(2, "0"))
+      .join(":");
+    const cw = clock.length * 3 * 2;
+    this.text(buf, clock, W - cw - 44, 8, 2, 235, 240, 250);
+
+    // status dots
+    for (let i = 0; i < 3; i++) {
+      this.rect(buf, W - 30 + i * 8, 11, 5, 5, i <= di % 3 ? 80 : 40, i <= di % 3 ? 220 : 60, 120);
+    }
+
+    // windows
+    const windows: { x: number; y: number; w: number; h: number; title: string; cr: number; cg: number; cb: number }[] = [
+      { x: 40, y: 56, w: 460, h: 300, title: "TERMINAL", cr: 24, cg: 28, cb: 36 },
+      { x: 420, y: 150, w: 460, h: 300, title: "FILES", cr: 30, cg: 36, cb: 48 },
+      { x: 180, y: 320, w: 460, h: 300, title: "SETTINGS", cr: 36, cg: 42, cb: 56 },
+    ];
+    for (let i = 0; i < windows.length; i++) {
+      const win = windows[i];
+      const wy = win.y - (scrollY % 40);
+      const active = i === aw;
+      const dim = active ? 1 : 0.62;
+      this.rect(buf, win.x, wy, win.w, win.h, win.cr * dim, win.cg * dim, win.cb * dim);
+      this.rect(buf, win.x, wy, win.w, 26, 46 * dim, 52 * dim, 68 * dim);
+      this.text(buf, win.title, win.x + 10, wy + 7, 2, active ? 220 : 130, active ? 235 : 140, 255);
+      const dots: [number, number, number][] = [
+        [255, 95, 86],
+        [255, 189, 46],
+        [39, 201, 63],
+      ];
+      for (let d = 0; d < 3; d++) {
+        this.circle(buf, win.x + win.w - 14 - d * 14, wy + 13, 4, dots[d][0] * dim, dots[d][1] * dim, dots[d][2] * dim);
+      }
+      for (let line = 0; line < 8; line++) {
+        const ly = wy + 40 + line * 18;
+        const lw = 60 + ((line * 97 + i * 53) % Math.max(60, win.w - 120));
+        this.rect(buf, win.x + 14, ly, lw, 6, 90 * dim, 100 * dim, 120 * dim);
+      }
+      if (active) this.border(buf, win.x - 1, wy - 1, win.w + 2, win.h + 2, 80, 160, 255);
+    }
+
+    // telemetry sparkline
+    const SPX = 40;
+    const SPY = 470;
+    const SPW = 380;
+    const SPH = 130;
+    const sample =
+      0.5 +
+      0.32 * Math.sin(this.t / 9) +
+      0.14 * Math.sin(this.t / 3.1) +
+      Math.min(0.25, typed.length * 0.01) +
+      0.05 * Math.sin((this.t + di * 17) / 2.3);
+    this.spark[this.sparkHead] = clamp(sample, 0, 1);
+    this.sparkHead = (this.sparkHead + 1) % this.spark.length;
+    this.rect(buf, SPX - 8, SPY - 24, SPW + 16, SPH + 40, 16, 20, 28);
+    this.text(buf, "CPU NET TELEMETRY", SPX, SPY - 18, 2, 150, 200, 255);
+    for (let x = 0; x < SPW; x++) {
+      const v = this.spark[(this.sparkHead + x) % this.spark.length];
+      const yTop = SPY + SPH - v * SPH;
+      this.rect(buf, SPX + x, yTop, 1, SPY + SPH - yTop + 1, 40, 200, 140);
+    }
+    for (let g = 0; g < 4; g++) {
+      this.rect(buf, SPX, SPY + (SPH / 4) * g, SPW, 1, 40, 50, 66);
+    }
+
+    // typed text echo + caret
+    if (typed) {
+      const shown = typed.slice(-40);
+      this.text(buf, shown, 80, H - 44, 3, 180, 255, 190);
+      if (this.t % 30 < 15) {
+        this.rect(buf, 80 + shown.length * 12, H - 46, 3, 18, 180, 255, 190);
+      }
+    }
+
+    // display index indicator
+    const indX = W - 160;
+    const indY = H - 40;
+    for (let i = 0; i < 4; i++) {
+      const on = i === di;
+      this.rect(buf, indX + i * 34, indY, 26, 18, on ? 70 : 34, on ? 170 : 44, on ? 255 : 62);
+      this.text(buf, String(i + 1), indX + i * 34 + 9, indY + 4, 2, on ? 255 : 150, on ? 255 : 160, on ? 255 : 180);
+    }
+
+    // click ripples
+    for (const r of this.ripples) {
+      const age = this.t - r.born;
+      if (age < 0 || age > 40) continue;
+      const radius = 4 + age * 1.6;
+      const alpha = 1 - age / 40;
+      this.ring(buf, r.x, r.y, radius, Math.floor(120 * alpha) + 60, Math.floor(200 * alpha) + 40, 255);
+    }
+    this.ripples = this.ripples.filter((r) => this.t - r.born <= 40);
+
+    // cursor
+    const cx = clamp(Math.round(mouseX), 0, W - 1);
+    const cy = clamp(Math.round(mouseY), 0, H - 1);
+    this.drawCursor(buf, cx, cy, mouseDown);
+
+    return buf;
+  }
+
+  close(): void {}
+
+  // --- software raster helpers ------------------------------------------------
+
+  private px(buf: Uint8Array, x: number, y: number, r: number, g: number, b: number) {
+    if (x < 0 || y < 0 || x >= W || y >= H) return;
+    const i = (y * W + x) * 4;
+    buf[i] = r;
+    buf[i + 1] = g;
+    buf[i + 2] = b;
+    buf[i + 3] = 255;
+  }
+
+  private rect(buf: Uint8Array, x: number, y: number, w: number, h: number, r: number, g: number, b: number) {
+    const rr = clamp(r, 0, 255);
+    const gg = clamp(g, 0, 255);
+    const bb = clamp(b, 0, 255);
+    for (let yy = Math.max(0, y); yy < Math.min(H, y + h); yy++) {
+      for (let xx = Math.max(0, x); xx < Math.min(W, x + w); xx++) {
+        this.px(buf, xx, yy, rr, gg, bb);
+      }
+    }
+  }
+
+  private border(buf: Uint8Array, x: number, y: number, w: number, h: number, r: number, g: number, b: number) {
+    this.rect(buf, x, y, w, 1, r, g, b);
+    this.rect(buf, x, y + h - 1, w, 1, r, g, b);
+    this.rect(buf, x, y, 1, h, r, g, b);
+    this.rect(buf, x + w - 1, y, 1, h, r, g, b);
+  }
+
+  private circle(buf: Uint8Array, cx: number, cy: number, rad: number, r: number, g: number, b: number) {
+    for (let dy = -rad; dy <= rad; dy++) {
+      for (let dx = -rad; dx <= rad; dx++) {
+        if (dx * dx + dy * dy <= rad * rad) this.px(buf, cx + dx, cy + dy, r, g, b);
+      }
+    }
+  }
+
+  private ring(buf: Uint8Array, cx: number, cy: number, rad: number, r: number, g: number, b: number) {
+    const steps = Math.max(16, Math.floor(rad * 4));
+    for (let i = 0; i < steps; i++) {
+      const a = (i / steps) * Math.PI * 2;
+      this.px(buf, Math.round(cx + Math.cos(a) * rad), Math.round(cy + Math.sin(a) * rad), r, g, b);
+    }
+  }
+
+  private text(buf: Uint8Array, s: string, x: number, y: number, scale: number, r: number, g: number, b: number) {
     let px = x;
-    for (const ch of text.toUpperCase()) {
-      const glyph = SyntheticCapture.FONT[ch] ?? SyntheticCapture.FONT[" "];
+    for (const ch of s.toUpperCase()) {
+      const glyph = FONT[ch] ?? FONT[" "];
       for (let row = 0; row < glyph.length; row++) {
         for (let col = 0; col < glyph[row].length; col++) {
-          if (glyph[row][col] !== "#") continue;
-          this.fillRect(buf, px + col * scale, y + row * scale, scale, scale, r, g, b);
+          if (!glyph[row][col]) continue;
+          this.rect(buf, px + col * scale, y + row * scale, scale, scale, r, g, b);
         }
       }
       px += (glyph[0].length + 1) * scale;
@@ -165,52 +323,106 @@ export class SyntheticCapture implements CaptureAdapter {
   }
 
   private drawCursor(buf: Uint8Array, x: number, y: number, down: boolean) {
-    const color = down ? 255 : 240;
-    // simple arrow: filled triangle + stem
-    for (let dy = 0; dy < 18; dy++) {
-      const width = Math.min(18 - dy, 10);
-      this.fillRect(buf, x, y + dy, width, 1, color, color, color);
+    const c = down ? 255 : 235;
+    for (let dy = 0; dy < 16; dy++) {
+      const w = Math.min(16 - dy, 9);
+      this.rect(buf, x, y + dy, w, 1, c, c, c);
     }
-    this.fillRect(buf, x + 4, y + 12, 4, 8, color, color, color);
+    this.rect(buf, x + 4, y + 11, 3, 7, c, c, c);
+    for (let dy = 0; dy < 16; dy++) {
+      this.px(buf, x - 1, y + dy, 20, 20, 20);
+    }
+    if (down) this.ring(buf, x + 2, y + 2, 10, 255, 120, 90);
   }
 }
 
 // ---------------------------------------------------------------------------
-// X11 adapter (stub — documents the real integration point)
+// X11 adapter: ffmpeg x11grab -> raw RGBA from stdout
 // ---------------------------------------------------------------------------
 
-/**
- * Real-desktop capture would spawn:
- *   ffmpeg -f x11grab -video_size ${W}x${H} -i :0.0 -f rawvideo -pix_fmt rgba pipe:1
- * and read H*W*4 bytes per frame from stdout. Kept as a stub so the agent
- * runs everywhere; enable with YOYO_CAPTURE=x11 when ffmpeg is available.
- */
 export class X11Capture implements CaptureAdapter {
   readonly width: number;
   readonly height: number;
-  private proc: unknown = null;
-
+  private proc: import("node:child_process").ChildProcess | null = null;
   private display: string;
+  private frameSize: number;
+  private leftover: Buffer = Buffer.alloc(0);
+  private lastFrame: Uint8Array | null = null;
+
   constructor(width = 1280, height = 720, display = process.env.DISPLAY ?? ":0") {
     this.width = width;
     this.height = height;
     this.display = display;
+    this.frameSize = width * height * 4;
   }
 
   grab(): Uint8Array {
-    throw new Error(
-      `X11 capture not bundled (display=${this.display}). ` +
-        "Build with ffmpeg x11grab support or run with YOYO_CAPTURE=synthetic.",
-    );
+    if (!this.proc) {
+      
+      this.proc = spawn(
+        "ffmpeg",
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "x11grab",
+          "-video_size",
+          `${this.width}x${this.height}`,
+          "-i",
+          this.display,
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgba",
+          "pipe:1",
+        ],
+        { stdio: ["ignore", "pipe", "ignore"] },
+      );
+      this.proc.on("error", () => {
+        this.proc = null;
+      });
+      this.proc.on("exit", () => {
+        this.proc = null;
+      });
+      (this.proc.stdout as NodeJS.ReadableStream).on("data", (chunk: Buffer) => {
+        this.leftover = Buffer.concat([this.leftover, chunk]);
+      });
+    }
+    while (this.leftover.length >= this.frameSize) {
+      this.lastFrame = new Uint8Array(this.leftover.subarray(0, this.frameSize));
+      this.leftover = this.leftover.subarray(this.frameSize);
+    }
+    if (!this.lastFrame) throw new Error(`X11 capture warmup (display=${this.display})`);
+    return this.lastFrame;
   }
 
   close(): void {
-    /* would kill the ffmpeg process */
+    this.proc?.kill("SIGKILL");
+    this.proc = null;
   }
 }
 
-export function createCapture(): CaptureAdapter {
-  const kind = process.env.YOYO_CAPTURE ?? "synthetic";
+// ---------------------------------------------------------------------------
+// factory
+// ---------------------------------------------------------------------------
+
+export function haveFfmpeg(): boolean {
+  try {
+    const r = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    return r.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+export type CaptureKind = "synthetic" | "x11" | "auto";
+
+export function createCapture(kindArg?: string): CaptureAdapter {
+  const kind = (kindArg ?? process.env.YOYO_CAPTURE ?? "auto") as CaptureKind;
   if (kind === "x11") return new X11Capture();
+  if (kind === "synthetic") return new SyntheticCapture();
+  // auto: real X11 when DISPLAY + ffmpeg exist, otherwise synthetic
+  if (process.env.DISPLAY && haveFfmpeg()) return new X11Capture();
   return new SyntheticCapture();
 }

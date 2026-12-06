@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>YoYo Remote — 免费远程桌面</title>
+  <title>YoYo Remote v2 — 开源高速远程桌面</title>
   <link rel="stylesheet" href="/style.css" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f7cff'/><path d='M9 12h14v9H9z' fill='white'/><path d='M12 9h8v3h-8z' fill='white'/></svg>" />
 </head>
@@ -20,7 +20,7 @@
         </svg>
       </div>
       <h1>YoYo Remote</h1>
-      <p class="subtitle">免费、开源的远程桌面控制</p>
+      <p class="subtitle">开源 · 零知识 E2EE · 脏矩形极速远程桌面</p>
       <form id="login-form">
         <label>用户名
           <input id="login-username" type="text" autocomplete="username" placeholder="至少 2 个字符" required />
@@ -72,7 +72,7 @@
           <span class="avatar sm" id="whoami-avatar">?</span>
           <span id="whoami" class="whoami-name">未登录</span>
         </div>
-        <div class="sidebar-foot">v0.1.0 · 开源版</div>
+        <div class="sidebar-foot">v0.2.0 · YRP v2 开源旗舰版</div>
       </aside>
 
       <main class="content">
@@ -105,7 +105,7 @@
         <section id="pane-cloudpc" class="pane" hidden>
           <header class="pane-center-head">
             <h2>云电脑</h2>
-            <p class="pane-sub">云电脑为付费服务，本免费版本暂不提供。</p>
+            <p class="pane-sub">云电脑为付费服务，本免费开源版本暂不提供。</p>
           </header>
         </section>
 
@@ -115,11 +115,8 @@
             <div class="avatar" id="me-avatar">?</div>
             <div class="me-name" id="me-username">未登录</div>
             <ul class="me-list">
-              <li class="me-row muted">设置 · 即将上线</li>
-              <li class="me-row muted">消费记录 · 即将上线</li>
-              <li class="me-row muted">优惠券 · 即将上线</li>
-              <li class="me-row muted">客服 · 即将上线</li>
-              <li class="me-row muted">反馈 · 即将上线</li>
+              <li class="me-row">协议引擎 · YRP v2 (64×64 脏矩形 + Deflate)</li>
+              <li class="me-row">加密模式 · ECDH P-256 + AES-256-GCM 零知识端到端</li>
               <li class="me-row action" id="btn-logout">退出登录</li>
             </ul>
           </div>
@@ -137,6 +134,9 @@
         </button>
         <span id="session-device-name">设备</span>
         <span id="session-state" class="state-dot" title="连接状态"></span>
+        <span id="badge-transport" class="badge relay" title="传输通道">中转通道</span>
+        <span id="badge-e2ee" class="badge e2ee" hidden title="零知识端到端加密已启用">E2EE ✓</span>
+        <span id="badge-members" class="badge members" hidden title="房间成员数">1 人</span>
       </div>
       <div class="session-center">
         <span id="net-quality" class="net-pill" title="网络质量">
@@ -148,6 +148,7 @@
       <div class="session-tools">
         <span class="stats" id="stats-fps">-- fps</span>
         <span class="stats" id="stats-latency">-- ms</span>
+        <button class="btn small ghost" id="btn-guest" title="生成远程协助邀请码">协助</button>
         <button class="btn small ghost" id="btn-stats-toggle" title="显示/隐藏实时统计">统计</button>
         <button class="btn small" id="btn-fullscreen">全屏</button>
         <button class="btn danger small" id="btn-end-session">结束远程</button>
@@ -157,9 +158,29 @@
     <div class="canvas-wrap" id="canvas-wrap">
       <canvas id="remote-canvas" width="1280" height="720"></canvas>
       <div id="session-overlay" class="overlay">等待画面…</div>
+
+      <!-- 虚拟手柄叠加层（游戏模式） -->
+      <div id="gamepad-overlay" class="gamepad-overlay" hidden>
+        <div class="pad-group">
+          <button type="button" class="pad-btn" data-pad-bit="0">▲</button>
+          <div class="pad-mid">
+            <button type="button" class="pad-btn" data-pad-bit="1">◀</button>
+            <button type="button" class="pad-btn" data-pad-bit="2">▶</button>
+          </div>
+          <button type="button" class="pad-btn" data-pad-bit="3">▼</button>
+        </div>
+        <div class="pad-group">
+          <button type="button" class="pad-btn abxy" data-pad-bit="4">Y</button>
+          <div class="pad-mid">
+            <button type="button" class="pad-btn abxy" data-pad-bit="5">X</button>
+            <button type="button" class="pad-btn abxy" data-pad-bit="6">B</button>
+          </div>
+          <button type="button" class="pad-btn abxy" data-pad-bit="7">A</button>
+        </div>
+      </div>
     </div>
 
-    <!-- 实时统计面板 -->
+    <!-- 实时统计面板（保留原 ID） -->
     <div class="stats-panel" id="stats-panel" hidden>
       <div class="stat-row"><span>帧率</span><b id="panel-fps">-- fps</b></div>
       <div class="stat-row"><span>延迟</span><b id="panel-latency">-- ms</b></div>
@@ -167,18 +188,109 @@
       <div class="stat-row"><span>分辨率</span><b id="panel-resolution">--</b></div>
     </div>
 
-    <!-- 底部浮动工具栏（对齐 UU 远程会话工具条结构） -->
+    <!-- 遥测 HUD（可折叠实时折线图 + ABR） -->
+    <div class="hud hud-collapsed" id="telemetry-hud">
+      <div class="hud-head">
+        <span class="hud-title">实时遥测</span>
+        <span class="hud-codec" id="hud-codec">TILE-Z</span>
+        <button type="button" class="hud-toggle" id="hud-toggle" aria-expanded="false" aria-label="折叠/展开 HUD">▾</button>
+      </div>
+      <div class="hud-body">
+        <div class="hud-grid">
+          <div class="hud-cell">
+            <span class="hud-label">FPS</span><b id="hud-fps">-- fps</b>
+            <canvas class="hud-spark" id="hud-spark-fps" width="96" height="22"></canvas>
+          </div>
+          <div class="hud-cell">
+            <span class="hud-label">RTT</span><b id="hud-rtt">-- ms</b>
+            <canvas class="hud-spark" id="hud-spark-rtt" width="96" height="22"></canvas>
+          </div>
+          <div class="hud-cell">
+            <span class="hud-label">带宽</span><b id="hud-bw">-- KB/s</b>
+            <canvas class="hud-spark" id="hud-spark-bw" width="96" height="22"></canvas>
+          </div>
+          <div class="hud-cell">
+            <span class="hud-label">解码</span><b id="hud-decode">-- ms</b>
+            <canvas class="hud-spark" id="hud-spark-decode" width="96" height="22"></canvas>
+          </div>
+        </div>
+        <div class="hud-row">
+          <label class="hud-row-label" for="hud-preset">画质
+            <select id="hud-preset">
+              <option value="auto">自动(ABR)</option>
+              <option value="saver">极致省流</option>
+              <option value="hd" selected>高清</option>
+              <option value="uhd">超清</option>
+              <option value="master">原画</option>
+            </select>
+          </label>
+          <label class="hud-row-label" for="hud-fps-slider">FPS
+            <input type="range" id="hud-fps-slider" min="0" max="60" step="5" value="0" />
+            <span id="hud-fps-value">自动</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <!-- 侧边专业抽屉：多显示器 / 剪贴板 / 文件传输 / 远程终端 -->
+    <div class="drawer-wrap" id="drawer-wrap">
+      <div class="drawer-tabs" id="drawer-tabs">
+        <button type="button" class="drawer-tab-btn" data-drawer="monitor" title="多显示器">🖥</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="clipboard" title="双向剪贴板">📋</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="files" title="文件传输">📁</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="terminal" title="远程终端">⌨</button>
+      </div>
+      <div class="drawer-panel" id="drawer-monitor" hidden>
+        <div class="drawer-title">多显示器切换</div>
+        <div class="monitor-pills" id="monitor-pills">
+          <button type="button" class="pill active" data-display="0">显示器 1</button>
+        </div>
+      </div>
+      <div class="drawer-panel" id="drawer-clipboard" hidden>
+        <div class="drawer-title">双向剪贴板 <label class="sync-label"><input type="checkbox" id="chk-clipboard-sync" checked /> 自动同步</label></div>
+        <textarea id="clipboard-input" rows="3" placeholder="输入文本后点击「发送到远端」"></textarea>
+        <div class="drawer-row">
+          <button type="button" class="btn small primary" id="btn-clipboard-send">发送到远端</button>
+          <button type="button" class="btn small" id="btn-clipboard-copy">复制远端内容</button>
+        </div>
+        <div class="clip-remote" id="clipboard-remote">（远端剪贴板为空）</div>
+      </div>
+      <div class="drawer-panel drawer-files" id="drawer-files" hidden>
+        <div class="drawer-title">文件传输（SHA-256 校验）</div>
+        <div class="file-path-row">
+          <input type="text" id="file-path" value="" placeholder="远程目录（留空为根目录）" />
+          <button type="button" class="btn small" id="btn-file-refresh">刷新</button>
+          <button type="button" class="btn small primary" id="btn-file-upload">上传</button>
+          <input type="file" id="file-pick-input" multiple hidden />
+        </div>
+        <div class="file-drop" id="file-drop">拖拽文件到此处极速上传</div>
+        <div class="file-list" id="file-list"><p class="empty">点「刷新」浏览远端目录</p></div>
+        <div class="transfer-progress" id="transfer-progress" hidden>
+          <div class="progress-bar"><div class="progress-fill" id="transfer-fill"></div></div>
+          <span class="progress-label" id="transfer-label">0%</span>
+          <span class="progress-speed" id="transfer-speed"></span>
+          <span class="progress-badge" id="transfer-badge" hidden>SHA-256 ✓</span>
+        </div>
+      </div>
+      <div class="drawer-panel drawer-terminal" id="drawer-terminal" hidden>
+        <div class="drawer-title">远程终端 (PTY)</div>
+        <pre class="term-output" id="term-output"></pre>
+        <input type="text" class="term-input" id="term-input" placeholder="输入命令后回车…" autocomplete="off" />
+      </div>
+    </div>
+
+    <!-- 底部浮动工具栏（对齐 UU 远程会话工具条 + v2 专业扩展） -->
     <div class="toolbar" id="session-toolbar">
       <div class="tb-group">
         <button type="button" class="tb-btn" id="btn-control-center" title="画质 / 显示模式">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.6v2.2M10 15.2v2.2M2.6 10h2.2M15.2 10h2.2M4.8 4.8l1.6 1.6M13.6 13.6l1.6 1.6M15.2 4.8l-1.6 1.6M6.4 13.6l-1.6 1.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
           <span>控制中心</span>
         </button>
-        <button type="button" class="tb-btn toggle active" id="btn-keyboard" title="键盘输入是否发送到远端">
+        <button type="button" class="tb-btn toggle active" id="btn-keyboard" title="键盘输入开关">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2" y="5" width="16" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 8h1.4M8.3 8h1.4M11.6 8h1.4M14.9 8h.1M5 11h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span>键盘</span>
         </button>
-        <button type="button" class="tb-btn toggle active" id="btn-mouse" title="鼠标是否控制远端">
+        <button type="button" class="tb-btn toggle active" id="btn-mouse" title="鼠标控制开关">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="6" y="2.6" width="8" height="14.8" rx="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 5.6v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
           <span>鼠标</span>
         </button>
@@ -190,11 +302,15 @@
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="7.6" y="2.6" width="4.8" height="8.6" rx="2.4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 9.6a5 5 0 0 0 10 0M10 14.6v2.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
           <span>麦克风</span>
         </button>
-        <button type="button" class="tb-btn placeholder" id="btn-annotate" title="标注（未接入协议）">
-          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M3.4 16.6l1-3.4L13.2 4.4a2 2 0 0 1 2.8 2.8L7.2 16l-3.8.6z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
-          <span>标注</span>
+        <button type="button" class="tb-btn" id="btn-macro" title="快捷键宏">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 10h7M10 6.5v7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span>快捷键</span>
         </button>
-        <button type="button" class="tb-btn placeholder" id="btn-taskmgr" title="任务管理器（未接入协议）">
+        <button type="button" class="tb-btn" id="btn-gamepad" title="虚拟手柄">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2.6" y="6" width="14.8" height="8.4" rx="4" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 8.5v3.4M4.8 10.2h3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="13.2" cy="9.5" r="0.9" fill="currentColor"/><circle cx="14.8" cy="11.1" r="0.9" fill="currentColor"/></svg>
+          <span>手柄</span>
+        </button>
+        <button type="button" class="tb-btn" id="btn-taskmgr" title="打开远端任务管理器">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2.6" y="3.4" width="14.8" height="13.2" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.6 12.6l2.4-3 2 2 2.4-4 2 5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span>任务管理</span>
         </button>
@@ -206,7 +322,7 @@
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="4.4" y="8.6" width="11.2" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M7 8.6V6.4a3 3 0 0 1 6 0v2.2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
           <span>锁屏</span>
         </button>
-        <div class="tb-divider" aria-hidden="true"></div>
+        <div class="tb-sep" aria-hidden="true"></div>
         <button type="button" class="tb-btn" id="btn-power" title="远端电源操作">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M10 2.8v6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/><path d="M5.8 5.6a6.4 6.4 0 1 0 8.4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
           <span>电源</span>
@@ -215,7 +331,7 @@
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="4.6" cy="10" r="1.5" fill="currentColor"/><circle cx="10" cy="10" r="1.5" fill="currentColor"/><circle cx="15.4" cy="10" r="1.5" fill="currentColor"/></svg>
           <span>更多</span>
         </button>
-        <div class="tb-divider" aria-hidden="true"></div>
+        <div class="tb-sep" aria-hidden="true"></div>
         <button type="button" class="tb-btn danger" id="btn-end-session-bottom" title="结束本次远程控制">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M6 6l8 8M14 6l-8 8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
           <span>结束</span>
@@ -228,6 +344,7 @@
       <div class="pop-title">控制中心</div>
       <label class="pop-row" for="quality-select">画质
         <select id="quality-select">
+          <option value="auto">自动 (ABR)</option>
           <option value="saver">极致省流</option>
           <option value="hd" selected>高清</option>
           <option value="uhd">超清</option>
@@ -241,16 +358,28 @@
         </span>
       </div>
       <label class="pop-row"><input type="checkbox" id="chk-stats" /> 显示实时统计</label>
-      <div class="pop-hint">码流由画质档位控制（帧率 + 缩放）。</div>
+      <label class="pop-row"><input type="checkbox" id="chk-pointer-lock" /> FPS 指针锁定</label>
+      <div class="pop-hint">支持自动 ABR 闭环自适应 + 64×64 脏矩形增量压缩。</div>
+    </div>
+
+    <!-- 快捷键宏浮层 -->
+    <div class="popover" id="popover-macro" hidden>
+      <div class="pop-title">发送组合快捷键</div>
+      <div class="pop-item" data-shortcut="ctrl_alt_del">Ctrl + Alt + Del</div>
+      <div class="pop-item" data-shortcut="lock">Win + L 锁屏</div>
+      <div class="pop-item" data-shortcut="alt_tab">Alt + Tab 切换窗口</div>
+      <div class="pop-item" data-shortcut="task_mgr">Ctrl + Shift + Esc 任务管理器</div>
+      <div class="pop-item" data-shortcut="win_d">Win + D 显示桌面</div>
     </div>
 
     <!-- 更多浮层 -->
     <div class="popover" id="popover-more" hidden>
       <div class="pop-title">更多工具</div>
-      <div class="pop-item muted" data-soon="文件传输">文件传输</div>
-      <div class="pop-item muted" data-soon="端口映射">端口映射</div>
-      <div class="pop-item muted" data-soon="远程终端">远程终端</div>
-      <div class="pop-item muted" data-soon="唤醒主机 (WoL)">唤醒主机 (WoL)</div>
+      <div class="pop-item" id="item-open-files">文件传输</div>
+      <div class="pop-item" id="item-open-terminal">远程终端 (PTY)</div>
+      <div class="pop-item" id="item-open-clipboard">双向剪贴板</div>
+      <div class="pop-item" id="item-open-monitor">多显示器切换</div>
+      <div class="pop-divider" aria-hidden="true"></div>
       <div class="pop-item with-check" id="item-view-only" title="观看模式：只收画面，不向远端发送键鼠输入">观看模式<span class="pop-check" aria-hidden="true">✓</span></div>
     </div>
 
@@ -278,11 +407,37 @@
       </div>
     </div>
 
-    <div class="session-hint">鼠标移动 / 点击 / 滚轮、键盘输入都会发送到被控电脑。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
+    <!-- 远程协助邀请弹窗 -->
+    <div class="modal-mask" id="guest-modal" hidden>
+      <div class="modal-box">
+        <div class="modal-title">远程协助邀请</div>
+        <div class="modal-msg" id="guest-msg">正在生成邀请码…</div>
+        <div class="modal-actions">
+          <button type="button" class="modal-btn" id="guest-close">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 访客确认弹窗 -->
+    <div class="modal-mask" id="guest-confirm" hidden>
+      <div class="modal-box">
+        <div class="modal-title confirm-title">远程协助请求</div>
+        <div class="modal-msg confirm-body"></div>
+        <div class="modal-actions">
+          <button type="button" class="modal-btn confirm-no">拒绝</button>
+          <button type="button" class="modal-btn confirm-yes">同意接入</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="session-hint">鼠标 / 键盘输入实时同步。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
   </div>
 
   <div id="toast" class="toast" hidden></div>
 
+  <script src="/decoder.js"></script>
+  <script src="/rtc.js"></script>
+  <script src="/tools.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

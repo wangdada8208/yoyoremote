@@ -13,8 +13,11 @@
     "agent": "node packages/agent/src/index.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "e2e": "node scripts/e2e.ts",
+    "e2e:v2": "node scripts/v2-e2e.ts",
     "ui:test": "node scripts/ui-dom-test.mjs",
-    "test:reconnect": "node scripts/reconnect-test.mjs"
+    "ui:test:v2": "node scripts/ui-v2-test.mjs",
+    "test:reconnect": "node scripts/reconnect-test.mjs",
+    "bench": "node scripts/benchmark.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"

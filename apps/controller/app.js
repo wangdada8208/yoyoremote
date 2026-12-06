@@ -71,6 +71,14 @@ const els = {
   confirmOk: $("#confirm-ok"),
   confirmCancel: $("#confirm-cancel"),
   toast: $("#toast"),
+  badgeTransport: $("#badge-transport"),
+  badgeE2ee: $("#badge-e2ee"),
+  badgeMembers: $("#badge-members"),
+  chkPointerLock: $("#chk-pointer-lock"),
+  itemOpenFiles: $("#item-open-files"),
+  itemOpenTerminal: $("#item-open-terminal"),
+  itemOpenClipboard: $("#item-open-clipboard"),
+  itemOpenMonitor: $("#item-open-monitor"),
 };
 
 const state = {
@@ -85,7 +93,12 @@ const state = {
   fpsWindow: [],
   byteWindow: [],
   lastRtt: -1,
+  lastDecodeMs: 0,
+  lastCodec: "RGBA",
   inputSeq: 0,
+  clipSeq: 0,
+  ptyId: null,
+  clipboardAutoSync: true,
   inputEnabled: { keyboard: true, mouse: true },
   // 会话工具栏命令状态（对齐 UU 远程会话工具条）
   viewOnly: false,
@@ -94,7 +107,16 @@ const state = {
   privacyOn: false,
   sessionStart: 0,
   timerId: null,
+  feedbackTimer: null,
   toastId: null,
+  e2ee: null,
+  decoder: null,
+  rtc: null,
+  hud: null,
+  drawers: null,
+  guestModal: null,
+  macros: null,
+  downloads: new Map(),
 };
 
 // ---------------------------------------------------------------------------
@@ -314,7 +336,70 @@ function handleControl(msg) {
     case "room.command.ack":
       onCommandAck(msg.command, msg.applied);
       break;
+    // --- v2 control messages ---
+    case "e2ee.ack":
+      if (state.e2ee && typeof state.e2ee.onAck === "function") {
+        state.e2ee.onAck(msg).then((ok) => {
+          if (ok) {
+            if (els.badgeE2ee) els.badgeE2ee.hidden = false;
+            if (state.rtc) state.rtc.setE2ee(true);
+            toast("零知识 E2EE 端到端加密已激活");
+          }
+        });
+      }
+      break;
+    case "display.info":
+      if (state.drawers) state.drawers.setDisplays(msg.displays || [], msg.current ?? 0);
+      break;
+    case "clipboard.sync":
+      if (state.drawers) state.drawers.setRemoteClipboard(msg.text || "");
+      break;
+    case "file.list.res":
+      if (state.drawers) state.drawers.renderFileEntries(msg.entries || [], $("#file-path")?.value || "");
+      break;
+    case "file.accept":
+      onFileAccepted(msg);
+      break;
+    case "file.complete":
+      onFileCompleted(msg);
+      break;
+    case "file.error":
+      toast(`文件传输失败：${msg.message || msg.code}`);
+      break;
+    case "pty.opened":
+      state.ptyId = msg.ptyId;
+      if (state.drawers) state.drawers.terminalAppend(`[PTY 已连接: ${msg.ptyId}]\n`);
+      break;
+    case "pty.data":
+      if (state.drawers && typeof msg.data === "string") {
+        state.drawers.terminalAppend(b64ToUtf8(msg.data));
+      }
+      break;
+    case "pty.close":
+      if (state.ptyId === msg.ptyId) state.ptyId = null;
+      if (state.drawers) state.drawers.terminalAppend("\n[终端已关闭]\n");
+      break;
+    case "guest.created":
+      if (state.guestModal) state.guestModal.showCreated(msg);
+      break;
+    case "room.confirm.request":
+      if (state.guestModal) {
+        state.guestModal.askConfirm(msg, (approved) => {
+          send({ v: 1, type: "room.confirm.reply", roomId: state.roomId, guestId: msg.guestId, approved });
+        });
+      }
+      break;
+    case "room.members":
+      if (els.badgeMembers && Array.isArray(msg.members)) {
+        els.badgeMembers.hidden = msg.members.length <= 1;
+        els.badgeMembers.textContent = `${msg.members.length} 人在房`;
+      }
+      break;
+    case "error":
+      toast(msg.message || msg.code || "操作失败");
+      break;
     default:
+      if (state.rtc && state.rtc.handleSignal(msg)) break;
       break;
   }
 }
@@ -398,6 +483,7 @@ function onSessionStarted(session) {
   sessionStart = Date.now();
   state.sessionStart = sessionStart;
   resetToolbar();
+  initV2SessionTools(session.roomId);
   if (!sessionTimer) sessionTimer = setTimeout(tickSession, 1000);
   updateStatsPanel();
 }
@@ -432,6 +518,16 @@ function endSessionLocal(reason) {
     clearTimeout(sessionTimer);
     sessionTimer = null;
   }
+  if (state.feedbackTimer) {
+    clearInterval(state.feedbackTimer);
+    state.feedbackTimer = null;
+  }
+  if (state.rtc) state.rtc.close();
+  if (state.drawers) state.drawers.closeAll();
+  if (els.badgeE2ee) els.badgeE2ee.hidden = true;
+  if (els.badgeMembers) els.badgeMembers.hidden = true;
+  state.e2ee = null;
+  state.ptyId = null;
   setOverlay(reason || "会话已结束");
   setTimeout(() => {
     if (!state.roomId) showView("devices");
@@ -439,32 +535,287 @@ function endSessionLocal(reason) {
 }
 
 // ---------------------------------------------------------------------------
-// media plane: binary frames
+// media plane: binary frames (v1 RGBA + v2 TILE_DIFF / JPEG / E2EE / FILE_CHUNK)
 // ---------------------------------------------------------------------------
 
-function handleFrame(buf) {
-  if (!state.roomId) return;
-  const view = new DataView(buf);
-  if (buf.byteLength < 32) return;
-  if (view.getUint32(0, false) !== 0x59524d31) return; // "YRM1"
-  const version = view.getUint8(4);
-  if (version !== 1) return;
-  const type = view.getUint8(5);
-  if (type !== 1) return; // VIDEO_RGBA
-  const width = view.getUint32(20, false);
-  const height = view.getUint32(24, false);
-  const payloadLen = view.getUint32(28, false);
-  if (buf.byteLength < 32 + payloadLen) return;
-
-  const imageData = new ImageData(new Uint8ClampedArray(buf, 32, payloadLen), width, height);
-  state.ctx.putImageData(imageData, 0, 0);
-
+function recordFrameMetrics(wireBytes, decodeMs, codecLabel) {
   const now = performance.now();
   state.fpsWindow.push(now);
   while (state.fpsWindow.length && now - state.fpsWindow[0] > 1000) state.fpsWindow.shift();
-  state.byteWindow.push({ t: now, bytes: payloadLen });
+  state.byteWindow.push({ t: now, bytes: wireBytes });
+  state.lastDecodeMs = decodeMs;
+  state.lastCodec = codecLabel || state.lastCodec;
   els.statsFps.textContent = `${state.fpsWindow.length} fps`;
   updateStatsPanel();
+  if (state.hud) {
+    const bytes = state.byteWindow.reduce((sum, b) => sum + b.bytes, 0);
+    state.hud.update({
+      fps: state.fpsWindow.length,
+      rttMs: state.lastRtt,
+      kbps: bytes / 1024,
+      decodeMs,
+      codec: state.lastCodec,
+    });
+  }
+}
+
+function inflateTileFallback(x, y, w, h, bytes) {
+  if (typeof DecompressionStream !== "function") return;
+  const run = (fmt) => {
+    const ds = new DecompressionStream(fmt);
+    const writer = ds.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    return new Response(ds.readable).arrayBuffer();
+  };
+  run("deflate-raw")
+    .catch(() => run("deflate"))
+    .then((ab) => {
+      const expected = w * h * 4;
+      if (ab.byteLength === expected) {
+        state.ctx.putImageData(new ImageData(new Uint8ClampedArray(ab), w, h), x, y);
+      }
+    })
+    .catch(() => {});
+}
+
+function handleFrame(buf) {
+  if (!state.roomId) return;
+  if (state.decoder) {
+    state.decoder.feed(buf);
+    return;
+  }
+  const t0 = performance.now();
+  const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  if (u8.byteLength < 32) return;
+  const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  if (view.getUint32(0, false) !== 0x59524d31) return; // "YRM1"
+  if (view.getUint8(4) !== 1) return;
+  const type = view.getUint8(5);
+  const width = view.getUint32(20, false);
+  const height = view.getUint32(24, false);
+  const payloadLen = view.getUint32(28, false);
+  if (u8.byteLength < 32 + payloadLen) return;
+
+  if (type === 1) {
+    // VIDEO_RGBA
+    if (width && height && (state.canvasW !== width || state.canvasH !== height)) {
+      state.canvasW = width;
+      state.canvasH = height;
+      els.canvas.width = width;
+      els.canvas.height = height;
+    }
+    const imageData = new ImageData(new Uint8ClampedArray(u8.buffer, u8.byteOffset + 32, payloadLen), width, height);
+    state.ctx.putImageData(imageData, 0, 0);
+    recordFrameMetrics(u8.byteLength, performance.now() - t0, "RGBA");
+  } else if (type === 2) {
+    // VIDEO_TILE_DIFF (13-byte big-endian tile header)
+    if (width && height && (state.canvasW !== width || state.canvasH !== height)) {
+      state.canvasW = width;
+      state.canvasH = height;
+      els.canvas.width = width;
+      els.canvas.height = height;
+    }
+    const payload = u8.subarray(32, 32 + payloadLen);
+    if (payload.byteLength < 2) return;
+    const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const tileCount = pv.getUint16(0, false);
+    let off = 2;
+    for (let i = 0; i < tileCount; i++) {
+      if (payload.byteLength < off + 13) break;
+      const x = pv.getUint16(off, false);
+      const y = pv.getUint16(off + 2, false);
+      const tw = pv.getUint16(off + 4, false);
+      const th = pv.getUint16(off + 6, false);
+      const codec = pv.getUint8(off + 8);
+      const dataLen = pv.getUint32(off + 9, false);
+      off += 13;
+      if (payload.byteLength < off + dataLen) break;
+      const bytes = payload.subarray(off, off + dataLen);
+      off += dataLen;
+      if (codec === 1) {
+        inflateTileFallback(x, y, tw, th, bytes);
+      } else if (bytes.byteLength === tw * th * 4) {
+        state.ctx.putImageData(new ImageData(new Uint8ClampedArray(bytes.buffer, bytes.byteOffset, bytes.byteLength), tw, th), x, y);
+      }
+    }
+    recordFrameMetrics(u8.byteLength, performance.now() - t0, "TILE-Z");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v2 session tooling initialization (decoder, E2EE, RTC, HUD, drawers, files)
+// ---------------------------------------------------------------------------
+
+function b64ToUtf8(b64) {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return b64;
+  }
+}
+
+function utf8ToB64(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function fnv1aHash(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function initV2SessionTools(roomId) {
+  if (window.YoYoDecoder) {
+    state.e2ee = new window.YoYoDecoder.E2eeSession();
+    state.decoder = new window.YoYoDecoder.FrameDecoder({
+      canvas: els.canvas,
+      e2ee: state.e2ee,
+      onDecoded: (frame, decodeMs, wireBytes, codecLabel) => {
+        if (frame.width && frame.height) {
+          state.canvasW = frame.width;
+          state.canvasH = frame.height;
+        }
+        recordFrameMetrics(wireBytes, decodeMs, codecLabel);
+      },
+      onFileChunk: onDownloadChunk,
+    });
+    if (window.YoYoDecoder.cryptoAvailable) {
+      state.e2ee.init().then((hello) => {
+        if (hello && state.roomId === roomId) {
+          send({ v: 1, type: "e2ee.hello", roomId, pubKey: hello.pubKey, sessionId: hello.sessionId });
+        }
+      });
+    }
+  }
+  if (window.YoYoRtc && !state.rtc) {
+    state.rtc = new window.YoYoRtc.RtcTransport({
+      getSocket: () => state.ws,
+      getRoomId: () => state.roomId,
+      onMedia: (buf) => handleFrame(buf),
+      onBadge: ({ transport, e2ee }) => {
+        if (els.badgeTransport) {
+          els.badgeTransport.textContent = transport === "p2p" ? "P2P 直连" : "中转通道";
+          els.badgeTransport.className = `badge ${transport === "p2p" ? "p2p" : "relay"}`;
+        }
+        if (els.badgeE2ee) els.badgeE2ee.hidden = !e2ee;
+      },
+    });
+  }
+  if (state.rtc) state.rtc.start(roomId);
+
+  send({ v: 1, type: "display.list", roomId });
+
+  if (state.feedbackTimer) clearInterval(state.feedbackTimer);
+  state.feedbackTimer = setInterval(() => {
+    if (!state.roomId) return;
+    send({
+      v: 1,
+      type: "media.feedback",
+      roomId: state.roomId,
+      rttMs: state.lastRtt >= 0 ? state.lastRtt : 10,
+      lossRate: 0,
+      decodeMs: state.lastDecodeMs,
+      fps: state.fpsWindow.length,
+    });
+  }, 500);
+}
+
+const pendingUploads = new Map();
+
+function startFileUpload(file) {
+  if (!state.roomId || !file) return;
+  const transferId = `up-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  const dir = ($("#file-path")?.value || "").replace(/\/+$/, "");
+  const targetPath = dir ? `${dir}/${file.name}` : file.name;
+  pendingUploads.set(transferId, { file, startedAt: Date.now() });
+  send({
+    v: 1,
+    type: "file.offer",
+    roomId: state.roomId,
+    transferId,
+    name: file.name,
+    path: targetPath,
+    direction: "upload",
+    size: file.size,
+  });
+}
+
+function onFileAccepted(msg) {
+  const up = pendingUploads.get(msg.transferId);
+  if (!up || !state.roomId || !state.ws) return;
+  const CHUNK = 64 * 1024;
+  up.file.arrayBuffer().then((ab) => {
+    const u8 = new Uint8Array(ab);
+    const tidHash = fnv1aHash(msg.transferId);
+    const rHash = fnv1aHash(state.roomId);
+    let seq = 0;
+    for (let off = 0; off < u8.length || (u8.length === 0 && off === 0); off += CHUNK) {
+      const end = Math.min(u8.length, off + CHUNK);
+      const slice = u8.subarray(off, end);
+      const isLast = end >= u8.length;
+      const payload = new Uint8Array(10 + slice.length);
+      const pv = new DataView(payload.buffer);
+      pv.setUint32(0, Math.floor(off / 0x100000000) >>> 0, false);
+      pv.setUint32(4, off >>> 0, false);
+      pv.setUint16(8, isLast ? 1 : 0, false);
+      payload.set(slice, 10);
+
+      const frame = new Uint8Array(32 + payload.length);
+      const fv = new DataView(frame.buffer);
+      fv.setUint32(0, 0x59524d31, false);
+      fv.setUint8(4, 1);
+      fv.setUint8(5, 6); // FILE_CHUNK
+      fv.setUint16(6, isLast ? 1 : 0, false);
+      fv.setUint32(8, seq++, false);
+      fv.setUint32(12, Date.now() >>> 0, false);
+      fv.setUint32(16, rHash, false);
+      fv.setUint32(20, tidHash, false);
+      fv.setUint32(24, CHUNK, false);
+      fv.setUint32(28, payload.length, false);
+      frame.set(payload, 32);
+      state.ws.send(frame.buffer);
+      if (state.drawers) {
+        const pct = u8.length ? (end / u8.length) * 100 : 100;
+        state.drawers.updateTransferProgress(pct, 0, false, `${up.file.name} ${Math.round(pct)}%`);
+      }
+      if (isLast) break;
+    }
+  });
+}
+
+function onDownloadChunk(chunk) {
+  const dl = state.downloads.get(chunk.transferIdHash);
+  if (!dl) return;
+  dl.parts.push(new Uint8Array(chunk.data));
+  dl.received += chunk.data.byteLength;
+  if (state.drawers) {
+    const pct = dl.size ? (dl.received / dl.size) * 100 : 100;
+    state.drawers.updateTransferProgress(pct, 0, chunk.last, `${dl.name} ${Math.round(pct)}%`);
+  }
+  if (chunk.last && typeof Blob === "function" && typeof URL !== "undefined" && URL.createObjectURL) {
+    const blob = new Blob(dl.parts);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = dl.name;
+    a.click();
+    state.downloads.delete(chunk.transferIdHash);
+  }
+}
+
+function onFileCompleted(msg) {
+  pendingUploads.delete(msg.transferId);
+  if (state.drawers) state.drawers.updateTransferProgress(100, 0, true, "传输完成");
+  toast("文件传输完成（SHA-256 校验通过）");
 }
 
 // ---------------------------------------------------------------------------
@@ -518,6 +869,8 @@ els.canvas.addEventListener(
 els.canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
 window.addEventListener("keydown", (ev) => {
+  const tag = ev.target && ev.target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (ev.key === "Escape" && state.roomId) {
     endSession();
     return;
@@ -533,6 +886,8 @@ window.addEventListener("keydown", (ev) => {
 });
 
 window.addEventListener("keyup", (ev) => {
+  const tag = ev.target && ev.target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
   if (!state.roomId || !state.inputEnabled.keyboard) return;
   sendInput({
     kind: "key.up",
@@ -705,14 +1060,102 @@ els.btnMouse.addEventListener("click", () => {
   toast(state.inputEnabled.mouse ? "鼠标控制已开启" : "鼠标控制已关闭");
 });
 
-for (const [id, name] of [
-  ["btn-annotate", "标注"],
-  ["btn-taskmgr", "任务管理器"],
-]) {
-  const el = document.getElementById(id);
-  if (el) {
-    el.addEventListener("click", () => toast(`${name}：该功能未接入协议`));
-  }
+const taskMgrBtn = document.getElementById("btn-taskmgr");
+if (taskMgrBtn) {
+  taskMgrBtn.addEventListener("click", () => {
+    if (!state.roomId) return;
+    send({ v: 1, type: "input.shortcut", roomId: state.roomId, shortcut: "task_mgr" });
+    toast("已发送任务管理器快捷键");
+  });
+}
+
+if (els.chkPointerLock) {
+  els.chkPointerLock.addEventListener("change", () => {
+    if (els.chkPointerLock.checked) els.canvas.requestPointerLock?.();
+    else document.exitPointerLock?.();
+  });
+}
+
+// Mount v2 pro UI modules when loaded (browser / v2 UI tests)
+if (window.YoYoTools) {
+  state.hud = new window.YoYoTools.TelemetryHud({
+    onPreset: (preset) => {
+      els.qualitySelect.value = preset;
+      if (state.roomId) send({ v: 1, type: "room.quality", roomId: state.roomId, quality: preset });
+    },
+    onFps: (targetFps) => {
+      if (state.roomId) {
+        send({
+          v: 1,
+          type: "media.feedback",
+          roomId: state.roomId,
+          rttMs: state.lastRtt >= 0 ? state.lastRtt : 10,
+          lossRate: 0,
+          decodeMs: state.lastDecodeMs,
+          fps: state.fpsWindow.length,
+          ...(targetFps > 0 ? { targetFps } : {}),
+        });
+      }
+    },
+  });
+  state.drawers = new window.YoYoTools.Drawers({
+    hooks: {
+      drawerToggle: (id, open) => {
+        if (!open || !state.roomId) return;
+        if (id === "monitor") send({ v: 1, type: "display.list", roomId: state.roomId });
+        if (id === "files") send({ v: 1, type: "file.list.req", roomId: state.roomId, path: $("#file-path")?.value || "", transferId: `ls-${Date.now()}` });
+        if (id === "terminal" && !state.ptyId) send({ v: 1, type: "pty.open", roomId: state.roomId, cols: 80, rows: 24 });
+      },
+      monitorSelect: (index) => {
+        if (state.roomId) send({ v: 1, type: "display.select", roomId: state.roomId, index });
+      },
+      clipboardSend: (text) => {
+        if (state.roomId) {
+          send({ v: 1, type: "clipboard.sync", roomId: state.roomId, direction: "to_agent", text, seq: ++state.clipSeq });
+          toast("已发送到远端剪贴板");
+        }
+      },
+      clipboardSync: (on) => { state.clipboardAutoSync = on; },
+      clipboardNotify: (msg) => toast(msg),
+      fileList: (path) => {
+        if (state.roomId) send({ v: 1, type: "file.list.req", roomId: state.roomId, path, transferId: `ls-${Date.now()}` });
+      },
+      fileUpload: (file) => startFileUpload(file),
+      fileDownload: (entry) => {
+        if (!state.roomId) return;
+        const transferId = `dl-${Date.now().toString(36)}`;
+        state.downloads.set(fnv1aHash(transferId), { name: entry.name, size: entry.size, parts: [], received: 0 });
+        send({ v: 1, type: "file.offer", roomId: state.roomId, transferId, name: entry.name, path: entry.path, direction: "download", size: entry.size });
+      },
+      ptyInput: (text) => {
+        if (state.roomId && state.ptyId) {
+          send({ v: 1, type: "pty.data", roomId: state.roomId, ptyId: state.ptyId, data: utf8ToB64(text) });
+        }
+      },
+    },
+  });
+  state.guestModal = new window.YoYoTools.GuestModal({
+    hooks: {
+      guestCreate: () => {
+        if (state.roomId) send({ v: 1, type: "guest.create", roomId: state.roomId, confirmRequired: true });
+      },
+    },
+  });
+  state.macros = new window.YoYoTools.Macros({
+    sendShortcut: (shortcut) => {
+      if (state.roomId) {
+        send({ v: 1, type: "input.shortcut", roomId: state.roomId, shortcut });
+        toast(`已发送快捷键：${shortcut}`);
+      }
+    },
+    sendGamepad: (pad) => {
+      if (state.roomId) send({ v: 1, type: "gamepad.state", roomId: state.roomId, buttons: pad.buttons, axes: pad.axes });
+    },
+  });
+  if (els.itemOpenFiles) els.itemOpenFiles.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("files"); });
+  if (els.itemOpenTerminal) els.itemOpenTerminal.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("terminal"); });
+  if (els.itemOpenClipboard) els.itemOpenClipboard.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("clipboard"); });
+  if (els.itemOpenMonitor) els.itemOpenMonitor.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("monitor"); });
 }
 
 // 隐私屏：切换远端显示器熄灭

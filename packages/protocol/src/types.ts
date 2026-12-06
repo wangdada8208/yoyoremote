@@ -7,18 +7,19 @@
 
 export const PROTOCOL_VERSION = 1;
 
-/** Quality presets (mirror UU 远程 画质档位: 极致省流/高清/超清/原画, per APK dex strings). */
-export type Quality = "saver" | "hd" | "uhd" | "master";
+/** Quality presets (mirror UU 远程 画质档位: 自动/极致省流/高清/超清/原画). */
+export type Quality = "auto" | "saver" | "hd" | "uhd" | "master";
 
 export interface QualitySpec {
   id: Quality;
   label: string;
   fps: number;
-  /** downscale factor applied to the captured frame (1 = native) */
+  /** downscale factor applied to the captured frame (1 = native); 0 = adaptive (auto) */
   scale: number;
 }
 
 export const QUALITY_PRESETS: Record<Quality, QualitySpec> = {
+  auto: { id: "auto", label: "自动", fps: 0, scale: 0 },
   saver: { id: "saver", label: "极致省流", fps: 5, scale: 0.5 },
   hd: { id: "hd", label: "高清", fps: 10, scale: 0.75 },
   uhd: { id: "uhd", label: "超清", fps: 15, scale: 1 },
@@ -155,11 +156,254 @@ export interface RoomMeta {
 }
 
 // ---------------------------------------------------------------------------
-// Control messages
+// V2 control-plane payloads (flat JSON messages, additive-only; v stays 1)
 // ---------------------------------------------------------------------------
 
+/** WebRTC signaling: controller <-> agent relayed verbatim by roomId. */
+export interface RtcOffer { type: "rtc.offer"; roomId: string; sdp: string }
+export interface RtcAnswer { type: "rtc.answer"; roomId: string; sdp: string }
+export interface RtcIce {
+  type: "rtc.ice";
+  roomId: string;
+  candidate: string;
+  sdpMid: string | null;
+  sdpMLineIndex: number | null;
+}
+export type RtcState = "connecting" | "connected" | "failed" | "closed";
+export interface RtcStateMsg {
+  type: "rtc.state";
+  roomId: string;
+  state: RtcState;
+  transport: "p2p" | "relay";
+}
+
+/** Zero-knowledge E2EE key exchange (ECDH P-256). */
+export interface E2eeHello {
+  type: "e2ee.hello";
+  roomId: string;
+  /** base64-encoded SPKI public key */
+  pubKey: string;
+  sessionId: string;
+}
+export interface E2eeAck {
+  type: "e2ee.ack";
+  roomId: string;
+  pubKey: string;
+  sessionId: string;
+}
+
+/** Guest remote assistance & multi-viewer. */
+export interface GuestCreate { type: "guest.create"; deviceId?: string; roomId?: string; confirmRequired?: boolean; code?: string; expiresAt?: number }
+export interface GuestCreated { type: "guest.created"; guestId?: string; code: string; token: string; expiresAt?: number; confirmRequired?: boolean }
+export interface GuestJoin { type: "guest.join"; code?: string; token?: string; name?: string }
+export interface RoomConfirmRequest {
+  type: "room.confirm.request";
+  roomId: string;
+  guestId: string;
+  from?: string;
+  code?: string;
+  guestName?: string;
+  fromName?: string;
+}
+export interface RoomConfirmReply { type: "room.confirm.reply"; roomId: string; guestId?: string; approved: boolean; reason?: string }
+export interface RoomControlMode {
+  type: "room.control_mode";
+  roomId: string;
+  controllerId?: string | null;
+  mode: "control" | "view";
+}
+export interface RoomMember { id: string; name?: string; role: "controller" | "viewer" }
+export interface RoomMembers {
+  type: "room.members";
+  roomId: string;
+  members: RoomMember[];
+  controllerId: string | null;
+}
+
+/** Multi-monitor. */
+export interface DisplayList { type: "display.list"; roomId: string }
+export interface DisplayInfoEntry {
+  index: number;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  primary: boolean;
+  name?: string;
+}
+export interface DisplayInfo {
+  type: "display.info";
+  roomId: string;
+  displays: DisplayInfoEntry[];
+  current: number;
+}
+export interface DisplaySelect { type: "display.select"; roomId: string; index: number }
+
+/** Bidirectional clipboard. */
+export interface ClipboardSync {
+  type: "clipboard.sync";
+  roomId: string;
+  direction: "to_agent" | "to_controller";
+  text: string;
+  seq: number;
+}
+
+/** Chunked file transfer control plane. */
+export interface FileListReq { type: "file.list.req"; roomId: string; path: string; transferId: string }
+export interface FileEntry { name: string; size: number; isDir: boolean; mtime: number }
+export interface FileListRes {
+  type: "file.list.res";
+  roomId: string;
+  transferId: string;
+  entries: FileEntry[];
+}
+export interface FileOffer {
+  type: "file.offer";
+  roomId: string;
+  transferId: string;
+  name: string;
+  path?: string;
+  direction?: "upload" | "download";
+  size: number;
+  sha256?: string;
+}
+export interface FileAccept { type: "file.accept"; roomId: string; transferId: string; offset?: number }
+export interface FileComplete { type: "file.complete"; roomId: string; transferId: string; sha256?: string }
+export interface FileCancel { type: "file.cancel"; roomId: string; transferId: string; reason?: string }
+export interface FileError { type: "file.error"; roomId: string; transferId: string; code: string; message: string }
+
+/** Remote PTY terminal. */
+export interface PtyOpen { type: "pty.open"; roomId: string; shell?: string; cols: number; rows: number; cwd?: string }
+export interface PtyOpened { type: "pty.opened"; roomId: string; ptyId: string }
+export interface PtyData { type: "pty.data"; roomId: string; ptyId: string; data: string }
+export interface PtyResize { type: "pty.resize"; roomId: string; ptyId: string; cols: number; rows: number }
+export interface PtyClose { type: "pty.close"; roomId: string; ptyId: string }
+
+/** Adaptive bitrate feedback. */
+export interface MediaFeedback {
+  type: "media.feedback";
+  roomId: string;
+  rttMs: number;
+  lossRate: number;
+  decodeMs: number;
+  fps: number;
+  targetFps?: number;
+  targetBitrateKbps?: number;
+}
+
+/** Extended input. */
+export interface GamepadState { type: "gamepad.state"; roomId: string; buttons: number; axes: number[]; seq?: number }
+export type InputShortcutKind = "ctrl_alt_del" | "lock" | "alt_tab" | "win_d" | "task_mgr";
+export interface InputShortcut { type: "input.shortcut"; roomId: string; shortcut: InputShortcutKind }
+
+/** Union of all v2 control-plane payloads (flat, relayed by roomId). */
+export type V2Message =
+  | RtcOffer | RtcAnswer | RtcIce | RtcStateMsg
+  | E2eeHello | E2eeAck
+  | GuestCreate | GuestCreated | GuestJoin | RoomConfirmRequest | RoomConfirmReply | RoomControlMode | RoomMembers
+  | DisplayList | DisplayInfo | DisplaySelect
+  | ClipboardSync
+  | FileListReq | FileListRes | FileOffer | FileAccept | FileComplete | FileCancel | FileError
+  | PtyOpen | PtyOpened | PtyData | PtyResize | PtyClose
+  | MediaFeedback
+  | GamepadState | InputShortcut;
+
+/** All v2 `type` string literals. */
+export const V2_MESSAGE_TYPES = [
+  "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
+  "e2ee.hello", "e2ee.ack",
+  "guest.create", "guest.created", "guest.join", "room.confirm.request", "room.confirm.reply",
+  "room.control_mode", "room.members",
+  "display.list", "display.info", "display.select",
+  "clipboard.sync",
+  "file.list.req", "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
+  "pty.open", "pty.opened", "pty.data", "pty.resize", "pty.close",
+  "media.feedback",
+  "gamepad.state", "input.shortcut",
+] as const;
+
+const V2_TYPE_SET = new Set<string>(V2_MESSAGE_TYPES);
+
+/** Per-direction relay whitelists. */
+const AGENT_TO_SERVER = new Set<string>([
+  "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
+  "e2ee.ack",
+  "guest.created", "room.confirm.reply",
+  "display.info",
+  "clipboard.sync",
+  "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
+  "pty.opened", "pty.data", "pty.close",
+]);
+const SERVER_TO_AGENT = new Set<string>([
+  "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
+  "e2ee.hello", "e2ee.ack",
+  "guest.create", "room.confirm.request", "room.confirm.reply",
+  "display.list", "display.select",
+  "clipboard.sync",
+  "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
+  "pty.open", "pty.data", "pty.resize", "pty.close",
+  "media.feedback", "gamepad.state", "input.shortcut",
+]);
+const SERVER_TO_CONTROLLER = new Set<string>([
+  "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
+  "e2ee.ack",
+  "guest.created", "room.confirm.request", "room.confirm.reply", "room.control_mode", "room.members",
+  "display.info",
+  "clipboard.sync",
+  "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
+  "pty.opened", "pty.data", "pty.close",
+]);
+const CONTROLLER_TO_SERVER = new Set<string>([
+  "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
+  "e2ee.hello",
+  "guest.create", "guest.join", "room.confirm.reply", "room.control_mode",
+  "display.list", "display.select",
+  "clipboard.sync",
+  "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
+  "pty.open", "pty.data", "pty.resize", "pty.close",
+  "media.feedback", "gamepad.state", "input.shortcut",
+]);
+
+/** Type guard: is this a v2 control-plane message (by type string)? */
+export function isV2Message(v: unknown): v is V2Message {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof (v as { type?: unknown }).type === "string" &&
+    V2_TYPE_SET.has((v as { type: string }).type)
+  );
+}
+
+/** Direction-specific relay guards (server relay whitelisting). */
+function inSet(v: unknown, set: Set<string>): v is V2Message {
+  return (
+    typeof v === "object" &&
+    v !== null &&
+    typeof (v as { type?: unknown }).type === "string" &&
+    set.has((v as { type: string }).type)
+  );
+}
+export function isAgentV2Message(v: unknown): v is V2Message {
+  return inSet(v, AGENT_TO_SERVER);
+}
+export function isServerToAgentV2Message(v: unknown): v is V2Message {
+  return inSet(v, SERVER_TO_AGENT);
+}
+export function isServerToControllerV2Message(v: unknown): v is V2Message {
+  return inSet(v, SERVER_TO_CONTROLLER);
+}
+export function isControllerV2Message(v: unknown): v is V2Message {
+  return inSet(v, CONTROLLER_TO_SERVER);
+}
+
+// ---------------------------------------------------------------------------
+// Control message unions (v: 1 envelope, v1 + v2 additive-only)
+// ---------------------------------------------------------------------------
+
+export type V2Envelope = { v: 1 } & V2Message;
+
 export type AgentMessage =
-  | { v: 1; type: "hello"; username: string; password: string; deviceName: string; os: string }
+  | { v: 1; type: "hello"; username: string; password: string; deviceName: string; os: string; mac?: string }
   | { v: 1; type: "auth.ok"; token: string; deviceId: string; pairingCode: string }
   | { v: 1; type: "auth.fail"; reason: string }
   | { v: 1; type: "heartbeat" }
@@ -167,7 +411,8 @@ export type AgentMessage =
   | { v: 1; type: "room.ended"; roomId: string; reason: string }
   | { v: 1; type: "input.ack"; roomId: string; seq: number; applied: boolean }
   | { v: 1; type: "room.command.ack"; roomId: string; command: RoomCommand; applied: boolean }
-  | { v: 1; type: "stats"; fps: number; inputCount: number; uptimeMs: number };
+  | { v: 1; type: "stats"; fps: number; inputCount: number; uptimeMs: number }
+  | V2Envelope;
 
 export type ServerToAgentMessage =
   | { v: 1; type: "auth.ok"; token: string; deviceId: string; pairingCode: string }
@@ -178,16 +423,18 @@ export type ServerToAgentMessage =
   | { v: 1; type: "room.ended"; roomId: string; reason: string }
   | { v: 1; type: "room.quality.set"; roomId: string; quality: Quality }
   | { v: 1; type: "room.command.set"; roomId: string; command: RoomCommand }
-  | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent };
+  | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent }
+  | V2Envelope;
 
 export type ControllerMessage =
   | { v: 1; type: "login"; token: string }
   | { v: 1; type: "devices.list" }
-  | { v: 1; type: "room.join"; deviceId?: string; code?: string }
+  | { v: 1; type: "room.join"; deviceId?: string; code?: string; quality?: Quality; joinExisting?: boolean }
   | { v: 1; type: "input"; roomId: string; seq: number; event: InputEvent }
   | { v: 1; type: "room.quality"; roomId: string; quality: Quality }
   | { v: 1; type: "room.command"; roomId: string; command: RoomCommand }
-  | { v: 1; type: "room.end"; roomId: string };
+  | { v: 1; type: "room.end"; roomId: string }
+  | V2Envelope;
 
 export type ServerToControllerMessage =
   | { v: 1; type: "auth.ok"; user: { username: string } }
@@ -199,7 +446,8 @@ export type ServerToControllerMessage =
   | { v: 1; type: "input.ack"; roomId: string; seq: number; applied: boolean; rttMs: number }
   | { v: 1; type: "room.command.ack"; roomId: string; command: RoomCommand; applied: boolean }
   | { v: 1; type: "stats"; fps: number; inputCount: number }
-  | { v: 1; type: "error"; code: string; message: string };
+  | { v: 1; type: "error"; code: string; message: string }
+  | V2Envelope;
 
 export type AnyMessage =
   | AgentMessage
@@ -215,4 +463,8 @@ export const ErrorCodes = {
   DEVICE_OFFLINE: "device_offline",
   ROOM_NOT_FOUND: "room_not_found",
   INTERNAL: "internal",
+  NOT_SUPPORTED: "not_supported",
+  RATE_LIMITED: "rate_limited",
+  CONFIRM_TIMEOUT: "confirm_timeout",
+  PERMISSION_DENIED: "permission_denied",
 } as const;

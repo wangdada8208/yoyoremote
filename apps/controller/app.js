@@ -27,6 +27,9 @@ const els = {
   btnLogout: $("#btn-logout"),
   deviceCount: $("#device-count"),
   deviceList: $("#device-list"),
+  deviceGroups: $("#device-groups"),
+  btnNewGroup: $("#btn-new-group"),
+  btnRefreshGroups: $("#btn-refresh-groups"),
   connectCodeInput: $("#connect-code-input"),
   btnConnectCode: $("#btn-connect-code"),
   sessionDeviceName: $("#session-device-name"),
@@ -79,6 +82,11 @@ const els = {
   itemOpenTerminal: $("#item-open-terminal"),
   itemOpenClipboard: $("#item-open-clipboard"),
   itemOpenMonitor: $("#item-open-monitor"),
+  itemOpenTunnel: $("#item-open-tunnel"),
+  itemOpenKeymap: $("#item-open-keymap"),
+  itemNetworkSpeed: $("#item-network-speed"),
+  btnSpeedTest: $("#btn-speed-test"),
+  speedResult: $("#speed-result"),
 };
 
 const state = {
@@ -117,6 +125,12 @@ const state = {
   guestModal: null,
   macros: null,
   downloads: new Map(),
+  // v3 modules (window.YoYoV3)
+  v3: null,
+  groups: [],
+  activeGroup: "",
+  tunnels: [],
+  activeTunnel: "",
 };
 
 // ---------------------------------------------------------------------------
@@ -311,6 +325,7 @@ function handleControl(msg) {
       break;
     case "devices":
       state.devices = msg.items || [];
+      if (Array.isArray(msg.groups) && msg.groups.length) state.groups = msg.groups;
       renderDevices();
       break;
     case "device.status":
@@ -335,6 +350,34 @@ function handleControl(msg) {
       break;
     case "room.command.ack":
       onCommandAck(msg.command, msg.applied);
+      break;
+    case "qos.report":
+      if (state.v3Qos && typeof state.v3Qos.update === "function") {
+        try {
+          state.v3Qos.update(msg);
+        } catch (err) {
+          console.warn("[v3] qos update failed:", err);
+        }
+      }
+      break;
+    case "capabilities.report":
+      if (state.v3Qos && typeof state.v3Qos.setAbilities === "function") {
+        try {
+          state.v3Qos.setAbilities(msg.abilities || msg);
+        } catch (err) {
+          console.warn("[v3] capabilities update failed:", err);
+        }
+      }
+      break;
+    case "codec.changed":
+      if (msg.codec) state.codec = msg.codec;
+      if (state.v3Qos && typeof state.v3Qos.setCodec === "function") {
+        try {
+          state.v3Qos.setCodec(msg.codec);
+        } catch (err) {
+          console.warn("[v3] codec badge update failed:", err);
+        }
+      }
       break;
     // --- v2 control messages ---
     case "e2ee.ack":
@@ -375,6 +418,22 @@ function handleControl(msg) {
         state.drawers.terminalAppend(b64ToUtf8(msg.data));
       }
       break;
+    // --- v3 pro: tunnel + keymap control messages ---
+    case "tunnel.open":
+      if (window.YoYoV3 && window.YoYoV3.onTunnelOpen) window.YoYoV3.onTunnelOpen(msg);
+      break;
+    case "tunnel.close":
+      if (window.YoYoV3 && window.YoYoV3.onTunnelClose) window.YoYoV3.onTunnelClose(msg);
+      break;
+    case "tunnel.data":
+      if (window.YoYoV3 && window.YoYoV3.onTunnelData) window.YoYoV3.onTunnelData(msg);
+      break;
+    case "tunnel.list":
+      if (window.YoYoV3 && window.YoYoV3.onTunnelList) window.YoYoV3.onTunnelList(msg);
+      break;
+    case "keymap.sync":
+      if (window.YoYoV3 && window.YoYoV3.onKeymapSync) window.YoYoV3.onKeymapSync(msg);
+      break;
     case "pty.close":
       if (state.ptyId === msg.ptyId) state.ptyId = null;
       if (state.drawers) state.drawers.terminalAppend("\n[终端已关闭]\n");
@@ -408,18 +467,75 @@ function handleControl(msg) {
 // device list
 // ---------------------------------------------------------------------------
 
+function initDeviceGroupsBar() {
+  if (!els.deviceGroups) return;
+  els.deviceGroups.addEventListener("click", (ev) => {
+    const target = ev.target.closest?.(".group-pill");
+    if (!target) return;
+    if (target.dataset.action === "new-group") {
+      const name = (window.prompt?.("新分组名称") || "").trim() || `分组 ${state.groups.length + 1}`;
+      createGroup(name);
+      toast(`已创建分组「${name}」`);
+    }
+  });
+}
+
+function groupLabel(id) {
+  const g = state.groups.find((x) => x.id === id);
+  return g ? g.name : "未分组";
+}
+
+function setDeviceGroup(device, groupId) {
+  device.group = groupId;
+  renderDevices();
+}
+
+function createGroup(name) {
+  const id = `g${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+  state.groups.push({ id, name });
+  renderDevices();
+  return id;
+}
+
+/** Load custom groups from /api/v1/device/groups/of/my (best effort). */
+async function loadDeviceGroups() {
+  try {
+    const res = await fetch("/api/v1/device/groups/of/my");
+    const data = await res.json().catch(() => ({}));
+    const groups = Array.isArray(data) ? data : data.groups || [];
+    if (groups.length) {
+      state.groups = groups.map((g) => ({ id: String(g.id ?? g.name), name: String(g.name ?? g.id ?? g.name) }));
+      renderDevices();
+    }
+  } catch {
+    /* offline or endpoint missing: keep locally created groups */
+  }
+}
+
+/** Persist one device preference via PATCH /api/v1/device/:id/preferences. */
+function saveDevicePreference(device, key, value) {
+  device.preferences = { ...(device.preferences || {}), [key]: value };
+  api(`/api/v1/device/${device.id}/preferences`, { [key]: value }).catch(() => {
+    toast("偏好已本地保存（服务端未确认）");
+  });
+}
+
 function renderDevices() {
   const list = els.deviceList;
   els.deviceCount.textContent = String(state.devices.length);
   list.innerHTML = "";
-  if (!state.devices.length) {
+  renderDeviceGroups();
+  const visible = state.activeGroup
+    ? state.devices.filter((d) => (d.group || "ungrouped") === state.activeGroup)
+    : state.devices;
+  if (!visible.length) {
     const p = document.createElement("p");
     p.className = "empty";
     p.textContent = "暂无设备。启动被控端后会自动出现在这里。";
     list.appendChild(p);
     return;
   }
-  for (const d of state.devices) {
+  for (const d of visible) {
     const card = document.createElement("div");
     card.className = "device-card";
 
@@ -449,7 +565,55 @@ function renderDevices() {
     btn.disabled = !d.online;
     btn.addEventListener("click", () => send({ v: 1, type: "room.join", deviceId: d.id }));
 
-    card.append(icon, info, status, btn);
+    const actions = document.createElement("div");
+    actions.className = "device-actions";
+
+    const group = document.createElement("select");
+    group.className = "device-group";
+    group.title = "设备分组";
+    const groups = [["ungrouped", "未分组"]].concat(state.groups.map((g) => [g.id, g.name]));
+    for (const [gid, gname] of groups) {
+      const opt = document.createElement("option");
+      opt.value = gid;
+      opt.textContent = gname;
+      group.appendChild(opt);
+    }
+    group.value = d.group || "ungrouped";
+    group.addEventListener("change", () => {
+      d.group = group.value === "ungrouped" ? "" : group.value;
+      send({ v: 1, type: "device.group", deviceId: d.id, group: d.group });
+      renderDevices();
+    });
+    actions.append(group);
+
+    if (!d.online) {
+      const wol = document.createElement("button");
+      wol.className = "btn small wol";
+      wol.textContent = "WoL 唤醒";
+      wol.title = d.mac ? `通过 MAC ${d.mac} 唤醒` : "设备缺少 MAC 地址";
+      wol.addEventListener("click", () => {
+        if (!d.mac) { toast("该设备没有 MAC 地址，无法 WoL 唤醒"); return; }
+        api(`/api/v1/device/${d.id}/wol`, { mac: d.mac })
+          .then(() => toast(`已发送 WoL 唤醒包：${d.mac}`))
+          .catch(() => toast("WoL 唤醒失败：服务端未响应"));
+      });
+      actions.append(wol);
+    }
+
+    const pref = document.createElement("button");
+    pref.className = "btn small pref";
+    const locked = !!(d.preferences && d.preferences.disconnectLock);
+    pref.textContent = locked ? "解除断开保护" : "设备偏好";
+    pref.title = locked
+      ? "取消 disconnectLock 偏好"
+      : "切换 disconnectLock：远端断开时锁定本端会话";
+    pref.addEventListener("click", () => {
+      saveDevicePreference(d, "disconnectLock", !locked);
+      toast(`设备 ${d.name} 断开保护已${locked ? "解除" : "开启"}`);
+    });
+    actions.append(pref);
+
+    card.append(icon, info, status, btn, actions);
     list.appendChild(card);
   }
 }
@@ -460,6 +624,45 @@ function upsertDevice(device) {
   else state.devices.push(device);
   renderDevices();
 }
+
+/** Group pills: 全部 + one per group + a "+ 新建分组" inline action. */
+function renderDeviceGroups() {
+  if (!els.deviceGroups) return;
+  els.deviceGroups.innerHTML = "";
+  const all = document.createElement("button");
+  all.type = "button";
+  all.className = "group-pill" + (state.activeGroup === "" ? " active" : "");
+  all.textContent = "全部";
+  all.addEventListener("click", () => {
+    state.activeGroup = "";
+    renderDevices();
+  });
+  els.deviceGroups.appendChild(all);
+
+  for (const g of state.groups) {
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "group-pill" + (state.activeGroup === g.id ? " active" : "");
+    pill.textContent = g.name;
+    pill.addEventListener("click", () => {
+      state.activeGroup = g.id;
+      renderDevices();
+    });
+    els.deviceGroups.appendChild(pill);
+  }
+
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "group-pill add";
+  add.textContent = "+ 新建分组";
+  add.addEventListener("click", () => {
+    const name = `分组 ${state.groups.length + 1}`;
+    createGroup(name);
+    toast(`已创建「${name}」`);
+  });
+  els.deviceGroups.appendChild(add);
+}
+
 
 // ---------------------------------------------------------------------------
 // session
@@ -688,6 +891,12 @@ function initV2SessionTools(roomId) {
         recordFrameMetrics(wireBytes, decodeMs, codecLabel);
       },
       onFileChunk: onDownloadChunk,
+      onTunnelChunk: (chunk) => {
+        if (window.YoYoV3 && window.YoYoV3.onTunnelChunk) window.YoYoV3.onTunnelChunk(chunk);
+      },
+      onAudioChunk: (chunk) => {
+        if (window.YoYoV3 && window.YoYoV3.onAudioChunk) window.YoYoV3.onAudioChunk(chunk);
+      },
     });
     if (window.YoYoDecoder.cryptoAvailable) {
       state.e2ee.init().then((hello) => {
@@ -1158,6 +1367,19 @@ if (window.YoYoTools) {
   if (els.itemOpenMonitor) els.itemOpenMonitor.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("monitor"); });
 }
 
+/**
+ * Open a session drawer by name (v3: 端口映射 tunnel drawer, keymap modal, …).
+ * Falls back to a no-op when the v2 drawer registry is unavailable.
+ */
+function openDrawer(name) {
+  if (state.drawers && typeof state.drawers.openDrawer === "function") {
+    state.drawers.openDrawer(name);
+    return;
+  }
+  const panel = document.getElementById(`drawer-${name}`);
+  if (panel) panel.hidden = false;
+}
+
 // 隐私屏：切换远端显示器熄灭
 els.btnPrivacy.addEventListener("click", () => {
   if (!state.roomId) return;
@@ -1264,8 +1486,256 @@ for (const item of document.querySelectorAll(".nav-item")) {
 }
 
 // ---------------------------------------------------------------------------
+// v3 features — port forwarding (端口映射), keymap studio, QoS diagnostics,
+// network speed test, device groups & quick actions, QR login.
+//
+// Everything is optional: `window.YoYoV3` is only loaded in the browser, and
+// each mount point is null-guarded so the DOM-only tests (which eval app.js
+// alone, without v3-pro.js) keep passing with zero JS errors.
+// ---------------------------------------------------------------------------
+
+const v3 = window.YoYoV3 || null;
+
+function v3Qs(sel, doc) {
+  const d = doc || document;
+  return d && typeof d.querySelector === "function" ? d.querySelector(sel) : null;
+}
+
+function v3On(el, ev, fn) {
+  if (el && typeof el.addEventListener === "function") el.addEventListener(ev, fn);
+}
+
+// --- 端口映射 (port forwarding) drawer ------------------------------------
+
+function bindTunnelPanel() {
+  const btn = v3Qs("#btn-tunnel-open");
+  const hostInput = v3Qs("#tunnel-host");
+  const portInput = v3Qs("#tunnel-port");
+  const list = v3Qs("#tunnel-list");
+  const status = v3Qs("#tunnel-status");
+  v3On(btn, "click", () => {
+    const host = hostInput ? String(hostInput.value || "").trim() : "127.0.0.1";
+    const port = Number(portInput ? portInput.value : 0) || 0;
+    if (!port) {
+      if (status) status.textContent = "请输入目标端口";
+      return;
+    }
+    if (state.ws.readyState !== WebSocket.OPEN) {
+      if (status) status.textContent = "未连接服务端";
+      return;
+    }
+    const id = `tun-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+    state.tunnels.push({ id, host, port, bytesIn: 0, bytesOut: 0, open: true });
+    if (status) status.textContent = `正在建立隧道 ${host}:${port} …`;
+    send({ type: "tunnel.open", roomId: state.roomId, tunnelId: id, targetHost: host, targetPort: port });
+    renderTunnels();
+  });
+  v3On(list, "click", (ev) => {
+    const btn = ev.target && ev.target.closest && ev.target.closest("[data-tunnel-close]");
+    if (!btn) return;
+    const id = btn.getAttribute("data-tunnel-close");
+    const item = state.tunnels.find((t) => t.id === id);
+    if (item) item.open = false;
+    send({ type: "tunnel.close", roomId: state.roomId, tunnelId: id });
+    renderTunnels();
+  });
+}
+
+function renderTunnels() {
+  const list = v3Qs("#tunnel-list");
+  if (!list) return;
+  list.innerHTML = "";
+  if (!state.tunnels.length) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = "暂无活动隧道";
+    list.appendChild(p);
+    return;
+  }
+  for (const t of state.tunnels) {
+    const row = document.createElement("div");
+    row.className = "tunnel-row";
+    const label = document.createElement("span");
+    label.className = "tunnel-target";
+    label.textContent = `${t.host}:${t.port}`;
+    const bytes = document.createElement("span");
+    bytes.className = "tunnel-bytes";
+    bytes.textContent = `↑${t.bytesOut} B  ↓${t.bytesIn} B`;
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "btn small";
+    close.textContent = "断开";
+    close.setAttribute("data-tunnel-close", t.id);
+    row.append(label, bytes, close);
+    list.appendChild(row);
+  }
+}
+
+// --- 网络测速 ---------------------------------------------------------------
+
+async function runSpeedTest() {
+  const out = els.speedResult;
+  const btn = els.btnSpeedTest;
+  if (btn) btn.disabled = true;
+  if (out) out.textContent = "测速中…";
+  const sample = 512 * 1024;
+  const t0 = performance.now();
+  try {
+    const res = await fetch("/api/v1/echo_server", {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(sample),
+    });
+    const buf = await res.arrayBuffer();
+    const ms = Math.max(1, performance.now() - t0);
+    const rtt = Math.round(ms);
+    const mbps = ((buf.byteLength * 8) / (ms / 1000)) / 1e6;
+    if (out) {
+      out.textContent = `RTT ${rtt} ms · ${mbps.toFixed(1)} Mbps（${Math.round(buf.byteLength / 1024)} KB）`;
+    }
+    return { rtt, mbps };
+  } catch (err) {
+    if (out) out.textContent = "测速失败：网络不可达";
+    return null;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- 扫码登录 ---------------------------------------------------------------
+
+function bindQrLogin() {
+  const btn = v3Qs("#btn-qr-login");
+  const panel = v3Qs("#qr-login-panel");
+  const status = v3Qs("#qr-login-status");
+  const canvas = v3Qs("#qr-login-canvas");
+  if (!btn || !panel) return;
+  let timer = null;
+  const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
+  const setStatus = (text) => { if (status) status.textContent = text; };
+  const drawQr = (data) => {
+    const payload = data && (data.qr || data.url || data.token);
+    if (!canvas || !payload) return;
+    const ctx = canvas.getContext && canvas.getContext("2d");
+    if (!ctx || typeof ctx.clearRect !== "function") return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (typeof payload === "string" && payload.indexOf("data:image") === 0) {
+      const img = new Image();
+      img.onload = () => {
+        try { ctx.drawImage(img, 0, 0, canvas.width, canvas.height); } catch (e) {}
+      };
+      img.src = payload;
+      return;
+    }
+    ctx.fillStyle = "#0f172a";
+    ctx.font = "11px monospace";
+    ctx.fillText(String(payload).slice(0, 22), 4, Math.floor(canvas.height / 2));
+  };
+  const generateQr = () => {
+    setStatus("正在获取登录二维码…");
+    api("/api/v1/qrcode/gen/login", {})
+      .then((data) => {
+        if (!data || data.ok === false) {
+          setStatus("二维码暂不可用，请使用账号密码登录");
+          return;
+        }
+        setStatus("请使用手机扫码登录");
+        drawQr(data);
+      })
+      .catch(() => setStatus("二维码获取失败，请重试"));
+  };
+  const pollLogin = () => {
+    api("/api/v1/qrcode/login/status", {})
+      .then((data) => {
+        if (!data) return;
+        if (data.ok && data.token) {
+          stop();
+          setStatus("扫码成功，正在登录…");
+          state.token = data.token;
+          if (data.username) state.username = data.username;
+          localStorage.setItem("yoyo_token", data.token);
+          if (data.username) localStorage.setItem("yoyo_user", data.username);
+          enterApp();
+        } else if (data.expired) {
+          setStatus("二维码已过期，正在刷新…");
+          generateQr();
+        }
+      })
+      .catch(() => {});
+  };
+  btn.addEventListener("click", () => {
+    const hidden = panel.hasAttribute("hidden");
+    if (hidden) {
+      panel.removeAttribute("hidden");
+      generateQr();
+      stop();
+      timer = setInterval(pollLogin, 2000);
+    } else {
+      panel.setAttribute("hidden", "");
+      stop();
+    }
+  });
+}
+
+function bindV3Features() {
+  bindTunnelPanel();
+  bindQrLogin();
+  v3On(els.btnSpeedTest, "click", runSpeedTest);
+  v3On(els.itemNetworkSpeed, "click", runSpeedTest);
+  v3On(els.itemOpenTunnel, "click", () => {
+    if (els.popoverMore) els.popoverMore.hidden = true;
+    openDrawer("tunnel");
+  });
+  v3On(els.itemOpenKeymap, "click", () => {
+    if (els.popoverMore) els.popoverMore.hidden = true;
+    openDrawer("keymap");
+  });
+  if (v3) {
+    if (typeof v3.TunnelPanel === "function") {
+      try {
+        state.v3Tunnels = new v3.TunnelPanel({ doc: document, send });
+      } catch (err) {
+        console.warn("[v3] tunnel panel unavailable:", err);
+      }
+    }
+    if (typeof v3.KeymapStudio === "function") {
+      try {
+        state.v3Keymap = new v3.KeymapStudio({ doc: document, send, getToken: () => state.token });
+      } catch (err) {
+        console.warn("[v3] keymap studio unavailable:", err);
+      }
+    }
+    if (typeof v3.SpeedTest === "function") {
+      try {
+        state.v3Speed = new v3.SpeedTest({ doc: document });
+      } catch (err) {
+        console.warn("[v3] speed test unavailable:", err);
+      }
+    }
+  }
+  if (v3 && typeof v3.QosMonitor === "function") {
+    try {
+      state.v3Qos = new v3.QosMonitor({ doc: document, roomId: () => state.roomId, send });
+    } catch (err) {
+      console.warn("[v3] qos monitor unavailable:", err);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // boot
 // ---------------------------------------------------------------------------
+
+initDeviceGroupsBar();
+bindV3Features();
+renderDeviceGroups();
+if (v3 && typeof v3.QosMonitor === "function") {
+  try {
+    state.v3Qos = new v3.QosMonitor({ doc: document, roomId: () => state.roomId, send });
+  } catch (err) {
+    console.warn("[v3] qos monitor unavailable:", err);
+  }
+}
 
 if (state.token) {
   enterApp();

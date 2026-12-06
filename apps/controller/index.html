@@ -34,6 +34,13 @@
         </div>
         <p id="login-error" class="error" hidden></p>
       </form>
+      <div class="qr-login">
+        <button type="button" class="btn small ghost" id="btn-qr-login">扫码登录</button>
+        <div id="qr-login-panel" class="qr-panel" hidden>
+          <canvas id="qr-login-canvas" width="160" height="160" aria-label="登录二维码"></canvas>
+          <p class="qr-status" id="qr-login-status">请使用手机扫码登录</p>
+        </div>
+      </div>
       <p class="hint">没有账号？点「注册」即可创建。注册后直接用同一账号登录。</p>
     </div>
   </div>
@@ -82,6 +89,10 @@
             <h2>全部设备 <span id="device-count" class="count-badge">0</span></h2>
             <p class="pane-sub">在要控制的电脑上运行被控端，设备会自动出现在这里。</p>
           </header>
+          <div id="device-groups" class="device-groups">
+            <button type="button" id="btn-new-group" class="group-pill add" title="新建分组">+ 新建分组</button>
+            <button type="button" id="btn-refresh-groups" class="group-pill refresh" title="刷新分组">刷新</button>
+          </div>
           <div id="device-list" class="device-list">
             <p class="empty">加载中…</p>
           </div>
@@ -98,6 +109,10 @@
             <label class="assist-label" for="connect-code-input">协助码</label>
             <input id="connect-code-input" type="text" inputmode="numeric" placeholder="······" maxlength="6" />
             <button class="btn primary" id="btn-connect-code">发起连接</button>
+          </div>
+          <div class="speed-card">
+            <button class="btn small ghost" id="btn-speed-test">网络测速</button>
+            <span class="speed-result" id="speed-result">点击测速获取 RTT 与带宽</span>
           </div>
         </section>
 
@@ -214,6 +229,18 @@
             <canvas class="hud-spark" id="hud-spark-decode" width="96" height="22"></canvas>
           </div>
         </div>
+        <div class="hud-row" id="hud-abilities"></div>
+        <div class="hud-row">
+          <span class="hud-row-label">QoS</span>
+          <span class="hud-qos" id="hud-qos-reason" data-reason="链路健康">链路健康</span>
+          <label class="hud-row-label" for="hud-codec-select">编码
+            <select id="hud-codec-select">
+              <option value="tile" selected>脏矩形极速</option>
+              <option value="h264">H.264硬解</option>
+              <option value="jpeg">JPEG</option>
+            </select>
+          </label>
+        </div>
         <div class="hud-row">
           <label class="hud-row-label" for="hud-preset">画质
             <select id="hud-preset">
@@ -239,6 +266,7 @@
         <button type="button" class="drawer-tab-btn" data-drawer="clipboard" title="双向剪贴板">📋</button>
         <button type="button" class="drawer-tab-btn" data-drawer="files" title="文件传输">📁</button>
         <button type="button" class="drawer-tab-btn" data-drawer="terminal" title="远程终端">⌨</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="tunnel" title="端口映射">🔌</button>
       </div>
       <div class="drawer-panel" id="drawer-monitor" hidden>
         <div class="drawer-title">多显示器切换</div>
@@ -379,6 +407,9 @@
       <div class="pop-item" id="item-open-terminal">远程终端 (PTY)</div>
       <div class="pop-item" id="item-open-clipboard">双向剪贴板</div>
       <div class="pop-item" id="item-open-monitor">多显示器切换</div>
+      <div class="pop-item" id="item-open-tunnel">端口映射</div>
+      <div class="pop-item" id="item-open-keymap">键位映射工作室</div>
+      <div class="pop-item" id="item-network-speed">网络测速</div>
       <div class="pop-divider" aria-hidden="true"></div>
       <div class="pop-item with-check" id="item-view-only" title="观看模式：只收画面，不向远端发送键鼠输入">观看模式<span class="pop-check" aria-hidden="true">✓</span></div>
     </div>
@@ -393,6 +424,40 @@
       <div class="pop-item" data-power="shutdown" data-after="30">定时关机 · 30 分钟</div>
       <div class="pop-item" data-power="shutdown" data-after="60">定时关机 · 1 小时</div>
       <div class="pop-item" data-power="shutdown" data-after="120">定时关机 · 2 小时</div>
+    </div>
+
+    <!-- 端口映射抽屉（隧道） -->
+    <div class="drawer-panel drawer-tunnel" id="drawer-tunnel" hidden>
+      <div class="drawer-title">端口映射（隧道）</div>
+      <div class="tunnel-form">
+        <input type="text" id="tunnel-host" value="127.0.0.1" placeholder="目标主机" />
+        <input type="number" id="tunnel-port" value="8080" placeholder="目标端口" min="1" max="65535" />
+        <button type="button" class="btn small primary" id="btn-tunnel-open">建立隧道</button>
+      </div>
+      <div class="tunnel-status" id="tunnel-status"></div>
+      <div class="tunnel-list" id="tunnel-list"><p class="empty">暂无活动隧道</p></div>
+    </div>
+
+    <!-- 键位映射工作室 -->
+    <div class="modal-mask" id="keymap-modal" hidden>
+      <div class="modal-box keymap-box">
+        <div class="modal-title">键位映射工作室</div>
+        <div class="keymap-form">
+          <input type="text" id="keymap-key" placeholder="按键（如 F1）" />
+          <input type="number" id="keymap-x" placeholder="X 坐标" min="0" />
+          <input type="number" id="keymap-y" placeholder="Y 坐标" min="0" />
+          <input type="text" id="keymap-pad" placeholder="手柄按键（可选）" />
+        </div>
+        <div class="drawer-row">
+          <button type="button" class="btn small primary" id="btn-keymap-add">添加映射</button>
+          <button type="button" class="btn small" id="btn-keymap-load">从云端加载</button>
+          <button type="button" class="btn small" id="btn-keymap-sync">同步到远端</button>
+        </div>
+        <div class="keymap-list" id="keymap-list"><p class="empty">暂无键位映射</p></div>
+        <div class="modal-actions">
+          <button type="button" class="modal-btn" id="btn-keymap-close">关闭</button>
+        </div>
+      </div>
     </div>
 
     <!-- 确认弹窗 -->
@@ -438,6 +503,7 @@
   <script src="/decoder.js"></script>
   <script src="/rtc.js"></script>
   <script src="/tools.js"></script>
+  <script src="/v3-pro.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

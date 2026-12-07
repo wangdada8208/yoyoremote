@@ -1,0 +1,53 @@
+{
+  "name": "YoYoRemote — 开源高速远程桌面",
+  "short_name": "YoYoRemote",
+  "description": "YoYoRemote v6 — 基于 UU 远程技术方案实现的开源高速远程桌面控制器。零知识 E2EE、脏矩形极速串流、UU Remote 4.50 同级玻璃拟态操控体验。",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "theme_color": "#0b0f19",
+  "background_color": "#0b0f19",
+  "categories": ["productivity", "utilities"],
+  "lang": "zh-CN",
+  "dir": "ltr",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "设备列表",
+      "short_name": "设备",
+      "description": "打开全部受控设备列表",
+      "url": "/?pane=devices",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "远程协助",
+      "short_name": "协助",
+      "description": "发起一次性远程协助会话",
+      "url": "/?pane=assist",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    },
+    {
+      "name": "标注画板",
+      "short_name": "标注",
+      "description": "打开远程画面标注覆盖层",
+      "url": "/?pane=annotate",
+      "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+    }
+  ]
+}

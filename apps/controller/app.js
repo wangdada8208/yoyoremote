@@ -429,12 +429,17 @@ function handleControl(msg) {
       break;
     }
     case "record.status": {
-      if (state.v4Record && typeof state.v4Record.setRecording === "function") {
-        state.v4Record.setRecording(Boolean(msg.recording), {
-          elapsedMs: msg.durationMs || 0,
+      if (state.v4Record) {
+        const stats = {
+          elapsedSeconds: Math.floor((msg.durationMs || 0) / 1000),
           bytes: msg.totalBytes || 0,
           frames: msg.frameCount || 0,
-        });
+        };
+        if (state.v4Record.recording !== Boolean(msg.recording) && typeof state.v4Record.setRecording === "function") {
+          state.v4Record.setRecording(Boolean(msg.recording), stats);
+        } else if (typeof state.v4Record.updateStats === "function") {
+          state.v4Record.updateStats(stats);
+        }
       }
       if (!msg.recording && msg.sha256) {
         toast(`录像已保存（${msg.frameCount} 帧 · SHA-256 ${String(msg.sha256).slice(0, 12)}…）`);
@@ -1827,10 +1832,11 @@ function bindV3Features() {
         state.v4Record = new v4.RecordControl({
           doc: document,
           hooks: {
-            toggle: (on) => {
-              if (state.roomId) {
-                send({ v: 1, type: "record.control", roomId: state.roomId, action: on ? "start" : "stop" });
-              }
+            recordOn: () => {
+              if (state.roomId) send({ v: 1, type: "record.control", roomId: state.roomId, action: "start" });
+            },
+            recordOff: () => {
+              if (state.roomId) send({ v: 1, type: "record.control", roomId: state.roomId, action: "stop" });
             },
           },
         });

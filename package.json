@@ -17,6 +17,7 @@
     "e2e:v3": "node scripts/v3-e2e.ts",
     "e2e:v4": "node scripts/v4-e2e.ts",
     "e2e:v5": "node scripts/v5-e2e.ts",
+    "e2e:v6": "node scripts/v6-e2e.ts",
     "ui:test": "node scripts/ui-dom-test.mjs",
     "ui:test:v2": "node scripts/ui-v2-test.mjs",
     "ui:test:v3": "node scripts/ui-v3-test.mjs",

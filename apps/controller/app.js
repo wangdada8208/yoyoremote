@@ -508,7 +508,57 @@ function handleControl(msg) {
         els.badgeMembers.textContent = `${msg.members.length} 人在房`;
       }
       break;
+    case "annotate.stroke":
+      if (state.v6Annotate && typeof state.v6Annotate.applyRemoteStroke === "function") {
+        state.v6Annotate.applyRemoteStroke(msg);
+      }
+      break;
+    case "annotate.clear":
+      if (state.v6Annotate && typeof state.v6Annotate.applyRemoteClear === "function") {
+        state.v6Annotate.applyRemoteClear(msg);
+      }
+      break;
+    case "display.virtual.state": {
+      state.superScreenActive = Boolean(msg.active);
+      const ssBtn = document.getElementById("btn-superscreen");
+      if (ssBtn) ssBtn.classList.toggle("active", state.superScreenActive);
+      toast(
+        state.superScreenActive
+          ? `超级屏已开启（${msg.width}×${msg.height}@${msg.fps}fps${msg.physicalOff ? " · 已熄灭物理屏" : ""}）`
+          : msg.message || "已关闭超级屏并恢复物理显示器",
+      );
+      break;
+    }
+    case "host.unlock.ack": {
+      const fb = document.getElementById("unlock-feedback");
+      if (fb) fb.textContent = msg.message || (msg.ok ? "验证成功将解锁被控端" : "密码错误，请重新输入");
+      toast(msg.message || (msg.ok ? "验证成功将解锁被控端" : "密码错误，请重新输入"));
+      if (msg.unlocked) {
+        const modal = document.getElementById("unlock-modal");
+        if (modal) modal.hidden = true;
+      }
+      break;
+    }
+    case "input.mode": {
+      if (typeof msg.rotationDeg === "number") {
+        state.rotationDeg = msg.rotationDeg;
+        if (els.canvas) els.canvas.style.transform = msg.rotationDeg ? `rotate(${msg.rotationDeg}deg)` : "";
+      }
+      const ns = document.getElementById("chk-natural-scroll");
+      if (ns && typeof msg.naturalScroll === "boolean") ns.checked = msg.naturalScroll;
+      const tm = document.getElementById("chk-tablet-mode");
+      if (tm && typeof msg.tabletMode === "boolean") tm.checked = msg.tabletMode;
+      const sm = document.getElementById("chk-smart-mouse");
+      if (sm && typeof msg.smartMouse === "boolean") sm.checked = msg.smartMouse;
+      break;
+    }
     case "error":
+      if (msg.code === "DEVICE_BUSY" && state.lastJoinDeviceId) {
+        const tm = document.getElementById("takeover-modal");
+        const tmsg = document.getElementById("takeover-msg");
+        if (tmsg) tmsg.textContent = msg.message || "当前设备正在被控中，接管设备后可进行远控";
+        if (tm) tm.hidden = false;
+      }
       toast(msg.message || msg.code || "操作失败");
       break;
     default:
@@ -617,7 +667,10 @@ function renderDevices() {
     btn.className = "btn primary small";
     btn.textContent = "远程控制";
     btn.disabled = !d.online;
-    btn.addEventListener("click", () => send({ v: 1, type: "room.join", deviceId: d.id }));
+    btn.addEventListener("click", () => {
+      state.lastJoinDeviceId = d.id;
+      send({ v: 1, type: "room.join", deviceId: d.id });
+    });
 
     const actions = document.createElement("div");
     actions.className = "device-actions";
@@ -1863,12 +1916,171 @@ function bindV3Features() {
   }
 }
 
+function bindV6Features() {
+  state.superScreenActive = false;
+  state.rotationDeg = 0;
+
+  // 1. Whiteboard annotation engine (realtime incremental & deferred whole-stroke)
+  if (window.YoYoAnnotate && typeof window.YoYoAnnotate.AnnotationBoard === "function") {
+    try {
+      state.v6Annotate = new window.YoYoAnnotate.AnnotationBoard({
+        doc: document,
+        canvas: document.getElementById("annotate-canvas"),
+        toolbar: document.getElementById("annotate-toolbar"),
+        hooks: {
+          onToggle: (on, copy) => {
+            const btn = document.getElementById("btn-annotate");
+            if (btn) btn.classList.toggle("active", Boolean(on));
+            if (copy) toast(copy);
+          },
+          onModeChange: (_mode, copy) => {
+            if (copy) toast(copy);
+          },
+          sendMode: (payload) => {
+            if (state.roomId) send({ v: 1, type: "annotate.mode", roomId: state.roomId, ...payload });
+          },
+          sendStroke: (payload) => {
+            if (state.roomId) send({ v: 1, type: "annotate.stroke", roomId: state.roomId, ...payload });
+          },
+          sendClear: (payload) => {
+            if (state.roomId) send({ v: 1, type: "annotate.clear", roomId: state.roomId, ...payload });
+          },
+        },
+      });
+    } catch (err) {
+      console.warn("[v6] annotation board unavailable:", err);
+    }
+  }
+
+  const annotateBtn = document.getElementById("btn-annotate");
+  if (annotateBtn) {
+    annotateBtn.addEventListener("click", () => {
+      if (!state.v6Annotate) return;
+      state.v6Annotate.setEnabled(!state.v6Annotate.enabled);
+    });
+  }
+
+  // 2. SuperScreen virtual display toggle
+  const ssBtn = document.getElementById("btn-superscreen");
+  if (ssBtn) {
+    ssBtn.addEventListener("click", () => {
+      if (!state.roomId) return;
+      const next = !state.superScreenActive;
+      send({
+        v: 1,
+        type: "display.virtual",
+        roomId: state.roomId,
+        enabled: next,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        turnOffPhysical: true,
+      });
+    });
+  }
+
+  // 3. Screen rotation (0 -> 90 -> 180 -> 270 -> 0)
+  const rotBtn = document.getElementById("btn-rotate");
+  if (rotBtn) {
+    rotBtn.addEventListener("click", () => {
+      state.rotationDeg = ((state.rotationDeg || 0) + 90) % 360;
+      if (els.canvas) els.canvas.style.transform = state.rotationDeg ? `rotate(${state.rotationDeg}deg)` : "";
+      if (state.roomId) {
+        send({ v: 1, type: "input.mode", roomId: state.roomId, rotationDeg: state.rotationDeg });
+      }
+      toast(`画面旋转 ${state.rotationDeg}°`);
+    });
+  }
+
+  // 4. Input modes (natural scroll, tablet mode, smart mouse) & custom privacy curtain
+  const sendInputMode = () => {
+    if (!state.roomId) return;
+    send({
+      v: 1,
+      type: "input.mode",
+      roomId: state.roomId,
+      naturalScroll: Boolean(document.getElementById("chk-natural-scroll")?.checked),
+      tabletMode: Boolean(document.getElementById("chk-tablet-mode")?.checked),
+      smartMouse: Boolean(document.getElementById("chk-smart-mouse")?.checked),
+      rotationDeg: state.rotationDeg || 0,
+    });
+  };
+  for (const id of ["chk-natural-scroll", "chk-tablet-mode", "chk-smart-mouse"]) {
+    document.getElementById(id)?.addEventListener("change", sendInputMode);
+  }
+  const sendPrivacyConfig = () => {
+    if (!state.roomId) return;
+    send({
+      v: 1,
+      type: "privacy.config",
+      roomId: state.roomId,
+      enabled: Boolean(state.privacyScreen),
+      text: document.getElementById("privacy-custom-text")?.value || "已开启隐私屏，正在远控中",
+      muteHostAudio: Boolean(document.getElementById("chk-privacy-mute-host")?.checked),
+    });
+  };
+  document.getElementById("chk-privacy-mute-host")?.addEventListener("change", sendPrivacyConfig);
+  document.getElementById("privacy-custom-text")?.addEventListener("change", sendPrivacyConfig);
+
+  // 5. Cancel scheduled power
+  document.getElementById("item-power-cancel")?.addEventListener("click", () => {
+    if (!state.roomId) return;
+    send({ v: 1, type: "power.cancel", roomId: state.roomId });
+    const pop = document.getElementById("popover-power");
+    if (pop) pop.hidden = true;
+  });
+
+  // 6. Host unlock PIN modal
+  const unlockModal = document.getElementById("unlock-modal");
+  const unlockInput = document.getElementById("unlock-pin-input");
+  const unlockFeedback = document.getElementById("unlock-feedback");
+  document.getElementById("btn-unlock-host")?.addEventListener("click", () => {
+    if (unlockFeedback) unlockFeedback.textContent = "";
+    if (unlockInput) unlockInput.value = "";
+    if (unlockModal) unlockModal.hidden = false;
+  });
+  document.getElementById("btn-unlock-cancel")?.addEventListener("click", () => {
+    if (unlockModal) unlockModal.hidden = true;
+  });
+  document.getElementById("btn-unlock-submit")?.addEventListener("click", () => {
+    if (!state.roomId) return;
+    const credential = unlockInput ? unlockInput.value : "";
+    send({ v: 1, type: "host.unlock", roomId: state.roomId, credential });
+  });
+
+  // 7. Takeover conflict modal
+  const takeoverModal = document.getElementById("takeover-modal");
+  document.getElementById("btn-takeover-cancel")?.addEventListener("click", () => {
+    if (takeoverModal) takeoverModal.hidden = true;
+  });
+  document.getElementById("btn-takeover-confirm")?.addEventListener("click", () => {
+    if (takeoverModal) takeoverModal.hidden = true;
+    if (state.lastJoinDeviceId) {
+      send({ v: 1, type: "room.join", deviceId: state.lastJoinDeviceId, takeover: true });
+    }
+  });
+  document.getElementById("btn-takeover-view")?.addEventListener("click", () => {
+    if (takeoverModal) takeoverModal.hidden = true;
+    if (state.lastJoinDeviceId) {
+      send({ v: 1, type: "room.join", deviceId: state.lastJoinDeviceId, joinExisting: true });
+    }
+  });
+
+  // 8. PWA Service Worker registration (browser-only, safe in happy-dom)
+  if (typeof navigator !== "undefined" && navigator.serviceWorker && typeof location !== "undefined" && /^https?:$/.test(location.protocol)) {
+    try {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    } catch {}
+  }
+}
+
 // ---------------------------------------------------------------------------
 // boot
 // ---------------------------------------------------------------------------
 
 initDeviceGroupsBar();
 bindV3Features();
+bindV6Features();
 renderDeviceGroups();
 
 if (state.token) {

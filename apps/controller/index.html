@@ -3,9 +3,12 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>YoYo Remote v2 — 开源高速远程桌面</title>
+  <title>YoYo Remote v6 — 开源高速远程桌面</title>
+  <meta name="theme-color" content="#0a1020" />
+  <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/style.css" />
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%234f7cff'/><path d='M9 12h14v9H9z' fill='white'/><path d='M12 9h8v3h-8z' fill='white'/></svg>" />
+  <link rel="stylesheet" href="/v6-uu.css" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 </head>
 <body>
   <!-- ========== 登录视图 ========== -->
@@ -79,7 +82,7 @@
           <span class="avatar sm" id="whoami-avatar">?</span>
           <span id="whoami" class="whoami-name">未登录</span>
         </div>
-        <div class="sidebar-foot">v0.2.0 · YRP v2 开源旗舰版</div>
+        <div class="sidebar-foot">v0.6.0 · YRP v6 UU 全特性旗舰版</div>
       </aside>
 
       <main class="content">
@@ -172,6 +175,25 @@
 
     <div class="canvas-wrap" id="canvas-wrap">
       <canvas id="remote-canvas" width="1280" height="720"></canvas>
+      <canvas id="annotate-canvas" class="annotate-canvas" width="1280" height="720" aria-label="实时批注白板"></canvas>
+      <div id="annotate-toolbar" class="annotate-bar hidden" aria-label="批注工具栏">
+        <button type="button" class="annotate-swatch is-selected" data-annotate-color="#ff4d4f" style="background:#ff4d4f" title="红"></button>
+        <button type="button" class="annotate-swatch" data-annotate-color="#fadb14" style="background:#fadb14" title="黄"></button>
+        <button type="button" class="annotate-swatch" data-annotate-color="#52c41a" style="background:#52c41a" title="绿"></button>
+        <button type="button" class="annotate-swatch" data-annotate-color="#00c8ff" style="background:#00c8ff" title="青"></button>
+        <button type="button" class="annotate-swatch" data-annotate-color="#ffffff" style="background:#ffffff" title="白"></button>
+        <button type="button" class="btn small" data-annotate-width="2">细</button>
+        <button type="button" class="btn small active" data-annotate-width="4">中</button>
+        <button type="button" class="btn small" data-annotate-width="8">粗</button>
+        <span class="annotate-bar__mode">
+          <button type="button" class="is-active" data-annotate-mode="realtime">实时绘制</button>
+          <button type="button" data-annotate-mode="deferred">延迟绘制</button>
+        </span>
+        <button type="button" class="btn small" id="btn-annotate-undo">撤销</button>
+        <button type="button" class="annotate-bar__clear" id="btn-annotate-clear">清空</button>
+      </div>
+      <div id="vkb-panel" class="vkb-panel" hidden></div>
+      <div id="trackpad-panel" class="trackpad-panel" hidden></div>
       <div id="session-overlay" class="overlay">等待画面…</div>
 
       <!-- 虚拟手柄叠加层（游戏模式） -->
@@ -343,6 +365,22 @@
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>
           <span>录制</span>
         </button>
+        <button type="button" class="tb-btn toggle" id="btn-annotate" title="实时/延迟屏幕批注白板">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M4 15.5l2.5-.5L15 6.5 13 4.5 4.5 13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+          <span>批注</span>
+        </button>
+        <button type="button" class="tb-btn toggle" id="btn-superscreen" title="UU 超级屏（虚拟显示器 1080p/1440p/4K）">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2" y="3.5" width="16" height="10.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 16.5h7M10 14v2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span>超级屏</span>
+        </button>
+        <button type="button" class="tb-btn" id="btn-rotate" title="旋转画面（0°/90°/180°/270°）">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M15.5 10a5.5 5.5 0 1 1-1.6-3.9M15.5 3.5v3.2h-3.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>旋转</span>
+        </button>
+        <button type="button" class="tb-btn" id="btn-unlock-host" title="开机密码解锁被控端">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="4.4" y="8.6" width="11.2" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 8.6V6.4a3 3 0 0 1 5.6-1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span>解锁</span>
+        </button>
         <button type="button" class="tb-btn" id="btn-macro" title="快捷键宏">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 10h7M10 6.5v7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span>快捷键</span>
@@ -400,7 +438,14 @@
       </div>
       <label class="pop-row"><input type="checkbox" id="chk-stats" /> 显示实时统计</label>
       <label class="pop-row"><input type="checkbox" id="chk-pointer-lock" /> FPS 指针锁定</label>
-      <div class="pop-hint">支持自动 ABR 闭环自适应 + 64×64 脏矩形增量压缩。</div>
+      <label class="pop-row"><input type="checkbox" id="chk-natural-scroll" /> 自然滚轮（触控板方向）</label>
+      <label class="pop-row"><input type="checkbox" id="chk-tablet-mode" /> 平板绝对触控模式</label>
+      <label class="pop-row"><input type="checkbox" id="chk-smart-mouse" /> 智能鼠标（精准缩放）</label>
+      <label class="pop-row"><input type="checkbox" id="chk-privacy-mute-host" /> 隐私屏时静音被控端</label>
+      <label class="pop-row">隐私屏文案
+        <input type="text" id="privacy-custom-text" value="已开启隐私屏，正在远控中" maxlength="48" />
+      </label>
+      <div class="pop-hint">支持自动 ABR 闭环自适应 + 64×64 脏矩形增量压缩 + UU 超级屏/批注。</div>
     </div>
 
     <!-- 快捷键宏浮层 -->
@@ -437,6 +482,8 @@
       <div class="pop-item" data-power="shutdown" data-after="30">定时关机 · 30 分钟</div>
       <div class="pop-item" data-power="shutdown" data-after="60">定时关机 · 1 小时</div>
       <div class="pop-item" data-power="shutdown" data-after="120">定时关机 · 2 小时</div>
+      <div class="pop-divider" aria-hidden="true"></div>
+      <div class="pop-item" id="item-power-cancel">取消定时关机</div>
     </div>
 
     <!-- 端口映射抽屉（隧道） -->
@@ -508,6 +555,33 @@
       </div>
     </div>
 
+    <!-- v6 开机密码解锁弹窗 -->
+    <div class="modal-mask" id="unlock-modal" hidden>
+      <div class="modal-box">
+        <div class="modal-title">开机密码解锁被控端</div>
+        <div class="modal-msg">请输入被控端解锁密码（scrypt 哈希校验，连续 5 次错误将临时锁定）</div>
+        <input type="password" id="unlock-pin-input" placeholder="输入解锁密码" autocomplete="off" />
+        <div class="modal-msg" id="unlock-feedback"></div>
+        <div class="modal-actions">
+          <button type="button" class="modal-btn" id="btn-unlock-cancel">取消</button>
+          <button type="button" class="modal-btn primary" id="btn-unlock-submit">验证解锁</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- v6 设备被控冲突接管弹窗 -->
+    <div class="modal-mask" id="takeover-modal" hidden>
+      <div class="modal-box">
+        <div class="modal-title">设备正在被控中</div>
+        <div class="modal-msg" id="takeover-msg">当前设备正在被控中，接管设备后可进行远控</div>
+        <div class="modal-actions">
+          <button type="button" class="modal-btn" id="btn-takeover-cancel">取消</button>
+          <button type="button" class="modal-btn" id="btn-takeover-view">以观看模式加入</button>
+          <button type="button" class="modal-btn danger" id="btn-takeover-confirm">接管设备</button>
+        </div>
+      </div>
+    </div>
+
     <div class="session-hint">鼠标 / 键盘输入实时同步。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
   </div>
 
@@ -519,6 +593,7 @@
   <script src="/tools.js"></script>
   <script src="/v3-pro.js"></script>
   <script src="/v4-pro.js"></script>
+  <script src="/v6-annotate.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

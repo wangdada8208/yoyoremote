@@ -91,7 +91,7 @@ async function handleApi(
     return json(res, 200, {
       ok: true,
       service: "yoyoremote",
-      version: "0.4.0",
+      version: "0.6.0",
       persistent: store.persistent,
       uptimeMs: Date.now() - STARTED_AT,
     });
@@ -231,6 +231,92 @@ async function handleApi(
     store.recordWol(device.id);
     store.audit("device.wol", username, { deviceId: device.id, detail: mac });
     return json(res, 200, { ok: true, mac, port, host });
+  }
+
+  // /api/devices/:id/policy (GET / PATCH) — v6 UU SessionPolicyEngine
+  const policyMatch = pathname.match(/^\/api\/devices\/([^/]+)\/policy$/);
+  if (policyMatch) {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const device = store.getDeviceById(policyMatch[1]);
+    if (!device || device.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在" });
+    }
+    if (req.method === "GET") {
+      const p = hub.policy.getPolicy(device.id);
+      return json(res, 200, {
+        ok: true,
+        policy: {
+          allowRemoteControl: p.allowRemoteControl,
+          requireUnlockPin: p.requireUnlockPin,
+          allowTakeover: p.allowTakeover,
+        },
+        scheduledPower: hub.policy.getScheduledPower(device.id),
+      });
+    }
+    if (req.method === "PATCH") {
+      const body = (await readJson(req)) ?? {};
+      const patch: Record<string, boolean> = {};
+      if (typeof body.allowRemoteControl === "boolean") patch.allowRemoteControl = body.allowRemoteControl;
+      if (typeof body.requireUnlockPin === "boolean") patch.requireUnlockPin = body.requireUnlockPin;
+      if (typeof body.allowTakeover === "boolean") patch.allowTakeover = body.allowTakeover;
+      const updated = hub.policy.updatePolicy(device.id, patch);
+      store.audit("device.policy.update", username, { deviceId: device.id, detail: JSON.stringify(patch) });
+      return json(res, 200, {
+        ok: true,
+        policy: {
+          allowRemoteControl: updated.allowRemoteControl,
+          requireUnlockPin: updated.requireUnlockPin,
+          allowTakeover: updated.allowTakeover,
+        },
+      });
+    }
+  }
+
+  // /api/devices/:id/unlock-pin (POST) — set scrypt-hashed unlock credential (never plaintext)
+  const unlockPinMatch = pathname.match(/^\/api\/devices\/([^/]+)\/unlock-pin$/);
+  if (unlockPinMatch && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const device = store.getDeviceById(unlockPinMatch[1]);
+    if (!device || device.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在" });
+    }
+    const body = (await readJson(req)) ?? {};
+    const pin = typeof body.pin === "string" ? body.pin : typeof body.credential === "string" ? body.credential : "";
+    if (!pin.trim()) {
+      return json(res, 400, { ok: false, error: "解锁凭据不能为空" });
+    }
+    hub.policy.setUnlockCredential(device.id, pin);
+    store.audit("device.unlock_pin.set", username, { deviceId: device.id });
+    return json(res, 200, { ok: true, requireUnlockPin: true });
+  }
+
+  // /api/devices/:id/power/schedule (POST / DELETE) — schedule or cancel power job
+  const powerSchedMatch = pathname.match(/^\/api\/devices\/([^/]+)\/power\/schedule$/);
+  if (powerSchedMatch) {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const device = store.getDeviceById(powerSchedMatch[1]);
+    if (!device || device.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在" });
+    }
+    if (req.method === "POST") {
+      const body = (await readJson(req)) ?? {};
+      const action = body.action === "restart" || body.action === "sleep" ? body.action : "shutdown";
+      const afterMinutes = Number(body.afterMinutes ?? 5);
+      if (!Number.isFinite(afterMinutes) || afterMinutes <= 0) {
+        return json(res, 400, { ok: false, error: "定时分钟数必须为正数" });
+      }
+      const job = hub.policy.schedulePower(device.id, action, afterMinutes, username);
+      store.audit("device.power.schedule", username, { deviceId: device.id, detail: `${action} in ${afterMinutes}m` });
+      return json(res, 200, { ok: true, job });
+    }
+    if (req.method === "DELETE") {
+      const resCancel = hub.policy.cancelPower(device.id);
+      store.audit("device.power.cancel", username, { deviceId: device.id, detail: resCancel.message });
+      return json(res, 200, { ok: true, ...resCancel });
+    }
   }
 
   // /api/v1/guest/create (POST)
@@ -517,6 +603,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
     ".svg": "image/svg+xml",
     ".png": "image/png",
     ".ico": "image/x-icon",

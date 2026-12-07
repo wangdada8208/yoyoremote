@@ -26,10 +26,13 @@ import {
   isRoomCommand,
   isAgentV2Message,
   isControllerV2Message,
+  isV6Message,
+  V6_CONTROLLER_ONLY,
 } from "@yoyoremote/protocol";
 import type { Store, DeviceRecord } from "./store.ts";
 import type { Auth } from "./auth.ts";
 import { RoomRegistry, type Room } from "./rooms.ts";
+import { SessionPolicyEngine } from "./session-policy.ts";
 
 interface ControllerState {
   username: string;
@@ -76,6 +79,7 @@ const CONTROLLER_ONLY_V2 = new Set<string>([
   "tunnel.close",
   "audio.config",
   "keymap.sync",
+  ...V6_CONTROLLER_ONLY,
 ]);
 
 export interface RelayStats {
@@ -88,6 +92,7 @@ export interface RelayStats {
 
 export class RelayHub {
   readonly wss: WebSocketServer;
+  readonly policy = new SessionPolicyEngine();
   /** deviceId -> live agent socket */
   private agents = new Map<string, RoleSocket>();
   /** controller socket -> state */
@@ -231,7 +236,7 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isAgentV2Message(msg)) {
+        if (isAgentV2Message(msg) || isV6Message(msg)) {
           this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
@@ -274,8 +279,30 @@ export class RelayHub {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
         }
 
-        // Multi-viewer join: if joinExisting is requested and room exists, attach as viewer.
+        // v6 UU session policy gate: remote toggle, busy conflict, takeover & multi-viewer.
         const existingRoom = this.rooms.getByDevice(device.id);
+        const hasLiveExisting = Boolean(
+          existingRoom &&
+          existingRoom.controller &&
+          existingRoom.controller.readyState === existingRoom.controller.OPEN &&
+          existingRoom.controller !== ws,
+        );
+        const wantsTakeover = Boolean((msg as unknown as Record<string, unknown>).takeover);
+        const decision = this.policy.canJoinDevice(device.id, {
+          hasActiveRoom: hasLiveExisting,
+          takeover: wantsTakeover,
+          joinExisting: Boolean(msg.joinExisting),
+        });
+        if (!decision.allowed) {
+          return this.send(ws, {
+            v: 1,
+            type: "error",
+            code: decision.code ?? ErrorCodes.PERMISSION_DENIED,
+            message: decision.message ?? "当前设备无法建立远控会话",
+          });
+        }
+
+        // Multi-viewer join: if joinExisting is requested and room exists, attach as viewer.
         if (msg.joinExisting && existingRoom) {
           const member = this.rooms.addViewer(existingRoom, ws, state.memberName);
           state.roomId = existingRoom.id;
@@ -283,6 +310,11 @@ export class RelayHub {
           this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(existingRoom, 0, 0) });
           this.broadcastMembers(existingRoom);
           return;
+        }
+
+        if (hasLiveExisting && existingRoom && wantsTakeover) {
+          this.store.audit("room.takeover", state.username, { deviceId: device.id, detail: `prevRoom=${existingRoom.id}` });
+          this.rooms.end(existingRoom.id, "taken over by another controller");
         }
 
         if (state.roomId) this.rooms.end(state.roomId, "replaced by new room");
@@ -343,7 +375,7 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isControllerV2Message(msg)) {
+        if (isControllerV2Message(msg) || isV6Message(msg)) {
           this.onV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
@@ -456,6 +488,77 @@ export class RelayHub {
           controllerId: room.controllerId,
           mode: room.controllerId ? "control" : "view",
         });
+        return;
+      }
+
+      case "host.unlock": {
+        if (!room) return;
+        const devPolicy = this.policy.getPolicy(room.deviceId);
+        const credential = typeof msg.credential === "string" ? msg.credential : "";
+        const verifyOnly = Boolean(msg.verifyOnly);
+        if (devPolicy.requireUnlockPin) {
+          const verdict = this.policy.verifyUnlockCredential(room.deviceId, credential);
+          this.store.audit("host.unlock", state?.username ?? "-", {
+            deviceId: room.deviceId,
+            detail: `ok=${verdict.ok} verifyOnly=${verifyOnly}`,
+          });
+          this.send(ws, {
+            v: 1,
+            type: "host.unlock.ack",
+            roomId: room.id,
+            ok: verdict.ok,
+            unlocked: verdict.ok && !verifyOnly,
+            message: verdict.message,
+          });
+          if (verdict.ok && !verifyOnly && room.agent && this.isOpen(room.agent)) {
+            this.send(room.agent, { v: 1, type: "host.unlock", roomId: room.id, credential: "", verifyOnly: false });
+          }
+          return;
+        }
+        if (room.agent && this.isOpen(room.agent)) {
+          this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+        }
+        return;
+      }
+
+      case "power.cancel": {
+        if (!room) return;
+        if (!this.rooms.isController(room, ws)) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
+        }
+        const cancelResult = this.policy.cancelPower(room.deviceId);
+        this.store.audit("power.cancel", state?.username ?? "-", { deviceId: room.deviceId, detail: cancelResult.message });
+        if (room.agent && this.isOpen(room.agent)) {
+          this.send(room.agent, { v: 1, type: "power.cancel", roomId: room.id });
+        }
+        this.sendToMembers(room, {
+          v: 1,
+          type: "room.command.ack",
+          roomId: room.id,
+          command: "power.cancel",
+          applied: cancelResult.cancelled,
+          message: cancelResult.message,
+        });
+        return;
+      }
+
+      case "annotate.stroke":
+      case "annotate.clear":
+      case "annotate.mode": {
+        if (!room) return;
+        if (CONTROLLER_ONLY_V2.has(type) && !this.rooms.isController(room, ws)) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
+        }
+        const payload = { ...msg, v: 1, roomId: room.id };
+        if (room.agent && this.isOpen(room.agent)) {
+          this.send(room.agent, payload);
+        }
+        // Multi-viewer whiteboard fan-out to peer controllers (excluding sender)
+        for (const m of room.members.values()) {
+          if (m.ws !== ws && this.isOpen(m.ws as RoleSocket)) {
+            this.send(m.ws as RoleSocket, payload);
+          }
+        }
         return;
       }
 

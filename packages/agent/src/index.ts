@@ -42,6 +42,9 @@ import { detectCapabilities, capabilitiesDigest } from "./capabilities.ts";
 import { TunnelEngine } from "./tunnel.ts";
 import { QosEngine } from "./qos.ts";
 import { SessionRecorder } from "./recorder.ts";
+import { renderPrivacyCurtain } from "./privacy-renderer.ts";
+import { VirtualDisplayManager } from "./virtual-display.ts";
+import { PlatformOsController } from "./platform-os.ts";
 import {
   PROTOCOL_VERSION,
   QUALITY_PRESETS,
@@ -168,6 +171,19 @@ let audioBitrateKbps = 128;
 
 const hostCapabilities = detectCapabilities();
 log(`[caps] ${capabilitiesDigest(hostCapabilities)}`);
+
+// v6 UU parity engines: SuperScreen virtual display, privacy curtain, cross-platform OS controller
+const virtualDisplay = new VirtualDisplayManager({ hasDisplayServer: Boolean(hostCapabilities.displayServer) });
+const osController = new PlatformOsController({ dryRun: !process.env.YOYO_OS_EXEC });
+let privacyConfig = { enabled: false, text: "已开启隐私屏，正在远控中", muteHostAudio: false };
+let lastPrivacyCurtain: Uint8Array | null = null;
+let scheduledPowerTimer: NodeJS.Timeout | null = null;
+let inputModeState = {
+  tabletMode: false,
+  naturalScroll: false,
+  rotationDeg: 0 as 0 | 90 | 180 | 270,
+  smartMouse: false,
+};
 
 // Tunnel registry: tunnelId -> engine; hash -> { engine, tunnelId } for binary routing.
 const tunnelsById = new Map<string, TunnelEngine>();
@@ -858,6 +874,148 @@ function handleMessage(msg: Record<string, unknown>) {
       inputCount++;
       break;
     }
+
+    // --- v6 UU parity: SuperScreen virtual display, privacy config, touch/input mode, unlock, power cancel, annotate ---
+    case "display.virtual": {
+      if (!session) break;
+      const enabled = Boolean(msg.enabled);
+      const st = enabled
+        ? virtualDisplay.enable({
+            width: typeof msg.width === "number" ? msg.width : undefined,
+            height: typeof msg.height === "number" ? msg.height : undefined,
+            fps: typeof msg.fps === "number" ? msg.fps : undefined,
+            turnOffPhysical: Boolean(msg.turnOffPhysical),
+            currentDisplayIndex: activeIndexGet(),
+          })
+        : virtualDisplay.disable();
+      if (enabled) {
+        session.customFps = st.fps;
+        restartCaptureTimer();
+      } else {
+        session.customFps = null;
+        restartCaptureTimer();
+      }
+      send({
+        v: PROTOCOL_VERSION,
+        type: "display.virtual.state",
+        roomId: session.id,
+        active: st.active,
+        width: st.width,
+        height: st.height,
+        fps: st.fps,
+        physicalOff: st.physicalOff,
+        message: st.message,
+      });
+      break;
+    }
+
+    case "privacy.config": {
+      if (!session) break;
+      const enabled = Boolean(msg.enabled);
+      privacyConfig = {
+        enabled,
+        text: typeof msg.text === "string" && msg.text.trim() ? msg.text.trim() : privacyConfig.text,
+        muteHostAudio: Boolean(msg.muteHostAudio),
+      };
+      session.privacyScreen = enabled;
+      if (enabled) {
+        lastPrivacyCurtain = renderPrivacyCurtain({
+          width: Math.min(capture.width, 640),
+          height: Math.min(capture.height, 360),
+          title: privacyConfig.text,
+        });
+        if (privacyConfig.muteHostAudio) osController.setHostMuted(true);
+      } else {
+        lastPrivacyCurtain = null;
+        osController.restoreHostAudio();
+      }
+      encoder.forceKeyframe();
+      send({
+        v: PROTOCOL_VERSION,
+        type: "room.command.ack",
+        roomId: session.id,
+        command: { kind: "privacy_screen", on: enabled },
+        applied: true,
+      });
+      break;
+    }
+
+    case "input.touch": {
+      if (!session || session.viewOnly) break;
+      const kind = String(msg.kind ?? "");
+      const x = Math.max(0, Math.min(1, Number(msg.x ?? 0.5)));
+      const y = Math.max(0, Math.min(1, Number(msg.y ?? 0.5)));
+      if (kind === "tap") {
+        input.apply({ kind: "mouse.move", x, y });
+        input.apply({ kind: "mouse.down", button: 0, x, y });
+        input.apply({ kind: "mouse.up", button: 0, x, y });
+      } else if (kind === "double_tap") {
+        input.apply({ kind: "mouse.move", x, y });
+        input.apply({ kind: "mouse.down", button: 0, x, y });
+        input.apply({ kind: "mouse.up", button: 0, x, y });
+        input.apply({ kind: "mouse.down", button: 0, x, y });
+        input.apply({ kind: "mouse.up", button: 0, x, y });
+      } else if (kind === "long_press") {
+        input.apply({ kind: "mouse.move", x, y });
+        input.apply({ kind: "mouse.down", button: 2, x, y });
+        input.apply({ kind: "mouse.up", button: 2, x, y });
+      } else if (kind === "two_finger_scroll") {
+        const sign = inputModeState.naturalScroll ? -1 : 1;
+        const dx = Number(msg.deltaX ?? 0) * sign * 120;
+        const dy = Number(msg.deltaY ?? 0) * sign * 120;
+        input.apply({ kind: "mouse.wheel", dx, dy });
+      } else if (kind === "pinch") {
+        const scale = Number(msg.scale ?? 1);
+        const dy = (1 - scale) * 240;
+        input.apply({ kind: "mouse.wheel", dx: 0, dy });
+      }
+      inputCount++;
+      break;
+    }
+
+    case "input.mode": {
+      if (!session) break;
+      if (typeof msg.tabletMode === "boolean") inputModeState.tabletMode = msg.tabletMode;
+      if (typeof msg.naturalScroll === "boolean") inputModeState.naturalScroll = msg.naturalScroll;
+      if (msg.rotationDeg === 0 || msg.rotationDeg === 90 || msg.rotationDeg === 180 || msg.rotationDeg === 270) {
+        inputModeState.rotationDeg = msg.rotationDeg;
+      }
+      if (typeof msg.smartMouse === "boolean") inputModeState.smartMouse = msg.smartMouse;
+      send({ v: PROTOCOL_VERSION, type: "input.mode", roomId: session.id, ...inputModeState });
+      break;
+    }
+
+    case "host.unlock": {
+      if (!session) break;
+      const verifyOnly = Boolean(msg.verifyOnly);
+      send({
+        v: PROTOCOL_VERSION,
+        type: "host.unlock.ack",
+        roomId: session.id,
+        ok: true,
+        unlocked: !verifyOnly,
+        message: "验证成功将解锁被控端",
+      });
+      break;
+    }
+
+    case "power.cancel": {
+      if (!session) break;
+      if (scheduledPowerTimer) {
+        clearTimeout(scheduledPowerTimer);
+        scheduledPowerTimer = null;
+      }
+      osController.cancelScheduledPower();
+      break;
+    }
+
+    case "annotate.stroke":
+    case "annotate.clear":
+    case "annotate.mode": {
+      // Whiteboard state acknowledged by host (relayed to peer viewers by hub)
+      break;
+    }
+
     default:
       break;
   }
@@ -960,7 +1118,15 @@ function startSession(roomId: string, quality: Quality) {
       .filter(([k, v]) => k !== "preferred" && v === true)
       .map(([k]) => k),
     maxFps: hostCapabilities.codecPolicy.maxFps,
-    abilities: { ...hostCapabilities.abilities, persistent_pty_mux: true, declarative_codec_policy: true },
+    abilities: {
+      ...hostCapabilities.abilities,
+      persistent_pty_mux: true,
+      declarative_codec_policy: true,
+      superscreen_virtual_display: true,
+      privacy_curtain_renderer: true,
+      whiteboard_annotation: true,
+      touch_gestures: true,
+    },
     policyDecision,
     capabilities: hostCapabilities,
   });
@@ -978,6 +1144,16 @@ function stopSession(reason: string) {
     try { recorder.stop(); } catch {}
     recorder = null;
   }
+  if (scheduledPowerTimer) {
+    clearTimeout(scheduledPowerTimer);
+    scheduledPowerTimer = null;
+  }
+  osController.restoreHostAudio();
+  if (virtualDisplay.state.active) {
+    virtualDisplay.disable();
+  }
+  privacyConfig.enabled = false;
+  lastPrivacyCurtain = null;
   e2ee = null;
   h264.stop();
   audioStreamer.stop();
@@ -1127,10 +1303,22 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
       break;
     case "privacy_screen":
       session.privacyScreen = command.on;
-      console.log(`[agent] privacy screen ${command.on ? "on" : "off"}`);
+      privacyConfig.enabled = command.on;
+      if (command.on) {
+        lastPrivacyCurtain = renderPrivacyCurtain({
+          width: Math.min(capture.width, 640),
+          height: Math.min(capture.height, 360),
+          title: privacyConfig.text,
+        });
+      } else {
+        lastPrivacyCurtain = null;
+        osController.restoreHostAudio();
+      }
+      console.log(`[agent] privacy screen ${command.on ? "on" : "off"} (curtain=${lastPrivacyCurtain ? lastPrivacyCurtain.byteLength : 0}B)`);
       ack(true);
       break;
     case "lock":
+      osController.lockScreen();
       console.log("[agent] screen locked");
       ack(true);
       break;
@@ -1142,11 +1330,14 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
       const label = { shutdown: "关机", restart: "重启", sleep: "睡眠" }[command.action];
       if (command.afterMinutes !== undefined) {
         console.log(`[agent] 定时${label}: ${command.afterMinutes} 分钟后执行`);
+        osController.schedulePower(command.action, command.afterMinutes);
         ack(true);
-        const t = setTimeout(() => {
+        if (scheduledPowerTimer) clearTimeout(scheduledPowerTimer);
+        scheduledPowerTimer = setTimeout(() => {
+          scheduledPowerTimer = null;
           if (session && session.id === roomId) stopSession(`scheduled power:${command.action}`);
         }, command.afterMinutes * 60_000);
-        t.unref();
+        scheduledPowerTimer.unref();
       } else {
         console.log(`[agent] power:${command.action} (${label})`);
         ack(true);

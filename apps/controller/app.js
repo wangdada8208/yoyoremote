@@ -407,6 +407,40 @@ function handleControl(msg) {
     case "clipboard.sync":
       if (state.drawers) state.drawers.setRemoteClipboard(msg.text || "");
       break;
+    case "clipboard.image": {
+      const imgEl = document.getElementById("clipboard-remote-img");
+      if (imgEl && typeof msg.base64 === "string" && msg.base64.length > 0) {
+        const mime = msg.mime === "image/jpeg" || msg.mime === "image/webp" ? msg.mime : "image/png";
+        imgEl.src = `data:${mime};base64,${msg.base64}`;
+        imgEl.hidden = false;
+        toast("已识别远端图片剪贴板内容");
+      }
+      break;
+    }
+    case "file.status": {
+      state.activeTransferId = msg.transferId || state.activeTransferId;
+      const pauseBtn = document.getElementById("btn-transfer-pause");
+      const resumeBtn = document.getElementById("btn-transfer-resume");
+      if (pauseBtn) pauseBtn.hidden = Boolean(msg.paused);
+      if (resumeBtn) resumeBtn.hidden = !msg.paused;
+      if (state.drawers && typeof msg.percent === "number") {
+        state.drawers.setTransferProgress(msg.percent, msg.paused ? "已暂停" : "", false);
+      }
+      break;
+    }
+    case "record.status": {
+      if (state.v4Record && typeof state.v4Record.setRecording === "function") {
+        state.v4Record.setRecording(Boolean(msg.recording), {
+          elapsedMs: msg.durationMs || 0,
+          bytes: msg.totalBytes || 0,
+          frames: msg.frameCount || 0,
+        });
+      }
+      if (!msg.recording && msg.sha256) {
+        toast(`录像已保存（${msg.frameCount} 帧 · SHA-256 ${String(msg.sha256).slice(0, 12)}…）`);
+      }
+      break;
+    }
     case "file.list.res":
       if (state.drawers) state.drawers.renderFileEntries(msg.entries || [], $("#file-path")?.value || "");
       break;
@@ -1788,6 +1822,38 @@ function bindV3Features() {
         console.warn("[v4] codec policy card unavailable:", err);
       }
     }
+    if (typeof v4.RecordControl === "function") {
+      try {
+        state.v4Record = new v4.RecordControl({
+          doc: document,
+          hooks: {
+            toggle: (on) => {
+              if (state.roomId) {
+                send({ v: 1, type: "record.control", roomId: state.roomId, action: on ? "start" : "stop" });
+              }
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v4] record control unavailable:", err);
+      }
+    }
+  }
+  const pauseBtn = document.getElementById("btn-transfer-pause");
+  const resumeBtn = document.getElementById("btn-transfer-resume");
+  if (pauseBtn) {
+    pauseBtn.addEventListener("click", () => {
+      if (state.roomId && state.activeTransferId) {
+        send({ v: 1, type: "file.pause", roomId: state.roomId, transferId: state.activeTransferId });
+      }
+    });
+  }
+  if (resumeBtn) {
+    resumeBtn.addEventListener("click", () => {
+      if (state.roomId && state.activeTransferId) {
+        send({ v: 1, type: "file.resume", roomId: state.roomId, transferId: state.activeTransferId });
+      }
+    });
   }
 }
 

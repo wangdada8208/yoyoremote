@@ -1,0 +1,45 @@
+# =============================================================================
+# YoYoRemote v6 - production systemd unit: device agent (controlled machine)
+#
+# Install:
+#   1. Copy this file to /etc/systemd/system/yoyoremote-agent.service
+#   2. Adjust User/WorkingDirectory/EnvironmentFile paths if needed
+#   3. Create the env file:   /etc/yoyoremote/agent.env
+#        YOYO_SERVER_URL=ws://your-server:8787
+#        YOYO_DEVICE_ID=this-machine
+#   4. systemctl daemon-reload
+#      systemctl enable --now yoyoremote-agent
+# =============================================================================
+
+[Unit]
+Description=YoYoRemote device agent (remote desktop endpoint)
+Documentation=https://github.com/yoyoremote/yoyoremote
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Run as an unprivileged service account (create with: useradd -r -s /usr/sbin/nologin yoyo)
+User=yoyo
+Group=yoyo
+
+# Node 22 strips TypeScript types natively; no build step required.
+WorkingDirectory=/opt/yoyoremote
+ExecStart=/usr/bin/node /opt/yoyoremote/packages/agent/src/index.ts
+
+# Optional env file (server URL, device id, pairing secret...).
+# The leading "-" makes the unit tolerate a missing file.
+EnvironmentFile=-/etc/yoyoremote/agent.env
+
+# Production hardening: never gain privileges, keep the filesystem read-only
+# except where the agent writes.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+# Always come back after a crash; small delay avoids hot restart loops.
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

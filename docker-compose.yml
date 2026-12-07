@@ -1,0 +1,45 @@
+# =============================================================================
+# YoYoRemote v6 - production Docker Compose stack
+#
+# One-command deploy (server only):
+#   docker compose up -d --build
+#
+# With Prometheus observability (optional profile):
+#   docker compose --profile observability up -d
+#
+# Configuration via environment or a `.env` file next to this manifest:
+#   PORT                 host port published for the server   (default 8787)
+#   YOYO_REGION          relay/region id advertised by server (default local)
+#   YOYO_RATE_LIMIT_MAX  max requests per window per client   (default 60)
+# =============================================================================
+
+services:
+  # --- YoYoRemote relay/signaling server -------------------------------------
+  yoyoremote-server:
+    build: .
+    image: yoyoremote:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    volumes:
+      # Persistent rooms/recordings state survives container replacement.
+      - yoyo_data:/data
+    environment:
+      - YOYO_REGION=${YOYO_REGION:-local}
+      - YOYO_RATE_LIMIT_MAX=${YOYO_RATE_LIMIT_MAX:-60}
+
+  # --- Prometheus (optional, profile: observability) -------------------------
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: ["observability"]
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      # Scrape config pointing at the server's /api/metrics endpoint.
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - yoyoremote-server
+
+volumes:
+  yoyo_data:

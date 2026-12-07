@@ -9,7 +9,7 @@
  */
 import { randomBytes } from "node:crypto";
 import type { WebSocket } from "ws";
-import type { Quality, RoomMeta } from "@yoyoremote/protocol";
+import { classifyDisconnectReason, type Quality, type RoomMeta } from "@yoyoremote/protocol";
 
 export type MemberRole = "controller" | "viewer";
 
@@ -230,9 +230,10 @@ export class RoomRegistry {
     const sockets = new Set<WebSocket>();
     if (s.agent) sockets.add(s.agent);
     for (const m of s.members.values()) sockets.add(m.ws);
+    const disconnectCode = classifyDisconnectReason(reason);
     for (const ws of sockets) {
       if (ws.readyState === ws.OPEN) {
-        ws.send(JSON.stringify({ v: 1, type: "room.ended", roomId: id, reason }));
+        ws.send(JSON.stringify({ v: 1, type: "room.ended", roomId: id, reason, disconnectCode }));
       }
     }
     s.controller = null;

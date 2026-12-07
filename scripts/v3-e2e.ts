@@ -162,7 +162,7 @@ async function main() {
   try {
     bootServer();
     const health = await waitServer();
-    check("server health v0.3.0", health.ok === true && health.version === "0.3.0");
+    check("server health v0.3+", health.ok === true && typeof health.version === "string" && /^0\.[3-9]\./.test(health.version));
 
     // Register & login
     await fetch(`${BASE}/api/register`, {

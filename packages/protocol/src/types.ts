@@ -579,6 +579,7 @@ export const V2_MESSAGE_TYPES = [
   "clipboard.sync",
   "file.list.req", "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
   "pty.open", "pty.opened", "pty.data", "pty.resize", "pty.close",
+  "pty.detach", "pty.attach", "pty.list", "pty.sessions",
   "media.feedback",
   "gamepad.state", "input.shortcut",
   // v3 additions (additive-only)
@@ -602,7 +603,7 @@ const AGENT_TO_SERVER = new Set<string>([
   "display.info",
   "clipboard.sync",
   "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
-  "pty.opened", "pty.data", "pty.close",
+  "pty.opened", "pty.data", "pty.close", "pty.sessions",
   // v3 additions
   "capabilities.report",
   "tunnel.opened", "tunnel.close", "tunnel.error",
@@ -617,7 +618,7 @@ const SERVER_TO_AGENT = new Set<string>([
   "display.list", "display.select",
   "clipboard.sync",
   "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
-  "pty.open", "pty.data", "pty.resize", "pty.close",
+  "pty.open", "pty.data", "pty.resize", "pty.close", "pty.detach", "pty.attach", "pty.list",
   "media.feedback", "gamepad.state", "input.shortcut",
   // v3 additions
   "codec.select",
@@ -632,7 +633,7 @@ const SERVER_TO_CONTROLLER = new Set<string>([
   "display.info",
   "clipboard.sync",
   "file.list.res", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
-  "pty.opened", "pty.data", "pty.close",
+  "pty.opened", "pty.data", "pty.close", "pty.sessions",
   // v3 additions
   "capabilities.report",
   "tunnel.opened", "tunnel.close", "tunnel.error",
@@ -647,7 +648,7 @@ const CONTROLLER_TO_SERVER = new Set<string>([
   "display.list", "display.select",
   "clipboard.sync",
   "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error",
-  "pty.open", "pty.data", "pty.resize", "pty.close",
+  "pty.open", "pty.data", "pty.resize", "pty.close", "pty.detach", "pty.attach", "pty.list",
   "media.feedback", "gamepad.state", "input.shortcut",
   // v3 additions
   "codec.select",

@@ -62,6 +62,9 @@ const CONTROLLER_ONLY_V2 = new Set<string>([
   "pty.data",
   "pty.resize",
   "pty.close",
+  "pty.detach",
+  "pty.attach",
+  "pty.list",
   "gamepad.state",
   "input.shortcut",
   "codec.select",
@@ -325,6 +328,7 @@ export class RelayHub {
       case "room.end": {
         const room = this.rooms.get(msg.roomId);
         if (room && (room.controller === ws || room.agent === ws)) {
+          this.maybeLockOnDisconnect(room, state?.username ?? "-");
           this.store.audit("room.end", state?.username ?? "-", { deviceId: room.deviceId, detail: `room=${room.id}` });
           this.rooms.end(room.id, "ended by controller");
           if (state) {
@@ -682,6 +686,15 @@ export class RelayHub {
     if (this.isOpen(sock)) sock.send(JSON.stringify(obj));
   }
 
+  private maybeLockOnDisconnect(room: Room, actor: string) {
+    const prefs = this.store.getDevicePreferences(room.deviceId);
+    if (!prefs?.disconnectLock) return;
+    if (room.agent && this.isOpen(room.agent)) {
+      this.send(room.agent, { v: 1, type: "room.command.set", roomId: room.id, command: { kind: "lock" } });
+    }
+    this.store.audit("device.disconnect_lock", actor, { deviceId: room.deviceId, detail: `room=${room.id}` });
+  }
+
   private onClose(sock: RoleSocket) {
     // Clean up any pending guest request held by this socket.
     for (const [gid, entry] of this.pendingGuestSockets) {
@@ -691,6 +704,11 @@ export class RelayHub {
     if (cState) {
       this.controllers.delete(sock);
       const affected = this.rooms.roomsOfController(sock);
+      for (const r of affected) {
+        if (r.members.size <= 1) {
+          this.maybeLockOnDisconnect(r, cState.username);
+        }
+      }
       this.rooms.detachController(sock);
       for (const r of affected) {
         if (this.rooms.get(r.id)) this.broadcastMembers(r);

@@ -31,7 +31,7 @@ import { AbrController } from "./abr.ts";
 import { listDisplays, selectDisplay, activeIndexGet } from "./displays.ts";
 import { Clipboard } from "./clipboard.ts";
 import { FileTransferManager, CHUNK_SIZE } from "./files.ts";
-import { spawnShell, writePty, resizePty, closePty, type PtySession } from "./pty.ts";
+import { PtyMuxManager } from "./pty-mux.ts";
 import { E2eeSession } from "./e2ee.ts";
 import { H264Encoder } from "./h264.ts";
 import { AudioStreamer } from "./audio.ts";
@@ -52,6 +52,7 @@ import {
   encodeFileChunkPayload,
   transferIdHash,
   tunnelIdHash,
+  evaluateCodecPolicy,
   type AgentMessage,
   type InputEvent,
   type Quality,
@@ -128,7 +129,18 @@ const encoder = new TileDiffEncoder();
 const abr = new AbrController();
 const clipboard = new Clipboard();
 const files = new FileTransferManager(FILE_ROOT);
-const ptys = new Map<string, PtySession>();
+const ptyMux = new PtyMuxManager({
+  onData: (roomId, ptyId, chunk) => {
+    if (session && session.id === roomId) {
+      send({ v: PROTOCOL_VERSION, type: "pty.data", roomId, ptyId, data: chunk.toString("base64") });
+    }
+  },
+  onExit: (roomId, ptyId) => {
+    if (roomId && session && session.id === roomId) {
+      send({ v: PROTOCOL_VERSION, type: "pty.close", roomId, ptyId });
+    }
+  },
+});
 /** transferIdHash -> transferId (for inbound binary FILE_CHUNK routing) */
 const transferHashMap = new Map<number, string>();
 let e2ee: E2eeSession | null = null;
@@ -552,52 +564,53 @@ function handleMessage(msg: Record<string, unknown>) {
       break;
     }
 
-    // --- v2: Remote terminal PTY bridge ---
+    // --- v2 + v4: Persistent detachable remote terminal PTY mux (uuyc-mux parity) ---
     case "pty.open": {
       if (!session) break;
       const roomId = session.id;
       const cols = typeof msg.cols === "number" ? msg.cols : 80;
       const rows = typeof msg.rows === "number" ? msg.rows : 24;
       const cwd = typeof msg.cwd === "string" ? msg.cwd : undefined;
-      const p = spawnShell(cols, rows, cwd);
-      ptys.set(p.ptyId, p);
-      if (p.proc) {
-        const push = (chunk: Buffer) => {
-          if (!p.killed && session && session.id === roomId) {
-            send({ v: PROTOCOL_VERSION, type: "pty.data", roomId, ptyId: p.ptyId, data: chunk.toString("base64") });
-          }
-        };
-        p.proc.stdout.on("data", push);
-        p.proc.stderr.on("data", push);
-        p.proc.on("exit", () => {
-          ptys.delete(p.ptyId);
-          if (session && session.id === roomId) {
-            send({ v: PROTOCOL_VERSION, type: "pty.close", roomId, ptyId: p.ptyId });
-          }
-        });
-      }
-      send({ v: PROTOCOL_VERSION, type: "pty.opened", roomId, ptyId: p.ptyId });
+      const name = typeof msg.name === "string" ? msg.name : undefined;
+      const info = ptyMux.open({ roomId, name, cols, rows, cwd });
+      send({ v: PROTOCOL_VERSION, type: "pty.opened", roomId, ptyId: info.ptyId, name: info.name });
       break;
     }
     case "pty.data": {
-      const p = ptys.get(String(msg.ptyId ?? ""));
-      if (p && typeof msg.data === "string") {
-        writePty(p, Buffer.from(msg.data, "base64"));
+      if (typeof msg.data === "string") {
+        ptyMux.write(String(msg.ptyId ?? ""), Buffer.from(msg.data, "base64"));
       }
       break;
     }
     case "pty.resize": {
-      const p = ptys.get(String(msg.ptyId ?? ""));
-      if (p) resizePty(p, Number(msg.cols ?? 80), Number(msg.rows ?? 24));
+      ptyMux.resize(String(msg.ptyId ?? ""), Number(msg.cols ?? 80), Number(msg.rows ?? 24));
       break;
     }
     case "pty.close": {
+      ptyMux.close(String(msg.ptyId ?? ""));
+      break;
+    }
+    case "pty.detach": {
+      if (!session) break;
+      ptyMux.detach(String(msg.ptyId ?? ""));
+      send({ v: PROTOCOL_VERSION, type: "pty.sessions", roomId: session.id, sessions: ptyMux.list() });
+      break;
+    }
+    case "pty.attach": {
+      if (!session) break;
       const ptyId = String(msg.ptyId ?? "");
-      const p = ptys.get(ptyId);
-      if (p) {
-        closePty(p);
-        ptys.delete(ptyId);
+      const attached = ptyMux.attach(ptyId, session.id);
+      if (attached) {
+        send({ v: PROTOCOL_VERSION, type: "pty.opened", roomId: session.id, ptyId: attached.info.ptyId, name: attached.info.name, reattached: true });
+        if (attached.scrollback.length > 0) {
+          send({ v: PROTOCOL_VERSION, type: "pty.data", roomId: session.id, ptyId, data: attached.scrollback.toString("base64"), replay: true });
+        }
       }
+      break;
+    }
+    case "pty.list": {
+      if (!session) break;
+      send({ v: PROTOCOL_VERSION, type: "pty.sessions", roomId: session.id, sessions: ptyMux.list() });
       break;
     }
 
@@ -814,6 +827,13 @@ function startSession(roomId: string, quality: Quality) {
     fps: eff.fps,
   });
   send({ v: PROTOCOL_VERSION, type: "display.info", roomId, displays: listDisplays(), current: activeIndexGet() });
+  const policyDecision = evaluateCodecPolicy({
+    role: "controlled",
+    platform: (hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux"),
+    cpuCores: hostCapabilities.cpuCores,
+    headless: !hostCapabilities.displayServer,
+    hasHwH264: hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi,
+  });
   send({
     v: PROTOCOL_VERSION,
     type: "capabilities.report",
@@ -824,7 +844,8 @@ function startSession(roomId: string, quality: Quality) {
       .filter(([k, v]) => k !== "preferred" && v === true)
       .map(([k]) => k),
     maxFps: hostCapabilities.codecPolicy.maxFps,
-    abilities: hostCapabilities.abilities,
+    abilities: { ...hostCapabilities.abilities, persistent_pty_mux: true, declarative_codec_policy: true },
+    policyDecision,
     capabilities: hostCapabilities,
   });
   restartCaptureTimer();
@@ -835,8 +856,8 @@ function stopSession(reason: string) {
   const id = session.id;
   if (session.timer) clearInterval(session.timer);
   session.timer = null;
-  for (const p of ptys.values()) closePty(p);
-  ptys.clear();
+  // Detach persistent PTY sessions instead of killing them (uuyc-mux parity).
+  ptyMux.detachRoom(id);
   e2ee = null;
   h264.stop();
   audioStreamer.stop();
@@ -1062,6 +1083,7 @@ process.on("SIGINT", () => {
   shuttingDown = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   stopSession("shutdown");
+  ptyMux.closeAll();
   if (ws) ws.close();
   process.exit(0);
 });
@@ -1069,6 +1091,7 @@ process.on("SIGTERM", () => {
   shuttingDown = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   stopSession("shutdown");
+  ptyMux.closeAll();
   if (ws) ws.close();
   process.exit(0);
 });

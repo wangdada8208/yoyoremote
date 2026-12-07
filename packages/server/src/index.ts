@@ -13,6 +13,8 @@ import { Auth } from "./auth.ts";
 import { RoomManager } from "./rooms.ts";
 import { Hub } from "./hub.ts";
 import { isValidMac, sendMagicPacket } from "./wol.ts";
+import { RateLimiter, clientIp } from "./ratelimit.ts";
+import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } from "@yoyoremote/protocol";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = join(__dirname, "..", "..", "..", "apps", "controller");
@@ -24,6 +26,19 @@ const STARTED_AT = Date.now();
 const store = new Store();
 const auth = new Auth(store);
 const rooms = new RoomManager();
+const authLimiter = new RateLimiter({
+  windowMs: Number(process.env.YOYO_RATE_LIMIT_WINDOW_MS ?? 60_000),
+  maxRequests: Number(process.env.YOYO_RATE_LIMIT_MAX ?? 60),
+  blockDurationMs: Number(process.env.YOYO_RATE_LIMIT_BLOCK_MS ?? 15_000),
+});
+
+function enforceRateLimit(req: http.IncomingMessage, res: http.ServerResponse, bucket: string): boolean {
+  const r = authLimiter.check(`${bucket}:${clientIp(req)}`);
+  if (r.allowed) return true;
+  res.setHeader("Retry-After", String(Math.max(1, Math.ceil(r.retryAfterMs / 1000))));
+  json(res, 429, { ok: false, error: "请求过于频繁，请稍后重试", retryAfterMs: r.retryAfterMs });
+  return false;
+}
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -70,7 +85,7 @@ async function handleApi(
     return json(res, 200, {
       ok: true,
       service: "yoyoremote",
-      version: "0.3.0",
+      version: "0.4.0",
       persistent: store.persistent,
       uptimeMs: Date.now() - STARTED_AT,
     });
@@ -78,6 +93,7 @@ async function handleApi(
 
   if (pathname === "/api/metrics" && req.method === "GET") {
     const m = hub.getMetrics();
+    const rl = authLimiter.stats();
     if (searchParams.get("format") === "prometheus") {
       const lines = [
         "# TYPE yoyoremote_online_agents gauge",
@@ -98,15 +114,20 @@ async function handleApi(
         `yoyoremote_tunnel_bytes_total ${m.tunnelBytes}`,
         "# TYPE yoyoremote_tunnel_frames_total counter",
         `yoyoremote_tunnel_frames_total ${m.tunnelFrames}`,
+        "# TYPE yoyoremote_ratelimit_rejected_total counter",
+        `yoyoremote_ratelimit_rejected_total ${rl.totalRejected}`,
+        "# TYPE yoyoremote_ratelimit_tracked_keys gauge",
+        `yoyoremote_ratelimit_tracked_keys ${rl.trackedKeys}`,
       ];
       res.writeHead(200, { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" });
       res.end(lines.join("\n") + "\n");
       return;
     }
-    return json(res, 200, { ok: true, ...m });
+    return json(res, 200, { ok: true, ...m, rateLimit: rl });
   }
 
   if (pathname === "/api/register" && req.method === "POST") {
+    if (!enforceRateLimit(req, res, "register")) return;
     const body = await readJson(req);
     const { username, password } = body ?? {};
     if (typeof username !== "string" || typeof password !== "string") {
@@ -119,6 +140,7 @@ async function handleApi(
   }
 
   if (pathname === "/api/login" && req.method === "POST") {
+    if (!enforceRateLimit(req, res, "login")) return;
     const body = await readJson(req);
     const { username, password } = body ?? {};
     if (typeof username !== "string" || typeof password !== "string") {
@@ -391,8 +413,33 @@ async function handleApi(
     return;
   }
 
+  // Declarative codec policy (v4: mirrors UU streamer-config.json 3-tuple rules)
+  if (pathname === "/api/v1/codec-policy" && req.method === "GET") {
+    return json(res, 200, { ok: true, policy: loadDefaultCodecPolicy() });
+  }
+
+  if (pathname === "/api/v1/codec-policy/evaluate" && req.method === "POST") {
+    const body = (await readJson(req)) ?? {};
+    const profile: HardwareProfile = {
+      role: body.role === "controlled" ? "controlled" : "controller",
+      platform:
+        body.platform === "windows" || body.platform === "linux" || body.platform === "macos" || body.platform === "android"
+          ? body.platform
+          : "linux",
+      gpuName: typeof body.gpuName === "string" ? body.gpuName : undefined,
+      brand: typeof body.brand === "string" ? body.brand : undefined,
+      model: typeof body.model === "string" ? body.model : undefined,
+      driverYear: typeof body.driverYear === "number" ? body.driverYear : undefined,
+      cpuCores: typeof body.cpuCores === "number" ? body.cpuCores : undefined,
+      headless: typeof body.headless === "boolean" ? body.headless : undefined,
+      hasHwH264: typeof body.hasHwH264 === "boolean" ? body.hasHwH264 : undefined,
+    };
+    return json(res, 200, { ok: true, decision: evaluateCodecPolicy(profile) });
+  }
+
   // QR-code login (mirrors UU /api/v1/qrcode/* flow)
   if (pathname === "/api/v1/qrcode/gen/login" && req.method === "POST") {
+    if (!enforceRateLimit(req, res, "qr")) return;
     const ticket = store.createQrTicket();
     return json(res, 200, {
       ok: true,

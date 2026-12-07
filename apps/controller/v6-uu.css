@@ -1,0 +1,816 @@
+/* ==========================================================================
+   YoYoRemote v6 — UU Remote 4.50 Parity Theme
+   Obsidian-dark surface + electric-cyan accent, glassmorphism floating chrome.
+   Loaded AFTER /style.css; every rule is additive or a safe override.
+   ========================================================================== */
+
+:root {
+  /* --- UU 4.50 palette ---------------------------------------------------- */
+  --uu-obsidian: #0b0f19;
+  --uu-obsidian-2: #101626;
+  --uu-obsidian-3: #151d31;
+  --uu-cyan: #00c8ff;
+  --uu-cyan-deep: #0070f3;
+  --uu-glass: rgba(16, 22, 38, 0.62);
+  --uu-glass-strong: rgba(11, 15, 25, 0.82);
+  --uu-glass-border: rgba(0, 200, 255, 0.22);
+  --uu-glass-highlight: rgba(255, 255, 255, 0.06);
+  --uu-text: #e8f1fb;
+  --uu-text-dim: #7e8ba3;
+  --uu-ok: #2fd67a;
+  --uu-warn: #ffb020;
+  --uu-danger: #ff4d5e;
+
+  /* Aliases so legacy /style.css consumers pick up the v6 look */
+  --bg: var(--uu-obsidian);
+  --bg-soft: var(--uu-obsidian-2);
+  --card: var(--uu-obsidian-3);
+  --border: rgba(0, 200, 255, 0.18);
+  --text: var(--uu-text);
+  --text-dim: var(--uu-text-dim);
+  --accent: var(--uu-cyan-deep);
+  --accent-2: var(--uu-cyan);
+  --ok: var(--uu-ok);
+  --warn: var(--uu-warn);
+  --danger: var(--uu-danger);
+
+  --uu-blur: 18px;
+  --uu-radius: 14px;
+  --uu-pill-radius: 999px;
+  --uu-shadow: 0 12px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --uu-glow: 0 0 0 1px var(--uu-glass-border), 0 0 24px rgba(0, 200, 255, 0.18);
+}
+
+/* --- Base --------------------------------------------------------------- */
+
+body {
+  background:
+    radial-gradient(1100px 620px at 15% -10%, rgba(0, 112, 243, 0.16), transparent 62%),
+    radial-gradient(900px 560px at 110% 112%, rgba(0, 200, 255, 0.12), transparent 60%),
+    var(--uu-obsidian);
+  color: var(--uu-text);
+}
+
+::selection {
+  background: rgba(0, 200, 255, 0.35);
+  color: #ffffff;
+}
+
+/* Thin glassy scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(0, 200, 255, 0.35) transparent;
+}
+*::-webkit-scrollbar { width: 8px; height: 8px; }
+*::-webkit-scrollbar-thumb {
+  background: rgba(0, 200, 255, 0.30);
+  border-radius: var(--uu-pill-radius);
+}
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* ==========================================================================
+   1. Floating pill toolbar (glassmorphic)
+   ========================================================================== */
+
+.uu-floating-pill {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 900;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: var(--uu-pill-radius);
+  background: var(--uu-glass);
+  border: 1px solid var(--uu-glass-border);
+  box-shadow: var(--uu-shadow), inset 0 1px 0 var(--uu-glass-highlight);
+  -webkit-backdrop-filter: blur(var(--uu-blur)) saturate(1.4);
+  backdrop-filter: blur(var(--uu-blur)) saturate(1.4);
+  transition: transform 0.22s ease, box-shadow 0.22s ease, opacity 0.22s ease;
+}
+
+.uu-floating-pill:hover {
+  box-shadow: var(--uu-shadow), var(--uu-glow), inset 0 1px 0 var(--uu-glass-highlight);
+}
+
+.uu-floating-pill.is-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(-50%) translateY(16px);
+}
+
+.uu-floating-pill__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: var(--uu-pill-radius);
+  background: transparent;
+  color: var(--uu-text-dim);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+
+.uu-floating-pill__btn:hover {
+  background: rgba(0, 200, 255, 0.14);
+  color: var(--uu-cyan);
+}
+
+.uu-floating-pill__btn:active {
+  transform: scale(0.94);
+}
+
+.uu-floating-pill__btn.is-active {
+  background: linear-gradient(135deg, var(--uu-cyan-deep), var(--uu-cyan));
+  color: #04121f;
+  box-shadow: 0 0 16px rgba(0, 200, 255, 0.45);
+}
+
+.uu-floating-pill__divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 6px 4px;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    var(--uu-glass-border),
+    transparent
+  );
+}
+
+.uu-floating-pill__label {
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--uu-text-dim);
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   2. Annotation overlay (canvas + color/width/mode bar)
+   ========================================================================== */
+
+.annotate-canvas {
+  position: fixed;
+  inset: 0;
+  z-index: 800;
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  cursor: crosshair;
+  touch-action: none;
+  background: transparent;
+}
+
+.annotate-canvas[hidden] {
+  display: none;
+}
+
+.annotate-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+  z-index: 810;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 16px;
+  border-radius: var(--uu-radius);
+  background: var(--uu-glass-strong);
+  border: 1px solid var(--uu-glass-border);
+  box-shadow: var(--uu-shadow), inset 0 1px 0 var(--uu-glass-highlight);
+  -webkit-backdrop-filter: blur(var(--uu-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--uu-blur)) saturate(1.3);
+  animation: uu-bar-rise 0.25s ease;
+}
+
+@keyframes uu-bar-rise {
+  from { opacity: 0; transform: translateX(-50%) translateY(12px); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+.annotate-bar[hidden] {
+  display: none;
+}
+
+.annotate-swatch {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.annotate-swatch:hover {
+  transform: scale(1.12);
+}
+
+.annotate-swatch.is-selected {
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px var(--uu-cyan), 0 0 12px rgba(0, 200, 255, 0.5);
+}
+
+.annotate-bar__width {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  color: var(--uu-text-dim);
+  font-size: 12px;
+}
+
+.annotate-bar__width input[type="range"] {
+  width: 96px;
+  accent-color: var(--uu-cyan);
+}
+
+.annotate-bar__mode {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--uu-pill-radius);
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.annotate-bar__mode button {
+  border: none;
+  border-radius: var(--uu-pill-radius);
+  padding: 6px 12px;
+  background: transparent;
+  color: var(--uu-text-dim);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.annotate-bar__mode button.is-active {
+  background: linear-gradient(135deg, var(--uu-cyan-deep), var(--uu-cyan));
+  color: #04121f;
+  font-weight: 600;
+}
+
+.annotate-bar__clear {
+  border: 1px solid rgba(255, 77, 94, 0.45);
+  border-radius: var(--uu-pill-radius);
+  padding: 6px 14px;
+  background: transparent;
+  color: var(--uu-danger);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.annotate-bar__clear:hover {
+  background: rgba(255, 77, 94, 0.15);
+}
+
+/* ==========================================================================
+   3. Virtual full keyboard
+   ========================================================================== */
+
+.vkb-panel {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 950;
+  padding: 12px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  background: var(--uu-glass-strong);
+  border-top: 1px solid var(--uu-glass-border);
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.5);
+  -webkit-backdrop-filter: blur(var(--uu-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--uu-blur)) saturate(1.3);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+
+.vkb-panel[hidden] {
+  display: none;
+}
+
+.vkb-row {
+  display: flex;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.vkb-key {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 64px;
+  height: 46px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
+  color: var(--uu-text);
+  font-size: 15px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.1s ease, transform 0.06s ease, box-shadow 0.1s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.vkb-key:hover {
+  background: rgba(0, 200, 255, 0.14);
+  border-color: var(--uu-glass-border);
+}
+
+.vkb-key:active,
+.vkb-key.is-pressed {
+  transform: translateY(1px) scale(0.97);
+  background: linear-gradient(135deg, var(--uu-cyan-deep), var(--uu-cyan));
+  color: #04121f;
+  box-shadow: 0 0 14px rgba(0, 200, 255, 0.4);
+}
+
+/* Sticky modifier keys (Ctrl / Alt / Shift / Win) */
+.vkb-key.sticky {
+  border-color: rgba(0, 200, 255, 0.5);
+  background: rgba(0, 112, 243, 0.18);
+  color: var(--uu-cyan);
+  box-shadow: inset 0 0 0 1px rgba(0, 200, 255, 0.35);
+}
+
+.vkb-key.sticky.is-active {
+  background: linear-gradient(135deg, var(--uu-cyan-deep), var(--uu-cyan));
+  color: #04121f;
+  box-shadow: 0 0 18px rgba(0, 200, 255, 0.55);
+}
+
+.vkb-key--wide { max-width: 96px; }
+.vkb-key--space { max-width: 320px; flex: 3 1 0; }
+
+/* ===========================================================================
+   4. Virtual trackpad
+   =========================================================================== */
+
+.trackpad-panel {
+  position: fixed;
+  right: 16px;
+  bottom: 96px;
+  z-index: 940;
+  width: min(320px, calc(100vw - 32px));
+  padding: 14px;
+  border-radius: var(--uu-radius);
+  background: var(--uu-glass);
+  border: 1px solid var(--uu-glass-border);
+  box-shadow: var(--uu-shadow), inset 0 1px 0 var(--uu-glass-highlight);
+  -webkit-backdrop-filter: blur(var(--uu-blur)) saturate(1.3);
+  backdrop-filter: blur(var(--uu-blur)) saturate(1.3);
+}
+
+.trackpad-panel[hidden] {
+  display: none;
+}
+
+.trackpad-surface {
+  position: relative;
+  height: 180px;
+  border-radius: 10px;
+  background:
+    radial-gradient(120% 120% at 50% 0%, rgba(0, 200, 255, 0.10), transparent 55%),
+    rgba(0, 0, 0, 0.42);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  cursor: grab;
+  touch-action: none;
+  overflow: hidden;
+}
+
+.trackpad-surface:active {
+  cursor: grabbing;
+  border-color: var(--uu-glass-border);
+  box-shadow: inset 0 0 24px rgba(0, 200, 255, 0.12);
+}
+
+.trackpad-surface__ripple {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  margin: -22px 0 0 -22px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(0, 200, 255, 0.35), transparent 70%);
+  pointer-events: none;
+}
+
+.trackpad-panel__buttons {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.trackpad-panel__buttons button {
+  flex: 1;
+  height: 38px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--uu-text-dim);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.trackpad-panel__buttons button:hover,
+.trackpad-panel__buttons button.is-pressed {
+  background: rgba(0, 200, 255, 0.16);
+  color: var(--uu-cyan);
+}
+
+/* ===========================================================================
+   5. Graded disconnect banner (info | warn | error)
+   =========================================================================== */
+
+.disconnect-banner {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%) translateY(-8px);
+  z-index: 990;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 12px 18px;
+  border-radius: var(--uu-radius);
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--uu-text);
+  background: var(--uu-glass-strong);
+  border: 1px solid var(--uu-glass-border);
+  box-shadow: var(--uu-shadow), inset 0 1px 0 var(--uu-glass-highlight);
+  -webkit-backdrop-filter: blur(var(--uu-blur));
+  backdrop-filter: blur(var(--uu-blur));
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.25s ease, transform 0.25s ease;
+}
+
+.disconnect-banner.is-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0);
+}
+
+.disconnect-banner[data-severity="info"] {
+  border-color: rgba(0, 200, 255, 0.35);
+  box-shadow: var(--uu-shadow), 0 0 20px rgba(0, 200, 255, 0.16);
+}
+.disconnect-banner[data-severity="info"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--uu-cyan);
+  box-shadow: 0 0 8px var(--uu-cyan);
+  flex: none;
+}
+
+.disconnect-banner[data-severity="warn"] {
+  border-color: rgba(255, 176, 32, 0.45);
+  box-shadow: var(--uu-shadow), 0 0 20px rgba(255, 176, 32, 0.18);
+}
+.disconnect-banner[data-severity="warn"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--uu-warn);
+  box-shadow: 0 0 8px var(--uu-warn);
+  flex: none;
+}
+
+.disconnect-banner[data-severity="error"] {
+  border-color: rgba(255, 77, 94, 0.5);
+  box-shadow: var(--uu-shadow), 0 0 24px rgba(255, 77, 94, 0.22);
+  animation: disconnect-banner-shake 0.4s ease;
+}
+.disconnect-banner[data-severity="error"]::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--uu-danger);
+  box-shadow: 0 0 8px var(--uu-danger);
+  flex: none;
+}
+
+@keyframes disconnect-banner-shake {
+  0%, 100% { transform: translateX(-50%) translateY(0); }
+  25%      { transform: translateX(calc(-50% - 4px)) translateY(0); }
+  75%      { transform: translateX(calc(-50% + 4px)) translateY(0); }
+}
+
+/* ===========================================================================
+   6. PTY mux session pills
+   =========================================================================== */
+
+.pty-mux-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+  list-style: none;
+  margin: 0;
+}
+
+.pty-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.pty-row + .pty-row {
+  margin-top: 6px;
+}
+
+.pty-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--uu-pill-radius);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--uu-cyan);
+  background: rgba(0, 200, 255, 0.10);
+  border: 1px solid rgba(0, 200, 255, 0.30);
+  cursor: pointer;
+  transition: background 0.15s ease, box-shadow 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.pty-pill:hover {
+  background: rgba(0, 200, 255, 0.18);
+  box-shadow: 0 0 12px rgba(0, 200, 255, 0.25);
+}
+
+.pty-pill.is-active {
+  background: linear-gradient(135deg, var(--uu-cyan-deep), var(--uu-cyan));
+  color: #04121f;
+  border-color: transparent;
+  box-shadow: 0 0 16px rgba(0, 200, 255, 0.45);
+}
+
+.pty-pill .pty-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.85;
+}
+
+.pty-pill.is-connected .pty-pill__dot {
+  background: var(--uu-ok);
+  box-shadow: 0 0 6px var(--uu-ok);
+}
+
+.pty-pill.is-disconnected {
+  color: var(--uu-text-dim);
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.08);
+}
+
+/* ===========================================================================
+   7. Codec policy chips
+   =========================================================================== */
+
+.policy-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: var(--uu-pill-radius);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--uu-text-dim);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  transition: all 0.18s ease;
+  cursor: default;
+}
+
+.policy-chip--active {
+  color: var(--uu-cyan);
+  background: rgba(0, 200, 255, 0.12);
+  border-color: rgba(0, 200, 255, 0.40);
+  box-shadow: 0 0 10px rgba(0, 200, 255, 0.2);
+}
+
+.policy-chip--warn {
+  color: var(--uu-warn);
+  background: rgba(255, 176, 32, 0.10);
+  border-color: rgba(255, 176, 32, 0.40);
+}
+
+.policy-chip--blocked {
+  color: var(--uu-danger);
+  background: rgba(255, 77, 94, 0.10);
+  border-color: rgba(255, 77, 94, 0.40);
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+.policy-chip__icon {
+  font-size: 12px;
+  line-height: 1;
+}
+
+/* ===========================================================================
+   8. Recording indicator pulse
+   =========================================================================== */
+
+@keyframes yoyo-rec-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(255, 77, 94, 0.55); opacity: 1; }
+  70%  { box-shadow: 0 0 0 10px rgba(255, 77, 94, 0); opacity: 0.85; }
+  100% { box-shadow: 0 0 0 0 rgba(255, 77, 94, 0); opacity: 1; }
+}
+
+.yoyo-rec-indicator,
+.rec-indicator,
+[data-recording="true"] .rec-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: var(--uu-pill-radius);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--uu-danger);
+  background: rgba(255, 77, 94, 0.12);
+  border: 1px solid rgba(255, 77, 94, 0.4);
+}
+
+.yoyo-rec-indicator::before,
+.rec-indicator::before,
+[data-recording="true"] .rec-dot::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--uu-danger);
+  animation: yoyo-rec-pulse 1.6s ease-out infinite;
+}
+
+/* ==========================================================================
+   9. Mobile responsive (<= 768px)
+   ========================================================================== */
+
+@media (max-width: 768px) {
+  /* Floating pill becomes a full-width dock above the safe area */
+  .uu-floating-pill {
+    left: 8px;
+    right: 8px;
+    bottom: calc(8px + env(safe-area-inset-bottom, 0px));
+    transform: none;
+    width: auto;
+    justify-content: space-around;
+    padding: 6px 8px;
+    border-radius: 18px;
+  }
+
+  .uu-floating-pill.is-hidden {
+    transform: translateY(120%);
+  }
+
+  .uu-floating-pill__btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .uu-floating-pill__label {
+    display: none;
+  }
+
+  /* Annotation bar sits above the dock, scrollable if crowded */
+  .annotate-bar {
+    bottom: calc(76px + env(safe-area-inset-bottom, 0px));
+    left: 8px;
+    right: 8px;
+    transform: none;
+    max-width: none;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .annotate-bar::-webkit-scrollbar { display: none; }
+
+  @keyframes uu-bar-rise {
+    from { opacity: 0; transform: translateY(12px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+
+  .annotate-swatch {
+    width: 30px;
+    height: 30px;
+    flex: none;
+  }
+
+  /* Trackpad docks above the keyboard on small screens */
+  .trackpad-panel {
+    right: 8px;
+    left: 8px;
+    bottom: calc(150px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+  }
+
+  .trackpad-surface {
+    height: 150px;
+  }
+
+  /* Keyboard keys grow for thumbs */
+  .vkb-key {
+    height: 52px;
+    font-size: 16px;
+    border-radius: 12px;
+  }
+
+  .vkb-row {
+    gap: 5px;
+    margin-bottom: 5px;
+  }
+
+  /* Disconnect banner spans the viewport edge-to-edge */
+  .disconnect-banner {
+    top: calc(8px + env(safe-area-inset-top, 0px));
+    left: 8px;
+    right: 8px;
+    max-width: none;
+    transform: translateY(-8px);
+  }
+
+  .disconnect-banner.is-visible {
+    transform: translateY(0);
+  }
+
+  @keyframes disconnect-banner-shake {
+    0%, 100% { transform: translateY(0); }
+    25%      { transform: translateX(-4px) translateY(0); }
+    75%      { transform: translateX(4px) translateY(0); }
+  }
+
+  /* PTY pills scroll horizontally instead of wrapping on small screens */
+  .pty-mux-list {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding: 6px 0;
+  }
+  .pty-mux-list::-webkit-scrollbar { display: none; }
+
+  .pty-pill {
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+
+  .policy-chip {
+    padding: 5px 12px;
+    font-size: 12px;
+  }
+}
+
+/* Very small screens: tighten the virtual keyboard further */
+@media (max-width: 400px) {
+  .vkb-key {
+    height: 46px;
+    font-size: 14px;
+  }
+  .vkb-key--space {
+    max-width: 200px;
+  }
+}
+
+/* Reduced motion: keep the UU glow, drop the movement */
+@media (prefers-reduced-motion: reduce) {
+  .uu-floating-pill,
+  .annotate-bar,
+  .disconnect-banner {
+    transition: none;
+    animation: none;
+  }
+  .yoyo-rec-indicator::before,
+  .rec-indicator::before,
+  [data-recording="true"] .rec-dot::before {
+    animation-duration: 3.2s;
+  }
+}

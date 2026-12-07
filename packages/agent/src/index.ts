@@ -24,6 +24,9 @@
  */
 import { WebSocket } from "ws";
 import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createCapture, type CaptureAdapter } from "./capture.ts";
 import { createInput, SyntheticInput, type InputAdapter } from "./input.ts";
 import { TileDiffEncoder } from "./encoder.ts";
@@ -38,6 +41,7 @@ import { AudioStreamer } from "./audio.ts";
 import { detectCapabilities, capabilitiesDigest } from "./capabilities.ts";
 import { TunnelEngine } from "./tunnel.ts";
 import { QosEngine } from "./qos.ts";
+import { SessionRecorder } from "./recorder.ts";
 import {
   PROTOCOL_VERSION,
   QUALITY_PRESETS,
@@ -86,6 +90,7 @@ const CODEC: "tile" | "rgba" | "h264" =
   CODEC_RAW === "rgba" ? "rgba" : CODEC_RAW === "h264" ? "h264" : "tile";
 const ALLOW_LAN_TUNNEL = process.argv.includes("--allow-lan-tunnel");
 const FILE_ROOT = arg("file-root", process.cwd());
+const RECORD_DIR = arg("record-dir", join(tmpdir(), "yoyoremote-recordings"));
 
 function osName(): string {
   const p = process.platform;
@@ -144,6 +149,7 @@ const ptyMux = new PtyMuxManager({
 /** transferIdHash -> transferId (for inbound binary FILE_CHUNK routing) */
 const transferHashMap = new Map<number, string>();
 let e2ee: E2eeSession | null = null;
+let recorder: SessionRecorder | null = null;
 let clipSeq = 0;
 
 let session: ActiveSession | null = null;
@@ -271,6 +277,9 @@ function send(msg: AgentMessage | Record<string, unknown>) {
 }
 
 function sendBinary(buf: Buffer) {
+  if (recorder && recorder.stats.recording) {
+    recorder.recordFrame(buf);
+  }
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf, { binary: true });
 }
 
@@ -484,6 +493,42 @@ function handleMessage(msg: Record<string, unknown>) {
       }
       break;
     }
+    case "clipboard.image": {
+      if (!session) break;
+      const b64 = typeof msg.base64 === "string" ? msg.base64 : "";
+      if (b64.length === 0) {
+        const img = clipboard.readImage();
+        if (img) {
+          send({
+            v: PROTOCOL_VERSION,
+            type: "clipboard.image",
+            roomId: session.id,
+            direction: "to_controller",
+            mime: img.mime,
+            base64: img.data.toString("base64"),
+            sha256: img.sha256,
+          });
+        }
+      } else {
+        const mime = msg.mime === "image/jpeg" || msg.mime === "image/webp" ? msg.mime : "image/png";
+        const buf = Buffer.from(b64, "base64");
+        if (!clipboard.isImageEcho(buf)) {
+          const r = clipboard.writeImage(mime, buf);
+          if (r.ok && r.sha256) {
+            send({
+              v: PROTOCOL_VERSION,
+              type: "clipboard.image",
+              roomId: session.id,
+              direction: "to_controller",
+              mime,
+              base64: b64,
+              sha256: r.sha256,
+            });
+          }
+        }
+      }
+      break;
+    }
 
     // --- v2: Sandboxed chunked file transfer ---
     case "file.list.req": {
@@ -561,6 +606,77 @@ function handleMessage(msg: Record<string, unknown>) {
       const transferId = String(msg.transferId ?? "");
       files.cancel(transferId);
       transferHashMap.delete(transferIdHash(transferId));
+      break;
+    }
+    case "file.pause": {
+      if (!session) break;
+      const transferId = String(msg.transferId ?? "");
+      files.pause(transferId);
+      const st = files.getTransferStatus(transferId);
+      if (st) send({ v: PROTOCOL_VERSION, type: "file.status", roomId: session.id, ...st });
+      break;
+    }
+    case "file.resume": {
+      if (!session) break;
+      const transferId = String(msg.transferId ?? "");
+      const res = files.resume(transferId);
+      const st = files.getTransferStatus(transferId);
+      if (st) send({ v: PROTOCOL_VERSION, type: "file.status", roomId: session.id, ...st });
+      if (res.ok && st && st.direction === "download") {
+        streamFileDownload(session.id, transferId, res.offset);
+      }
+      break;
+    }
+    case "record.control": {
+      if (!session) break;
+      const action = String(msg.action ?? "status");
+      if (action === "start") {
+        if (!recorder || !recorder.stats.recording) {
+          mkdirSync(RECORD_DIR, { recursive: true });
+          const filePath = join(RECORD_DIR, `${session.id}-${Date.now()}.yrmrec`);
+          recorder = new SessionRecorder({ filePath, roomId: session.id, deviceId: DEVICE_NAME });
+          recorder.start();
+        }
+        const st = recorder.stats;
+        send({
+          v: PROTOCOL_VERSION,
+          type: "record.status",
+          roomId: session.id,
+          recording: st.recording,
+          frameCount: st.frameCount,
+          totalBytes: st.totalBytes,
+          durationMs: 0,
+        });
+      } else if (action === "stop") {
+        if (recorder && recorder.stats.recording) {
+          const manifest = recorder.stop();
+          recorder = null;
+          send({
+            v: PROTOCOL_VERSION,
+            type: "record.status",
+            roomId: session.id,
+            recording: false,
+            frameCount: manifest.frameCount,
+            totalBytes: manifest.totalBytes,
+            durationMs: manifest.durationMs,
+            sha256: manifest.sha256,
+            filePath: manifest.filePath,
+          });
+        } else {
+          send({ v: PROTOCOL_VERSION, type: "record.status", roomId: session.id, recording: false, frameCount: 0, totalBytes: 0, durationMs: 0 });
+        }
+      } else {
+        const st = recorder?.stats;
+        send({
+          v: PROTOCOL_VERSION,
+          type: "record.status",
+          roomId: session.id,
+          recording: Boolean(st?.recording),
+          frameCount: st?.frameCount ?? 0,
+          totalBytes: st?.totalBytes ?? 0,
+          durationMs: 0,
+        });
+      }
       break;
     }
 
@@ -858,6 +974,10 @@ function stopSession(reason: string) {
   session.timer = null;
   // Detach persistent PTY sessions instead of killing them (uuyc-mux parity).
   ptyMux.detachRoom(id);
+  if (recorder && recorder.stats.recording) {
+    try { recorder.stop(); } catch {}
+    recorder = null;
+  }
   e2ee = null;
   h264.stop();
   audioStreamer.stop();

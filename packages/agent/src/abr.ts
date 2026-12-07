@@ -88,13 +88,13 @@ export class AbrController {
     if (congested) {
       this.goodSamples = 0;
       this.badSamples++;
-      if (this.badSamples >= 2) this.degrade();
+      if (this.badSamples >= 2) return this.degrade();
       return false;
     }
     if (healthy) {
       this.badSamples = 0;
       this.goodSamples++;
-      if (this.goodSamples >= 5) this.upgrade();
+      if (this.goodSamples >= 5) return this.upgrade();
       return false;
     }
     return false;
@@ -104,11 +104,13 @@ export class AbrController {
     this.state.fps = Math.max(MIN_FPS, Math.min(MAX_FPS, Math.round(fps)));
   }
 
-  private degrade() {
+  private degrade(): boolean {
     const now = Date.now();
-    if (now - this.lastChangeAt < 1500) return; // cooldown
+    if (now - this.lastChangeAt < 1500) return false; // cooldown
     this.lastChangeAt = now;
     this.badSamples = 0;
+    const prevFps = this.state.fps;
+    const prevScale = this.state.scale;
     if (this.state.fps > MIN_FPS + 2) {
       this.setFps(this.state.fps - Math.max(2, this.state.fps * 0.25));
     } else if (this.state.scale > MIN_SCALE) {
@@ -116,18 +118,22 @@ export class AbrController {
     }
     // keyframes are expensive under loss: force them more often
     if (this.state.keyframeEvery > 10) this.state.keyframeEvery = Math.max(10, this.state.keyframeEvery - 10);
+    return this.state.fps !== prevFps || this.state.scale !== prevScale;
   }
 
-  private upgrade() {
+  private upgrade(): boolean {
     const now = Date.now();
-    if (now - this.lastChangeAt < 3000) return;
+    if (now - this.lastChangeAt < 3000) return false;
     this.lastChangeAt = now;
     this.goodSamples = 0;
+    const prevFps = this.state.fps;
+    const prevScale = this.state.scale;
     if (this.state.fps < MAX_FPS) {
       this.setFps(this.state.fps + Math.max(1, this.state.fps * 0.2));
     } else if (this.state.scale < MAX_SCALE) {
       this.state.scale = Math.min(MAX_SCALE, +(this.state.scale + 0.1).toFixed(2));
     }
     if (this.state.keyframeEvery < 30) this.state.keyframeEvery = Math.min(30, this.state.keyframeEvery + 5);
+    return this.state.fps !== prevFps || this.state.scale !== prevScale;
   }
 }

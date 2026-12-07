@@ -389,6 +389,15 @@
     relay_congested: "中转拥塞",
   };
 
+  var REASON_TIPS = {
+    healthy: "当前链路顺畅，无需调整。",
+    high_rtt: "检测到网络延迟高，请尝试切换到更好的网络环境或降低帧率，以改善远程控制体验。",
+    encoder_slow: "被控端资源占用较高，导致性能不足。请尝试关闭其他应用或降低画质，以改善远程控制体验。",
+    decoder_slow: "控制端资源占用较高，导致性能不足。请尝试关闭其他应用，以改善远程控制体验。",
+    packet_loss: "检测到网络丢包，请尝试降低画质或帧率，以改善远程控制体验。",
+    relay_congested: "画面卡顿时，使用安全中转通道或切换更近的中转节点可提升流畅度。",
+  };
+
   /** Root-cause label from the latest qos.report; honors delayReason when present. */
   QosMonitor.prototype.update = function (report) {
     if (!report) return;
@@ -397,18 +406,20 @@
     if (typeof report.rttMs === "number") this.rttMs = report.rttMs;
     if (typeof report.decodeMs === "number") this.decodeMs = report.decodeMs;
 
-    var label = report.delayReason && REASON_LABELS[report.delayReason]
-      ? REASON_LABELS[report.delayReason]
-      : "链路健康";
+    var code = report.delayReason && REASON_LABELS[report.delayReason] ? report.delayReason : "healthy";
     if (!report.delayReason) {
-      if (this.loss > 0.02) label = "存在丢包";
-      else if (this.rttMs > 250) label = "网络高延迟";
-      else if (this.decodeMs > 25) label = "编码较慢";
+      if (this.loss > 0.02) code = "packet_loss";
+      else if (this.rttMs > 250) code = "high_rtt";
+      else if (this.decodeMs > 25) code = "decoder_slow";
     }
+    var label = REASON_LABELS[code] || "链路健康";
+    var tip = REASON_TIPS[code] || "";
 
     if (this.reasonEl) {
       this.reasonEl.textContent = label;
       this.reasonEl.setAttribute("data-reason", label);
+      this.reasonEl.setAttribute("data-code", code);
+      if (tip) this.reasonEl.setAttribute("title", tip);
     }
     return label;
   };

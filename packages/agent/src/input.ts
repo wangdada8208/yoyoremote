@@ -55,6 +55,12 @@ export class SyntheticInput implements InputAdapter {
         break;
       case "mouse.down":
         this._state.mouseDown = true;
+        this._state.mouseX = event.x;
+        this._state.mouseY = event.y;
+        // Click-to-focus interactive synthetic desktop windows (top-most first)
+        if (event.x >= 180 && event.x <= 640 && event.y >= 320 && event.y <= 620) this._state.activeWindow = 2;
+        else if (event.x >= 420 && event.x <= 880 && event.y >= 150 && event.y <= 450) this._state.activeWindow = 1;
+        else if (event.x >= 40 && event.x <= 500 && event.y >= 56 && event.y <= 356) this._state.activeWindow = 0;
         break;
       case "mouse.up":
         this._state.mouseDown = false;
@@ -63,7 +69,11 @@ export class SyntheticInput implements InputAdapter {
         this._state.scrollY = Math.max(0, this._state.scrollY + event.deltaY);
         break;
       case "key.down": {
-        if (event.key.length === 1) {
+        if (event.key === "Backspace") {
+          this._state.typed = this._state.typed.slice(0, -1);
+        } else if (event.key === "Enter") {
+          this._state.typed = "";
+        } else if (event.key.length === 1) {
           this._state.typed = (this._state.typed + event.key).slice(-64);
         }
         break;
@@ -129,9 +139,9 @@ export class XdotoolInput implements InputAdapter {
       case "mouse.move":
         return run(["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y))]);
       case "mouse.down":
-        return run(["click", String(event.button + 1)]);
+        return run(["mousedown", String(event.button + 1)]);
       case "mouse.up":
-        return run(["click", String(event.button + 1)]);
+        return run(["mouseup", String(event.button + 1)]);
       case "mouse.wheel": {
         const btn = event.deltaY > 0 ? "5" : "4";
         return run(["click", btn]);

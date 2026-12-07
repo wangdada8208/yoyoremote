@@ -41,8 +41,8 @@
   var HEADER_SIZE = 32;
   var FILE_CHUNK_FLAG_LAST = 1 << 0;
   var FILE_CHUNK_FLAG_SHA256 = 1 << 1;
-  /** TUNNEL_DATA payload header: tunnelIdHash(u32) + seqHi(u32) + seqLo(u32) + flags(u16). */
-  var TUNNEL_HEADER_SIZE = 12;
+  /** TUNNEL_DATA payload header: seq(u32) + flags(u8) = 5 bytes; tunnelIdHash is in header.width. */
+  var TUNNEL_HEADER_SIZE = 5;
 
   /** Feature probe: real WebCodecs VideoDecoder path (false in happy-dom etc). */
   function lookupCtor(name) {
@@ -104,17 +104,20 @@
   /**
    * Decode a TUNNEL_DATA frame (type 8) into `{ tunnelIdHash, seq, fin, data }`.
    *
-   * Payload layout: u32 tunnelIdHash | u32 seqHi | u32 seqLo | u16 flags | bytes.
+   * Wire layout (frozen YRP v3): header.width = tunnelIdHash;
+   * payload = [u32be seq][u8 flags(bit0=FIN)][bytes].
    * `data` is a zero-copy view over the frame payload.
    */
   function decodeTunnelChunk(frame) {
     var p = frame && frame.payload;
     if (!p || p.byteLength < TUNNEL_HEADER_SIZE) return null;
     var view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+    var flags = view.getUint8(4);
     return {
-      tunnelIdHash: view.getUint32(0, false),
-      seq: view.getUint32(4, false) * 0x100000000 + view.getUint32(8, false),
-      fin: (view.getUint16(10, false) & TunnelFlags.FIN) !== 0,
+      tunnelIdHash: frame.width >>> 0,
+      seq: view.getUint32(0, false),
+      flags: flags,
+      fin: (flags & TunnelFlags.FIN) !== 0,
       data: p.subarray(TUNNEL_HEADER_SIZE),
     };
   }
@@ -130,7 +133,7 @@
     while (i + 2 < len) {
       var isThree = bytes[i] === 0 && bytes[i + 1] === 0 && bytes[i + 2] === 1;
       var isFour =
-        !isThree && bytes[i] === 0 && bytes[i + 1] === 0 && i + 2 < len && bytes[i + 2] === 0;
+        !isThree && bytes[i] === 0 && bytes[i + 1] === 0 && i + 3 < len && bytes[i + 2] === 0 && bytes[i + 3] === 1;
       if (isThree || isFour) {
         if (start >= 0) nals.push(bytes.subarray(start, i));
         start = i + (isFour ? 4 : 3);
@@ -143,9 +146,9 @@
     return nals;
   }
 
-  /** NAL unit type = low 5 bits of the unit's last byte. */
+  /** NAL unit type = low 5 bits of the NAL header (first byte). */
   function nalType(nal) {
-    return nal.length ? nal[nal.length - 1] & 0x1f : -1;
+    return nal.length ? nal[0] & 0x1f : -1;
   }
 
   /** SPS (7) / PPS (8) units in an access unit, used for decoderConfig. */

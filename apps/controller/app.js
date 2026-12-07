@@ -1527,7 +1527,7 @@ function bindTunnelPanel() {
     const id = `tun-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
     state.tunnels.push({ id, host, port, bytesIn: 0, bytesOut: 0, open: true });
     if (status) status.textContent = `正在建立隧道 ${host}:${port} …`;
-    send({ type: "tunnel.open", roomId: state.roomId, tunnelId: id, targetHost: host, targetPort: port });
+    send({ v: 1, type: "tunnel.open", roomId: state.roomId, tunnelId: id, targetHost: host, targetPort: port });
     renderTunnels();
   });
   v3On(list, "click", (ev) => {
@@ -1536,7 +1536,7 @@ function bindTunnelPanel() {
     const id = btn.getAttribute("data-tunnel-close");
     const item = state.tunnels.find((t) => t.id === id);
     if (item) item.open = false;
-    send({ type: "tunnel.close", roomId: state.roomId, tunnelId: id });
+    send({ v: 1, type: "tunnel.close", roomId: state.roomId, tunnelId: id });
     renderTunnels();
   });
 }
@@ -1578,20 +1578,21 @@ async function runSpeedTest() {
   const btn = els.btnSpeedTest;
   if (btn) btn.disabled = true;
   if (out) out.textContent = "测速中…";
-  const sample = 512 * 1024;
-  const t0 = performance.now();
+  const sample = 64 * 1024;
   try {
-    const res = await fetch("/api/v1/echo_server", {
+    const t0 = performance.now();
+    await fetch("/api/v1/echo_server");
+    const rtt = Math.max(1, Math.round(performance.now() - t0));
+    const res = await fetch("/api/v1/network/speed", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: new Uint8Array(sample),
     });
-    const buf = await res.arrayBuffer();
-    const ms = Math.max(1, performance.now() - t0);
-    const rtt = Math.round(ms);
-    const mbps = ((buf.byteLength * 8) / (ms / 1000)) / 1e6;
+    const data = await res.json();
+    const bytes = Number(data.receivedBytes || sample);
+    const mbps = typeof data.mbps === "number" ? data.mbps : 0;
     if (out) {
-      out.textContent = `RTT ${rtt} ms · ${mbps.toFixed(1)} Mbps（${Math.round(buf.byteLength / 1024)} KB）`;
+      out.textContent = `RTT ${rtt} ms · ${mbps.toFixed(1)} Mbps（${Math.round(bytes / 1024)} KB）`;
     }
     return { rtt, mbps };
   } catch (err) {
@@ -1611,10 +1612,11 @@ function bindQrLogin() {
   const canvas = v3Qs("#qr-login-canvas");
   if (!btn || !panel) return;
   let timer = null;
+  let currentTicket = "";
   const stop = () => { if (timer) { clearInterval(timer); timer = null; } };
   const setStatus = (text) => { if (status) status.textContent = text; };
   const drawQr = (data) => {
-    const payload = data && (data.qr || data.url || data.token);
+    const payload = data && (data.qrPayload || data.qr || data.url || data.ticket || data.token);
     if (!canvas || !payload) return;
     const ctx = canvas.getContext && canvas.getContext("2d");
     if (!ctx || typeof ctx.clearRect !== "function") return;
@@ -1629,7 +1631,7 @@ function bindQrLogin() {
     }
     ctx.fillStyle = "#0f172a";
     ctx.font = "11px monospace";
-    ctx.fillText(String(payload).slice(0, 22), 4, Math.floor(canvas.height / 2));
+    if (typeof ctx.fillText === "function") ctx.fillText(String(payload).slice(0, 22), 4, Math.floor(canvas.height / 2));
   };
   const generateQr = () => {
     setStatus("正在获取登录二维码…");
@@ -1639,13 +1641,16 @@ function bindQrLogin() {
           setStatus("二维码暂不可用，请使用账号密码登录");
           return;
         }
+        currentTicket = data.ticket || "";
         setStatus("请使用手机扫码登录");
         drawQr(data);
       })
       .catch(() => setStatus("二维码获取失败，请重试"));
   };
   const pollLogin = () => {
-    api("/api/v1/qrcode/login/status", {})
+    if (!currentTicket) return;
+    fetch(`/api/v1/qrcode/login/status?ticket=${encodeURIComponent(currentTicket)}`)
+      .then((r) => r.json())
       .then((data) => {
         if (!data) return;
         if (data.ok && data.token) {
@@ -1656,7 +1661,7 @@ function bindQrLogin() {
           localStorage.setItem("yoyo_token", data.token);
           if (data.username) localStorage.setItem("yoyo_user", data.username);
           enterApp();
-        } else if (data.expired) {
+        } else if (data.status === "expired" || data.expired) {
           setStatus("二维码已过期，正在刷新…");
           generateQr();
         }
@@ -1688,36 +1693,52 @@ function bindV3Features() {
   });
   v3On(els.itemOpenKeymap, "click", () => {
     if (els.popoverMore) els.popoverMore.hidden = true;
-    openDrawer("keymap");
+    if (state.v3Keymap && typeof state.v3Keymap.show === "function") state.v3Keymap.show();
+    else openDrawer("keymap");
   });
   if (v3) {
-    if (typeof v3.TunnelPanel === "function") {
-      try {
-        state.v3Tunnels = new v3.TunnelPanel({ doc: document, send });
-      } catch (err) {
-        console.warn("[v3] tunnel panel unavailable:", err);
-      }
-    }
     if (typeof v3.KeymapStudio === "function") {
       try {
-        state.v3Keymap = new v3.KeymapStudio({ doc: document, send, getToken: () => state.token });
+        state.v3Keymap = new v3.KeymapStudio({
+          doc: document,
+          hooks: {
+            getToken: () => state.token,
+            sync: (bindings) => {
+              if (!state.roomId) return;
+              const norm = (bindings || []).map((b) => ({
+                key: String(b.key || ""),
+                action: b.pad ? "gamepad" : "tap",
+                ...(typeof b.x === "number" ? { x: b.x } : {}),
+                ...(typeof b.y === "number" ? { y: b.y } : {}),
+              }));
+              send({
+                v: 1,
+                type: "keymap.sync",
+                roomId: state.roomId,
+                profile: { id: "studio", name: "键位方案", bindings: norm, updatedAt: Date.now() },
+              });
+            },
+          },
+        });
       } catch (err) {
         console.warn("[v3] keymap studio unavailable:", err);
       }
     }
-    if (typeof v3.SpeedTest === "function") {
+    if (typeof v3.QosMonitor === "function") {
       try {
-        state.v3Speed = new v3.SpeedTest({ doc: document });
+        state.v3Qos = new v3.QosMonitor({
+          doc: document,
+          hooks: {
+            codec: (codec) => {
+              if (state.roomId && (codec === "tile" || codec === "h264" || codec === "jpeg")) {
+                send({ v: 1, type: "codec.select", roomId: state.roomId, codec });
+              }
+            },
+          },
+        });
       } catch (err) {
-        console.warn("[v3] speed test unavailable:", err);
+        console.warn("[v3] qos monitor unavailable:", err);
       }
-    }
-  }
-  if (v3 && typeof v3.QosMonitor === "function") {
-    try {
-      state.v3Qos = new v3.QosMonitor({ doc: document, roomId: () => state.roomId, send });
-    } catch (err) {
-      console.warn("[v3] qos monitor unavailable:", err);
     }
   }
 }
@@ -1729,13 +1750,6 @@ function bindV3Features() {
 initDeviceGroupsBar();
 bindV3Features();
 renderDeviceGroups();
-if (v3 && typeof v3.QosMonitor === "function") {
-  try {
-    state.v3Qos = new v3.QosMonitor({ doc: document, roomId: () => state.roomId, send });
-  } catch (err) {
-    console.warn("[v3] qos monitor unavailable:", err);
-  }
-}
 
 if (state.token) {
   enterApp();

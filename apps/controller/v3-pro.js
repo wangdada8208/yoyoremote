@@ -300,22 +300,47 @@
   /** Save the binding set to the cloud keymapping store. */
   KeymapStudio.prototype.save = function () {
     var self = this;
-    return postJson(this.saveEndpoint, { bindings: this.bindings }).then(function (data) {
-      fire(self.doc, "keymap:save", { bindings: self.bindings, result: data });
-      return data;
-    });
+    var headers = { "Content-Type": "application/json" };
+    if (typeof self._hook("getToken") === "function") {
+      var tok = self._hook("getToken")();
+      if (tok) headers.Authorization = "Bearer " + tok;
+    }
+    return fetch(this.saveEndpoint, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify({ name: "云端键位方案", bindings: this.bindings }),
+    })
+      .then(readJson)
+      .catch(function () { return { ok: false }; })
+      .then(function (data) {
+        fire(self.doc, "keymap:save", { bindings: self.bindings, result: data });
+        return data;
+      });
   };
 
   /** Load the binding set from the cloud keymapping store. */
   KeymapStudio.prototype.load = function () {
     var self = this;
-    return getJson(this.listEndpoint).then(function (data) {
-      if (data && Array.isArray(data.bindings)) {
-        self.bindings = data.bindings;
-        self.render();
-      }
-      return data;
-    });
+    var headers = {};
+    if (typeof self._hook("getToken") === "function") {
+      var tok = self._hook("getToken")();
+      if (tok) headers.Authorization = "Bearer " + tok;
+    }
+    return fetch(this.listEndpoint, { headers: headers })
+      .then(readJson)
+      .catch(function () { return { ok: false }; })
+      .then(function (data) {
+        var list = data && Array.isArray(data.bindings)
+          ? data.bindings
+          : (data && Array.isArray(data.keymaps) && data.keymaps[0] && Array.isArray(data.keymaps[0].bindings)
+            ? data.keymaps[0].bindings
+            : null);
+        if (list) {
+          self.bindings = list;
+          self.render();
+        }
+        return data;
+      });
   };
 
   /** Push the live binding set to the agent, then persist to the cloud. */
@@ -355,17 +380,31 @@
     }
   };
 
-  /** Root-cause label from the latest qos.report; loss > latency > encode. */
+  var REASON_LABELS = {
+    healthy: "链路健康",
+    high_rtt: "网络高延迟",
+    encoder_slow: "编码较慢",
+    decoder_slow: "解码较慢",
+    packet_loss: "存在丢包",
+    relay_congested: "中转拥塞",
+  };
+
+  /** Root-cause label from the latest qos.report; honors delayReason when present. */
   QosMonitor.prototype.update = function (report) {
     if (!report) return;
-    if (typeof report.loss === "number") this.loss = report.loss;
+    if (typeof report.lossRate === "number") this.loss = report.lossRate;
+    else if (typeof report.loss === "number") this.loss = report.loss;
     if (typeof report.rttMs === "number") this.rttMs = report.rttMs;
     if (typeof report.decodeMs === "number") this.decodeMs = report.decodeMs;
 
-    var label = "链路健康";
-    if (this.loss > 0.02) label = "存在丢包";
-    else if (this.rttMs > 250) label = "网络高延迟";
-    else if (this.decodeMs > 25) label = "编码较慢";
+    var label = report.delayReason && REASON_LABELS[report.delayReason]
+      ? REASON_LABELS[report.delayReason]
+      : "链路健康";
+    if (!report.delayReason) {
+      if (this.loss > 0.02) label = "存在丢包";
+      else if (this.rttMs > 250) label = "网络高延迟";
+      else if (this.decodeMs > 25) label = "编码较慢";
+    }
 
     if (this.reasonEl) {
       this.reasonEl.textContent = label;
@@ -430,13 +469,23 @@
     var original = this.button ? this.button.textContent : "";
     setText(this.button, "测速中…");
     var start = Date.now();
-    return Promise.all([this._probeRtt(), postJson(this.speedEndpoint, { size: 65536 })]).then(
+    var payload = new Uint8Array(65536);
+    var uploadReq = fetch(this.speedEndpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: payload,
+    })
+      .then(readJson)
+      .catch(function () { return { ok: false }; });
+    return Promise.all([this._probeRtt(), uploadReq]).then(
       function (results) {
         var rtt = results[0];
         var data = results[1] || {};
         var elapsed = Math.max(1, Date.now() - start);
-        var bytes = Number(data.size || data.bytes || 0);
-        var mbps = bytes > 0 ? Math.round(((bytes * 8) / elapsed) * 100) / 100 : 0;
+        var bytes = Number(data.receivedBytes || data.size || data.bytes || 0);
+        var mbps = typeof data.mbps === "number" && data.mbps > 0
+          ? data.mbps
+          : (bytes > 0 ? Math.round(((bytes * 8) / elapsed) * 100) / 100 : 0);
         setText(self.button, original || "网络测速");
         var label = "RTT " + rtt + " ms · " + (mbps > 0 ? mbps + " Mbps" : "— Mbps");
         setText(self.resultEl, label);
@@ -504,7 +553,8 @@
     var self = this;
     setText(this.statusEl, "正在获取二维码…");
     return postJson(this.apiBase + this.genEndpoint, {}).then(function (data) {
-      if (data && (data.qr || data.url || data.token)) {
+      if (data && (data.qrPayload || data.qr || data.url || data.ticket || data.token)) {
+        self.ticket = data.ticket || "";
         setText(self.statusEl, "请使用手机扫码登录");
         self.renderQr(data);
       } else {
@@ -518,7 +568,7 @@
   QrLogin.prototype.renderQr = function (data) {
     var canvas = byId("qr-login-canvas", this.doc);
     if (!canvas || typeof canvas.getContext !== "function") return;
-    var payload = data.qr || data.url || data.token || "";
+    var payload = data.qrPayload || data.qr || data.url || data.ticket || data.token || "";
     if (typeof payload !== "string" || !payload) return;
     var ctx;
     try {
@@ -539,16 +589,18 @@
     // Plain URL: render as a scannable-looking placeholder plus the payload.
     ctx.fillStyle = "#0f172a";
     ctx.font = "11px monospace";
-    ctx.fillText(payload.slice(0, 24), 4, canvas.height / 2);
+    if (typeof ctx.fillText === "function") ctx.fillText(payload.slice(0, 24), 4, canvas.height / 2);
   };
 
   QrLogin.prototype.poll = function () {
     var self = this;
-    return getJson(this.apiBase + this.statusEndpoint).then(function (data) {
+    var url = this.apiBase + this.statusEndpoint + (this.ticket ? "?ticket=" + encodeURIComponent(this.ticket) : "");
+    return getJson(url).then(function (data) {
       if (!data) return data;
       if (data.status === "confirmed" || data.status === "ok" || data.token) {
         setText(self.statusEl, "登录成功");
         self.stop();
+        if (typeof self.hooks.onLogin === "function") self.hooks.onLogin(data);
       } else if (data.status === "expired") {
         setText(self.statusEl, "二维码已过期，正在刷新…");
         self.generate();

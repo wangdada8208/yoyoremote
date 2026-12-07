@@ -335,6 +335,9 @@ function handleControl(msg) {
       onSessionStarted(msg.room);
       break;
     case "room.ended":
+      if (state.v4Disconnect && typeof state.v4Disconnect.show === "function") {
+        state.v4Disconnect.show(msg.disconnectCode || msg.reason || "peer_disconnected", msg.reason || "");
+      }
       if (!state.roomId || msg.roomId === state.roomId) endSessionLocal(msg.reason || "会话已结束");
       break;
     case "stats":
@@ -366,6 +369,13 @@ function handleControl(msg) {
           state.v3Qos.setAbilities(msg.abilities || msg);
         } catch (err) {
           console.warn("[v3] capabilities update failed:", err);
+        }
+      }
+      if (state.v4CodecCard && typeof state.v4CodecCard.render === "function" && msg.policyDecision) {
+        try {
+          state.v4CodecCard.render(msg.policyDecision);
+        } catch (err) {
+          console.warn("[v4] codec policy render failed:", err);
         }
       }
       break;
@@ -411,7 +421,12 @@ function handleControl(msg) {
       break;
     case "pty.opened":
       state.ptyId = msg.ptyId;
-      if (state.drawers) state.drawers.terminalAppend(`[PTY 已连接: ${msg.ptyId}]\n`);
+      if (state.drawers) state.drawers.terminalAppend(`[PTY 已连接: ${msg.ptyId}${msg.reattached ? " (已重连)" : ""}]\n`);
+      break;
+    case "pty.sessions":
+      if (state.v4PtyMux && typeof state.v4PtyMux.setSessions === "function") {
+        state.v4PtyMux.setSessions(msg.sessions || []);
+      }
       break;
     case "pty.data":
       if (state.drawers && typeof msg.data === "string") {
@@ -1738,6 +1753,39 @@ function bindV3Features() {
         });
       } catch (err) {
         console.warn("[v3] qos monitor unavailable:", err);
+      }
+    }
+  }
+  const v4 = window.YoYoV4 || null;
+  if (v4) {
+    if (typeof v4.PtyMuxPanel === "function") {
+      try {
+        state.v4PtyMux = new v4.PtyMuxPanel({
+          doc: document,
+          hooks: {
+            list: () => { if (state.roomId) send({ v: 1, type: "pty.list", roomId: state.roomId }); },
+            open: () => { if (state.roomId) send({ v: 1, type: "pty.open", roomId: state.roomId, cols: 80, rows: 24 }); },
+            detach: (ptyId) => { if (state.roomId) send({ v: 1, type: "pty.detach", roomId: state.roomId, ptyId }); },
+            attach: (ptyId) => { if (state.roomId) send({ v: 1, type: "pty.attach", roomId: state.roomId, ptyId }); },
+            close: (ptyId) => { if (state.roomId) send({ v: 1, type: "pty.close", roomId: state.roomId, ptyId }); },
+          },
+        });
+      } catch (err) {
+        console.warn("[v4] pty mux panel unavailable:", err);
+      }
+    }
+    if (typeof v4.DisconnectBanner === "function") {
+      try {
+        state.v4Disconnect = new v4.DisconnectBanner({ doc: document, hooks: {} });
+      } catch (err) {
+        console.warn("[v4] disconnect banner unavailable:", err);
+      }
+    }
+    if (typeof v4.CodecPolicyCard === "function") {
+      try {
+        state.v4CodecCard = new v4.CodecPolicyCard({ doc: document });
+      } catch (err) {
+        console.warn("[v4] codec policy card unavailable:", err);
       }
     }
   }

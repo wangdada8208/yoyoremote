@@ -14,6 +14,7 @@ import { RoomManager } from "./rooms.ts";
 import { Hub } from "./hub.ts";
 import { isValidMac, sendMagicPacket } from "./wol.ts";
 import { RateLimiter, clientIp } from "./ratelimit.ts";
+import { RelayPool } from "./relay-selector.ts";
 import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } from "@yoyoremote/protocol";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -26,6 +27,11 @@ const STARTED_AT = Date.now();
 const store = new Store();
 const auth = new Auth(store);
 const rooms = new RoomManager();
+const relayPool = new RelayPool({
+  nodes: [
+    { id: "self-hosted-primary", region: process.env.YOYO_REGION ?? "local", host: `${HOST}:${PORT}`, protocol: "ws", capacity: 1000 },
+  ],
+});
 const authLimiter = new RateLimiter({
   windowMs: Number(process.env.YOYO_RATE_LIMIT_WINDOW_MS ?? 60_000),
   maxRequests: Number(process.env.YOYO_RATE_LIMIT_MAX ?? 60),
@@ -378,14 +384,16 @@ async function handleApi(
     return json(res, 200, { ok: true });
   }
 
-  // Network echo / RTT probe (mirrors UU /api/v1/echo_server)
+  // Network echo / RTT probe + multi-node relay selector (mirrors UU /api/v1/echo_server)
   if (pathname === "/api/v1/echo_server" && req.method === "GET") {
+    const preferredId = searchParams.get("preferredId") ?? undefined;
+    const preferredRegion = searchParams.get("region") ?? undefined;
+    relayPool.setLoad("self-hosted-primary", rooms.countRooms());
     return json(res, 200, {
       ok: true,
       serverTimeMs: Date.now(),
-      nodes: [
-        { id: "self-hosted-primary", region: "local", host: req.headers.host ?? `127.0.0.1:${PORT}`, protocol: "ws" },
-      ],
+      selected: relayPool.select({ preferredId, preferredRegion }),
+      nodes: relayPool.listNodes(),
     });
   }
 

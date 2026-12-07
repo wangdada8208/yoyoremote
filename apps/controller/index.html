@@ -230,6 +230,7 @@
           </div>
         </div>
         <div class="hud-row" id="hud-abilities"></div>
+        <div class="hud-row" id="codec-policy-card"></div>
         <div class="hud-row">
           <span class="hud-row-label">QoS</span>
           <span class="hud-qos" id="hud-qos-reason" data-reason="链路健康">链路健康</span>
@@ -301,7 +302,12 @@
         </div>
       </div>
       <div class="drawer-panel drawer-terminal" id="drawer-terminal" hidden>
-        <div class="drawer-title">远程终端 (PTY)</div>
+        <div class="drawer-title">
+          远程终端 (PTY Mux)
+          <button type="button" class="btn small" id="btn-pty-list">刷新会话</button>
+          <button type="button" class="btn small primary" id="btn-pty-new">新建</button>
+        </div>
+        <div class="pty-mux-list" id="pty-mux-list"></div>
         <pre class="term-output" id="term-output"></pre>
         <input type="text" class="term-input" id="term-input" placeholder="输入命令后回车…" autocomplete="off" />
       </div>
@@ -498,12 +504,14 @@
     <div class="session-hint">鼠标 / 键盘输入实时同步。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
   </div>
 
+  <div id="disconnect-banner" class="disconnect-banner" hidden></div>
   <div id="toast" class="toast" hidden></div>
 
   <script src="/decoder.js"></script>
   <script src="/rtc.js"></script>
   <script src="/tools.js"></script>
   <script src="/v3-pro.js"></script>
+  <script src="/v4-pro.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

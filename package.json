@@ -20,7 +20,8 @@
     "ui:test:v2": "node scripts/ui-v2-test.mjs",
     "ui:test:v3": "node scripts/ui-v3-test.mjs",
     "test:reconnect": "node scripts/reconnect-test.mjs",
-    "bench": "node scripts/benchmark.ts"
+    "bench": "node scripts/benchmark.ts",
+    "dissect": "node scripts/yrp-dissector.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"

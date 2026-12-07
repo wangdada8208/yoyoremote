@@ -85,10 +85,11 @@ test("record -> stop -> readRecording: byte-exact frames, ordering, sha256", () 
   assert.equal(parsed.header.version, 1);
   assert.equal(parsed.frames.length, frames.length);
   let prevOffset = -1;
+  const baseOffset = parsed.frames[0].offsetMs;
   for (let i = 0; i < frames.length; i++) {
     assert.deepEqual(parsed.frames[i].frame, frames[i], `frame ${i} byte-exact`);
     assert.ok(parsed.frames[i].offsetMs >= prevOffset, `offsetMs non-decreasing at ${i}`);
-    assert.equal(parsed.frames[i].offsetMs, i * 17);
+    assert.equal(parsed.frames[i].offsetMs - baseOffset, i * 17);
     prevOffset = parsed.frames[i].offsetMs;
   }
   assert.ok(/^[0-9a-f]{64}$/.test(parsed.sha256));

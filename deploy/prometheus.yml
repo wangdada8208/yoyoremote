@@ -1,0 +1,21 @@
+# =============================================================================
+# YoYoRemote v6 - Prometheus scrape configuration
+#
+# Mounted into the prometheus container at /etc/prometheus/prometheus.yml
+# (see docker-compose.yml, profile "observability").
+#
+# The YoYoRemote server exposes Prometheus text-format metrics at
+# GET /api/metrics?format=prometheus every scrape interval.
+# =============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "yoyoremote"
+    metrics_path: /api/metrics
+    params:
+      format: ["prometheus"]
+    static_configs:
+      - targets: ["yoyoremote-server:8787"]

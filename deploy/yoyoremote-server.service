@@ -1,0 +1,46 @@
+# =============================================================================
+# YoYoRemote v6 - production systemd unit: relay/signaling server
+#
+# Install:
+#   1. Copy this file to /etc/systemd/system/yoyoremote-server.service
+#   2. Adjust User/WorkingDirectory/EnvironmentFile paths if needed
+#   3. Create the env file:   /etc/yoyoremote/server.env
+#        PORT=8787
+#        YOYO_REGION=local
+#        YOYO_RATE_LIMIT_MAX=60
+#   4. systemctl daemon-reload
+#      systemctl enable --now yoyoremote-server
+# =============================================================================
+
+[Unit]
+Description=YoYoRemote self-hosted relay/signaling server
+Documentation=https://github.com/yoyoremote/yoyoremote
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Run as an unprivileged service account (create with: useradd -r -s /usr/sbin/nologin yoyo)
+User=yoyo
+Group=yoyo
+
+# Node 22 strips TypeScript types natively; no build step required.
+WorkingDirectory=/opt/yoyoremote
+ExecStart=/usr/bin/node /opt/yoyoremote/packages/server/src/index.ts
+
+# Optional env file (PORT, YOYO_REGION, YOYO_RATE_LIMIT_MAX, YOYO_DATA_DIR...).
+# The leading "-" makes the unit tolerate a missing file.
+EnvironmentFile=-/etc/yoyoremote/server.env
+
+# Production hardening: never gain privileges, keep the filesystem read-only
+# except where the server writes (set YOYO_DATA_DIR to a writable path).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+# Always come back after a crash; small delay avoids hot restart loops.
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

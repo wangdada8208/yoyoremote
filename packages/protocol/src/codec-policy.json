@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "disable_h265_codec": [
+    {
+      "id": "legacy-gpu-hevc-blacklist",
+      "enable": true,
+      "roles": ["controller"],
+      "platforms": ["windows", "linux"],
+      "graphic_cards": [
+        "GTX\\s*[6-9]",
+        "GT\\s*[6-9]",
+        "NVIDIA\\s*QUADRO",
+        "Intel\\(R\\)\\s*HD\\s*Graphics\\s*[2-5]\\d{3}"
+      ],
+      "reason": "Legacy GPUs with known-broken HEVC hardware decode (mirrors UU Remote 4.50 streamer-config.json disable_h265_codec)."
+    }
+  ],
+  "set_max_decoder_cap": [
+    {
+      "id": "lenovo-tb371fc-cap",
+      "enable": true,
+      "platforms": ["android"],
+      "brands": ["Lenovo"],
+      "models": ["TB371FC"],
+      "max_width": 1920,
+      "max_height": 1080,
+      "max_fps": 60,
+      "reason": "Constrained tablet decoder: cap to 1080p60 instead of stalling."
+    }
+  ],
+  "force_software_decoder": [
+    {
+      "id": "force-software-decoder",
+      "enable": true,
+      "platforms": ["windows"],
+      "roles": ["controller"],
+      "driver_date_year_upper": ["2024"],
+      "reason": "Windows GPU drivers dated <= 2024 have unstable HEVC decode; downgrade crash risk to software decode."
+    }
+  ],
+  "prefer_tile_diff": [
+    {
+      "id": "weak-host-tile-diff",
+      "enable": true,
+      "max_cpu_cores": 2,
+      "headless": true,
+      "require_hw_h264": false,
+      "prefer": "tile",
+      "reason": "YoYoRemote surpass rule: on weak CPUs, headless hosts, or hosts without HW H.264, prefer SIMD tile-diff dirty-rect over software H.264 for sub-3ms latency."
+    }
+  ]
+}

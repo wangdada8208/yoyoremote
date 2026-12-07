@@ -285,13 +285,20 @@ export class SyntheticCapture implements CaptureAdapter {
   }
 
   private rect(buf: Uint8Array, x: number, y: number, w: number, h: number, r: number, g: number, b: number) {
-    const rr = clamp(r, 0, 255);
-    const gg = clamp(g, 0, 255);
-    const bb = clamp(b, 0, 255);
-    for (let yy = Math.max(0, y); yy < Math.min(H, y + h); yy++) {
-      for (let xx = Math.max(0, x); xx < Math.min(W, x + w); xx++) {
-        this.px(buf, xx, yy, rr, gg, bb);
-      }
+    const x0 = Math.max(0, Math.floor(x));
+    const y0 = Math.max(0, Math.floor(y));
+    const x1 = Math.min(W, Math.floor(x + w));
+    const y1 = Math.min(H, Math.floor(y + h));
+    if (x0 >= x1 || y0 >= y1) return;
+    const rr = clamp(Math.round(r), 0, 255);
+    const gg = clamp(Math.round(g), 0, 255);
+    const bb = clamp(Math.round(b), 0, 255);
+    // Little-endian RGBA32 pack (0xAABBGGRR) for native Uint32Array.fill
+    const rgba32 = ((255 << 24) | (bb << 16) | (gg << 8) | rr) >>> 0;
+    const u32 = new Uint32Array(buf.buffer, buf.byteOffset, buf.byteLength >>> 2);
+    for (let yy = y0; yy < y1; yy++) {
+      const rowStart = yy * W;
+      u32.fill(rgba32, rowStart + x0, rowStart + x1);
     }
   }
 

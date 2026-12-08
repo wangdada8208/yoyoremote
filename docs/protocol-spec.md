@@ -1,7 +1,7 @@
-# YoYoRemote Protocol（YRP）完整开放规范（v1–v5 兼容扩展版）
+# YoYoRemote Protocol（YRP）完整开放规范（v1–v6 兼容扩展版）
 
-> 依据 `reverse-engineer-anything`（REA）协议规范工作流编写，所有常量、字节偏移、方向白名单均与 [`packages/protocol/src/frame.ts`](../packages/protocol/src/frame.ts) 和 [`packages/protocol/src/types.ts`](../packages/protocol/src/types.ts) 保持字节级一致。
-> **向后兼容铁律**：线协议版本 `PROTOCOL_VERSION` 恒为 `1`，`YRM1` 固定头恒为 **32 字节大端**，所有 v2–v5 能力均通过增量 `FrameType` 与扁平控制消息扩展实现。
+> 依据 `reverse-engineer-anything`（REA）协议规范工作流编写，所有常量、字节偏移、方向白名单均与 [`packages/protocol/src/frame.ts`](../packages/protocol/src/frame.ts)、[`packages/protocol/src/types.ts`](../packages/protocol/src/types.ts) 和 [`packages/protocol/src/v6-types.ts`](../packages/protocol/src/v6-types.ts) 保持字节级一致。
+> **向后兼容铁律**：线协议版本 `PROTOCOL_VERSION` 恒为 `1`，`YRM1` 固定头恒为 **32 字节大端**，所有 v2–v6 能力均通过增量 `FrameType` 与扁平控制消息扩展实现。
 
 ---
 
@@ -92,13 +92,26 @@ YoYoRemote 采用 `控制端 (Controller) ⇄ 中转/信令服务器 (Hub) ⇄ �
 | 音频流配置 | `audio.config` (双向) | 开启/关闭 `AUDIO_OPUS` 音频通道 |
 | 键位与游戏外设 | `keymap.sync` (双向), `gamepad.state` (C→A), `input.shortcut` (C→A) | 键鼠坐标/手柄映射同步 |
 
+### 3.3 v5–v6 UU 4.50 1:1 扩展控制消息（17 项，`packages/protocol/src/v6-types.ts`）
+
+| 功能域 | `type` | 方向与安全门控 |
+| --- | --- | --- |
+| 实时/延迟批注白板 | `annotate.stroke`, `annotate.clear`, `annotate.mode` | 房间内多观众实时扇出（`clear`/`mode` 需主控权） |
+| 超级屏虚拟显示器 | `display.virtual` (C→A), `display.virtual.state` (A→C) | `1080p60`/`1440p120`/`4k60`/自定义 + 物理屏 DPMS 开关 |
+| 自定义隐私屏保与静音 | `privacy.config` (C→A) | 自定义护盾文案/壁纸 + 被控端静音与断连自动恢复 |
+| 文件暂停与断点续传 | `file.pause` (C→A), `file.resume` (C→A), `file.status` (A→C) | 精确字节偏移暂停/恢复 + 进度百分比回报 |
+| 图片剪贴板同步 | `clipboard.image` (双向) | `image/png` / `image/jpeg` / `image/webp` + SHA-256 防回声 |
+| 会话录制与审计 | `record.control` (C→A), `record.status` (A→C) | 实时 `.yrmrec` 帧级录制 + 整文件 SHA-256 清单 |
+| 触控手势与输入模式 | `input.touch` (C→A), `input.mode` (双向) | `tap`/`double_tap`/`long_press`/`pinch`/`two_finger_scroll`/`rotate` + 旋转角/自然滚轮/平板模式/智能鼠标 |
+| 开机密码解锁与电源取消 | `host.unlock` (C→A), `host.unlock.ack` (A→C), `power.cancel` (C→A) | `scrypt` 哈希校验（5 次错误锁定 60s）+ 取消定时关机（`已取消定时关机`） |
+
 ---
 
 ## 4. UU 对齐 REST API 参考
 
 | 方法与路径 | 鉴权 | 说明 |
 | --- | --- | --- |
-| `GET /api/health` | 无 | 服务健康状态与版本号（`0.4.0`） |
+| `GET /api/health` | 无 | 服务健康状态与版本号（`0.6.0`） |
 | `GET /api/metrics[?format=prometheus]` | 无 | 实时会话/中转/隧道/限流指标（JSON 或 Prometheus 0.0.4 文本） |
 | `POST /api/register` / `POST /api/login` | 无（限流） | 账号注册/登录，签发 7 天 Bearer Token；暴力爆破触发 HTTP `429` + `Retry-After` |
 | `GET /api/v1/device/list` | Bearer | 我的设备列表（含备注、标签、MAC、在线状态、6 位配对码） |
@@ -111,7 +124,10 @@ YoYoRemote 采用 `控制端 (Controller) ⇄ 中转/信令服务器 (Hub) ⇄ �
 | `GET /api/v1/codec-policy` · `POST /api/v1/codec-policy/evaluate` | 无 | 声明式三元组硬件/驱动编解码策略查询与实时求值（对标 `streamer-config.json`） |
 | `GET /api/v1/echo_server` · `POST /api/v1/network/speed` | 无 | 多节点 `RelayPool` 选路探测 + 真实上传带宽测速 |
 | `POST /api/v1/qrcode/gen/login` · `GET /api/v1/qrcode/login/status?ticket=...` · `POST /api/v1/qrcode/login/action` | 无 / Bearer | 三段式扫码登录票据流 |
-| `GET /api/v1/audit/logs` | Bearer | 持久化会话、登录、WoL、访客与断连锁屏审计日志 |
+| `GET/PATCH /api/devices/:id/policy` | Bearer | 读取/更新 UU 会话策略（`allowRemoteControl` / `allowTakeover` / `requireUnlockPin`）与定时电源任务 |
+| `POST /api/devices/:id/unlock-pin` | Bearer | 设置被控端解锁密码（服务端仅存 `scrypt` 哈希与随机盐，绝不存明文） |
+| `POST/DELETE /api/devices/:id/power/schedule` | Bearer | 创建或取消设备定时电源任务（`已取消定时关机`） |
+| `GET /api/v1/audit/logs` | Bearer | 持久化会话、登录、WoL、访客、接管、解锁与断连锁屏审计日志 |
 
 ---
 

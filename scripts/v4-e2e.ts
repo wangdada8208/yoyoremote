@@ -116,7 +116,7 @@ async function main() {
   try {
     bootServer();
     const health = await waitServer();
-    check("server health v0.4.0", health.ok === true && health.version === "0.4.0");
+    check("server health v0.4+", health.ok === true && /^0\.[4-9]\./.test(String(health.version)));
 
     // 1. Declarative codec policy REST endpoints
     const polGet = await fetch(`${BASE}/api/v1/codec-policy`).then((r) => r.json());

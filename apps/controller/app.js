@@ -1140,9 +1140,20 @@ function onFileCompleted(msg) {
 
 function canvasToRemote(ev) {
   const rect = els.canvas.getBoundingClientRect();
+  const rw = rect.width > 0 ? rect.width : state.canvasW || 1;
+  const rh = rect.height > 0 ? rect.height : state.canvasH || 1;
+  let nx = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rw));
+  let ny = Math.max(0, Math.min(1, (ev.clientY - rect.top) / rh));
+  if (state.rotationDeg && window.YoYoUU && window.YoYoUU.ScreenRotator && typeof window.YoYoUU.ScreenRotator.mapPointToRemote === "function") {
+    const mapped = window.YoYoUU.ScreenRotator.mapPointToRemote(nx, ny, state.rotationDeg);
+    nx = mapped.x;
+    ny = mapped.y;
+  }
   return {
-    x: Math.round(((ev.clientX - rect.left) / rect.width) * state.canvasW),
-    y: Math.round(((ev.clientY - rect.top) / rect.height) * state.canvasH),
+    x: Math.round(nx * state.canvasW),
+    y: Math.round(ny * state.canvasH),
+    nx,
+    ny,
   };
 }
 
@@ -1177,10 +1188,39 @@ els.canvas.addEventListener(
     ev.preventDefault();
     if (!state.inputEnabled.mouse) return;
     const { x, y } = canvasToRemote(ev);
-    sendInput({ kind: "mouse.wheel", deltaX: ev.deltaX, deltaY: ev.deltaY, x, y });
+    const delta =
+      state.v6Trackpad && typeof state.v6Trackpad.transformScroll === "function"
+        ? state.v6Trackpad.transformScroll(ev.deltaX, ev.deltaY)
+        : { dx: ev.deltaX, dy: ev.deltaY };
+    sendInput({ kind: "mouse.wheel", deltaX: delta.dx, deltaY: delta.dy, x, y });
   },
   { passive: false },
 );
+
+// v7: Apple Pencil / Surface Pen / Wacom stylus pressure & tilt forwarding
+for (const [evtName, phase] of [
+  ["pointerdown", "down"],
+  ["pointermove", "move"],
+  ["pointerup", "up"],
+]) {
+  els.canvas.addEventListener(evtName, (ev) => {
+    if (ev.pointerType !== "pen" || !state.roomId || state.viewOnly || !state.inputEnabled.mouse) return;
+    const { nx, ny } = canvasToRemote(ev);
+    send({
+      v: 1,
+      type: "input.stylus",
+      roomId: state.roomId,
+      phase: phase === "move" && ev.buttons === 0 ? "hover" : phase,
+      x: nx,
+      y: ny,
+      pressure: typeof ev.pressure === "number" ? Math.max(0, Math.min(1, ev.pressure)) : 0.5,
+      tiltX: typeof ev.tiltX === "number" ? Math.max(-90, Math.min(90, ev.tiltX)) : 0,
+      tiltY: typeof ev.tiltY === "number" ? Math.max(-90, Math.min(90, ev.tiltY)) : 0,
+      barrelButton: (ev.buttons & 2) !== 0,
+      eraser: (ev.buttons & 32) !== 0,
+    });
+  });
+}
 
 els.canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 

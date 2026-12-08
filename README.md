@@ -124,7 +124,7 @@ yoyoremote/
 ├── deploy/                   # Prometheus 采集配置 + 加固型 systemd 生产单元 (server / agent)
 ├── Dockerfile & docker-compose.yml  # 生产级容器化一键部署
 ├── scripts/                  # e2e (v1–v6) / ui-test (v1–v6) / reconnect / benchmark / yrp-dissector
-├── test/                     # 20 组单元测试（295 项全绿）
+├── test/                     # 21 组单元测试（295 项全绿）
 └── docs/
     ├── protocol-spec.md      # YRP v1–v6 开放协议完整规范
     ├── architecture-v2.md    # 架构基线与线协议契约

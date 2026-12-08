@@ -36,7 +36,7 @@ import type { Store, DeviceRecord } from "./store.ts";
 import type { Auth } from "./auth.ts";
 import { RoomRegistry, type Room } from "./rooms.ts";
 import { SessionPolicyEngine } from "./session-policy.ts";
-import { DeviceShareManager, type SharePermissions } from "./device-share.ts";
+import { DeviceShareEngine, type SharePermissions } from "./device-share.ts";
 import type { RelayPool } from "./relay-selector.ts";
 
 interface ControllerState {
@@ -107,7 +107,7 @@ export interface RelayStats {
 export class RelayHub {
   readonly wss: WebSocketServer;
   readonly policy = new SessionPolicyEngine();
-  readonly shares = new DeviceShareManager();
+  readonly shares = new DeviceShareEngine();
   /** deviceId -> live agent socket */
   private agents = new Map<string, RoleSocket>();
   /** controller socket -> state */

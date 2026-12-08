@@ -28,11 +28,16 @@ import {
   isControllerV2Message,
   isV6Message,
   V6_CONTROLLER_ONLY,
+  isV7MessageType,
+  type AgentHealthMsg,
+  type AgentUpdateStatusMsg,
 } from "@yoyoremote/protocol";
 import type { Store, DeviceRecord } from "./store.ts";
 import type { Auth } from "./auth.ts";
 import { RoomRegistry, type Room } from "./rooms.ts";
 import { SessionPolicyEngine } from "./session-policy.ts";
+import { DeviceShareManager, type SharePermissions } from "./device-share.ts";
+import type { RelayPool } from "./relay-selector.ts";
 
 interface ControllerState {
   username: string;
@@ -80,6 +85,15 @@ const CONTROLLER_ONLY_V2 = new Set<string>([
   "audio.config",
   "keymap.sync",
   ...V6_CONTROLLER_ONLY,
+  // v7 controller-only mutating messages
+  "input.stylus",
+  "clipboard.files",
+  "clipboard.history.pin",
+  "quality.custom",
+  "relay.switch",
+  "share.grant",
+  "share.revoke",
+  "agent.update.apply",
 ]);
 
 export interface RelayStats {
@@ -93,6 +107,7 @@ export interface RelayStats {
 export class RelayHub {
   readonly wss: WebSocketServer;
   readonly policy = new SessionPolicyEngine();
+  readonly shares = new DeviceShareManager();
   /** deviceId -> live agent socket */
   private agents = new Map<string, RoleSocket>();
   /** controller socket -> state */
@@ -103,6 +118,12 @@ export class RelayHub {
   private pendingGuestSockets = new Map<string, { ws: RoleSocket; name: string; code: string }>();
   /** active v3 tunnels: `${roomId}:${tunnelId}` -> metadata */
   private activeTunnels = new Map<string, { roomId: string; tunnelId: string; openedAt: number }>();
+  /** v7 latest agent health telemetry per deviceId */
+  private agentHealth = new Map<string, AgentHealthMsg>();
+  /** v7 latest agent remote update status per deviceId */
+  private agentUpdateStatus = new Map<string, AgentUpdateStatusMsg>();
+  /** v7 active pinned relay node per roomId */
+  private roomRelayNode = new Map<string, string>();
   /** relay byte counters for tunnel frames */
   private tunnelBytes = 0;
   private tunnelFrames = 0;
@@ -110,13 +131,15 @@ export class RelayHub {
   private store: Store;
   private auth: Auth;
   private rooms: RoomRegistry;
+  private relayPool?: RelayPool;
 
   private stats = { bytes: 0, frames: 0, lastBytesPerSec: 0, lastFramesPerSec: 0, totalBytes: 0, totalFrames: 0, dropped: 0 };
 
-  constructor(server: Server, store: Store, auth: Auth, rooms: RoomRegistry) {
+  constructor(server: Server, store: Store, auth: Auth, rooms: RoomRegistry, relayPool?: RelayPool) {
     this.store = store;
     this.auth = auth;
     this.rooms = rooms;
+    this.relayPool = relayPool;
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
@@ -236,7 +259,7 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isAgentV2Message(msg) || isV6Message(msg)) {
+        if (isAgentV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
@@ -341,6 +364,9 @@ export class RelayHub {
       case "room.command": {
         const room = this.rooms.get(msg.roomId);
         if (!room || room.controller !== ws || !isRoomCommand(msg.command)) return;
+        if (state && msg.command.kind === "power" && !this.hasShareActionPermission(room.deviceId, state.username, "canPowerControl")) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许电源控制" });
+        }
         if (room.agent && room.agent.readyState === room.agent.OPEN) {
           this.send(room.agent, { v: 1, type: "room.command.set", roomId: room.id, command: msg.command });
         }
@@ -349,6 +375,9 @@ export class RelayHub {
       case "input": {
         const room = this.rooms.get(msg.roomId);
         if (!room || room.controller !== ws) return;
+        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许远程输入" });
+        }
         if (!room.agent || room.agent.readyState !== room.agent.OPEN) return;
         if (!isInputEvent(msg.event)) return;
         room.inputCount++;
@@ -375,7 +404,7 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isControllerV2Message(msg) || isV6Message(msg)) {
+        if (isControllerV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
@@ -546,6 +575,9 @@ export class RelayHub {
       case "annotate.clear":
       case "annotate.mode": {
         if (!room) return;
+        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canAnnotate")) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许屏幕批注" });
+        }
         if (CONTROLLER_ONLY_V2.has(type) && !this.rooms.isController(room, ws)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
         }
@@ -562,10 +594,94 @@ export class RelayHub {
         return;
       }
 
+      case "chat.message":
+      case "chat.ack":
+      case "chat.typing":
+      case "clipboard.history.sync": {
+        if (!room) return;
+        const payload = { ...msg, v: 1, roomId: room.id };
+        if (room.agent && this.isOpen(room.agent)) {
+          this.send(room.agent, payload);
+        }
+        for (const m of room.members.values()) {
+          if (m.ws !== ws && this.isOpen(m.ws as RoleSocket)) {
+            this.send(m.ws as RoleSocket, payload);
+          }
+        }
+        return;
+      }
+
+      case "relay.nodes": {
+        if (!room) return;
+        const nodes = this.listRelayNodes(room.id);
+        this.send(ws, {
+          v: 1,
+          type: "relay.nodes",
+          roomId: room.id,
+          currentNodeId: this.roomRelayNode.get(room.id) ?? nodes[0]?.id ?? "self-hosted-primary",
+          nodes,
+        });
+        return;
+      }
+
+      case "relay.switch": {
+        if (!room) return;
+        if (!this.rooms.isController(room, ws)) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权切换中转节点" });
+        }
+        const targetNodeId = typeof msg.targetNodeId === "string" ? msg.targetNodeId : "";
+        const previousNodeId = this.roomRelayNode.get(room.id) ?? "self-hosted-primary";
+        const selected = this.relayPool ? this.relayPool.select({ preferredId: targetNodeId }) : null;
+        const ok = Boolean(targetNodeId) && (!this.relayPool || selected?.id === targetNodeId || this.relayPool.listNodes().some((n) => n.id === targetNodeId));
+        const activeNodeId = ok ? targetNodeId : previousNodeId;
+        if (ok) {
+          this.roomRelayNode.set(room.id, activeNodeId);
+          this.store.audit("relay.switch", state?.username ?? "-", { deviceId: room.deviceId, detail: `${previousNodeId}->${activeNodeId}` });
+        }
+        const ack = {
+          v: 1,
+          type: "relay.switch.ack",
+          roomId: room.id,
+          ok,
+          activeNodeId,
+          previousNodeId,
+          estimatedRttMs: selected?.rttMs ?? 0,
+          message: ok ? `已切换至中转节点 ${activeNodeId}` : `目标节点 ${targetNodeId} 不可用`,
+        };
+        this.sendToMembers(room, ack);
+        if (room.agent && this.isOpen(room.agent)) this.send(room.agent, ack);
+        return;
+      }
+
+      case "agent.update.apply":
+      case "agent.update.check": {
+        if (!state) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+        }
+        const targetDeviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room?.deviceId ?? "";
+        const dev = targetDeviceId ? this.store.getDeviceById(targetDeviceId) : null;
+        if (!dev || dev.ownerId !== state.username) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "仅设备所有者可触发远程更新" });
+        }
+        const agentWs = this.agents.get(dev.id);
+        if (!agentWs || !this.isOpen(agentWs)) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
+        }
+        this.store.audit(type, state.username, { deviceId: dev.id, detail: String(msg.targetVersion ?? "") });
+        this.send(agentWs, { ...msg, v: 1, deviceId: dev.id });
+        return;
+      }
+
       default: {
         if (!room || !room.agent || !this.isOpen(room.agent)) return;
         if (CONTROLLER_ONLY_V2.has(type) && !this.rooms.isController(room, ws)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
+        }
+        if (state) {
+          const permKey = this.requiredSharePermissionFor(type);
+          if (permKey && !this.hasShareActionPermission(room.deviceId, state.username, permKey)) {
+            return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不足" });
+          }
         }
         const tunnelId = typeof msg.tunnelId === "string" ? msg.tunnelId : "";
         if (type === "tunnel.open" && tunnelId) {
@@ -584,6 +700,28 @@ export class RelayHub {
     const type = String(msg.type ?? "");
     if (type === "room.confirm.reply") {
       this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined);
+      return;
+    }
+    // v7 device-scoped telemetry & update status (works even when no room is active)
+    const deviceId = ws.__device?.id ?? (typeof msg.deviceId === "string" ? msg.deviceId : "");
+    if (type === "agent.health" && deviceId) {
+      const snap = { ...msg, v: 1, deviceId } as unknown as AgentHealthMsg;
+      this.agentHealth.set(deviceId, snap);
+      const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
+      if (room) this.sendToMembers(room, { ...snap, roomId: room.id });
+      return;
+    }
+    if (type === "agent.update.status" && deviceId) {
+      const st = { ...msg, v: 1, deviceId } as unknown as AgentUpdateStatusMsg;
+      this.agentUpdateStatus.set(deviceId, st);
+      const room = this.rooms.byAgent(ws);
+      if (room) this.sendToMembers(room, st);
+      const dev = this.store.getDeviceById(deviceId);
+      if (dev) {
+        for (const [cws, cstate] of this.controllers) {
+          if (cstate.username === dev.ownerId && this.isOpen(cws)) this.send(cws, st);
+        }
+      }
       return;
     }
     const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
@@ -726,12 +864,61 @@ export class RelayHub {
     this.stats.frames = 0;
   }
 
+  getAgentHealth(deviceId: string): AgentHealthMsg | null {
+    return this.agentHealth.get(deviceId) ?? null;
+  }
+
+  getAgentUpdateStatus(deviceId: string): AgentUpdateStatusMsg | null {
+    return this.agentUpdateStatus.get(deviceId) ?? null;
+  }
+
+  sendAgentUpdate(deviceId: string, msg: Record<string, unknown>): boolean {
+    const agentWs = this.agents.get(deviceId);
+    if (!agentWs || !this.isOpen(agentWs)) return false;
+    this.send(agentWs, { ...msg, v: 1, deviceId });
+    return true;
+  }
+
+  listRelayNodes(roomId?: string) {
+    const poolNodes = this.relayPool ? this.relayPool.listNodes() : [];
+    const currentId = roomId ? this.roomRelayNode.get(roomId) : undefined;
+    return poolNodes.map((n, idx) => ({
+      id: n.id,
+      region: n.region,
+      label: `${n.region} (${n.id})`,
+      endpoint: `${n.protocol}://${n.host}`,
+      rttMs: Math.round(n.rttMs),
+      lossPct: n.healthy ? 0 : 100,
+      loadPct: n.capacity ? Math.min(100, Math.round((n.activeSessions / n.capacity) * 100)) : 0,
+      available: n.healthy,
+      recommended: currentId ? n.id === currentId : idx === 0,
+    }));
+  }
+
+  private hasShareActionPermission(deviceId: string, username: string, action: keyof SharePermissions): boolean {
+    const dev = this.store.getDeviceById(deviceId);
+    if (!dev) return false;
+    return this.shares.canPerformAction(deviceId, username, dev.ownerId, action);
+  }
+
+  private requiredSharePermissionFor(type: string): keyof SharePermissions | null {
+    if (type === "input.stylus" || type === "input.touch" || type === "input.shortcut" || type === "gamepad.state") {
+      return "canInput";
+    }
+    if (type.startsWith("file.") || type === "clipboard.files") return "canTransferFiles";
+    if (type.startsWith("pty.")) return "canRunTerminal";
+    if (type === "power.cancel") return "canPowerControl";
+    return null;
+  }
+
   // --- helpers ------------------------------------------------------------
 
   private resolveDevice(username: string, msg: { deviceId?: string; code?: string }): DeviceRecord | null {
     if (msg.deviceId) {
       const d = this.store.getDeviceById(msg.deviceId);
-      if (d && d.ownerId === username) return d;
+      if (!d) return null;
+      if (d.ownerId === username) return d;
+      if (this.shares.getEffectiveAccess(d.id, username, d.ownerId).allowed) return d;
       return null;
     }
     if (msg.code) {
@@ -774,15 +961,36 @@ export class RelayHub {
   }
 
   private sendDevices(ws: RoleSocket, username: string) {
-    const items = this.store.listDevices(username).map((d) => ({
+    const owned = this.store.listDevices(username).map((d) => ({
       id: d.id,
       name: d.name,
       os: d.os,
       online: d.online,
       lastSeen: d.lastSeen,
       pairingCode: d.pairingCode,
+      shared: false,
     }));
-    this.send(ws, { v: 1, type: "devices", items });
+    const seen = new Set(owned.map((d) => d.id));
+    const sharedItems = [];
+    for (const grant of this.shares.listSharesForUser(username)) {
+      if (seen.has(grant.deviceId)) continue;
+      const d = this.store.getDeviceById(grant.deviceId);
+      if (!d) continue;
+      seen.add(d.id);
+      sharedItems.push({
+        id: d.id,
+        name: d.name,
+        os: d.os,
+        online: d.online,
+        lastSeen: d.lastSeen,
+        pairingCode: d.pairingCode,
+        shared: true,
+        shareRole: grant.role,
+        shareOwner: grant.ownerId,
+        permissions: grant.permissions,
+      });
+    }
+    this.send(ws, { v: 1, type: "devices", items: [...owned, ...sharedItems] });
   }
 
   private isOpen(ws: unknown): ws is WebSocket {

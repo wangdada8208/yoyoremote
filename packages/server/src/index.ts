@@ -51,7 +51,7 @@ const server = http.createServer((req, res) => {
   const pathname = url.pathname;
 
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, OPTIONS");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
   if (req.method === "OPTIONS") {
     res.writeHead(204);
@@ -79,7 +79,7 @@ const server = http.createServer((req, res) => {
   res.end("Method Not Allowed");
 });
 
-const hub = new Hub(server, store, auth, rooms);
+const hub = new Hub(server, store, auth, rooms, relayPool);
 
 async function handleApi(
   req: http.IncomingMessage,
@@ -569,6 +569,119 @@ async function handleApi(
     const confirmed = store.confirmQrTicket(ticketId, username, token);
     if (!confirmed) return json(res, 409, { ok: false, error: "\u4e8c\u7ef4\u7801\u5df2\u88ab\u5904\u7406\u6216\u5df2\u8fc7\u671f" });
     return json(res, 200, { ok: true, status: "confirmed", token, username });
+  }
+
+  // v7 Multi-user device sharing & granular permissions REST endpoints
+  const shareListMatch = /^\/api\/devices\/([^/]+)\/shares$/.exec(pathname);
+  if (shareListMatch && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const dev = store.getDeviceById(decodeURIComponent(shareListMatch[1]));
+    if (!dev || dev.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在或无权查看共享列表" });
+    }
+    return json(res, 200, { ok: true, shares: hub.shares.listSharesByDevice(dev.id) });
+  }
+
+  if (shareListMatch && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const dev = store.getDeviceById(decodeURIComponent(shareListMatch[1]));
+    if (!dev || dev.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在或无权共享" });
+    }
+    const body = (await readJson(req)) ?? {};
+    const targetUser = typeof body.targetUser === "string" ? body.targetUser.trim() : "";
+    const role = body.role === "viewer" ? "viewer" : "controller";
+    if (!targetUser) return json(res, 400, { ok: false, error: "缺少 targetUser" });
+    try {
+      const grant = hub.shares.grantShare({
+        deviceId: dev.id,
+        ownerId: username,
+        targetUser,
+        role,
+        permissions: typeof body.permissions === "object" && body.permissions !== null ? (body.permissions as Record<string, boolean>) : undefined,
+        ttlMs: typeof body.ttlMs === "number" ? body.ttlMs : null,
+        note: typeof body.note === "string" ? body.note : undefined,
+      });
+      store.audit("device.share.grant", username, { deviceId: dev.id, detail: `target=${targetUser} role=${role}` });
+      return json(res, 200, { ok: true, share: grant });
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  const shareDelMatch = /^\/api\/devices\/([^/]+)\/shares\/([^/]+)$/.exec(pathname);
+  if (shareDelMatch && req.method === "DELETE") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const shareId = decodeURIComponent(shareDelMatch[2]);
+    const result = hub.shares.revokeShare(shareId, username);
+    if (!result.ok) {
+      return json(res, result.message.includes("不存在") ? 404 : 403, { ok: false, error: result.message });
+    }
+    store.audit("device.share.revoke", username, { deviceId: decodeURIComponent(shareDelMatch[1]), detail: `shareId=${shareId}` });
+    return json(res, 200, { ok: true, message: result.message });
+  }
+
+  if (pathname === "/api/shares/incoming" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const grants = hub.shares.listSharesForUser(username).map((g) => {
+      const dev = store.getDeviceById(g.deviceId);
+      return {
+        ...g,
+        deviceName: dev?.name ?? g.deviceId,
+        deviceOs: dev?.os ?? "unknown",
+        online: dev?.online ?? false,
+      };
+    });
+    return json(res, 200, { ok: true, shares: grants });
+  }
+
+  // v7 Agent health telemetry & SHA-256 remote update endpoints
+  const healthMatch = /^\/api\/devices\/([^/]+)\/health$/.exec(pathname);
+  if (healthMatch && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const dev = store.getDeviceById(decodeURIComponent(healthMatch[1]));
+    if (!dev || !hub.shares.getEffectiveAccess(dev.id, username, dev.ownerId).allowed) {
+      return json(res, 404, { ok: false, error: "设备不存在或无权访问" });
+    }
+    return json(res, 200, {
+      ok: true,
+      deviceId: dev.id,
+      online: dev.online,
+      health: hub.getAgentHealth(dev.id),
+      updateStatus: hub.getAgentUpdateStatus(dev.id),
+    });
+  }
+
+  const updateMatch = /^\/api\/devices\/([^/]+)\/update$/.exec(pathname);
+  if (updateMatch && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const dev = store.getDeviceById(decodeURIComponent(updateMatch[1]));
+    if (!dev || dev.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "仅设备所有者可下发远程更新" });
+    }
+    const body = (await readJson(req)) ?? {};
+    const pushed = hub.sendAgentUpdate(dev.id, {
+      type: "agent.update.apply",
+      targetVersion: String(body.targetVersion ?? ""),
+      downloadUrl: String(body.downloadUrl ?? ""),
+      sha256: String(body.sha256 ?? ""),
+      sizeBytes: Number(body.sizeBytes ?? 0),
+      rollbackOnFailure: body.rollbackOnFailure !== false,
+    });
+    if (!pushed) return json(res, 409, { ok: false, error: "设备不在线" });
+    store.audit("agent.update.apply", username, { deviceId: dev.id, detail: String(body.targetVersion ?? "") });
+    return json(res, 202, { ok: true, message: "远程更新指令已下发" });
+  }
+
+  if (pathname === "/api/relay/nodes" && req.method === "GET") {
+    relayPool.setLoad("self-hosted-primary", rooms.countRooms());
+    return json(res, 200, { ok: true, nodes: hub.listRelayNodes() });
   }
 
   return json(res, 404, { ok: false, error: "Not Found" });

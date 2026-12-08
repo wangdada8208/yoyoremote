@@ -46,6 +46,7 @@ import { renderPrivacyCurtain } from "./privacy-renderer.ts";
 import { VirtualDisplayManager } from "./virtual-display.ts";
 import { PlatformOsController } from "./platform-os.ts";
 import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
+import { buildControlledAbilityMap, toBooleanAbilityRecord } from "./ability-map.ts";
 import {
   PROTOCOL_VERSION,
   QUALITY_PRESETS,
@@ -176,6 +177,44 @@ let audioBitrateKbps = 128;
 
 const hostCapabilities = detectCapabilities();
 log(`[caps] ${capabilitiesDigest(hostCapabilities)}`);
+
+// v7 UU 45-item canonical ability map
+const hostAbilityMap = buildControlledAbilityMap({
+  platform: hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux",
+  hasDisplayServer: Boolean(hostCapabilities.displayServer),
+  hasFfmpeg: Boolean(hostCapabilities.encoders.h264_libx264 || hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
+  hasHwH264: Boolean(hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
+  hasVirtualDisplay: true,
+  hasPty: true,
+  hasE2ee: true,
+  hasTunnel: true,
+  hasRecorder: true,
+});
+
+function buildAbilityReportPayload(roomId: string, categories?: string[]) {
+  const filterSet = categories && categories.length > 0 ? new Set(categories) : null;
+  const entries = Object.values(hostAbilityMap.abilities)
+    .filter((a) => !filterSet || filterSet.has(a.category))
+    .map((a) => ({
+      key: a.key,
+      category: a.category,
+      supported: a.supported,
+      level: a.supported ? (a.enhanced ? "native" : "emulated") : "unsupported",
+      ...(a.reason ? { reason: a.reason } : {}),
+    }));
+  const supportedCount = entries.filter((e) => e.supported).length;
+  return {
+    v: PROTOCOL_VERSION,
+    type: "ability.report",
+    roomId,
+    platform: hostAbilityMap.platform,
+    agentVersion: AGENT_VERSION,
+    totalCount: entries.length,
+    supportedCount,
+    abilities: entries,
+    checkedAt: Date.now(),
+  };
+}
 
 // v6 UU parity engines: SuperScreen virtual display, privacy curtain, cross-platform OS controller
 const virtualDisplay = new VirtualDisplayManager({ hasDisplayServer: Boolean(hostCapabilities.displayServer) });
@@ -1143,6 +1182,13 @@ function handleMessage(msg: Record<string, unknown>) {
       break;
     }
 
+    case "ability.query": {
+      if (!session) break;
+      const cats = Array.isArray(msg.categories) ? msg.categories.filter((c): c is string => typeof c === "string") : undefined;
+      send(buildAbilityReportPayload(session.id, cats));
+      break;
+    }
+
     case "agent.update.check": {
       const devId = currentDeviceId || String(msg.deviceId ?? "");
       send({
@@ -1281,6 +1327,7 @@ function startSession(roomId: string, quality: Quality) {
       .map(([k]) => k),
     maxFps: hostCapabilities.codecPolicy.maxFps,
     abilities: {
+      ...toBooleanAbilityRecord(hostAbilityMap),
       ...hostCapabilities.abilities,
       persistent_pty_mux: true,
       declarative_codec_policy: true,
@@ -1292,6 +1339,7 @@ function startSession(roomId: string, quality: Quality) {
     policyDecision,
     capabilities: hostCapabilities,
   });
+  send(buildAbilityReportPayload(roomId));
   restartCaptureTimer();
 }
 

@@ -10,7 +10,7 @@
   if (root) {
     root.YoYoAnnotate = factory();
   }
-})(typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : this, function () {
+})(typeof window !== "undefined" ? window : typeof globalThis !== "undefined" ? globalThis : this, function () {
   "use strict";
 
   const COLORS = ["#ff4d4f", "#fadb14", "#52c41a", "#00c8ff", "#ffffff"];

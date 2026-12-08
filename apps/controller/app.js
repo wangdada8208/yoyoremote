@@ -1979,11 +1979,15 @@ function bindV6Features() {
     });
   }
 
-  // 3. Screen rotation (0 -> 90 -> 180 -> 270 -> 0)
+  // 3. Screen rotation (0 -> 90 -> 180 -> 270 -> 0 via ScreenRotator)
   const rotBtn = document.getElementById("btn-rotate");
   if (rotBtn) {
     rotBtn.addEventListener("click", () => {
-      state.rotationDeg = ((state.rotationDeg || 0) + 90) % 360;
+      const nextDeg =
+        window.YoYoUU && window.YoYoUU.ScreenRotator && typeof window.YoYoUU.ScreenRotator.rotateNext === "function"
+          ? window.YoYoUU.ScreenRotator.rotateNext(state.rotationDeg || 0)
+          : ((state.rotationDeg || 0) + 90) % 360;
+      state.rotationDeg = nextDeg;
       if (els.canvas) els.canvas.style.transform = state.rotationDeg ? `rotate(${state.rotationDeg}deg)` : "";
       if (state.roomId) {
         send({ v: 1, type: "input.mode", roomId: state.roomId, rotationDeg: state.rotationDeg });
@@ -1992,15 +1996,113 @@ function bindV6Features() {
     });
   }
 
+  // 3b. UU UX Toolkit: VirtualKeyboard, TouchTrackpad, FloatingToolbar, RecordingPlayer
+  if (window.YoYoUU) {
+    if (typeof window.YoYoUU.VirtualKeyboard === "function") {
+      try {
+        state.v6VirtualKeyboard = new window.YoYoUU.VirtualKeyboard({
+          doc: document,
+          containerEl: document.getElementById("vkb-panel"),
+          hooks: {
+            sendKey: (ev) => {
+              if (!state.roomId || state.viewOnly) return;
+              send({ v: 1, type: "input", roomId: state.roomId, seq: ++state.inputSeq, event: ev });
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v6] virtual keyboard unavailable:", err);
+      }
+    }
+    const vkbBtn = document.getElementById("btn-vkb");
+    if (vkbBtn && state.v6VirtualKeyboard) {
+      vkbBtn.addEventListener("click", () => {
+        const visible = state.v6VirtualKeyboard.toggle();
+        vkbBtn.classList.toggle("active", Boolean(visible));
+      });
+    }
+
+    if (typeof window.YoYoUU.TouchTrackpad === "function") {
+      try {
+        state.v6Trackpad = new window.YoYoUU.TouchTrackpad({
+          doc: document,
+          padEl: document.getElementById("trackpad-panel"),
+          hooks: {
+            sendTouch: (payload) => {
+              if (state.roomId) send({ v: 1, type: "input.touch", roomId: state.roomId, ...payload });
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v6] touch trackpad unavailable:", err);
+      }
+    }
+    const tpBtn = document.getElementById("btn-trackpad");
+    const tpPanel = document.getElementById("trackpad-panel");
+    if (tpBtn && tpPanel) {
+      tpBtn.addEventListener("click", () => {
+        tpPanel.hidden = !tpPanel.hidden;
+        tpBtn.classList.toggle("active", !tpPanel.hidden);
+      });
+    }
+    document.getElementById("btn-trackpad-left")?.addEventListener("click", () => {
+      state.v6Trackpad?.emitGesture("tap", 0.5, 0.5);
+    });
+    document.getElementById("btn-trackpad-right")?.addEventListener("click", () => {
+      state.v6Trackpad?.emitGesture("long_press", 0.5, 0.5);
+    });
+
+    if (typeof window.YoYoUU.FloatingToolbar === "function") {
+      try {
+        state.v6FloatingToolbar = new window.YoYoUU.FloatingToolbar({
+          doc: document,
+          toolbarEl: document.getElementById("session-toolbar"),
+          pillEl: document.getElementById("uu-floating-pill"),
+          autoHideMs: 4000,
+        });
+        state.v6FloatingToolbar.setAutoHide(false);
+      } catch (err) {
+        console.warn("[v6] floating toolbar unavailable:", err);
+      }
+    }
+
+    if (typeof window.YoYoUU.RecordingPlayer === "function") {
+      try {
+        state.v6RecordingPlayer = new window.YoYoUU.RecordingPlayer({
+          onFrame: (bytes) => {
+            if (state.decoder && typeof state.decoder.decode === "function") {
+              try { state.decoder.decode(bytes); } catch {}
+            }
+          },
+        });
+      } catch (err) {
+        console.warn("[v6] recording player unavailable:", err);
+      }
+    }
+  }
+
   // 4. Input modes (natural scroll, tablet mode, smart mouse) & custom privacy curtain
   const sendInputMode = () => {
+    const tabletChk = document.getElementById("chk-tablet-mode");
+    const natChk = document.getElementById("chk-natural-scroll");
+    if (state.v6Trackpad) {
+      if (natChk) state.v6Trackpad.setNaturalScroll(Boolean(natChk.checked));
+      if (tabletChk) {
+        const res = state.v6Trackpad.setTabletMode(Boolean(tabletChk.checked));
+        if (!res.ok) {
+          tabletChk.checked = false;
+          toast(res.message);
+          return;
+        }
+      }
+    }
     if (!state.roomId) return;
     send({
       v: 1,
       type: "input.mode",
       roomId: state.roomId,
-      naturalScroll: Boolean(document.getElementById("chk-natural-scroll")?.checked),
-      tabletMode: Boolean(document.getElementById("chk-tablet-mode")?.checked),
+      naturalScroll: Boolean(natChk?.checked),
+      tabletMode: Boolean(tabletChk?.checked),
       smartMouse: Boolean(document.getElementById("chk-smart-mouse")?.checked),
       rotationDeg: state.rotationDeg || 0,
     });

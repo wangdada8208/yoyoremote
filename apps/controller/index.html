@@ -193,7 +193,14 @@
         <button type="button" class="annotate-bar__clear" id="btn-annotate-clear">清空</button>
       </div>
       <div id="vkb-panel" class="vkb-panel" hidden></div>
-      <div id="trackpad-panel" class="trackpad-panel" hidden></div>
+      <div id="trackpad-panel" class="trackpad-panel" hidden>
+        <div class="trackpad-surface" id="trackpad-surface" title="触控板区域：点击/滑动发送手势">触控板模式（点击 / 滑动发送手势）</div>
+        <div class="trackpad-panel__buttons">
+          <button type="button" id="btn-trackpad-left">左键</button>
+          <button type="button" id="btn-trackpad-right">右键</button>
+        </div>
+      </div>
+      <button type="button" id="uu-floating-pill" class="uu-floating-pill is-hidden" hidden title="展开远程工具栏">⚡ YoYo 工具栏</button>
       <div id="session-overlay" class="overlay">等待画面…</div>
 
       <!-- 虚拟手柄叠加层（游戏模式） -->
@@ -380,6 +387,14 @@
         <button type="button" class="tb-btn" id="btn-unlock-host" title="开机密码解锁被控端">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="4.4" y="8.6" width="11.2" height="8" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 8.6V6.4a3 3 0 0 1 5.6-1.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
           <span>解锁</span>
+        </button>
+        <button type="button" class="tb-btn toggle" id="btn-vkb" title="虚拟屏幕键盘（含 Ctrl/Alt/Shift 粘滞键）">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="2" y="5" width="16" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 8.5h2M9 8.5h2M13 8.5h2M6 12h8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span>软键盘</span>
+        </button>
+        <button type="button" class="tb-btn toggle" id="btn-trackpad" title="触控板与手势模式">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M3 12.5h14M10 12.5V16" stroke="currentColor" stroke-width="1.4"/></svg>
+          <span>触控板</span>
         </button>
         <button type="button" class="tb-btn" id="btn-macro" title="快捷键宏">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6.5 10h7M10 6.5v7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
@@ -594,6 +609,7 @@
   <script src="/v3-pro.js"></script>
   <script src="/v4-pro.js"></script>
   <script src="/v6-annotate.js"></script>
+  <script src="/v6-uu-ux.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

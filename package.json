@@ -22,6 +22,7 @@
     "ui:test:v2": "node scripts/ui-v2-test.mjs",
     "ui:test:v3": "node scripts/ui-v3-test.mjs",
     "ui:test:v5": "node scripts/ui-v5-test.mjs",
+    "ui:test:v6": "node scripts/ui-v6-test.mjs",
     "test:reconnect": "node scripts/reconnect-test.mjs",
     "bench": "node scripts/benchmark.ts",
     "dissect": "node scripts/yrp-dissector.ts"

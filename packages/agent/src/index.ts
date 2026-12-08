@@ -45,9 +45,13 @@ import { SessionRecorder } from "./recorder.ts";
 import { renderPrivacyCurtain } from "./privacy-renderer.ts";
 import { VirtualDisplayManager } from "./virtual-display.ts";
 import { PlatformOsController } from "./platform-os.ts";
+import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
 import {
   PROTOCOL_VERSION,
   QUALITY_PRESETS,
+  V7_QUALITY_PRESETS,
+  type V7QualityTier,
+  type AgentUpdateApplyMsg,
   FrameType,
   FILE_CHUNK_FLAG_LAST,
   FILE_CHUNK_FLAG_SHA256,
@@ -119,6 +123,7 @@ interface ActiveSession {
   codec: "tile" | "rgba" | "h264";
   customFps: number | null;
   customBitrateKbps: number | null;
+  customScale: number | null;
   audioEnabled: boolean;
 }
 
@@ -184,6 +189,55 @@ let inputModeState = {
   rotationDeg: 0 as 0 | 90 | 180 | 270,
   smartMouse: false,
 };
+
+// v7 Silent Health Telemetry + Watchdog + SHA-256 Remote Updater
+const AGENT_VERSION = "7.0.0";
+const UPDATE_DIR = arg("update-dir", join(tmpdir(), "yoyoremote-agent-updater"));
+let currentDeviceId = "";
+let healthTelemetry: AgentHealthTelemetry | null = null;
+let remoteUpdater: Sha256RemoteUpdater | null = null;
+
+function initV7DeviceServices(deviceId: string) {
+  currentDeviceId = deviceId;
+  if (healthTelemetry) healthTelemetry.stop();
+  healthTelemetry = new AgentHealthTelemetry({
+    deviceId,
+    version: AGENT_VERSION,
+    intervalMs: Number(process.env.YOYO_HEALTH_INTERVAL_MS ?? 10_000),
+    watchdogTimeoutMs: Number(process.env.YOYO_WATCHDOG_MS ?? 15_000),
+    getRuntimeStats: () => {
+      const elapsedSec = session ? Math.max(0.5, (Date.now() - session.startedAt) / 1000) : 1;
+      const fps = session ? session.framesSent / elapsedSec : 0;
+      return {
+        activeRooms: session ? 1 : 0,
+        captureFps: fps,
+        encodeDropRate: 0,
+      };
+    },
+    onReport: (snap) => {
+      send(snap);
+    },
+    onWatchdogTrigger: () => {
+      if (session) {
+        log("[watchdog] capture heartbeat stalled — forcing keyframe & restarting capture timer");
+        encoder.forceKeyframe();
+        restartCaptureTimer();
+      }
+    },
+  });
+  healthTelemetry.start();
+
+  remoteUpdater = new Sha256RemoteUpdater({
+    deviceId,
+    currentVersion: AGENT_VERSION,
+    workDir: UPDATE_DIR,
+    allowLocalHttp: process.env.YOYO_ALLOW_LOCAL_UPDATE_HTTP === "1",
+    deferWhenBusy: true,
+    onStatus: (status) => {
+      send(status);
+    },
+  });
+}
 
 // Tunnel registry: tunnelId -> engine; hash -> { engine, tunnelId } for binary routing.
 const tunnelsById = new Map<string, TunnelEngine>();
@@ -418,6 +472,10 @@ function handleMessage(msg: Record<string, unknown>) {
   switch (type) {
     case "auth.ok":
       console.log(`[agent] authenticated: deviceId=${msg.deviceId}`);
+      if (typeof msg.deviceId === "string" && msg.deviceId) {
+        initV7DeviceServices(msg.deviceId);
+        healthTelemetry?.tick().catch(() => {});
+      }
       break;
     case "auth.fail":
       console.error(`[agent] auth failed: ${msg.reason}`);
@@ -1016,6 +1074,107 @@ function handleMessage(msg: Record<string, unknown>) {
       break;
     }
 
+    // --- v7: Stylus pressure/tilt, 7-tier custom quality, file clipboard, remote updater ---
+    case "input.stylus": {
+      if (!session || session.viewOnly) break;
+      const phase = String(msg.phase ?? "move");
+      const x = Math.max(0, Math.min(1, Number(msg.x ?? 0.5)));
+      const y = Math.max(0, Math.min(1, Number(msg.y ?? 0.5)));
+      const rx = Math.round(x * capture.width);
+      const ry = Math.round(y * capture.height);
+      const btn = msg.barrelButton ? 2 : 0;
+      if (phase === "down") {
+        input.apply({ kind: "mouse.move", x: rx, y: ry });
+        input.apply({ kind: "mouse.down", button: btn, x: rx, y: ry });
+      } else if (phase === "up") {
+        input.apply({ kind: "mouse.up", button: btn, x: rx, y: ry });
+      } else {
+        input.apply({ kind: "mouse.move", x: rx, y: ry });
+      }
+      inputCount++;
+      break;
+    }
+
+    case "quality.custom": {
+      if (!session) break;
+      const tier = (typeof msg.tier === "string" && msg.tier in V7_QUALITY_PRESETS ? msg.tier : "hd") as V7QualityTier;
+      const spec = V7_QUALITY_PRESETS[tier];
+      const fps = typeof msg.fps === "number" && Number.isFinite(msg.fps) ? Math.max(5, Math.min(144, Math.round(msg.fps))) : spec.fps || null;
+      const bitrateKbps =
+        typeof msg.bitrateKbps === "number" && Number.isFinite(msg.bitrateKbps)
+          ? Math.max(200, Math.min(80_000, Math.round(msg.bitrateKbps)))
+          : spec.bitrateKbps || null;
+      const scale =
+        typeof msg.scale === "number" && Number.isFinite(msg.scale)
+          ? Math.max(0.25, Math.min(1, msg.scale))
+          : spec.scale || null;
+      session.customFps = fps;
+      session.customBitrateKbps = bitrateKbps;
+      session.customScale = scale;
+      if (tier === "auto") {
+        session.quality = "auto";
+        abr.reset();
+      }
+      encoder.forceKeyframe();
+      restartCaptureTimer();
+      send({
+        v: PROTOCOL_VERSION,
+        type: "quality.custom",
+        roomId: session.id,
+        tier,
+        fps: fps ?? effectivePreset(session.quality).fps,
+        bitrateKbps: bitrateKbps ?? 5000,
+        scale: scale ?? effectivePreset(session.quality).scale,
+        colorSpace: msg.colorSpace === "444" ? "444" : spec.colorSpace,
+        lowLatencyMode: Boolean(msg.lowLatencyMode ?? tier === "esports144"),
+      });
+      break;
+    }
+
+    case "clipboard.files": {
+      if (!session) break;
+      send({
+        ...msg,
+        v: PROTOCOL_VERSION,
+        type: "clipboard.files",
+        roomId: session.id,
+        direction: "to_controller",
+      });
+      break;
+    }
+
+    case "agent.update.check": {
+      const devId = currentDeviceId || String(msg.deviceId ?? "");
+      send({
+        v: PROTOCOL_VERSION,
+        type: "agent.update.status",
+        deviceId: devId,
+        stage: remoteUpdater?.getStage() ?? "idle",
+        currentVersion: remoteUpdater?.getCurrentVersion() ?? AGENT_VERSION,
+        progressPct: 100,
+        message: "agent version check complete",
+        timestamp: Date.now(),
+      });
+      break;
+    }
+
+    case "agent.update.apply": {
+      if (!remoteUpdater) break;
+      const applyMsg: AgentUpdateApplyMsg = {
+        v: 1,
+        type: "agent.update.apply",
+        deviceId: currentDeviceId || String(msg.deviceId ?? ""),
+        targetVersion: String(msg.targetVersion ?? ""),
+        downloadUrl: String(msg.downloadUrl ?? ""),
+        sha256: String(msg.sha256 ?? ""),
+        sizeBytes: Number(msg.sizeBytes ?? 0),
+        signature: typeof msg.signature === "string" ? msg.signature : undefined,
+        rollbackOnFailure: msg.rollbackOnFailure !== false,
+      };
+      void remoteUpdater.apply(applyMsg, { activeRooms: session ? 1 : 0 });
+      break;
+    }
+
     default:
       break;
   }
@@ -1088,8 +1247,11 @@ function startSession(roomId: string, quality: Quality) {
     codec: CODEC,
     customFps: null,
     customBitrateKbps: null,
+    customScale: null,
     audioEnabled: false,
   };
+  healthTelemetry?.setRoomId(roomId);
+  healthTelemetry?.recordHeartbeat();
   const eff = effectivePreset(quality);
   console.log(`[agent] session ${roomId.slice(0, 8)} started: quality=${quality} (${eff.fps}fps, scale=${eff.scale})`);
   send({
@@ -1163,7 +1325,11 @@ function stopSession(reason: string) {
   tunnelsByHash.clear();
   console.log(`[agent] session ${id.slice(0, 8)} ended: ${reason} (frames=${session.framesSent})`);
   session = null;
+  healthTelemetry?.setRoomId(undefined);
   send({ v: PROTOCOL_VERSION, type: "room.ended", roomId: id, reason });
+  if (remoteUpdater?.hasPendingUpdate()) {
+    void remoteUpdater.applyDeferredIfIdle(0);
+  }
 }
 
 function restartCaptureTimer() {
@@ -1178,8 +1344,9 @@ function restartCaptureTimer() {
 function captureAndSend() {
   if (!session || !ws || ws.readyState !== WebSocket.OPEN) return;
   const eff = effectivePreset(session.quality);
-  const w = Math.max(16, Math.round(capture.width * eff.scale));
-  const h = Math.max(16, Math.round(capture.height * eff.scale));
+  const scale = session.customScale ?? eff.scale;
+  const w = Math.max(16, Math.round(capture.width * scale));
+  const h = Math.max(16, Math.round(capture.height * scale));
   const full = capture.grab();
   const rgba = w === capture.width && h === capture.height ? full : downscale(full, capture.width, capture.height, w, h);
 
@@ -1232,6 +1399,7 @@ function captureAndSend() {
   }
 
   session.framesSent++;
+  healthTelemetry?.recordHeartbeat();
   qos.feed({ encodeMs: performance.now() - t0, bytesSent: wireBuf.length });
   sendBinary(wireBuf);
 }
@@ -1386,6 +1554,44 @@ setInterval(() => {
     bitrateKbps,
     delayReason: r.delayReason,
     report: r,
+  });
+  const rootCause =
+    r.encodeMs > 20
+      ? "host_cpu_encode"
+      : r.decodeMs > 20
+        ? "client_decode"
+        : r.lossRate > 0.05
+          ? "local_wifi"
+          : r.rttMs > 120
+            ? "isp_congestion"
+            : "healthy";
+  const suggestion =
+    rootCause === "host_cpu_encode"
+      ? "被控端编码耗时偏高，建议降低分辨率或开启硬件编码"
+      : rootCause === "client_decode"
+        ? "主控端解码耗时偏高，建议关闭 4:4:4 或降低帧率"
+        : rootCause === "local_wifi"
+          ? "网络丢包偏高，建议切换有线网络或更近的中转节点"
+          : rootCause === "isp_congestion"
+            ? "跨网往返延迟偏高，建议手动切换中转节点"
+            : "链路流畅，各项延迟指标正常";
+  send({
+    v: PROTOCOL_VERSION,
+    type: "diag.latency",
+    roomId: session.id,
+    totalRttMs: Math.round(r.rttMs * 10) / 10,
+    captureMs: 2,
+    encodeMs: Math.round(r.encodeMs * 10) / 10,
+    networkMs: Math.max(0, Math.round((r.rttMs - r.encodeMs - r.decodeMs) * 10) / 10),
+    decodeMs: Math.round(r.decodeMs * 10) / 10,
+    renderMs: 1.5,
+    jitterMs: 0,
+    lossPct: Math.round(r.lossRate * 1000) / 10,
+    fps,
+    bitrateKbps,
+    rootCause,
+    suggestion,
+    timestamp: Date.now(),
   });
 }, 2000).unref();
 

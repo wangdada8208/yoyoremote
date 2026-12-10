@@ -131,6 +131,9 @@ const state = {
   activeGroup: "",
   tunnels: [],
   activeTunnel: "",
+  // v8 studios (window.YoYo*V8) — bound lazily by bindV8Features(); every
+  // consumer must null-check so absent modules degrade silently (happy-dom).
+  v8: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -486,8 +489,12 @@ function handleControl(msg) {
       }
       break;
     case "pty.data":
-      if (state.drawers && typeof msg.data === "string") {
-        state.drawers.terminalAppend(b64ToUtf8(msg.data));
+      if (typeof msg.data === "string") {
+        const decoded = b64ToUtf8(msg.data);
+        if (state.drawers) state.drawers.terminalAppend(decoded);
+        if (state.v8 && state.v8.terminalMux && typeof state.v8.terminalMux.appendOutput === "function") {
+          state.v8.terminalMux.appendOutput(msg.paneId || state.v8.terminalMux.activePaneId, decoded);
+        }
       }
       break;
     // --- v3 pro: tunnel + keymap control messages ---
@@ -663,6 +670,31 @@ function handleControl(msg) {
         if (tm) tm.hidden = false;
       }
       toast(msg.message || msg.code || "操作失败");
+      break;
+    // --- v8 studio routing (fs.* / pty.layout / assist.* / fleet / keymap /
+    //     proc / audio mixer / cursor / watermark / rekey) ---
+    case "fs.list.res":
+    case "fs.op.res":
+    case "pty.layout.sync":
+    case "app.catalog.report":
+    case "app.pin":
+    case "fleet.job.status":
+    case "fleet.device.update":
+    case "fleet.thumb":
+    case "assist.info":
+    case "assist.refresh":
+    case "assist.confirm.request":
+    case "assist.control_mode":
+    case "assist.cancel":
+    case "keymap.profile.sync":
+    case "proc.list.res":
+    case "audio.mixer.set":
+    case "audio.mic.state":
+    case "cursor.shape.meta":
+    case "security.watermark.config":
+    case "e2ee.rekey":
+    case "e2ee.rekey.ack":
+      routeV8Message(msg);
       break;
     default:
       if (state.rtc && state.rtc.handleSignal(msg)) break;
@@ -1101,6 +1133,30 @@ function initV2SessionTools(roomId) {
         recordFrameMetrics(wireBytes, decodeMs, codecLabel);
       },
       onFileChunk: onDownloadChunk,
+      // v8 binary planes (FrameType 9-13): cursor shapes drive the hardware
+      // cursor overlay, codec frames update the HUD badge, media feedback is
+      // surfaced (and echoed as QoS stats), mic Opus is dropped here because
+      // AUDIO_MIC_OPUS is controller->agent traffic, never inbound playback.
+      onCursorShape: (cursor) => {
+        if (state.v8 && state.v8.pro && typeof state.v8.pro.applyCursorShape === "function") {
+          try {
+            state.v8.pro.applyCursorShape(cursor);
+          } catch {}
+        }
+      },
+      onVideoCodecFrame: (info) => {
+        if (info && info.codec) {
+          state.v8LastCodec = info.codec;
+          if (state.hud && typeof state.hud.update === "function") {
+            try {
+              state.hud.update({ codec: info.codec, width: info.width, height: info.height });
+            } catch {}
+          }
+        }
+      },
+      onMediaFeedback: (fb) => {
+        state.v8LastMediaFeedback = fb;
+      },
       onTunnelChunk: (chunk) => {
         if (window.YoYoV3 && window.YoYoV3.onTunnelChunk) window.YoYoV3.onTunnelChunk(chunk);
       },
@@ -1133,6 +1189,10 @@ function initV2SessionTools(roomId) {
   if (state.rtc) state.rtc.start(roomId);
 
   send({ v: 1, type: "display.list", roomId });
+
+  // v8: keep studio roomIds in sync (file/mux/keymap/pro read roomId from
+  // their constructor opts or a roomId field that send() re-stamps anyway).
+  sendV8RoomId();
 
   if (state.feedbackTimer) clearInterval(state.feedbackTimer);
   state.feedbackTimer = setInterval(() => {
@@ -1564,6 +1624,25 @@ if (window.YoYoTools) {
         if (id === "monitor") send({ v: 1, type: "display.list", roomId: state.roomId });
         if (id === "files") send({ v: 1, type: "file.list.req", roomId: state.roomId, path: $("#file-path")?.value || "", transferId: `ls-${Date.now()}` });
         if (id === "terminal" && !state.ptyId) send({ v: 1, type: "pty.open", roomId: state.roomId, cols: 80, rows: 24 });
+        // v8 studios: refresh the dual-pane remote listing and re-sync the
+        // fleet wall / remoteapp dock from the live device list on open.
+        if (id === "fs-v8" && state.v8 && state.v8.fileManager && typeof state.v8.fileManager.refresh === "function") {
+          try {
+            state.v8.fileManager.refresh();
+          } catch {}
+        }
+        if (id === "fleet-v8" && state.v8) {
+          if (state.v8.fleetWall && typeof state.v8.fleetWall.setDevices === "function") {
+            try {
+              state.v8.fleetWall.setDevices(state.devices || []);
+            } catch {}
+          }
+          if (state.v8.remoteAppDock && typeof state.v8.remoteAppDock.setRoomId === "function" && state.roomId) {
+            try {
+              state.v8.remoteAppDock.setRoomId(state.roomId);
+            } catch {}
+          }
+        }
       },
       monitorSelect: (index) => {
         if (state.roomId) send({ v: 1, type: "display.select", roomId: state.roomId, index });
@@ -2509,6 +2588,440 @@ function bindV7Features() {
 }
 
 // ---------------------------------------------------------------------------
+// v8 studios wiring (Wave 2C)
+// ---------------------------------------------------------------------------
+//
+// Loading contract (see index.html):
+//  - UMD classics (defer): window.YoYoBridge, window.YoYoFileManagerV8,
+//    window.YoYoTerminalMuxV8 — globals set before DOMContentLoaded.
+//  - ES modules (type="module", deferred by spec): window.YoYoFleetWallV8,
+//    window.YoYoGuestAssistV8, window.YoYoViewportV8,
+//    window.YoYoKeymapStudioV8, window.YoYoProControlsV8 / YoYoProV8 —
+//    globals appear AFTER this classic app.js has already run.
+// Therefore bindV8Features() is invoked immediately (captures what is ready)
+// AND re-invoked on DOMContentLoaded + a short poll until every expected
+// global has appeared (bounded; also re-runs on window load). Each studio is
+// constructed at most once; missing globals/DOM degrade silently, which is
+// what keeps happy-dom runs (no module execution) at zero JS errors.
+
+/** Outbound bridge for every v8 studio: stamp roomId, then use the live WS. */
+function sendV8(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (state.roomId && msg.roomId == null) msg.roomId = state.roomId;
+  send(msg);
+}
+
+/** Keep studio-internal roomIds aligned with the active session room. */
+function sendV8RoomId() {
+  const v8 = state.v8;
+  if (!v8 || !state.roomId) return;
+  const targets = [v8.fileManager, v8.terminalMux, v8.keymapStudio, v8.remoteAppDock];
+  for (const t of targets) {
+    if (t) {
+      try {
+        t.roomId = state.roomId;
+      } catch {}
+    }
+  }
+  if (v8.pro) {
+    for (const panel of [v8.pro.mouseModes, v8.pro.hardwareCursor, v8.pro.audioMixer, v8.pro.processManager, v8.pro.securityPanel]) {
+      if (panel) {
+        try {
+          panel.roomId = state.roomId;
+        } catch {}
+      }
+    }
+  }
+  if (v8.viewport && typeof v8.viewport.setNaturalSize === "function" && (state.canvasW || state.canvasH)) {
+    try {
+      v8.viewport.setNaturalSize(state.canvasW, state.canvasH);
+    } catch {}
+  }
+}
+
+/** Returned handles are stored on state.v8; routeV8Message() dispatches here. */
+function routeV8Message(msg) {
+  const v8 = state.v8;
+  if (!v8 || !msg || typeof msg.type !== "string") return;
+  try {
+    switch (msg.type) {
+      case "fs.list.res":
+      case "fs.op.res":
+        if (v8.fileManager && typeof v8.fileManager.handleMessage === "function") v8.fileManager.handleMessage(msg);
+        break;
+      case "pty.layout.sync":
+        if (v8.terminalMux && typeof v8.terminalMux.handleMessage === "function") v8.terminalMux.handleMessage(msg);
+        break;
+      case "app.catalog.report":
+      case "app.pin":
+        if (v8.remoteAppDock && typeof v8.remoteAppDock.handleMessage === "function") v8.remoteAppDock.handleMessage(msg);
+        break;
+      case "fleet.job.status":
+      case "fleet.device.update":
+      case "fleet.thumb":
+        if (v8.fleetWall && typeof v8.fleetWall.handleMessage === "function") v8.fleetWall.handleMessage(msg);
+        break;
+      case "assist.info":
+      case "assist.refresh":
+      case "assist.confirm.request":
+      case "assist.control_mode":
+      case "assist.cancel":
+        // room.confirm.request keeps its legacy GuestModal path above; the
+        // v8 assist studio additionally consumes assist.* confirmations.
+        if (v8.guestAssist && typeof v8.guestAssist.handleMessage === "function") v8.guestAssist.handleMessage(msg);
+        break;
+      case "keymap.profile.sync":
+        if (v8.keymapStudio && typeof v8.keymapStudio.setProfile === "function") v8.keymapStudio.setProfile(msg);
+        break;
+      case "security.watermark.config":
+        if (v8.watermark && typeof v8.watermark.handleMessage === "function") v8.watermark.handleMessage(msg);
+        break;
+      case "cursor.shape.meta":
+        if (v8.pro && typeof v8.pro.applyCursorShape === "function") v8.pro.applyCursorShape(msg);
+        break;
+      case "proc.list.res":
+        if (v8.pro && typeof v8.pro.setProcesses === "function") v8.pro.setProcesses(msg.processes || msg.entries || []);
+        break;
+      case "audio.mixer.set":
+      case "audio.mic.state": {
+        const mixer = v8.pro && v8.pro.audioMixer;
+        if (mixer) {
+          if (typeof msg.masterGain === "number" && typeof mixer.setMasterGain === "function") mixer.setMasterGain(msg.masterGain);
+          if (typeof msg.micGain === "number" && typeof mixer.setMicGain === "function") mixer.setMicGain(msg.micGain);
+          if (typeof msg.aecEnabled === "boolean" && typeof mixer.setAecEnabled === "function") mixer.setAecEnabled(msg.aecEnabled);
+          if (typeof msg.vadThreshold === "number" && typeof mixer.setVadThreshold === "function") mixer.setVadThreshold(msg.vadThreshold);
+          if (typeof msg.micMute === "boolean" && typeof mixer.setMicMuted === "function") mixer.setMicMuted(msg.micMute);
+          if (typeof msg.enabled === "boolean" && typeof mixer.setMicEnabled === "function") mixer.setMicEnabled(msg.enabled);
+        }
+        break;
+      }
+      case "e2ee.rekey":
+        // A fresh epoch invalidates the cached E2EE session keys; drop them
+        // so the next e2ee.hello/ack handshake re-derives cleanly.
+        state.e2ee = null;
+        if (els.badgeE2ee) els.badgeE2ee.hidden = true;
+        toast(`E2EE 已轮换到 epoch ${msg.epoch ?? ""}，等待重新握手`);
+        break;
+      case "e2ee.rekey.ack":
+        if (msg.ok) toast(`E2EE epoch ${msg.epoch ?? ""} 轮换确认`);
+        else if (msg.message) toast(msg.message);
+        break;
+      default:
+        break;
+    }
+  } catch (err) {
+    console.warn("[v8] message routing failed:", err);
+  }
+}
+
+function bindV8Bridge() {
+  const v8 = state.v8;
+  if (!v8 || v8.bridge) return;
+  const Bridge = window.YoYoBridge;
+  if (!Bridge || typeof Bridge !== "function") return;
+  try {
+    // YoYoBridge is the native-webview postMessage bridge (strict origin,
+    // capability allowlist). In a plain browser controller there is no
+    // native host peer, so it is constructed defensively with the page
+    // origin as the pinned target and never allowed to break boot: a
+    // missing/invalid origin throws by design and is swallowed here.
+    const origin = typeof location !== "undefined" && location.origin ? location.origin : null;
+    if (!origin || origin === "null") return;
+    v8.bridge = new Bridge({ targetOrigin: origin });
+    if (typeof v8.bridge.on === "function") {
+      v8.bridge.on("session.roomId", (params) => {
+        if (params && typeof params.roomId === "string" && params.roomId) state.roomId = params.roomId;
+      });
+    }
+  } catch (err) {
+    console.warn("[v8] YoYoBridge unavailable:", err);
+  }
+}
+
+function bindV8FileManager() {
+  const v8 = state.v8;
+  if (!v8 || v8.fileManager) return;
+  const api = window.YoYoFileManagerV8;
+  const Ctor = api && api.RemoteFileManagerUI;
+  const rootEl = document.getElementById("v8-file-manager-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v8.fileManager = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      roomId: state.roomId || "room-1",
+      send: sendV8,
+    });
+  } catch (err) {
+    console.warn("[v8] RemoteFileManagerUI unavailable:", err);
+  }
+}
+
+function bindV8TerminalMux() {
+  const v8 = state.v8;
+  if (!v8 || v8.terminalMux) return;
+  const api = window.YoYoTerminalMuxV8;
+  const Ctor = api && api.TerminalMuxUI;
+  const rootEl = document.getElementById("v8-terminal-mux-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v8.terminalMux = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      roomId: state.roomId || "room-1",
+      send: sendV8,
+    });
+  } catch (err) {
+    console.warn("[v8] TerminalMuxUI unavailable:", err);
+  }
+}
+
+function bindV8FleetWall() {
+  const v8 = state.v8;
+  if (!v8 || v8.fleetWall) return;
+  const api = window.YoYoFleetWallV8;
+  const Ctor = api && api.FleetWallUI;
+  const rootEl = document.getElementById("v8-fleet-wall-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v8.fleetWall = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      send: sendV8,
+    });
+    if (typeof v8.fleetWall.setDevices === "function") v8.fleetWall.setDevices(state.devices || []);
+  } catch (err) {
+    console.warn("[v8] FleetWallUI unavailable:", err);
+  }
+}
+
+function bindV8RemoteAppDock() {
+  const v8 = state.v8;
+  if (!v8 || v8.remoteAppDock) return;
+  const api = window.YoYoFleetWallV8;
+  const Ctor = api && api.RemoteAppDockUI;
+  const rootEl = document.getElementById("v8-remoteapp-dock-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v8.remoteAppDock = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      roomId: state.roomId || "",
+      deviceId: (state.devices && state.devices[0] && state.devices[0].id) || "",
+      send: sendV8,
+    });
+  } catch (err) {
+    console.warn("[v8] RemoteAppDockUI unavailable:", err);
+  }
+}
+
+function bindV8GuestAssist() {
+  const v8 = state.v8;
+  if (!v8 || v8.guestAssist) return;
+  const api = window.YoYoGuestAssistV8;
+  const Ctor = api && api.GuestAssistUI;
+  const rootEl = document.getElementById("v8-guest-assist-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v8.guestAssist = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      send: sendV8,
+    });
+  } catch (err) {
+    console.warn("[v8] GuestAssistUI unavailable:", err);
+  }
+}
+
+function bindV8WatermarkAndViewport() {
+  const v8 = state.v8;
+  if (!v8) return;
+  const api = window.YoYoViewportV8;
+  if (!api) return;
+
+  if (!v8.watermark && typeof api.WatermarkOverlay === "function") {
+    const wmRoot = document.getElementById("v8-watermark-layer");
+    if (wmRoot) {
+      try {
+        v8.watermark = new api.WatermarkOverlay({
+          doc: document,
+          containerEl: wmRoot,
+          liveClock: true,
+        });
+      } catch (err) {
+        console.warn("[v8] WatermarkOverlay unavailable:", err);
+      }
+    }
+  }
+
+  if (!v8.viewport && typeof api.ViewportPipController === "function") {
+    const wrapEl = document.getElementById("canvas-wrap");
+    if (wrapEl) {
+      try {
+        v8.viewport = new api.ViewportPipController({
+          doc: document,
+          containerEl: wrapEl,
+          contentEl: wrapEl,
+          size: { width: state.canvasW || 1920, height: state.canvasH || 1080 },
+          hooks: {
+            onZoomChange: () => {
+              const r = document.getElementById("v8-zoom-readout");
+              if (r && v8.viewport && typeof v8.viewport.getZoomPct === "function") {
+                r.textContent = `${v8.viewport.getZoomPct()}%`;
+              }
+            },
+          },
+        });
+        bindV8ViewportControls();
+      } catch (err) {
+        console.warn("[v8] ViewportPipController unavailable:", err);
+      }
+    }
+  }
+}
+
+/** Static PiP/Zoom buttons in index.html drive the viewport controller. */
+function bindV8ViewportControls() {
+  const v8 = state.v8;
+  if (!v8 || !v8.viewport || v8._viewportControlsBound) return;
+  const vp = v8.viewport;
+  const readout = document.getElementById("v8-zoom-readout");
+  const syncReadout = () => {
+    if (readout && typeof vp.getZoomPct === "function") readout.textContent = `${vp.getZoomPct()}%`;
+  };
+  document.getElementById("btn-v8-zoom-fit")?.addEventListener("click", () => {
+    if (typeof vp.fit === "function") vp.fit();
+    syncReadout();
+  });
+  document.getElementById("btn-v8-zoom-actual")?.addEventListener("click", () => {
+    if (typeof vp.actualSize === "function") vp.actualSize();
+    else if (typeof vp.setMode === "function") vp.setMode("actual");
+    syncReadout();
+  });
+  document.getElementById("btn-v8-zoom-in")?.addEventListener("click", () => {
+    if (typeof vp.zoomIn === "function") vp.zoomIn();
+    else if (typeof vp.zoomBy === "function") vp.zoomBy(1.25);
+    syncReadout();
+  });
+  document.getElementById("btn-v8-zoom-out")?.addEventListener("click", () => {
+    if (typeof vp.zoomOut === "function") vp.zoomOut();
+    else if (typeof vp.zoomBy === "function") vp.zoomBy(0.8);
+    syncReadout();
+  });
+  document.getElementById("btn-v8-pip")?.addEventListener("click", () => {
+    if (typeof vp.togglePip === "function") vp.togglePip();
+    else if (typeof vp.enterPip === "function") vp.enterPip();
+  });
+  v8._viewportControlsBound = true;
+  syncReadout();
+}
+
+function bindV8KeymapStudio() {
+  const v8 = state.v8;
+  if (!v8 || v8.keymapStudio) return;
+  const api = window.YoYoKeymapV8 || window.YoYoKeymapStudioV8;
+  const rootEl = document.getElementById("v8-keymap-studio-root");
+  if (!api || !rootEl) return;
+  try {
+    const opts = {
+      doc: document,
+      containerEl: rootEl,
+      stageEl: rootEl,
+      roomId: state.roomId || "room",
+      hooks: { send: sendV8 },
+    };
+    if (typeof api.createKeymapStudioV2 === "function") {
+      v8.keymapStudio = api.createKeymapStudioV2(opts);
+    } else if (typeof api.KeymapStudioV2 === "function") {
+      v8.keymapStudio = new api.KeymapStudioV2(opts);
+    }
+  } catch (err) {
+    console.warn("[v8] KeymapStudioV2 unavailable:", err);
+  }
+}
+
+function bindV8ProControls() {
+  const v8 = state.v8;
+  if (!v8 || v8.pro) return;
+  const api = window.YoYoProV8 || window.YoYoProControlsV8;
+  const rootEl = document.getElementById("v8-pro-controls-root");
+  if (!api || !rootEl) return;
+  try {
+    const opts = {
+      doc: document,
+      rootEl,
+      containerEl: rootEl,
+      cursorLayerEl: document.getElementById("v8-cursor-layer"),
+      roomId: state.roomId || "room",
+      hooks: { send: sendV8 },
+    };
+    if (typeof api.createProControlsV8 === "function") {
+      v8.pro = api.createProControlsV8(opts);
+    } else if (typeof api.ProControlsV8 === "function") {
+      v8.pro = new api.ProControlsV8(opts);
+    }
+  } catch (err) {
+    console.warn("[v8] ProControlsV8 unavailable:", err);
+  }
+}
+
+function v8AllBound() {
+  const v8 = state.v8;
+  if (!v8) return false;
+  return Boolean(
+    v8.fileManager && v8.terminalMux && v8.fleetWall && v8.remoteAppDock &&
+      v8.guestAssist && v8.watermark && v8.viewport && v8.keymapStudio && v8.pro,
+  );
+}
+
+/**
+ * Idempotent v8 binder. Safe to call repeatedly: each studio constructs at
+ * most once, and absent globals (module still loading, or happy-dom where
+ * module scripts never execute) are skipped silently.
+ */
+function bindV8Features() {
+  if (!state.v8) {
+    state.v8 = {
+      bridge: null,
+      fileManager: null,
+      terminalMux: null,
+      fleetWall: null,
+      remoteAppDock: null,
+      guestAssist: null,
+      watermark: null,
+      viewport: null,
+      keymapStudio: null,
+      pro: null,
+      _viewportControlsBound: false,
+    };
+  }
+  bindV8Bridge();
+  bindV8FileManager();
+  bindV8TerminalMux();
+  bindV8FleetWall();
+  bindV8RemoteAppDock();
+  bindV8GuestAssist();
+  bindV8WatermarkAndViewport();
+  bindV8KeymapStudio();
+  bindV8ProControls();
+  sendV8RoomId();
+  // Bounded catch-up poll for ES-module globals that land after app.js.
+  if (!v8AllBound() && !state.v8._pollTimer) {
+    let attempts = 0;
+    const poll = () => {
+      attempts += 1;
+      bindV8Features();
+      if (v8AllBound() || attempts >= 20) {
+        state.v8._pollTimer = null;
+        return;
+      }
+      state.v8._pollTimer = setTimeout(poll, 250);
+    };
+    state.v8._pollTimer = setTimeout(poll, 250);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // boot
 // ---------------------------------------------------------------------------
 
@@ -2516,6 +3029,10 @@ initDeviceGroupsBar();
 bindV3Features();
 bindV6Features();
 bindV7Features();
+bindV8Features();
+if (typeof document !== "undefined" && document.addEventListener) {
+  document.addEventListener("DOMContentLoaded", () => bindV8Features());
+}
 renderDeviceGroups();
 
 if (state.token) {

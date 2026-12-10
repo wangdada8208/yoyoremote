@@ -18,14 +18,18 @@
     "e2e:v4": "node scripts/v4-e2e.ts",
     "e2e:v5": "node scripts/v5-e2e.ts",
     "e2e:v6": "node scripts/v6-e2e.ts",
+    "e2e:v8": "node scripts/v8-e2e.ts",
     "ui:test": "node scripts/ui-dom-test.mjs",
     "ui:test:v2": "node scripts/ui-v2-test.mjs",
     "ui:test:v3": "node scripts/ui-v3-test.mjs",
     "ui:test:v5": "node scripts/ui-v5-test.mjs",
     "ui:test:v6": "node scripts/ui-v6-test.mjs",
+    "ui:test:v8": "node scripts/ui-v8-test.mjs",
     "test:reconnect": "node scripts/reconnect-test.mjs",
+    "test:v8:fuzz": "node scripts/v8-security-fuzz.ts",
     "bench": "node scripts/benchmark.ts",
-    "dissect": "node scripts/yrp-dissector.ts"
+    "dissect": "node scripts/yrp-dissector.ts",
+    "cli": "node packages/cli/src/index.ts"
   },
   "dependencies": {
     "ws": "^8.18.0"

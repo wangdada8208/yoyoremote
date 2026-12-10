@@ -6,6 +6,11 @@
  *                       [x:u16 y:u16 w:u16 h:u16 codec:u8(0=raw|1=deflate-raw)
  *                        dataLen:u32 bytes]
  *   3  VIDEO_JPEG       raw JPEG -> Blob + createImageBitmap
+ *   9  VIDEO_H265       one H.265 NAL unit / access unit; w/h = dims (v8)
+ *   10 VIDEO_AV1        one AV1 temporal unit (OBU sequence); w/h = dims (v8)
+ *   11 CURSOR_SHAPE     [u32 shapeId][u16 hotX][u16 hotY][u8 fmt][u8 sysId][data] (v8)
+ *   12 MEDIA_FEEDBACK   header width=kind(1=NACK,2=PLI,3=FIR,4=FEC), height=extra (v8)
+ *   13 AUDIO_MIC_OPUS   header width=channels, height=sampleRateHz; payload=Opus (v8)
  *   6  FILE_CHUNK       [u32 offHi][u32 offLo][u16 flags][sha256?32B][data]
  *   7  E2EE_WRAPPED     [u8 ver=1][u16 ivLen][iv][u16 tagLen][tag][ciphertext]
  *                       AES-256-GCM over inner YRM1 frame, ECDH P-256 SPKI KDF
@@ -24,7 +29,32 @@
     FILE_CHUNK: 6,
     E2EE_WRAPPED: 7,
     TUNNEL_DATA: 8,
+    VIDEO_H265: 9,
+    VIDEO_AV1: 10,
+    CURSOR_SHAPE: 11,
+    MEDIA_FEEDBACK: 12,
+    AUDIO_MIC_OPUS: 13,
   };
+
+  /** CURSOR_SHAPE payload format byte (payload offset 8). Matches protocol. */
+  var CursorFormat = {
+    RGBA: 0,
+    DEFLATE_RGBA: 1,
+    HIDDEN: 2,
+    SYSTEM: 3,
+  };
+
+  /** MEDIA_FEEDBACK sub-types (header width = kind, height = extra). */
+  var MediaFeedbackKind = {
+    NACK: 1,
+    PLI: 2,
+    FIR: 3,
+    FEC_REPAIR: 4,
+  };
+
+  /** CURSOR_SHAPE prefix: [u32 shapeId][u16 hotX][u16 hotY][u8 format][u8 systemCursorId]. */
+  var CURSOR_SHAPE_PREFIX_LEN = 10;
+  var MEDIA_FEEDBACK_NACK_MAX = 1024;
 
   var FrameFlags = {
     KEYFRAME: 1 << 0,
@@ -119,6 +149,118 @@
       flags: flags,
       fin: (flags & TunnelFlags.FIN) !== 0,
       data: p.subarray(TUNNEL_HEADER_SIZE),
+    };
+  }
+
+  /**
+   * Decode a CURSOR_SHAPE frame (type 11). Returns
+   * `{ width, height, shapeId, hotX, hotY, format, formatName, systemCursorId, data }`
+   * (`data` is a zero-copy view over the pixel bytes), or null when the frame
+   * is not CURSOR_SHAPE or its payload is truncated/malformed (bad format
+   * byte, RGBA length mismatch, or trailing bytes on HIDDEN/SYSTEM).
+   * DEFLATE_RGBA bytes are passed through un-inflated for the consumer.
+   */
+  function decodeCursorShape(frame) {
+    if (!frame || frame.type !== FrameType.CURSOR_SHAPE) return null;
+    var p = frame.payload;
+    if (!p || p.byteLength < CURSOR_SHAPE_PREFIX_LEN) return null;
+    var view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+    var format = view.getUint8(8);
+    if (
+      format !== CursorFormat.RGBA &&
+      format !== CursorFormat.DEFLATE_RGBA &&
+      format !== CursorFormat.HIDDEN &&
+      format !== CursorFormat.SYSTEM
+    ) {
+      return null;
+    }
+    var data = p.subarray(CURSOR_SHAPE_PREFIX_LEN);
+    var w = frame.width;
+    var h = frame.height;
+    if (format === CursorFormat.RGBA) {
+      if (w < 1 || h < 1 || data.byteLength !== w * h * 4) return null;
+    } else if (format === CursorFormat.DEFLATE_RGBA) {
+      if (w < 1 || h < 1 || data.byteLength === 0) return null;
+    } else if (data.byteLength !== 0) {
+      return null; // HIDDEN / SYSTEM carry no pixel bytes.
+    }
+    return {
+      width: w,
+      height: h,
+      shapeId: view.getUint32(0, false),
+      hotX: view.getUint16(4, false),
+      hotY: view.getUint16(6, false),
+      format: format,
+      formatName:
+        format === CursorFormat.RGBA
+          ? "rgba"
+          : format === CursorFormat.DEFLATE_RGBA
+            ? "deflate-rgba"
+            : format === CursorFormat.HIDDEN
+              ? "hidden"
+              : "system",
+      systemCursorId: view.getUint8(9),
+      data: data,
+    };
+  }
+
+  /**
+   * Decode a MEDIA_FEEDBACK frame (type 12). Header width = kind, height =
+   * extra. Returns `{ kind, extra, seqs? | baseSeq?, groupSize?, repairIdx?,
+   * parity? }`, or null when malformed (unknown kind, NACK count/length
+   * mismatch, non-empty PLI/FIR payload, or short FEC_REPAIR payload).
+   */
+  function decodeMediaFeedback(frame) {
+    if (!frame || frame.type !== FrameType.MEDIA_FEEDBACK) return null;
+    var kind = frame.width;
+    var extra = frame.height;
+    var p = frame.payload;
+    if (!p) return null;
+    switch (kind) {
+      case MediaFeedbackKind.NACK: {
+        if (p.byteLength < 2) return null;
+        var nv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+        var count = nv.getUint16(0, false);
+        if (count < 1 || count > MEDIA_FEEDBACK_NACK_MAX) return null;
+        if (p.byteLength !== 2 + count * 4) return null;
+        var seqs = [];
+        for (var i = 0; i < count; i++) seqs.push(nv.getUint32(2 + i * 4, false));
+        return { kind: kind, extra: extra, seqs: seqs };
+      }
+      case MediaFeedbackKind.PLI:
+      case MediaFeedbackKind.FIR:
+        if (p.byteLength !== 0) return null;
+        return { kind: kind, extra: extra };
+      case MediaFeedbackKind.FEC_REPAIR: {
+        if (p.byteLength < 9) return null;
+        var fv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+        var groupSize = fv.getUint16(4, false);
+        if (groupSize < 1) return null;
+        return {
+          kind: kind,
+          extra: extra,
+          baseSeq: fv.getUint32(0, false),
+          groupSize: groupSize,
+          repairIdx: fv.getUint16(6, false),
+          parity: p.subarray(8),
+        };
+      }
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * Decode an AUDIO_MIC_OPUS frame (type 13, controller->agent mic audio).
+   * Header width = channels, height = sampleRateHz, payload = one Opus
+   * packet. Returns `{ channels, sampleRateHz, opusPacket }` or null.
+   */
+  function decodeMicOpus(frame) {
+    if (!frame || frame.type !== FrameType.AUDIO_MIC_OPUS) return null;
+    return {
+      channels: frame.width,
+      sampleRateHz: frame.height,
+      opusPacket: frame.payload,
     };
   }
 
@@ -493,6 +635,13 @@
     this.onFileChunk = typeof opts.onFileChunk === "function" ? opts.onFileChunk : null;
     this.onTunnelChunk = typeof opts.onTunnelChunk === "function" ? opts.onTunnelChunk : null;
     this.onAudioPacket = typeof opts.onAudioPacket === "function" ? opts.onAudioPacket : null;
+    // v8 optional planes: hardware cursor shapes, media feedback (NACK/PLI/
+    // FIR/FEC), and H.265/AV1 codec frames. All are invoked defensively —
+    // a throwing consumer callback must never break frame decoding.
+    this.onCursorShape = typeof opts.onCursorShape === "function" ? opts.onCursorShape : null;
+    this.onMediaFeedback = typeof opts.onMediaFeedback === "function" ? opts.onMediaFeedback : null;
+    this.onVideoCodecFrame = typeof opts.onVideoCodecFrame === "function" ? opts.onVideoCodecFrame : null;
+    this.onMicOpus = typeof opts.onMicOpus === "function" ? opts.onMicOpus : null;
     this.e2ee = opts.e2ee || null;
 
     // Real WebCodecs H.264 decode path; safe no-op when unavailable.
@@ -548,6 +697,58 @@
       return frame;
     }
 
+    // --- v8 binary planes (types 9-13). Malformed frames are dropped
+    // silently (never throw); well-formed ones fan out to optional
+    // callbacks. AUDIO_MIC_OPUS is controller->agent traffic: surfaced
+    // only via onMicOpus, never played back as remote audio. ---
+    if (frame.type === FrameType.CURSOR_SHAPE) {
+      var cursor = decodeCursorShape(frame);
+      if (cursor && this.onCursorShape) {
+        try {
+          this.onCursorShape(cursor);
+        } catch (e) { /* consumer bugs must not break decoding */ }
+      }
+      return frame;
+    }
+
+    if (frame.type === FrameType.MEDIA_FEEDBACK) {
+      var feedback = decodeMediaFeedback(frame);
+      if (feedback && this.onMediaFeedback) {
+        try {
+          this.onMediaFeedback(feedback);
+        } catch (e) { /* consumer bugs must not break decoding */ }
+      }
+      return frame;
+    }
+
+    if (frame.type === FrameType.AUDIO_MIC_OPUS) {
+      var mic = decodeMicOpus(frame);
+      if (mic && this.onMicOpus) {
+        try {
+          this.onMicOpus(mic);
+        } catch (e) { /* consumer bugs must not break decoding */ }
+      }
+      return frame;
+    }
+
+    if (frame.type === FrameType.VIDEO_H265 || frame.type === FrameType.VIDEO_AV1) {
+      this.lastCodec = frame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
+      this.frames++;
+      if (this.onVideoCodecFrame) {
+        try {
+          this.onVideoCodecFrame({
+            codec: this.lastCodec,
+            type: frame.type,
+            width: frame.width,
+            height: frame.height,
+            keyframe: (frame.flags & FrameFlags.KEYFRAME) !== 0,
+            payload: frame.payload,
+          });
+        } catch (e) { /* consumer bugs must not break decoding */ }
+      }
+      return frame;
+    }
+
     if (frame.type === FrameType.E2EE_WRAPPED) {
       if (!this.e2ee || !this.e2ee.ready) return null;
       var self = this;
@@ -592,6 +793,27 @@
             ? "H.264·HW"
             : "H.264";
         handled = this._decodeH264(frame);
+        break;
+      case FrameType.VIDEO_H265:
+      case FrameType.VIDEO_AV1:
+        // E2EE-unwrapped v8 codec frames: no local WebCodecs path yet, so
+        // surface them like the direct path (counter + callback) instead of
+        // dropping them as unknown.
+        this.lastCodec = frame.type === FrameType.VIDEO_H265 ? "H.265·E2EE" : "AV1·E2EE";
+        this.frames++;
+        if (this.onVideoCodecFrame) {
+          try {
+            this.onVideoCodecFrame({
+              codec: this.lastCodec,
+              type: frame.type,
+              width: frame.width,
+              height: frame.height,
+              keyframe: (frame.flags & FrameFlags.KEYFRAME) !== 0,
+              payload: frame.payload,
+            });
+          } catch (e) { /* consumer bugs must not break decoding */ }
+        }
+        handled = true;
         break;
       default:
         return null;
@@ -732,12 +954,17 @@
   var api = {
     FrameType: FrameType,
     FrameFlags: FrameFlags,
+    CursorFormat: CursorFormat,
+    MediaFeedbackKind: MediaFeedbackKind,
     HEADER_SIZE: HEADER_SIZE,
     FILE_CHUNK_FLAG_LAST: FILE_CHUNK_FLAG_LAST,
     FILE_CHUNK_FLAG_SHA256: FILE_CHUNK_FLAG_SHA256,
     decodeHeader: decodeHeader,
     decodeFileChunk: decodeFileChunk,
     decodeTunnelChunk: decodeTunnelChunk,
+    decodeCursorShape: decodeCursorShape,
+    decodeMediaFeedback: decodeMediaFeedback,
+    decodeMicOpus: decodeMicOpus,
     FrameDecoder: FrameDecoder,
     E2eeSession: E2eeSession,
     b64enc: b64enc,

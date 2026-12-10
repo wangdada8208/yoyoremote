@@ -11,7 +11,7 @@
 
 "use strict";
 
-const VERSION = "v7-uu-1";
+const VERSION = "yoyoremote-v8";
 const STATIC_CACHE = `yoyo-static-${VERSION}`;
 const RUNTIME_CACHE = `yoyo-runtime-${VERSION}`;
 
@@ -31,6 +31,15 @@ const SHELL_ASSETS = [
   "/v7-collab.js",
   "/v7-replay-ui.js",
   "/v7-qos-relay.js",
+  "/v8-styles.css",
+  "/v8-bridge.js",
+  "/v8-file-manager.js",
+  "/v8-terminal-mux.js",
+  "/v8-fleet-wall.js",
+  "/v8-guest-assist.js",
+  "/v8-watermark.js",
+  "/v8-keymap-studio.js",
+  "/v8-pro-controls.js",
   "/app.js",
   "/manifest.json",
 ];

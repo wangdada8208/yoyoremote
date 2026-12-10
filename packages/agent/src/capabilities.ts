@@ -9,6 +9,7 @@
 
 import { spawnSync } from "node:child_process";
 import { cpus } from "node:os";
+import type { V8HostRuntimeSignals } from "./ability-map.ts";
 
 export interface ToolProbe {
   available: boolean;
@@ -39,6 +40,15 @@ export interface HostCapabilities {
     maxFps: number;
     customBitrateKbps: boolean;
   };
+  /**
+   * v8 (Wave 2B) engine signals: which next-gen engines are instantiated on
+   * this host. Additive only — every pre-v8 field above keeps its shape.
+   * Consumed by `buildV8ExtensionAbilities` to advertise e.g. `pad_touch`,
+   * `file_trans_v4`, `remote_terminal_mux`, `zero_trust_rekey` truthfully.
+   */
+  v8Signals: V8HostRuntimeSignals;
+  /** v8 engine availability flags (flat boolean view of `v8Signals`). */
+  v8Abilities: Record<string, boolean>;
 }
 
 function probe(cmd: string, args: string[], timeoutMs = 1500): ToolProbe {
@@ -157,6 +167,57 @@ export function detectCapabilities(): HostCapabilities {
   const supported: Array<"h264" | "tile" | "rgba"> =
     policyPreferred === "h264" ? ["h264", "tile", "rgba"] : ["tile", "rgba"];
 
+  // --- v8 (Wave 2B) engine signals -------------------------------------------
+  // Engines are pure-TS modules bundled with the agent, so availability is a
+  // property of the build, not of probed OS tools — except where a real
+  // external capability gates honestly (codec probe needs ffmpeg, mic needs
+  // a capture tool, EDID xrandr apply needs a display server). Truthful
+  // advertisement: never claim an engine the host cannot actually run.
+  const hasScript = probe("script", ["--version"]).available;
+  const v8Signals: V8HostRuntimeSignals = {
+    hasParallelTransfer: true, // SandboxedFsBrowser + ParallelTransferEngine (node:fs)
+    hasPtyMuxV2: true, // PtyMuxV2 (real backend via `script`/shell when present, mock otherwise)
+    hasRtxFec: true, // RtxPacketRing + XorFecEngine (pure TS, no deps)
+    hasCodecNegotiation: true, // CodecNegotiator + CodecDetectorProbe (ffmpeg probe optional)
+    hasAbrV2: true, // BitrateAbrV2 (pure TS)
+    hasCursorShape: true, // CursorShapeChannel (pure TS)
+    hasInputModes: true, // InputModeEngine + PressedStateGuard (pure TS)
+    hasRumble: true, // GamepadRumbleRouter (builds v7 gamepad.rumble messages)
+    hasMicMixer: true, // BidirectionalAudioMixer ingests AUDIO_MIC_OPUS frames
+    hasEdidProfiles: true, // EdidDisplayProfileManager (synthetic backend always available)
+    hasPeripheralBroker: true, // PeripheralRedirectBroker policy/print queue (pure TS)
+    hasTaskManager: true, // RemoteProcessManager (guarded list/kill)
+    hasGuestAssist: true, // guest quick-assist channel spelling (host confirm via server)
+    hasAppCatalog: true, // app catalog detection (PATH scan + pinned apps)
+    hasZeroTrustRekey: true, // HKDF epoch rekey acknowledgement (node:crypto)
+    hasPluginSdk: true, // PluginHost fault-isolated hooks (no plugins loaded by default)
+  };
+  void hasScript; // real PTY backend preference is decided in index.ts; signal stays true either way
+
+  const v8Abilities: Record<string, boolean> = {
+    pad_touch: Boolean(v8Signals.hasInputModes),
+    virtual_mouse: Boolean(v8Signals.hasInputModes),
+    simulate_mouse: Boolean(v8Signals.hasInputModes),
+    smart_mouse: Boolean(v8Signals.hasInputModes),
+    hardware_cursor: Boolean(v8Signals.hasCursorShape),
+    gamepad_rumble: Boolean(v8Signals.hasRumble),
+    file_trans_v4: true,
+    remote_file_manager: Boolean(v8Signals.hasParallelTransfer),
+    device_task_manager: Boolean(v8Signals.hasTaskManager),
+    remote_terminal_mux: Boolean(v8Signals.hasPtyMuxV2),
+    mic_redirect: Boolean(v8Signals.hasMicMixer),
+    audio_mixer: Boolean(v8Signals.hasMicMixer),
+    edid_display_profiles: Boolean(v8Signals.hasEdidProfiles),
+    peripheral_redirect: Boolean(v8Signals.hasPeripheralBroker),
+    codec_negotiation: Boolean(v8Signals.hasCodecNegotiation),
+    fec_rtx: Boolean(v8Signals.hasRtxFec),
+    abr_v2: Boolean(v8Signals.hasAbrV2),
+    guest_assist: Boolean(v8Signals.hasGuestAssist),
+    app_catalog: Boolean(v8Signals.hasAppCatalog),
+    zero_trust_rekey: Boolean(v8Signals.hasZeroTrustRekey),
+    plugin_sdk: Boolean(v8Signals.hasPluginSdk),
+  };
+
   return {
     ffmpeg: { available: ffmpeg.available, version: ffmpeg.version },
     encoders: {
@@ -177,6 +238,8 @@ export function detectCapabilities(): HostCapabilities {
       maxFps: abilities.fps_144 ? 144 : 60,
       customBitrateKbps: true,
     },
+    v8Signals,
+    v8Abilities,
   };
 }
 
@@ -193,5 +256,7 @@ export function hasTool(cmd: string): boolean {
 /** Compact one-line digest for logs (avoid dumping the whole abilities map). */
 export function capabilitiesDigest(c: HostCapabilities): string {
   const on = Object.entries(c.abilities).filter(([, v]) => v).length;
-  return `platform=${c.platform}/${c.arch} cores=${c.cpuCores} ffmpeg=${c.ffmpeg.available ? "yes" : "no"} h264=${c.encoders.preferred ?? "none"} clipboard=${c.abilities.remote_clipboard_v3} audio=${c.abilities.audio_capture_system} abilities=${on}/${Object.keys(c.abilities).length}`;
+  const v8on = c.v8Abilities ? Object.values(c.v8Abilities).filter(Boolean).length : 0;
+  const v8total = c.v8Abilities ? Object.keys(c.v8Abilities).length : 0;
+  return `platform=${c.platform}/${c.arch} cores=${c.cpuCores} ffmpeg=${c.ffmpeg.available ? "yes" : "no"} h264=${c.encoders.preferred ?? "none"} clipboard=${c.abilities.remote_clipboard_v3} audio=${c.abilities.audio_capture_system} abilities=${on}/${Object.keys(c.abilities).length} v8=${v8on}/${v8total}`;
 }

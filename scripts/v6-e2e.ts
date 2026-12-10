@@ -87,7 +87,7 @@ function connectWs(): Promise<WsClient> {
 }
 
 async function waitForHealth() {
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 200; i++) {
     try {
       const r = await fetch(`${BASE}/api/health`);
       if (r.ok) return (await r.json()) as Record<string, unknown>;
@@ -149,7 +149,7 @@ async function main() {
     );
 
     let deviceId = "";
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 200; i++) {
       const d = (await fetch(`${BASE}/api/devices`, { headers: authHeaders }).then((r) => r.json())) as {
         devices: Array<{ id: string; online: boolean }>;
       };

@@ -50,6 +50,22 @@
  *                      header u32@24 = 0;
  *                      payload = [u32 seq][u8 flags][data].
  *                      flags bit0 (TUNNEL_FLAG_FIN) = EOF / stream close.
+ *  - VIDEO_H265 (9):   one H.265 NAL unit / access unit; w/h = dims.
+ *  - VIDEO_AV1 (10):   one AV1 temporal unit (OBU sequence); w/h = dims.
+ *  - CURSOR_SHAPE (11): header w/h = cursor dims;
+ *                      payload = [u32 shapeId][u16 hotX][u16 hotY]
+ *                                [u8 format][u8 systemCursorId][data].
+ *                      format 0=rgba (w*h*4 bytes), 1=deflate-rgba
+ *                      (deflate-raw of the RGBA rect), 2=hidden (no data),
+ *                      3=system (no data, systemCursorId selects the OS cursor).
+ *  - MEDIA_FEEDBACK (12): header width = subType, height = extra;
+ *                      subType 1=NACK payload=[u16 count][u32 seq]*count,
+ *                      2=PLI / 3=FIR payload empty,
+ *                      4=FEC_REPAIR payload=[u32 baseSeq][u16 groupSize]
+ *                                [u16 repairIdx][parityBytes].
+ *  - AUDIO_MIC_OPUS (13): controller->agent microphone audio;
+ *                      header width = channels, height = sampleRateHz;
+ *                      payload = one Opus packet.
  */
 
 import { deflateRawSync, inflateRawSync } from "node:zlib";
@@ -70,6 +86,11 @@ export const FrameType = {
   FILE_CHUNK: 6,
   E2EE_WRAPPED: 7,
   TUNNEL_DATA: 8,
+  VIDEO_H265: 9,
+  VIDEO_AV1: 10,
+  CURSOR_SHAPE: 11,
+  MEDIA_FEEDBACK: 12,
+  AUDIO_MIC_OPUS: 13,
 } as const;
 
 export type FrameTypeValue = (typeof FrameType)[keyof typeof FrameType];
@@ -725,4 +746,438 @@ export function encodeH264Frame(input: H264FrameInput): Buffer {
     keyframe: input.keyframe,
     lowLatency: input.lowLatency,
   });
+}
+
+// ---------------------------------------------------------------------------
+// YRP v8 media frame codecs (VIDEO_H265 / VIDEO_AV1 / CURSOR_SHAPE /
+// MEDIA_FEEDBACK / AUDIO_MIC_OPUS) — additive over the frozen v1 header.
+// ---------------------------------------------------------------------------
+
+/** CURSOR_SHAPE payload format byte (payload offset 8). */
+export const CursorFormat = {
+  RGBA: 0,
+  DEFLATE_RGBA: 1,
+  HIDDEN: 2,
+  SYSTEM: 3,
+} as const;
+
+export type CursorFormatValue = (typeof CursorFormat)[keyof typeof CursorFormat];
+
+/** MEDIA_FEEDBACK sub-types (header width = kind, height = extra). */
+export const MediaFeedbackKind = {
+  NACK: 1,
+  PLI: 2,
+  FIR: 3,
+  FEC_REPAIR: 4,
+} as const;
+
+export type MediaFeedbackKindValue = (typeof MediaFeedbackKind)[keyof typeof MediaFeedbackKind];
+
+/** Input for encodeH265Frame — header w/h = video dims, payload = one NAL unit / access unit. */
+export interface H265FrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  width: number;
+  height: number;
+  nalUnit: Uint8Array;
+  keyframe?: boolean;
+  lowLatency?: boolean;
+}
+
+/** Input for encodeAv1Frame — header w/h = video dims, payload = one AV1 temporal unit (OBU sequence). */
+export interface Av1FrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  width: number;
+  height: number;
+  /** AV1 temporal unit bytes (one or more OBUs). */
+  obu: Uint8Array;
+  keyframe?: boolean;
+  lowLatency?: boolean;
+}
+
+/** Input for encodeCursorShapeFrame — header w/h = cursor dims (= cursorW/cursorH). */
+export interface CursorShapeFrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  cursorW: number;
+  cursorH: number;
+  shapeId: number;
+  hotX: number;
+  hotY: number;
+  /** CursorFormat value (0=rgba, 1=deflate-rgba, 2=hidden, 3=system). */
+  format: number;
+  /** OS system cursor id (format === CursorFormat.SYSTEM); u8 on wire. */
+  systemCursorId?: number;
+  /** RGBA8888 bytes (RGBA) or deflate-raw bytes (DEFLATE_RGBA); must be empty for HIDDEN/SYSTEM. */
+  pixels?: Uint8Array;
+}
+
+export interface DecodedCursorShape {
+  width: number;
+  height: number;
+  shapeId: number;
+  hotX: number;
+  hotY: number;
+  format: number;
+  systemCursorId: number;
+  data: Uint8Array;
+}
+
+/** Input for encodeMediaFeedbackFrame — header width = kind, height = extra. */
+export interface MediaFeedbackFrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  /** MediaFeedbackKind value (1=NACK, 2=PLI, 3=FIR, 4=FEC_REPAIR). */
+  kind: number;
+  /** Header height (kind-specific extra, e.g. PLI/FIR picture id). Defaults to 0. */
+  extra?: number;
+  /** NACK: missing frame seqs to retransmit (1..1024 entries). */
+  seqs?: number[];
+  /** FEC_REPAIR: base seq of the protected group (u32). */
+  baseSeq?: number;
+  /** FEC_REPAIR: number of source frames in the group (u16, 1..65535). */
+  groupSize?: number;
+  /** FEC_REPAIR: index of this repair frame within the group (u16). */
+  repairIdx?: number;
+  /** FEC_REPAIR: parity bytes (non-empty). */
+  parity?: Uint8Array;
+}
+
+export interface DecodedMediaFeedback {
+  kind: number;
+  extra: number;
+  seqs?: number[];
+  baseSeq?: number;
+  groupSize?: number;
+  repairIdx?: number;
+  parity?: Uint8Array;
+}
+
+/** Input for encodeMicOpusFrame — header width = channels, height = sampleRateHz. */
+export interface MicOpusFrameInput {
+  seq: number;
+  timestampMs: number;
+  roomId: string;
+  channels: number;
+  sampleRateHz: number;
+  opusPacket: Uint8Array;
+}
+
+const CURSOR_SHAPE_PREFIX_LEN = 4 + 2 + 2 + 1 + 1; // shapeId + hotX + hotY + format + systemCursorId
+const MEDIA_FEEDBACK_NACK_MAX = 1024;
+const OPUS_SAMPLE_RATES: ReadonlySet<number> = new Set([8000, 12000, 16000, 24000, 48000]);
+
+// ---------------------------------------------------------------------------
+// VIDEO_H265 / VIDEO_AV1 frame codecs
+// ---------------------------------------------------------------------------
+
+/** Encode one H265 NAL unit / access unit: header w/h = video dims. */
+export function encodeH265Frame(input: H265FrameInput): Buffer {
+  if (input.nalUnit.length === 0) throw new Error("H265 nalUnit must not be empty");
+  return encodeMediaFrame({
+    type: FrameType.VIDEO_H265,
+    payload: input.nalUnit,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: input.width,
+    height: input.height,
+    keyframe: input.keyframe,
+    lowLatency: input.lowLatency,
+  });
+}
+
+/** Decode one H265 frame; null when the frame is not VIDEO_H265. */
+export function decodeH265Frame(frame: DecodedMediaFrame): {
+  width: number;
+  height: number;
+  nalUnit: Uint8Array;
+} | null {
+  if (frame.type !== FrameType.VIDEO_H265) return null;
+  return { width: frame.width, height: frame.height, nalUnit: frame.payload };
+}
+
+/** Encode one AV1 temporal unit: header w/h = video dims. */
+export function encodeAv1Frame(input: Av1FrameInput): Buffer {
+  if (input.obu.length === 0) throw new Error("AV1 obu must not be empty");
+  return encodeMediaFrame({
+    type: FrameType.VIDEO_AV1,
+    payload: input.obu,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: input.width,
+    height: input.height,
+    keyframe: input.keyframe,
+    lowLatency: input.lowLatency,
+  });
+}
+
+/** Decode one AV1 frame; null when the frame is not VIDEO_AV1. */
+export function decodeAv1Frame(frame: DecodedMediaFrame): {
+  width: number;
+  height: number;
+  obu: Uint8Array;
+} | null {
+  if (frame.type !== FrameType.VIDEO_AV1) return null;
+  return { width: frame.width, height: frame.height, obu: frame.payload };
+}
+
+// ---------------------------------------------------------------------------
+// CURSOR_SHAPE frame codec
+// ---------------------------------------------------------------------------
+
+/** Encode a cursor shape update: header w/h = cursor dims, payload =
+ *  [u32 shapeId][u16 hotX][u16 hotY][u8 format][u8 systemCursorId][data].
+ *  Throws on format/dimension/pixel-length mismatches (RGBA expects exactly
+ *  cursorW*cursorH*4 bytes; DEFLATE_RGBA must inflate to that size;
+ *  HIDDEN/SYSTEM must carry no pixel bytes). */
+export function encodeCursorShapeFrame(input: CursorShapeFrameInput): Buffer {
+  const { cursorW, cursorH, shapeId, hotX, hotY, format } = input;
+  const pixels = input.pixels ?? new Uint8Array(0);
+  const systemCursorId = input.systemCursorId ?? 0;
+  const isU32 = (v: number): boolean => Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
+  const isU16 = (v: number): boolean => Number.isInteger(v) && v >= 0 && v <= 0xffff;
+  if (!isU32(shapeId)) throw new Error(`cursor shapeId ${shapeId} out of u32 range`);
+  if (!isU16(hotX) || !isU16(hotY)) throw new Error(`cursor hotspot out of u16 range: hotX=${hotX} hotY=${hotY}`);
+  if (!Number.isInteger(systemCursorId) || systemCursorId < 0 || systemCursorId > 0xff) {
+    throw new Error(`cursor systemCursorId ${systemCursorId} out of u8 range`);
+  }
+  switch (format) {
+    case CursorFormat.RGBA: {
+      if (cursorW < 1 || cursorH < 1) throw new Error(`RGBA cursor dims must be >= 1: ${cursorW}x${cursorH}`);
+      if (pixels.length !== cursorW * cursorH * 4) {
+        throw new Error(`RGBA cursor pixels ${pixels.length} != ${cursorW}*${cursorH}*4 = ${cursorW * cursorH * 4}`);
+      }
+      break;
+    }
+    case CursorFormat.DEFLATE_RGBA: {
+      if (cursorW < 1 || cursorH < 1) throw new Error(`DEFLATE_RGBA cursor dims must be >= 1: ${cursorW}x${cursorH}`);
+      if (pixels.length === 0) throw new Error("DEFLATE_RGBA cursor pixels must not be empty");
+      let rawLen = -1;
+      try {
+        rawLen = inflateRawSync(pixels).length;
+      } catch {
+        throw new Error("DEFLATE_RGBA cursor pixels are not a valid deflate-raw stream");
+      }
+      if (rawLen !== cursorW * cursorH * 4) {
+        throw new Error(`DEFLATE_RGBA cursor inflates to ${rawLen} bytes != ${cursorW}*${cursorH}*4`);
+      }
+      break;
+    }
+    case CursorFormat.HIDDEN:
+    case CursorFormat.SYSTEM: {
+      if (pixels.length !== 0) {
+        throw new Error(`cursor format ${format} must carry no pixel bytes, got ${pixels.length}`);
+      }
+      break;
+    }
+    default:
+      throw new Error(`unknown cursor format: ${format}`);
+  }
+  const payload = Buffer.allocUnsafe(CURSOR_SHAPE_PREFIX_LEN + pixels.length);
+  payload.writeUInt32BE(shapeId >>> 0, 0);
+  payload.writeUInt16BE(hotX, 4);
+  payload.writeUInt16BE(hotY, 6);
+  payload.writeUInt8(format, 8);
+  payload.writeUInt8(systemCursorId, 9);
+  Buffer.from(pixels.buffer ?? pixels, pixels.byteOffset, pixels.length).copy(payload, CURSOR_SHAPE_PREFIX_LEN);
+  return encodeMediaFrame({
+    type: FrameType.CURSOR_SHAPE,
+    payload,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: cursorW,
+    height: cursorH,
+  });
+}
+
+/** Decode a CURSOR_SHAPE frame; null when the frame is not CURSOR_SHAPE or
+ *  its payload is truncated/malformed (bad format byte, RGBA length mismatch,
+ *  invalid deflate stream, or trailing bytes on HIDDEN/SYSTEM). */
+export function decodeCursorShapeFrame(frame: DecodedMediaFrame): DecodedCursorShape | null {
+  if (frame.type !== FrameType.CURSOR_SHAPE) return null;
+  const p = frame.payload;
+  if (p.length < CURSOR_SHAPE_PREFIX_LEN) return null;
+  const view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const shapeId = view.getUint32(0, false);
+  const hotX = view.getUint16(4, false);
+  const hotY = view.getUint16(6, false);
+  const format = view.getUint8(8);
+  const systemCursorId = view.getUint8(9);
+  if (
+    format !== CursorFormat.RGBA &&
+    format !== CursorFormat.DEFLATE_RGBA &&
+    format !== CursorFormat.HIDDEN &&
+    format !== CursorFormat.SYSTEM
+  ) {
+    return null;
+  }
+  const data = p.subarray(CURSOR_SHAPE_PREFIX_LEN);
+  const w = frame.width;
+  const h = frame.height;
+  if (format === CursorFormat.RGBA) {
+    if (w < 1 || h < 1 || data.length !== w * h * 4) return null;
+  } else if (format === CursorFormat.DEFLATE_RGBA) {
+    if (w < 1 || h < 1 || data.length === 0) return null;
+    try {
+      if (inflateRawSync(data).length !== w * h * 4) return null;
+    } catch {
+      return null;
+    }
+  } else if (data.length !== 0) {
+    return null; // HIDDEN / SYSTEM carry no pixel bytes.
+  }
+  return { width: w, height: h, shapeId, hotX, hotY, format, systemCursorId, data };
+}
+
+// ---------------------------------------------------------------------------
+// MEDIA_FEEDBACK frame codec (NACK / PLI / FIR / FEC_REPAIR)
+// ---------------------------------------------------------------------------
+
+/** Encode a media feedback frame: header width = kind, height = extra.
+ *  NACK payload = [u16 count][u32 seq]*count (1..1024 seqs);
+ *  PLI/FIR payload is empty; FEC_REPAIR payload =
+ *  [u32 baseSeq][u16 groupSize][u16 repairIdx][parityBytes]. */
+export function encodeMediaFeedbackFrame(input: MediaFeedbackFrameInput): Buffer {
+  const { kind } = input;
+  const extra = input.extra ?? 0;
+  if (!Number.isInteger(extra) || extra < 0 || extra > 0xffffffff) {
+    throw new Error(`media feedback extra ${extra} out of u32 range`);
+  }
+  let payload: Buffer;
+  switch (kind) {
+    case MediaFeedbackKind.NACK: {
+      const seqs = input.seqs ?? [];
+      if (seqs.length < 1 || seqs.length > MEDIA_FEEDBACK_NACK_MAX) {
+        throw new Error(`NACK seq count ${seqs.length} out of range 1..${MEDIA_FEEDBACK_NACK_MAX}`);
+      }
+      payload = Buffer.allocUnsafe(2 + seqs.length * 4);
+      payload.writeUInt16BE(seqs.length, 0);
+      for (let i = 0; i < seqs.length; i++) {
+        const s = seqs[i]!;
+        if (!Number.isInteger(s) || s < 0 || s > 0xffffffff) {
+          throw new Error(`NACK seq ${s} out of u32 range`);
+        }
+        payload.writeUInt32BE(s, 2 + i * 4);
+      }
+      break;
+    }
+    case MediaFeedbackKind.PLI:
+    case MediaFeedbackKind.FIR:
+      payload = Buffer.alloc(0);
+      break;
+    case MediaFeedbackKind.FEC_REPAIR: {
+      const { baseSeq, groupSize, repairIdx, parity } = input;
+      if (baseSeq === undefined || !Number.isInteger(baseSeq) || baseSeq < 0 || baseSeq > 0xffffffff) {
+        throw new Error(`FEC_REPAIR baseSeq ${baseSeq} out of u32 range`);
+      }
+      if (groupSize === undefined || !Number.isInteger(groupSize) || groupSize < 1 || groupSize > 0xffff) {
+        throw new Error(`FEC_REPAIR groupSize ${groupSize} out of range 1..65535`);
+      }
+      if (repairIdx === undefined || !Number.isInteger(repairIdx) || repairIdx < 0 || repairIdx > 0xffff) {
+        throw new Error(`FEC_REPAIR repairIdx ${repairIdx} out of u16 range`);
+      }
+      if (!parity || parity.length === 0) throw new Error("FEC_REPAIR parity must not be empty");
+      payload = Buffer.allocUnsafe(8 + parity.length);
+      payload.writeUInt32BE(baseSeq, 0);
+      payload.writeUInt16BE(groupSize, 4);
+      payload.writeUInt16BE(repairIdx, 6);
+      Buffer.from(parity.buffer ?? parity, parity.byteOffset, parity.length).copy(payload, 8);
+      break;
+    }
+    default:
+      throw new Error(`unknown media feedback kind: ${kind}`);
+  }
+  return encodeMediaFrame({
+    type: FrameType.MEDIA_FEEDBACK,
+    payload,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: kind,
+    height: extra,
+  });
+}
+
+/** Decode a MEDIA_FEEDBACK frame; null when the frame is not MEDIA_FEEDBACK
+ *  or its payload is truncated/malformed (unknown kind, NACK count/length
+ *  mismatch, non-empty PLI/FIR payload, or short FEC_REPAIR payload). */
+export function decodeMediaFeedbackFrame(frame: DecodedMediaFrame): DecodedMediaFeedback | null {
+  if (frame.type !== FrameType.MEDIA_FEEDBACK) return null;
+  const kind = frame.width;
+  const extra = frame.height;
+  const p = frame.payload;
+  switch (kind) {
+    case MediaFeedbackKind.NACK: {
+      if (p.length < 2) return null;
+      const view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+      const count = view.getUint16(0, false);
+      if (count < 1 || count > MEDIA_FEEDBACK_NACK_MAX) return null;
+      if (p.length !== 2 + count * 4) return null;
+      const seqs: number[] = [];
+      for (let i = 0; i < count; i++) seqs.push(view.getUint32(2 + i * 4, false));
+      return { kind, extra, seqs };
+    }
+    case MediaFeedbackKind.PLI:
+    case MediaFeedbackKind.FIR:
+      if (p.length !== 0) return null;
+      return { kind, extra };
+    case MediaFeedbackKind.FEC_REPAIR: {
+      if (p.length < 9) return null;
+      const view = new DataView(p.buffer, p.byteOffset, p.byteLength);
+      const baseSeq = view.getUint32(0, false);
+      const groupSize = view.getUint16(4, false);
+      const repairIdx = view.getUint16(6, false);
+      if (groupSize < 1) return null;
+      return { kind, extra, baseSeq, groupSize, repairIdx, parity: p.subarray(8) };
+    }
+    default:
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AUDIO_MIC_OPUS frame codec (controller -> agent microphone)
+// ---------------------------------------------------------------------------
+
+/** Encode one microphone Opus packet: header width = channels (u32@20),
+ *  height = sampleRateHz (u32@24; must be an Opus rate), payload = packet. */
+export function encodeMicOpusFrame(input: MicOpusFrameInput): Buffer {
+  if (!Number.isInteger(input.channels) || input.channels < 1 || input.channels > 8) {
+    throw new Error(`mic channels ${input.channels} out of range 1..8`);
+  }
+  if (!OPUS_SAMPLE_RATES.has(input.sampleRateHz)) {
+    throw new Error(`mic sampleRateHz ${input.sampleRateHz} is not an Opus rate (8000/12000/16000/24000/48000)`);
+  }
+  if (input.opusPacket.length === 0) throw new Error("mic opusPacket must not be empty");
+  return encodeMediaFrame({
+    type: FrameType.AUDIO_MIC_OPUS,
+    payload: input.opusPacket,
+    seq: input.seq,
+    timestampMs: input.timestampMs,
+    roomId: input.roomId,
+    width: input.channels,
+    height: input.sampleRateHz,
+  });
+}
+
+/** Decode one microphone Opus packet; null when the frame is not AUDIO_MIC_OPUS. */
+export function decodeMicOpusFrame(frame: DecodedMediaFrame): {
+  channels: number;
+  sampleRateHz: number;
+  opusPacket: Uint8Array;
+} | null {
+  if (frame.type !== FrameType.AUDIO_MIC_OPUS) return null;
+  return {
+    channels: frame.width,
+    sampleRateHz: frame.height,
+    opusPacket: frame.payload,
+  };
 }

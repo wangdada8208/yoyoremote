@@ -11,6 +11,7 @@
  *  - Bounded `maxKeys` (default 10,000): evicts the least-recently-used key
  *    when the cap is hit, preventing memory exhaustion under IP-spoof floods.
  */
+import { resolveClientIp } from "./v8-zero-trust.ts";
 
 export interface RateLimitOptions {
   /** Length of the sliding window in milliseconds. */
@@ -172,22 +173,46 @@ export class RateLimiter {
   }
 }
 
-/** Extract the client IP from request headers / socket. */
-export function clientIp(req: {
-  headers?: Record<string, string | string[] | undefined>;
-  socket?: { remoteAddress?: string };
-}): string {
+/**
+ * Extract the client IP from request headers / socket.
+ *
+ * v8 hardening (Wave 2C): when `trustedProxies` is supplied OR a socket
+ * peer is present, `X-Forwarded-For` is honored ONLY if the immediate
+ * socket peer matches a trusted proxy CIDR; the chain is then walked
+ * right-to-left skipping trusted hops. This matches
+ * `v8-zero-trust.ts#resolveClientIp` semantics.
+ *
+ * Backward compatibility: the legacy v1–v7 shape (headers-only request
+ * objects with no socket and no trusted proxies — as used by older tests)
+ * keeps its historical behavior of returning the first XFF entry.
+ */
+export function clientIp(
+  req: {
+    headers?: Record<string, string | string[] | undefined>;
+    socket?: { remoteAddress?: string };
+    remoteAddress?: string;
+  },
+  trustedProxies: readonly string[] = [],
+): string {
+  const remote = req.socket?.remoteAddress ?? req.remoteAddress;
+  const hasSocket = typeof remote === "string" && remote.length > 0;
   const headers = req.headers ?? {};
   const forwarded = headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.length > 0) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
+  // Legacy path: no peer to authenticate and no trusted-proxy config —
+  // preserve the pre-v8 first-XFF behavior exactly (v4 test shapes).
+  if (!hasSocket && trustedProxies.length === 0) {
+    if (typeof forwarded === "string" && forwarded.length > 0) {
+      const first = forwarded.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    if (Array.isArray(forwarded) && forwarded.length > 0) {
+      const first = forwarded[0]?.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    return "unknown";
   }
-  if (Array.isArray(forwarded) && forwarded.length > 0) {
-    const first = forwarded[0]?.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  const remote = req.socket?.remoteAddress;
-  if (remote && remote.length > 0) return remote;
-  return "unknown";
+  // Hardened path: delegate to the CIDR-aware resolver. With no trusted
+  // proxies configured this returns the socket peer (XFF ignored).
+  return resolveClientIp(remote, forwarded, [...trustedProxies]);
 }
+

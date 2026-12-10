@@ -221,6 +221,14 @@ export class DeviceShareEngine {
     return this.collectActive(nowMs).filter((g) => g.targetUser === username);
   }
 
+  /** Backward-compatible alias for `listSharedDevicesForUser`. */
+  listSharesForUser(
+    username: string,
+    nowMs: number = Date.now(),
+  ): DeviceShareGrant[] {
+    return this.listSharedDevicesForUser(username, nowMs);
+  }
+
   /**
    * 查询 `username` 对 `ownerId` 名下 `deviceId` 的有效访问：
    *  - 所有者：始终 `allowed: true`，全权限，`isOwner: true`，角色 `controller`。

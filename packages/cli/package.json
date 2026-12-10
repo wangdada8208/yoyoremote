@@ -1,0 +1,16 @@
+{
+  "name": "@yoyoremote/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "YoYoRemote zero-dependency command-line client (yoyo-cli)",
+  "bin": {
+    "yoyo-cli": "./src/index.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}

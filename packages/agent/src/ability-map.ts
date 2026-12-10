@@ -57,6 +57,76 @@ export interface HostRuntimeSignals {
 }/** 能力表版本号（对齐 UU 4.50 的 45 项受控能力）。 */
 export const ABILITY_MAP_VERSION = "6.0.0";
 
+/** v8 扩展能力表版本（Wave 2B 引擎在受控端真实落地后新增的叠加能力）。
+ *  基础 45 项表保持冻结（v7 测试契约：总数/版本/分类计数不变），v8 键经
+ *  `buildV8ExtensionAbilities` 独立通道下发。 */
+export const V8_ABILITY_MAP_VERSION = "8.0.0";
+
+/**
+ * v8 扩展能力描述符：Wave 2B 引擎（文件管理器 / PTY mux v2 / Codec+FEC /
+ * 光标输入 / 音频 EDID 外设 / host-daemon / 插件 SDK）在受控端真实落地后的
+ * 叠加能力键。与 UU 45 项规范表正交，不影响 `buildControlledAbilityMap`
+ * 的 45 项结果与 `negotiateSessionAbilities` 语义。
+ */
+export interface V8ExtensionAbility {
+  key: string;
+  category: AbilityCategory;
+  minVersion: string;
+  supported: boolean;
+  reason?: string;
+  enhanced?: boolean;
+}
+
+/** v8 扩展能力的宿主信号（由 agent 探测后注入；缺省全关，引擎就绪才置真）。 */
+export interface V8HostRuntimeSignals {
+  hasParallelTransfer?: boolean;
+  hasPtyMuxV2?: boolean;
+  hasRtxFec?: boolean;
+  hasCodecNegotiation?: boolean;
+  hasAbrV2?: boolean;
+  hasCursorShape?: boolean;
+  hasInputModes?: boolean;
+  hasRumble?: boolean;
+  hasMicMixer?: boolean;
+  hasEdidProfiles?: boolean;
+  hasPeripheralBroker?: boolean;
+  hasTaskManager?: boolean;
+  hasGuestAssist?: boolean;
+  hasAppCatalog?: boolean;
+  hasZeroTrustRekey?: boolean;
+  hasPluginSdk?: boolean;
+}
+
+export const V8_EXTENSION_ABILITIES: readonly {
+  key: string;
+  category: AbilityCategory;
+  minVersion: string;
+  signal: keyof V8HostRuntimeSignals;
+  reason: string;
+}[] = Object.freeze([
+  { key: "pad_touch", category: "input", minVersion: "8.0.0", signal: "hasInputModes", reason: "未启用 v8 输入模式引擎（InputModeEngine）" },
+  { key: "virtual_mouse", category: "input", minVersion: "8.0.0", signal: "hasInputModes", reason: "未启用 v8 输入模式引擎（InputModeEngine）" },
+  { key: "simulate_mouse", category: "input", minVersion: "8.0.0", signal: "hasInputModes", reason: "未启用 v8 输入模式引擎（InputModeEngine）" },
+  { key: "smart_mouse", category: "input", minVersion: "8.0.0", signal: "hasInputModes", reason: "未启用 v8 输入模式引擎（InputModeEngine）" },
+  { key: "hardware_cursor", category: "input", minVersion: "8.0.0", signal: "hasCursorShape", reason: "未启用硬件光标形状通道（CursorShapeChannel）" },
+  { key: "gamepad_rumble", category: "input", minVersion: "8.0.0", signal: "hasRumble", reason: "未启用手柄震动路由器（GamepadRumbleRouter）" },
+  { key: "file_trans_v4", category: "peripheral", minVersion: "8.0.0", signal: "hasParallelTransfer", reason: "未启用并行传输引擎（ParallelTransferEngine）" },
+  { key: "remote_file_manager", category: "peripheral", minVersion: "8.0.0", signal: "hasParallelTransfer", reason: "未启用并行传输引擎（ParallelTransferEngine）" },
+  { key: "device_task_manager", category: "ops", minVersion: "8.0.0", signal: "hasTaskManager", reason: "未启用远程任务管理器（RemoteProcessManager）" },
+  { key: "remote_terminal_mux", category: "ops", minVersion: "8.0.0", signal: "hasPtyMuxV2", reason: "未启用多窗格 PTY mux v2（PtyMuxV2）" },
+  { key: "mic_redirect", category: "peripheral", minVersion: "8.0.0", signal: "hasMicMixer", reason: "未启用双向音频混音器（BidirectionalAudioMixer）" },
+  { key: "audio_mixer", category: "peripheral", minVersion: "8.0.0", signal: "hasMicMixer", reason: "未启用双向音频混音器（BidirectionalAudioMixer）" },
+  { key: "edid_display_profiles", category: "video", minVersion: "8.0.0", signal: "hasEdidProfiles", reason: "未启用 EDID 显示配置管理器（EdidDisplayProfileManager）" },
+  { key: "peripheral_redirect", category: "peripheral", minVersion: "8.0.0", signal: "hasPeripheralBroker", reason: "未启用外设重定向代理（PeripheralRedirectBroker）" },
+  { key: "codec_negotiation", category: "video", minVersion: "8.0.0", signal: "hasCodecNegotiation", reason: "未启用多编码协商（CodecNegotiator）" },
+  { key: "fec_rtx", category: "video", minVersion: "8.0.0", signal: "hasRtxFec", reason: "未启用 RTX/FEC 引擎（RtxPacketRing / XorFecEngine）" },
+  { key: "abr_v2", category: "video", minVersion: "8.0.0", signal: "hasAbrV2", reason: "未启用 ABR v2 控制器（BitrateAbrV2）" },
+  { key: "guest_assist", category: "session", minVersion: "8.0.0", signal: "hasGuestAssist", reason: "未启用访客快速协助通道（Guest Quick-Assist）" },
+  { key: "app_catalog", category: "session", minVersion: "8.0.0", signal: "hasAppCatalog", reason: "未启用应用目录（App Catalog）" },
+  { key: "zero_trust_rekey", category: "session", minVersion: "8.0.0", signal: "hasZeroTrustRekey", reason: "未启用零信任重协商（HKDF E2EE rekey）" },
+  { key: "plugin_sdk", category: "ops", minVersion: "8.0.0", signal: "hasPluginSdk", reason: "未启用插件宿主（PluginHost）" },
+] as const);
+
 /** 规范能力总数（UU Remote 4.50 platform=1 档）。 */
 export const UU_ABILITY_COUNT = 45;
 
@@ -606,5 +676,75 @@ export function negotiateSessionAbilities(
     enabled.push(key);
   }
 
+  return { enabled, unsupported };
+}
+
+/** v8 扩展能力表：键 -> 描述符（key/category/minVersion/supported/reason?）。 */
+export type V8ExtensionAbilityRecord = Record<string, V8ExtensionAbility>;
+
+/**
+ * 依据 v8 宿主信号构建扩展能力表。基础 45 项表不受影响；本表只含 Wave 2B
+ * 引擎落地后新增的 21 项能力，未就绪的引擎以中文原因如实上报不支持。
+ */
+export function buildV8ExtensionAbilities(
+  signals: V8HostRuntimeSignals = {},
+): V8ExtensionAbilityRecord {
+  const out: V8ExtensionAbilityRecord = {};
+  for (const def of V8_EXTENSION_ABILITIES) {
+    const supported = Boolean(signals[def.signal]);
+    out[def.key] = {
+      key: def.key,
+      category: def.category,
+      minVersion: def.minVersion,
+      supported,
+      ...(supported ? {} : { reason: def.reason }),
+    };
+  }
+  return out;
+}
+
+/** v8 扩展能力键 -> 布尔的扁平表（与 45 项布尔表合并下发）。 */
+export function toV8ExtensionBooleanRecord(
+  signals: V8HostRuntimeSignals = {},
+): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const def of V8_EXTENSION_ABILITIES) out[def.key] = Boolean(signals[def.signal]);
+  return out;
+}
+
+/**
+ * v8 扩展能力会话协商：与 45 项协商同语义（保持顺序、去重、中文原因），
+ * 但只认 v8 扩展键；未知键给出明确的中文拒绝原因。入参既可为信号对象，
+ * 也可为已构建的扩展能力表。
+ */
+export function negotiateV8ExtensionAbilities(
+  signals: V8HostRuntimeSignals | V8ExtensionAbilityRecord | null | undefined,
+  clientRequestedKeys: readonly string[],
+): SessionNegotiationResult {
+  const isRecord =
+    signals !== null &&
+    signals !== undefined &&
+    typeof signals === "object" &&
+    V8_EXTENSION_ABILITIES.some((d) => d.key in (signals as object));
+  const record: V8ExtensionAbilityRecord = isRecord
+    ? (signals as V8ExtensionAbilityRecord)
+    : buildV8ExtensionAbilities((signals ?? {}) as V8HostRuntimeSignals);
+  const enabled: string[] = [];
+  const unsupported: Array<{ key: string; reason: string }> = [];
+  const seen = new Set<string>();
+  for (const key of clientRequestedKeys ?? []) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const descriptor = record[key];
+    if (!descriptor) {
+      unsupported.push({ key, reason: `未知 v8 扩展能力键：${key} 不在受控端 v8 扩展能力表中` });
+      continue;
+    }
+    if (!descriptor.supported) {
+      unsupported.push({ key, reason: descriptor.reason ?? `能力 ${key} 在当前宿主运行时不可用` });
+      continue;
+    }
+    enabled.push(key);
+  }
   return { enabled, unsupported };
 }

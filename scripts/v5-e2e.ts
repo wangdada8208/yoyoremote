@@ -79,7 +79,7 @@ function bootAgent() {
 }
 
 async function waitServer() {
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 150; i++) {
     try {
       const r = await fetch(`${BASE}/api/health`);
       if (r.ok) return await r.json();

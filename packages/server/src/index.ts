@@ -16,6 +16,9 @@ import { isValidMac, sendMagicPacket } from "./wol.ts";
 import { RateLimiter, clientIp } from "./ratelimit.ts";
 import { RelayPool } from "./relay-selector.ts";
 import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } from "@yoyoremote/protocol";
+import { RegistryError, FleetError, type WallLayout } from "./v8-remoteapp-fleet.ts";
+import type { GuestControlMode } from "./v8-guest-assist.ts";
+import { ZeroTrustEngine } from "./v8-zero-trust.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = join(__dirname, "..", "..", "..", "apps", "controller");
@@ -38,8 +41,33 @@ const authLimiter = new RateLimiter({
   blockDurationMs: Number(process.env.YOYO_RATE_LIMIT_BLOCK_MS ?? 15_000),
 });
 
+const TRUSTED_PROXIES: string[] = (process.env.YOYO_TRUSTED_PROXIES ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+const V8_CAPABILITIES = [
+  "assist.join",
+  "assist.confirm",
+  "file.manager",
+  "terminal.mux",
+  "fleet.wall",
+  "remoteapp",
+  "keymap.studio.v2",
+  "task.manager",
+  "mic.mix",
+  "h265",
+  "av1",
+  "cursor.shape",
+  "media.feedback",
+  "e2ee.rekey",
+  "watermark",
+  "zero.trust",
+  "totp",
+];
+
 function enforceRateLimit(req: http.IncomingMessage, res: http.ServerResponse, bucket: string): boolean {
-  const r = authLimiter.check(`${bucket}:${clientIp(req)}`);
+  const r = authLimiter.check(`${bucket}:${clientIp(req, TRUSTED_PROXIES)}`);
   if (r.allowed) return true;
   res.setHeader("Retry-After", String(Math.max(1, Math.ceil(r.retryAfterMs / 1000))));
   json(res, 429, { ok: false, error: "请求过于频繁，请稍后重试", retryAfterMs: r.retryAfterMs });
@@ -70,6 +98,11 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (pathname === "/join" && (req.method === "GET" || req.method === "HEAD")) {
+    serveJoin(req, res, url.searchParams);
+    return;
+  }
+
   if (req.method === "GET" || req.method === "HEAD") {
     serveStatic(req, res, pathname);
     return;
@@ -79,7 +112,9 @@ const server = http.createServer((req, res) => {
   res.end("Method Not Allowed");
 });
 
-const hub = new Hub(server, store, auth, rooms, relayPool);
+const hub = new Hub(server, store, auth, rooms, relayPool, {
+  zeroTrust: new ZeroTrustEngine({ trustedProxies: TRUSTED_PROXIES }),
+});
 
 async function handleApi(
   req: http.IncomingMessage,
@@ -92,6 +127,8 @@ async function handleApi(
       ok: true,
       service: "yoyoremote",
       version: "0.6.0",
+      v8: true,
+      capabilities: V8_CAPABILITIES,
       persistent: store.persistent,
       uptimeMs: Date.now() - STARTED_AT,
     });
@@ -627,7 +664,7 @@ async function handleApi(
   if (pathname === "/api/shares/incoming" && req.method === "GET") {
     const username = requireAuth(req, res);
     if (!username) return;
-    const grants = hub.shares.listSharesForUser(username).map((g) => {
+    const grants = hub.shares.listSharedDevicesForUser(username).map((g) => {
       const dev = store.getDeviceById(g.deviceId);
       return {
         ...g,
@@ -684,6 +721,534 @@ async function handleApi(
     return json(res, 200, { ok: true, nodes: hub.listRelayNodes() });
   }
 
+  // ------------------------- v8 Zero-Trust REST -------------------------
+  if (pathname === "/api/v1/security/totp/setup" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const account = typeof body.account === "string" && body.account ? body.account : username;
+    const enrolled = hub.zeroTrust.totp.enroll(username, { account });
+    hub.zeroTrust.auditEvent("security.totp.setup", username, { ip: clientIp(req, TRUSTED_PROXIES), result: "enrolled" });
+    store.audit("security.totp.setup", username);
+    hub.mirrorAudit("security.totp.setup", username);
+    return json(res, 200, {
+      ok: true,
+      secret: enrolled.secret,
+      otpauthUri: enrolled.otpauthUri,
+      recoveryCodes: enrolled.recoveryCodes,
+      algorithm: enrolled.algorithm,
+      digits: enrolled.digits,
+      period: enrolled.period,
+    });
+  }
+
+  if (pathname === "/api/v1/security/totp/verify" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const code = typeof body.code === "string" ? body.code : typeof body.totp === "string" ? body.totp : "";
+    const ok = hub.zeroTrust.totp.verify(username, code);
+    hub.zeroTrust.auditEvent("security.totp.verify", username, { ip: clientIp(req, TRUSTED_PROXIES), result: ok ? "ok" : "fail" });
+    if (!ok) return json(res, 401, { ok: false, error: "验证码错误" });
+    return json(res, 200, { ok: true, verified: true });
+  }
+
+  if (pathname === "/api/v1/security/audit/export" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const format = searchParams.get("format") === "csv" ? "csv" : "json";
+    const filter: Record<string, unknown> = {};
+    const kind = searchParams.get("kind");
+    if (kind) filter.kind = kind;
+    const deviceId = searchParams.get("deviceId");
+    if (deviceId) filter.deviceId = deviceId;
+    const limit = searchParams.get("limit");
+    if (limit) filter.limit = Number(limit);
+    if (format === "csv") {
+      res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": "attachment; filename=\"yoyoremote-audit.csv\"" });
+      res.end(hub.zeroTrust.audit.exportCsv(filter as never));
+      return;
+    }
+    return json(res, 200, { ok: true, audit: JSON.parse(hub.zeroTrust.audit.exportJson(filter as never)) });
+  }
+
+  if (pathname === "/api/v1/security/audit/verify" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const verdict = hub.zeroTrust.audit.verifyChain();
+    return json(res, 200, { ok: true, valid: verdict.ok, ...verdict });
+  }
+
+  if (pathname === "/api/v1/security/cidr") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    if (req.method === "GET") {
+      return json(res, 200, {
+        ok: true,
+        allowlist: hub.zeroTrust.cidr.getAllowlist(),
+        denylist: hub.zeroTrust.cidr.getDenylist(),
+        trustedProxies: hub.zeroTrust.cidr.getTrustedProxies(),
+      });
+    }
+    if (req.method === "POST") {
+      const body = (await readJson(req)) ?? {};
+      const toList = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined);
+      try {
+        const allow = toList(body.allowlist);
+        if (allow) hub.zeroTrust.cidr.setAllowlist(allow);
+        const deny = toList(body.denylist);
+        if (deny) hub.zeroTrust.cidr.setDenylist(deny);
+        const proxies = toList(body.trustedProxies);
+        if (proxies) hub.zeroTrust.cidr.setTrustedProxies(proxies);
+      } catch (err) {
+        return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+      hub.zeroTrust.auditEvent("security.cidr.update", username, { ip: clientIp(req, TRUSTED_PROXIES) });
+      store.audit("security.cidr.update", username);
+      return json(res, 200, {
+        ok: true,
+        allowlist: hub.zeroTrust.cidr.getAllowlist(),
+        denylist: hub.zeroTrust.cidr.getDenylist(),
+        trustedProxies: hub.zeroTrust.cidr.getTrustedProxies(),
+      });
+    }
+    return json(res, 405, { ok: false, error: "Method Not Allowed" });
+  }
+
+  if (pathname === "/api/v1/security/watermark" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const roomId = typeof body.roomId === "string" ? body.roomId : "";
+    const room = roomId ? hub.getRoom(roomId) : null;
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : room?.deviceId ?? "";
+    const targetRoomId = roomId || (deviceId ? hub.getRoomByDevice(deviceId)?.id : undefined) || "";
+    if (!targetRoomId) return json(res, 400, { ok: false, error: "缺少 roomId 或 deviceId" });
+    const policy: Record<string, unknown> = {};
+    for (const k of ["enabled", "opacity", "density", "rotateDeg", "template", "text"] as const) {
+      if (body[k] !== undefined) policy[k] = body[k];
+    }
+    hub.zeroTrust.watermark.setPolicy(policy as never);
+    const cfg = hub.zeroTrust.watermarkConfig(targetRoomId, {
+      user: username,
+      username,
+      ip: clientIp(req, TRUSTED_PROXIES),
+      deviceId: deviceId || undefined,
+      roomId: targetRoomId,
+    });
+    const pushed = hub.pushWatermark(targetRoomId, cfg as unknown as Record<string, unknown>);
+    hub.zeroTrust.auditEvent("security.watermark.config", username, { deviceId: deviceId || undefined, detail: `room=${targetRoomId} pushed=${pushed}` });
+    store.audit("security.watermark.config", username, { deviceId: deviceId || undefined, detail: `room=${targetRoomId}` });
+    return json(res, 200, { ok: true, config: cfg, pushed });
+  }
+
+  if (pathname === "/api/v1/sessions/revoke" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const token = typeof body.token === "string" ? body.token : typeof body.sessionToken === "string" ? body.sessionToken : bearer(req) ?? "";
+    const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
+    const all = body.all === true;
+    let revoked = 0;
+    if (all) {
+      revoked = hub.zeroTrust.sessions.revokeAllForUser(username);
+    } else if (sessionId) {
+      revoked = hub.zeroTrust.sessions.revokeSession(sessionId) ? 1 : 0;
+    } else if (token) {
+      revoked = hub.zeroTrust.sessions.revoke(token) ? 1 : 0;
+    }
+    hub.zeroTrust.auditEvent("sessions.revoke", username, { result: revoked > 0 ? "ok" : "noop", detail: `count=${revoked}` });
+    store.audit("sessions.revoke", username, { detail: `count=${revoked}` });
+    return json(res, 200, { ok: true, revoked });
+  }
+
+  // ------------------------- v8 Guest Assist REST -------------------------
+  const assistInfoMatch = /^\/api\/v1\/assist\/info\/([^/]+)$/.exec(pathname);
+  if (assistInfoMatch && req.method === "GET") {
+    const deviceId = decodeURIComponent(assistInfoMatch[1]);
+    const username = bearer(req) ? requireAuth(req, res) : null;
+    if (req.headers.authorization && !username) return;
+    const dev = store.getDeviceById(deviceId);
+    if (!dev) return json(res, 404, { ok: false, error: "设备不存在" });
+    if (username && dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed) {
+      return json(res, 403, { ok: false, error: "无权访问该设备" });
+    }
+    let identity = hub.guestAssist.getIdentity(deviceId);
+    if (!identity) {
+      identity = hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
+    }
+    const pinModeRaw = identity.pinMode;
+    const pinMode = pinModeRaw === "none" ? "none" : pinModeRaw === "custom" ? "custom" : "temporary";
+    return json(res, 200, {
+      ok: true,
+      info: {
+        v: 1,
+        type: "assist.info",
+        deviceId,
+        deviceCode: identity.deviceCode,
+        hostName: identity.hostName || dev.name,
+        platform: identity.platform || dev.os,
+        pinMode,
+        controlMode: identity.defaultControlMode,
+        confirmTimeoutSec: identity.confirmTimeoutSec,
+        ...(identity.codeExpiresAt !== undefined ? { expiresAt: identity.codeExpiresAt } : {}),
+        maxGuests: identity.maxGuests,
+      },
+      deviceCode: identity.deviceCode,
+      formattedCode: identity.formattedCode,
+      pinMode,
+      joinPolicy: identity.joinPolicy,
+      assistEnabled: identity.assistEnabled,
+      temporaryPin: identity.temporaryPin,
+      customPinSet: Boolean(identity.customPinHash),
+      online: hub.isAgentOnline(deviceId),
+    });
+  }
+
+  if (pathname === "/api/v1/assist/refresh" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    const dev = store.getDeviceById(deviceId);
+    if (!dev || dev.ownerId !== username) return json(res, 404, { ok: false, error: "设备不存在" });
+    if (!hub.guestAssist.getIdentity(deviceId)) {
+      hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
+    }
+    const identity = hub.guestAssist.refreshDeviceCode(deviceId);
+    store.audit("assist.refresh", username, { deviceId, detail: `code=${identity.deviceCode}` });
+    hub.zeroTrust.auditEvent("assist.refresh", username, { deviceId });
+    const pinModeRaw = identity.pinMode;
+    const pinMode = pinModeRaw === "none" ? "none" : pinModeRaw === "custom" ? "custom" : "temporary";
+    return json(res, 200, {
+      ok: true,
+      refresh: { v: 1, type: "assist.refresh", deviceId, deviceCode: identity.deviceCode, pinMode, controlMode: identity.defaultControlMode, confirmTimeoutSec: identity.confirmTimeoutSec },
+      deviceCode: identity.deviceCode,
+      pinMode,
+    });
+  }
+
+  if (pathname === "/api/v1/assist/pin" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    const dev = store.getDeviceById(deviceId);
+    if (!dev || dev.ownerId !== username) return json(res, 404, { ok: false, error: "设备不存在" });
+    if (!hub.guestAssist.getIdentity(deviceId)) {
+      hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
+    }
+    const modeRaw = typeof body.mode === "string" ? body.mode : typeof body.pinMode === "string" ? body.pinMode : undefined;
+    if (typeof body.pin === "string" && body.pin) {
+      try {
+        hub.guestAssist.setCustomPin(deviceId, body.pin);
+      } catch (err) {
+        return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    } else if (modeRaw === "temporary") {
+      hub.guestAssist.rotateTemporaryPin(deviceId);
+    } else if (modeRaw === "custom" || modeRaw === "none") {
+      // Mode-only requests update registration metadata.
+      hub.guestAssist.registerIdentity({ deviceId, pinMode: modeRaw as never });
+    }
+    const identity = hub.guestAssist.getIdentity(deviceId)!;
+    store.audit("assist.pin", username, { deviceId });
+    hub.zeroTrust.auditEvent("assist.pin", username, { deviceId });
+    const pinModeRaw = identity.pinMode;
+    const pinMode = pinModeRaw === "none" ? "none" : pinModeRaw === "custom" ? "custom" : "temporary";
+    return json(res, 200, { ok: true, pinMode, temporaryPin: identity.temporaryPin, customPinSet: Boolean(identity.customPinHash), deviceCode: identity.deviceCode });
+  }
+
+  if (pathname === "/api/v1/assist/invite" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    const dev = store.getDeviceById(deviceId);
+    if (!dev || dev.ownerId !== username) return json(res, 404, { ok: false, error: "设备不存在" });
+    if (!hub.guestAssist.getIdentity(deviceId)) {
+      hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
+    }
+    const invite = hub.guestAssist.createInviteLink({
+      deviceId,
+      ttlMs: typeof body.ttlMs === "number" ? body.ttlMs : undefined,
+      guestName: typeof body.guestName === "string" ? body.guestName : undefined,
+      controlMode: (body.controlMode === "view" || body.controlMode === "control" || body.controlMode === "disabled" ? body.controlMode : undefined) as GuestControlMode | undefined,
+    });
+    store.audit("assist.invite", username, { deviceId });
+    hub.zeroTrust.auditEvent("assist.invite", username, { deviceId });
+    return json(res, 200, { ok: true, token: invite.token, joinUrl: invite.joinUrl, expiresAt: invite.expiresAtMs, payload: invite.payload });
+  }
+
+  if (pathname === "/api/v1/assist/join" && req.method === "POST") {
+    if (!enforceRateLimit(req, res, "assist-join")) return;
+    const body = (await readJson(req)) ?? {};
+    // Zero-account: optional guest principal validation when supplied.
+    if (typeof body.guestId === "string" && typeof body.guestToken === "string" && body.guestId && body.guestToken) {
+      if (!hub.guestAssist.validateGuestPrincipal(body.guestId, body.guestToken)) {
+        return json(res, 401, { ok: false, error: "guest token 无效或已过期" });
+      }
+    }
+    let guestId = typeof body.guestId === "string" && body.guestId ? body.guestId : "";
+    if (!guestId) {
+      const principal = hub.guestAssist.createGuestPrincipal();
+      guestId = principal.guestId;
+      // Issued principal is returned below on success paths via `principal`.
+      (body as Record<string, unknown>).__principal = principal;
+    }
+    const guestName = typeof body.guestName === "string" && body.guestName ? body.guestName : "guest";
+    const requestedMode = (body.requestedMode === "view" || body.requestedMode === "control" || body.requestedMode === "disabled" ? body.requestedMode : undefined) as GuestControlMode | undefined;
+    const roomId = typeof body.roomId === "string" ? body.roomId : undefined;
+    const inviteToken = typeof body.invite === "string" ? body.invite : typeof body.token === "string" ? body.token : typeof body.inviteToken === "string" ? body.inviteToken : undefined;
+    const result = inviteToken
+      ? hub.guestAssist.requestJoinByInvite(inviteToken, { guestId, guestName, roomId, requestedMode })
+      : hub.guestAssist.requestJoin({
+          deviceCode: typeof body.deviceCode === "string" ? body.deviceCode : typeof body.code === "string" ? body.code : "",
+          pin: typeof body.pin === "string" ? body.pin : undefined,
+          guestId,
+          guestName,
+          roomId,
+          requestedMode,
+        });
+    const principal = (body as Record<string, unknown>).__principal as { guestId: string; guestToken: string; expiresAtMs: number } | undefined;
+    if (!result.ok) {
+      hub.zeroTrust.auditEvent("assist.join.denied", guestId, { result: result.code, detail: result.message });
+      return json(res, result.code === "DEVICE_NOT_FOUND" ? 404 : 403, {
+        ok: false,
+        error: result.message,
+        code: result.code,
+        ...(result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {}),
+        ...(principal ? { guestId: principal.guestId, guestToken: principal.guestToken, expiresAt: principal.expiresAtMs } : {}),
+      });
+    }
+    hub.zeroTrust.auditEvent("assist.join", guestId, { deviceId: result.deviceId, result: result.state });
+    return json(res, 200, {
+      ok: true,
+      state: result.state,
+      ticket: result.ticket,
+      pending: result.pending,
+      deviceId: result.deviceId,
+      deviceCode: result.deviceCode,
+      controlMode: result.controlMode,
+      guestId,
+      ...(principal ? { guestToken: principal.guestToken, guestExpiresAt: principal.expiresAtMs } : {}),
+    });
+  }
+
+  if (pathname === "/api/v1/assist/confirm" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const requestId = typeof body.requestId === "string" ? body.requestId : "";
+    const guestId = typeof body.guestId === "string" ? body.guestId : "";
+    const approved = body.approved === true;
+    const mode = (body.mode === "view" || body.mode === "control" || body.mode === "disabled" ? body.mode : undefined) as GuestControlMode | undefined;
+    let resolvedId = requestId;
+    const targetDeviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    if (!resolvedId && guestId && targetDeviceId) {
+      const found = hub.guestAssist.listPendingByDevice(targetDeviceId).find((p) => p.guestId === guestId);
+      if (found) resolvedId = found.requestId;
+    }
+    if (!resolvedId) return json(res, 404, { ok: false, error: "请求不存在" });
+    const pending = hub.guestAssist.getPending(resolvedId);
+    if (!pending) return json(res, 404, { ok: false, error: "请求不存在" });
+    const dev = store.getDeviceById(pending.deviceId);
+    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(pending.deviceId, username, dev.ownerId).allowed)) {
+      return json(res, 403, { ok: false, error: "无权确认该协助请求" });
+    }
+    if (!approved) {
+      const rejected = hub.guestAssist.rejectPending(resolvedId, typeof body.reason === "string" ? body.reason : undefined);
+      hub.zeroTrust.auditEvent("assist.confirm", username, { deviceId: pending.deviceId, result: "rejected" });
+      store.audit("assist.confirm", username, { deviceId: pending.deviceId, detail: `request=${resolvedId} approved=false` });
+      return json(res, 200, { ok: true, approved: false, message: rejected.message, pending: hub.guestAssist.getPending(resolvedId) });
+    }
+    const accepted = hub.guestAssist.acceptPending(resolvedId, mode ? { mode } : {});
+    if (!accepted.ok) return json(res, 409, { ok: false, error: accepted.message });
+    hub.zeroTrust.auditEvent("assist.confirm", username, { deviceId: pending.deviceId, result: "approved" });
+    store.audit("assist.confirm", username, { deviceId: pending.deviceId, detail: `request=${resolvedId} approved=true mode=${accepted.ticket.controlMode}` });
+    return json(res, 200, { ok: true, approved: true, ticket: accepted.ticket, pending: accepted.pending });
+  }
+
+  if (pathname === "/api/v1/assist/control_mode" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const ticketId = typeof body.ticketId === "string" ? body.ticketId : "";
+    const mode = body.mode as GuestControlMode | undefined;
+    if (mode !== "view" && mode !== "control" && mode !== "disabled") return json(res, 400, { ok: false, error: "mode 无效" });
+    const ticket = ticketId ? hub.guestAssist.getTicket(ticketId) : undefined;
+    if (!ticket) return json(res, 404, { ok: false, error: "票据不存在" });
+    const dev = store.getDeviceById(ticket.deviceId);
+    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(ticket.deviceId, username, dev.ownerId).allowed)) {
+      return json(res, 403, { ok: false, error: "无权修改控制模式" });
+    }
+    const resMode = hub.guestAssist.setControlMode(ticketId, mode);
+    if (!resMode.ok) return json(res, 400, { ok: false, error: resMode.message });
+    hub.zeroTrust.auditEvent("assist.control_mode", username, { deviceId: ticket.deviceId, detail: `ticket=${ticketId} mode=${mode}` });
+    store.audit("assist.control_mode", username, { deviceId: ticket.deviceId, detail: `ticket=${ticketId} mode=${mode}` });
+    return json(res, 200, { ok: true, ticket: resMode.ticket, previousMode: resMode.previousMode });
+  }
+
+  if (pathname === "/api/v1/assist/cancel" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
+    const roomId = typeof body.roomId === "string" ? body.roomId : undefined;
+    if (deviceId) {
+      const dev = store.getDeviceById(deviceId);
+      if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed)) {
+        return json(res, 403, { ok: false, error: "无权取消该设备协助" });
+      }
+    }
+    const cancelled = hub.guestAssist.cancelRemoteAssist({ roomId, deviceId, reason: typeof body.reason === "string" ? body.reason : undefined });
+    hub.zeroTrust.auditEvent("assist.cancel", username, { deviceId, detail: `revoked=${cancelled.revokedTickets}` });
+    store.audit("assist.cancel", username, { deviceId, detail: `room=${roomId ?? "-"} revoked=${cancelled.revokedTickets}` });
+    return json(res, 200, { ok: true, ...cancelled });
+  }
+
+  // ------------------------- v8 RemoteApp & Fleet REST -------------------------
+  const appListMatch = /^\/api\/v1\/app\/list\/([^/]+)$/.exec(pathname);
+  if (appListMatch && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const deviceId = decodeURIComponent(appListMatch[1]);
+    const dev = store.getDeviceById(deviceId);
+    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed)) {
+      return json(res, 404, { ok: false, error: "设备不存在或无权访问" });
+    }
+    const query = searchParams.get("query") ?? undefined;
+    const apps = hub.remoteApps.getCatalog(deviceId, { query, viewerId: username });
+    const pins = hub.remoteApps.listPins(username, deviceId);
+    const pinnedIds = new Set(pins.map((p) => p.appId));
+    return json(res, 200, {
+      ok: true,
+      deviceId,
+      apps: apps.map((a) => ({ ...a, pinned: pinnedIds.has(a.appId) })),
+      pins,
+      online: hub.isAgentOnline(deviceId),
+    });
+  }
+
+  if (pathname === "/api/v1/app/pin" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const msg = { v: 1 as const, type: "app.pin" as const, deviceId: String(body.deviceId ?? ""), appId: String(body.appId ?? ""), pinned: body.pinned === true };
+    const dev = store.getDeviceById(msg.deviceId);
+    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(msg.deviceId, username, dev.ownerId).allowed)) {
+      return json(res, 404, { ok: false, error: "设备不存在或无权访问" });
+    }
+    try {
+      const pins = hub.remoteApps.handlePin(msg, username);
+      store.audit("app.pin", username, { deviceId: msg.deviceId, detail: `app=${msg.appId} pinned=${msg.pinned}` });
+      hub.zeroTrust.auditEvent("app.pin", username, { deviceId: msg.deviceId });
+      return json(res, 200, { ok: true, pins });
+    } catch (err) {
+      const status = err instanceof RegistryError ? err.status : 400;
+      return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (pathname === "/api/v1/app/launch" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    const roomId = typeof body.roomId === "string" ? body.roomId : hub.getRoomByDevice(deviceId)?.id ?? "";
+    if (!roomId) return json(res, 400, { ok: false, error: "缺少 roomId（设备无活动房间）" });
+    const msg = {
+      v: 1 as const,
+      type: "app.launch" as const,
+      roomId,
+      deviceId,
+      appId: String(body.appId ?? ""),
+      ...(Array.isArray(body.args) ? { args: body.args.filter((x: unknown): x is string => typeof x === "string") } : {}),
+      ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}),
+    };
+    try {
+      const record = hub.remoteApps.dispatchLaunch(msg, username);
+      hub.sendToAgent(deviceId, { type: "app.launch", roomId: msg.roomId, deviceId: msg.deviceId, appId: msg.appId, ...(msg.args ? { args: msg.args } : {}), ...(msg.cwd ? { cwd: msg.cwd } : {}) });
+      store.audit("app.launch", username, { deviceId, detail: `app=${msg.appId} id=${record.id}` });
+      hub.zeroTrust.auditEvent("app.launch", username, { deviceId });
+      return json(res, 200, { ok: true, record });
+    } catch (err) {
+      const status = err instanceof RegistryError ? err.status : 400;
+      return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (pathname === "/api/v1/fleet/wall") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    if (req.method === "GET") {
+      const wall = hub.fleetWall.getWallLayout(username);
+      const deviceIds = searchParams.get("deviceIds") ? String(searchParams.get("deviceIds")).split(",").filter(Boolean) : wall?.deviceIds ?? [];
+      const tiles = deviceIds.length > 0 ? hub.fleetWall.getWallTilesForDevices(deviceIds, wall?.focusDeviceId ?? null) : hub.fleetWall.getWallTiles(username);
+      return json(res, 200, { ok: true, wall, tiles });
+    }
+    if (req.method === "POST") {
+      const body = (await readJson(req)) ?? {};
+      const layout = (typeof body.layout === "string" ? body.layout : "9") as WallLayout;
+      const deviceIds = Array.isArray(body.deviceIds) ? body.deviceIds.filter((x: unknown): x is string => typeof x === "string") : [];
+      try {
+        const wall = hub.fleetWall.setWallLayout(username, layout, deviceIds);
+        const focusDeviceId = typeof body.focusDeviceId === "string" ? body.focusDeviceId : undefined;
+        const finalWall = focusDeviceId ? hub.fleetWall.promoteFocus(username, focusDeviceId) : wall;
+        store.audit("fleet.wall.layout", username, { detail: `layout=${layout} devices=${deviceIds.length}` });
+        hub.zeroTrust.auditEvent("fleet.wall.layout", username, { detail: `layout=${layout}` });
+        return json(res, 200, { ok: true, wall: finalWall, tiles: hub.fleetWall.getWallTiles(username) });
+      } catch (err) {
+        const status = err instanceof FleetError ? err.status : 400;
+        return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return json(res, 405, { ok: false, error: "Method Not Allowed" });
+  }
+
+  if (pathname === "/api/v1/fleet/jobs") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    if (req.method === "GET") {
+      const jobId = searchParams.get("jobId");
+      if (jobId) {
+        const got = hub.fleetWall.getJob(jobId);
+        if (!got) return json(res, 404, { ok: false, error: "任务不存在" });
+        return json(res, 200, { ok: true, job: got });
+      }
+      const fleetId = searchParams.get("fleetId") ?? undefined;
+      const jobs = hub.fleetWall.listJobs({ fleetId, requestedBy: username });
+      return json(res, 200, { ok: true, jobs });
+    }
+    if (req.method === "POST") {
+      const body = (await readJson(req)) ?? {};
+      const fleetId = typeof body.fleetId === "string" && body.fleetId ? body.fleetId : "default";
+      const jobType = typeof body.jobType === "string" && body.jobType ? body.jobType : "shell";
+      const deviceIds = Array.isArray(body.deviceIds) ? body.deviceIds.filter((x: unknown): x is string => typeof x === "string") : typeof body.deviceId === "string" ? [body.deviceId] : [];
+      if (deviceIds.length === 0) return json(res, 400, { ok: false, error: "缺少 deviceIds" });
+      try {
+        const result = hub.fleetWall.dispatchJob({
+          fleetId,
+          jobId: typeof body.jobId === "string" ? body.jobId : undefined,
+          jobType,
+          deviceIds,
+          payload: typeof body.payload === "object" && body.payload !== null ? (body.payload as Record<string, unknown>) : undefined,
+          timeoutMs: typeof body.timeoutMs === "number" ? body.timeoutMs : undefined,
+          requestedBy: username,
+        });
+        const summary = hub.fleetWall.getJob(result.jobId)?.summary ?? null;
+        for (const leg of result.legs.filter((l) => l.status === "queued")) { hub.sendToAgent(leg.deviceId, { type: "fleet.job.dispatch", fleetId: leg.fleetId, jobId: leg.jobId, deviceId: leg.deviceId, jobType: leg.jobType, ...(leg.payload ? { payload: leg.payload } : {}), ...(leg.timeoutMs !== undefined ? { timeoutMs: leg.timeoutMs } : {}) }); }
+        store.audit("fleet.job.dispatch", username, { detail: `fleet=${fleetId} job=${result.jobId} type=${jobType} legs=${result.legs.length}` });
+        hub.zeroTrust.auditEvent("fleet.job.dispatch", username, { detail: `job=${result.jobId}` });
+        return json(res, 200, { ok: true, jobId: result.jobId, legs: result.legs, summary });
+      } catch (err) {
+        const status = err instanceof FleetError ? err.status : 400;
+        return json(res, status, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return json(res, 405, { ok: false, error: "Method Not Allowed" });
+  }
+
   return json(res, 404, { ok: false, error: "Not Found" });
 }
 
@@ -725,6 +1290,23 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   res.writeHead(200, { "Content-Type": type, "Cache-Control": "no-cache" });
   if (req.method === "HEAD") return res.end();
   res.end(readFileSync(filePath));
+}
+
+function serveJoin(req: http.IncomingMessage, res: http.ServerResponse, searchParams: URLSearchParams) {
+  const invite = searchParams.get("invite") ?? "";
+  const code = searchParams.get("d") ?? searchParams.get("deviceCode") ?? "";
+  const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const html = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>YoYoRemote 远程协助</title><style>body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.6;color:#111}code{background:#f3f4f6;padding:.15em .4em;border-radius:4px}button{padding:.5em 1.2em;border-radius:6px;border:1px solid #111;background:#111;color:#fff;cursor:pointer}input{padding:.5em;border-radius:6px;border:1px solid #ccc}</style></head>
+<body><h1>YoYoRemote 远程协助</h1>
+<p>无账号快速协助：输入被控端显示的 9 位设备验证码${invite ? "（邀请链接已自动填入）" : ""}即可连接，协助期间由被控端确认授权。</p>
+<form id="join" method="get" action="/"><label>设备验证码 <input name="d" value="${escapeHtml(code)}" placeholder="123-456-789" autocomplete="off"></label> <label>PIN <input name="pin" type="password" placeholder="（如需）" autocomplete="off"></label> <button type="submit">开始协助</button></form>
+<script>document.getElementById('join').addEventListener('submit',function(e){e.preventDefault();var d=new FormData(e.target).get('d');location.href='/?assist=' + encodeURIComponent(d||'');});</script>
+</body></html>`;
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
+  if (req.method === "HEAD") return res.end();
+  res.end(html);
 }
 
 function json(res: http.ServerResponse, status: number, obj: unknown) {

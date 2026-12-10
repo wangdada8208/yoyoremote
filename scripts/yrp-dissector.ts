@@ -2,7 +2,7 @@
 /**
  * YoYoRemote YRP (YRM1) binary packet dissector — Wireshark-grade inspector.
  *
- * Parses the 32-byte big-endian YRM1 header and dissects payloads of ALL 8
+ * Parses the 32-byte big-endian YRM1 header and dissects payloads of ALL 13
  * FrameTypes into a structured `DissectedFrame`, printable as a human summary
  * or as JSON:
  *
@@ -13,10 +13,19 @@
  *   0  u32 magic 0x59524D31 "YRM1" | 4 u8 version | 5 u8 type | 6 u16 flags
  *   8  u32 seq    | 12 u32 timestampMs | 16 u32 roomIdHash | 20 u32 width
  *   24 u32 height | 28 u32 payloadLen  | 32 payload..
+ *
+ * Payloads 9..13 (see packages/protocol/src/frame.ts):
+ *   9  VIDEO_H265      Annex-B NAL units (2-byte NAL header, type bits 6..1)
+ *   10 VIDEO_AV1       AV1 temporal unit (OBU sequence)
+ *   11 CURSOR_SHAPE    [u32 shapeId][u16 hotX][u16 hotY][u8 format][u8 systemCursorId][data]
+ *   12 MEDIA_FEEDBACK  header width = kind (1=NACK, 2=PLI, 3=FIR, 4=FEC_REPAIR),
+ *                      height = extra; payload layout per kind
+ *   13 AUDIO_MIC_OPUS  header width = channels, height = sampleRateHz, Opus packet
  */
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { inflateRawSync } from "node:zlib";
 
 // Local re-declaration of the wire constants so the dissector stays usable
 // standalone (values mirror packages/protocol/src/frame.ts byte-for-byte).
@@ -33,6 +42,11 @@ const FRAME_TYPE_NAMES: Record<number, string> = {
   6: "FILE_CHUNK",
   7: "E2EE_WRAPPED",
   8: "TUNNEL_DATA",
+  9: "VIDEO_H265",
+  10: "VIDEO_AV1",
+  11: "CURSOR_SHAPE",
+  12: "MEDIA_FEEDBACK",
+  13: "AUDIO_MIC_OPUS",
 };
 
 const FRAME_FLAGS: Array<[number, string]> = [
@@ -56,6 +70,61 @@ const NAL_TYPE_NAMES: Record<number, string> = {
   8: "PPS",
   9: "AUD",
 };
+
+// H.265 NAL unit types (nal_unit_type = (nal[0] >> 1) & 0x3f; spec Table 7-1).
+const H265_NAL_TYPE_NAMES: Record<number, string> = {
+  0: "TRAIL_N",
+  1: "TRAIL_R",
+  2: "TSA_N",
+  3: "TSA_R",
+  4: "STSA_N",
+  5: "STSA_R",
+  6: "RADL_N",
+  7: "RADL_R",
+  8: "RASL_N",
+  9: "RASL_R",
+  16: "BLA_W_LP",
+  17: "BLA_W_RADL",
+  18: "BLA_N_LP",
+  19: "IDR_W_RADL",
+  20: "IDR_N_LP",
+  21: "CRA",
+  32: "VPS",
+  33: "SPS",
+  34: "PPS",
+  35: "AUD",
+  36: "EOS",
+  37: "EOB",
+  38: "FD",
+  39: "PREFIX_SEI",
+  40: "SUFFIX_SEI",
+};
+
+// AV1 OBU types (obu header bits 6..3; AV1 spec obu_type semantics).
+const AV1_OBU_TYPE_NAMES: Record<number, string> = {
+  1: "SEQUENCE_HEADER",
+  2: "TEMPORAL_DELIMITER",
+  3: "FRAME_HEADER",
+  4: "TILE_GROUP",
+  5: "METADATA",
+  6: "FRAME",
+  7: "REDUNDANT_FRAME_HEADER",
+  8: "TILE_LIST",
+  15: "PADDING",
+};
+
+// CURSOR_SHAPE format byte (payload offset 8): 0=rgba, 1=deflate-rgba, 2=hidden, 3=system.
+const CURSOR_FORMAT_NAMES = ["rgba", "deflate-rgba", "hidden", "system"];
+const CURSOR_SHAPE_PREFIX_LEN = 4 + 2 + 2 + 1 + 1; // shapeId + hotX + hotY + format + systemCursorId
+
+// MEDIA_FEEDBACK kinds (header width): 1=NACK, 2=PLI, 3=FIR, 4=FEC_REPAIR.
+const MEDIA_FEEDBACK_KIND_NAMES: Record<number, string> = {
+  1: "NACK",
+  2: "PLI",
+  3: "FIR",
+  4: "FEC_REPAIR",
+};
+const MEDIA_FEEDBACK_NACK_MAX = 1024;
 
 export interface DissectedFrame {
   valid: boolean;
@@ -110,6 +179,120 @@ function readHeader(buf: Uint8Array) {
   };
 }
 
+interface AnnexBUnit {
+  /** Offset of the NAL header byte (right after the start code). */
+  headerOffset: number;
+  /** Offset one past the last NAL byte. */
+  end: number;
+}
+
+/** Split an Annex-B byte stream into NAL unit ranges (3-byte and 4-byte start
+ *  codes). Stops at the first truncation point; never throws. */
+function annexBUnits(payload: Uint8Array): AnnexBUnit[] {
+  const units: AnnexBUnit[] = [];
+  let i = 0;
+  while (i + 3 <= payload.length) {
+    // Find the next start code at or after i: 00 00 01, or 00 00 00 01.
+    let scEnd = -1;
+    for (let j = i; j + 3 <= payload.length; j++) {
+      if (payload[j] === 0 && payload[j + 1] === 0 && payload[j + 2] === 1) {
+        // NAL byte always sits right after the 00 00 01 marker; for a
+        // 4-byte start code the leading zero before it is just a
+        // trailing zero of the previous NAL, so scEnd stays j + 3.
+        scEnd = j + 3;
+        break;
+      }
+    }
+    if (scEnd < 0) break;
+    // The NAL unit runs until the next start code begins (trim a zero shared
+    // with a following 4-byte start code).
+    let nalEnd = payload.length;
+    for (let j = scEnd; j + 3 <= payload.length; j++) {
+      if (payload[j] === 0 && payload[j + 1] === 0 && payload[j + 2] === 1) {
+        nalEnd = j > scEnd && payload[j - 1] === 0 ? j - 1 : j;
+        break;
+      }
+    }
+    if (nalEnd > scEnd) units.push({ headerOffset: scEnd, end: nalEnd });
+    i = scEnd;
+  }
+  return units;
+}
+
+interface Av1Obu {
+  type: number;
+  payloadStart: number;
+  payloadEnd: number;
+}
+
+/** Walk an AV1 temporal unit's OBU sequence. Each OBU header byte packs
+ *  forbidden(1) | type(4) | extension_flag(1) | has_size_flag(1) | reserved(1);
+ *  the extension flag adds one byte, has_size adds a LEB128 size. An OBU
+ *  without a size field runs to the end of the payload. Stops (flagging
+ *  `truncated`) at the first malformed/truncated OBU; never throws. */
+function parseAv1Obus(payload: Uint8Array): { obus: Av1Obu[]; truncated: boolean } {
+  const obus: Av1Obu[] = [];
+  let truncated = false;
+  let off = 0;
+  while (off < payload.length) {
+    const headerByte = payload[off++]!;
+    const type = (headerByte >> 3) & 0x0f;
+    const hasExtension = (headerByte >> 2) & 1;
+    const hasSize = (headerByte >> 1) & 1;
+    if (hasExtension) {
+      if (off >= payload.length) {
+        truncated = true;
+        break;
+      }
+      off++; // extension header byte
+    }
+    let size = -1;
+    if (hasSize) {
+      size = 0;
+      let shift = 0;
+      let complete = false;
+      while (off < payload.length) {
+        const b = payload[off++]!;
+        if (shift < 56) size += (b & 0x7f) * 2 ** shift;
+        shift += 7;
+        if ((b & 0x80) === 0) {
+          complete = true;
+          break;
+        }
+        if (shift > 63) break;
+      }
+      if (!complete) {
+        truncated = true;
+        break;
+      }
+    }
+    const payloadStart = off;
+    let payloadEnd: number;
+    if (size >= 0) {
+      payloadEnd = Math.min(payloadStart + size, payload.length);
+      off = payloadStart + size;
+      if (payloadEnd < payloadStart + size) truncated = true;
+    } else {
+      payloadEnd = payload.length;
+      off = payload.length;
+    }
+    obus.push({ type, payloadStart, payloadEnd });
+    if (truncated) break;
+  }
+  return { obus, truncated };
+}
+
+/** Best-effort keyframe sniff of a FRAME_HEADER / FRAME OBU payload: the
+ *  embedded frame header starts with show_existing_frame(1) then, when that
+ *  is 0, frame_type(2) — KEY_FRAME is 0. When show_existing_frame is 1 the
+ *  picture is a copy of a reference frame, so no keyframe is reported. */
+function av1ObuStartsWithKeyframe(payload: Uint8Array, obu: Av1Obu): boolean {
+  if (obu.payloadEnd - obu.payloadStart < 1) return false;
+  const firstByte = payload[obu.payloadStart]!;
+  if (((firstByte >> 7) & 1) !== 0) return false; // show_existing_frame
+  return ((firstByte >> 5) & 0x3) === 0; // frame_type == KEY_FRAME
+}
+
 /** Type-specific payload dissection. Throws Error on malformed payload. */
 function dissectPayload(type: number, payload: Uint8Array, width: number, height: number): Record<string, unknown> {
   const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -158,44 +341,17 @@ function dissectPayload(type: number, payload: Uint8Array, width: number, height
     case 4: {
       // VIDEO_H264: split 3-byte / 4-byte Annex-B start codes, decode nal[0] & 0x1f.
       const nalTypes: string[] = [];
-      let nalCount = 0;
       let hasSps = false;
       let hasPps = false;
       let hasIdr = false;
-      let i = 0;
-      while (i + 3 <= payload.length) {
-        // Find the next start code at or after i: 00 00 01, or 00 00 00 01.
-        let scEnd = -1;
-        for (let j = i; j + 3 <= payload.length; j++) {
-          if (payload[j] === 0 && payload[j + 1] === 0 && payload[j + 2] === 1) {
-            // NAL byte always sits right after the 00 00 01 marker; for a
-            // 4-byte start code the leading zero before it is just a
-            // trailing zero of the previous NAL, so scEnd stays j + 3.
-            scEnd = j + 3;
-            break;
-          }
-        }
-        if (scEnd < 0) break;
-        // The NAL unit runs until the next start code begins (trim a zero shared
-        // with a following 4-byte start code).
-        let nalEnd = payload.length;
-        for (let j = scEnd; j + 3 <= payload.length; j++) {
-          if (payload[j] === 0 && payload[j + 1] === 0 && payload[j + 2] === 1) {
-            nalEnd = j > scEnd && payload[j - 1] === 0 ? j - 1 : j;
-            break;
-          }
-        }
-        if (nalEnd > scEnd) {
-          const nalType = payload[scEnd] & 0x1f;
-          nalTypes.push(NAL_TYPE_NAMES[nalType] ?? `TYPE_${nalType}`);
-          if (nalType === 7) hasSps = true;
-          if (nalType === 8) hasPps = true;
-          if (nalType === 5) hasIdr = true;
-          nalCount++;
-        }
-        i = scEnd;
+      for (const unit of annexBUnits(payload)) {
+        const nalType = payload[unit.headerOffset]! & 0x1f;
+        nalTypes.push(NAL_TYPE_NAMES[nalType] ?? `TYPE_${nalType}`);
+        if (nalType === 7) hasSps = true;
+        if (nalType === 8) hasPps = true;
+        if (nalType === 5) hasIdr = true;
       }
-      return { nalCount, nalTypes, hasSps, hasPps, hasIdr };
+      return { nalCount: nalTypes.length, nalTypes, hasSps, hasPps, hasIdr };
     }
     case 5: {
       // AUDIO_OPUS: channels live in header width, sampleRateHz in header height.
@@ -249,6 +405,122 @@ function dissectPayload(type: number, payload: Uint8Array, width: number, height
         fin: (flags & 1) !== 0,
         dataBytes: payload.length - 5,
       };
+    }
+    case 9: {
+      // VIDEO_H265: Annex-B like H.264, but the NAL header is 2 bytes and
+      // nal_unit_type = (nal[0] >> 1) & 0x3f (32=VPS, 33=SPS, 34=PPS,
+      // 19/20=IDR). A payload with no start code is one raw NAL unit.
+      const units = annexBUnits(payload);
+      if (units.length === 0 && payload.length > 0) units.push({ headerOffset: 0, end: payload.length });
+      const nalTypes: string[] = [];
+      let hasVps = false;
+      let hasSps = false;
+      let hasPps = false;
+      let hasIdr = false;
+      for (const unit of units) {
+        const nalType = (payload[unit.headerOffset]! >> 1) & 0x3f;
+        nalTypes.push(H265_NAL_TYPE_NAMES[nalType] ?? `TYPE_${nalType}`);
+        if (nalType === 32) hasVps = true;
+        if (nalType === 33) hasSps = true;
+        if (nalType === 34) hasPps = true;
+        if (nalType === 19 || nalType === 20) hasIdr = true;
+      }
+      return { nalCount: nalTypes.length, nalTypes, hasVps, hasSps, hasPps, hasIdr, h265Bytes: payload.length };
+    }
+    case 10: {
+      // VIDEO_AV1: walk the OBU sequence of the temporal unit.
+      const { obus, truncated } = parseAv1Obus(payload);
+      const obuTypes = obus.map((o) => AV1_OBU_TYPE_NAMES[o.type] ?? `TYPE_${o.type}`);
+      const hasSequenceHeader = obus.some((o) => o.type === 1);
+      const hasKeyframe = obus.some((o) => (o.type === 3 || o.type === 6) && av1ObuStartsWithKeyframe(payload, o));
+      return { obuCount: obus.length, obuTypes, hasSequenceHeader, hasKeyframe, truncated, av1Bytes: payload.length };
+    }
+    case 11: {
+      // CURSOR_SHAPE: [u32 shapeId][u16 hotX][u16 hotY][u8 format][u8 systemCursorId][data];
+      // header width/height = cursor dims. format 0=rgba (w*h*4 bytes),
+      // 1=deflate-rgba (deflate-raw stream), 2=hidden / 3=system (no data).
+      if (payload.length < CURSOR_SHAPE_PREFIX_LEN) throw new Error("CURSOR_SHAPE payload truncated: missing shape header");
+      const shapeId = view.getUint32(0, false);
+      const hotX = view.getUint16(4, false);
+      const hotY = view.getUint16(6, false);
+      const formatId = view.getUint8(8);
+      const systemCursorId = view.getUint8(9);
+      const format = CURSOR_FORMAT_NAMES[formatId];
+      if (format === undefined) throw new Error(`CURSOR_SHAPE unknown format: ${formatId}`);
+      const dataBytes = payload.length - CURSOR_SHAPE_PREFIX_LEN;
+      const expectedRgbaBytes = width * height * 4;
+      const details: Record<string, unknown> = {
+        shapeId,
+        hotX,
+        hotY,
+        format,
+        formatId,
+        systemCursorId,
+        dataBytes,
+        pixelBytes: formatId === 0 ? dataBytes : 0,
+        compressedBytes: formatId === 1 ? dataBytes : 0,
+        expectedRgbaBytes,
+      };
+      if (formatId === 0) {
+        details.matchesDims = dataBytes === expectedRgbaBytes;
+      } else if (formatId === 1) {
+        // Verify the deflate-raw stream inflates to the full RGBA rect.
+        let inflatedBytes: number | null = null;
+        try {
+          inflatedBytes = inflateRawSync(payload.subarray(CURSOR_SHAPE_PREFIX_LEN)).length;
+        } catch {
+          inflatedBytes = null;
+        }
+        details.inflatedBytes = inflatedBytes;
+        details.deflateValid = inflatedBytes === expectedRgbaBytes;
+      }
+      return details;
+    }
+    case 12: {
+      // MEDIA_FEEDBACK: header width = kind, height = extra.
+      // NACK payload = [u16 count][u32 seq]*count; PLI/FIR payload empty;
+      // FEC_REPAIR payload = [u32 baseSeq][u16 groupSize][u16 repairIdx][parity].
+      const kindId = width;
+      const extra = height;
+      const kind = MEDIA_FEEDBACK_KIND_NAMES[kindId];
+      if (kind === undefined) throw new Error(`MEDIA_FEEDBACK unknown kind: ${kindId}`);
+      switch (kindId) {
+        case 1: {
+          if (payload.length < 2) throw new Error("MEDIA_FEEDBACK NACK payload truncated: missing seq count");
+          const count = view.getUint16(0, false);
+          if (count < 1 || count > MEDIA_FEEDBACK_NACK_MAX) {
+            throw new Error(`MEDIA_FEEDBACK NACK seq count out of range: ${count}`);
+          }
+          if (payload.length !== 2 + count * 4) {
+            throw new Error(`MEDIA_FEEDBACK NACK payload length ${payload.length} != 2 + ${count} * 4`);
+          }
+          const seqs: number[] = [];
+          for (let s = 0; s < count; s++) seqs.push(view.getUint32(2 + s * 4, false));
+          return { kind, kindId, extra, seqCount: count, seqs };
+        }
+        case 2:
+        case 3: {
+          if (payload.length !== 0) {
+            throw new Error(`MEDIA_FEEDBACK ${kind} payload must be empty, got ${payload.length} bytes`);
+          }
+          return { kind, kindId, extra };
+        }
+        case 4: {
+          if (payload.length < 9) throw new Error("MEDIA_FEEDBACK FEC_REPAIR payload truncated: missing repair header/parity");
+          const baseSeq = view.getUint32(0, false);
+          const groupSize = view.getUint16(4, false);
+          const repairIdx = view.getUint16(6, false);
+          if (groupSize < 1) throw new Error("MEDIA_FEEDBACK FEC_REPAIR groupSize must be >= 1");
+          return { kind, kindId, extra, baseSeq, groupSize, repairIdx, parityBytes: payload.length - 8 };
+        }
+        default:
+          throw new Error(`MEDIA_FEEDBACK unknown kind: ${kindId}`);
+      }
+    }
+    case 13: {
+      // AUDIO_MIC_OPUS: channels live in header width, sampleRateHz in header
+      // height (same convention as AUDIO_OPUS); payload = one Opus packet.
+      return { channels: width, sampleRateHz: height, opusBytes: payload.length };
     }
     default:
       throw new Error(`unknown frame type ${type}`);

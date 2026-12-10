@@ -38,6 +38,35 @@ import { RoomRegistry, type Room } from "./rooms.ts";
 import { SessionPolicyEngine } from "./session-policy.ts";
 import { DeviceShareEngine, type SharePermissions } from "./device-share.ts";
 import type { RelayPool } from "./relay-selector.ts";
+import { roomIdHash } from "@yoyoremote/protocol";
+import { ZeroTrustEngine } from "./v8-zero-trust.ts";
+import { GuestAssistEngine, type GuestControlMode } from "./v8-guest-assist.ts";
+import {
+  RemoteAppRegistry,
+  FleetWallEngine,
+  FleetError,
+  RegistryError,
+  checkerFromShareEngine,
+  type AppLaunchRecord,
+  type FleetJobLeg,
+} from "./v8-remoteapp-fleet.ts";
+import {
+  isV8MessageType,
+  isAssistJoinMsg,
+  isAssistConfirmMsg,
+  isAssistControlModeMsg,
+  isAssistCancelMsg,
+  isAppCatalogReportMsg,
+  isAppPinMsg,
+  isAppLaunchMsg,
+  isAppActionMsg,
+  isFleetBroadcastInputMsg,
+  isFleetJobDispatchMsg,
+  isFleetJobStatusMsg,
+  isE2eeRekeyMsg,
+  isE2eeRekeyAckMsg,
+  isSecurityWatermarkConfigMsg,
+} from "@yoyoremote/protocol";
 
 interface ControllerState {
   username: string;
@@ -96,6 +125,58 @@ const CONTROLLER_ONLY_V2 = new Set<string>([
   "agent.update.apply",
 ]);
 
+/** Optional v8 engines accepted by the hub (all default-constructed). */
+export interface HubV8Options {
+  zeroTrust?: ZeroTrustEngine;
+  guestAssist?: GuestAssistEngine;
+  remoteApps?: RemoteAppRegistry;
+  fleetWall?: FleetWallEngine;
+}
+
+/**
+ * Room-scoped v8 control types that are relayed verbatim (controller <->
+ * agent direction decided by the sender socket role); engine-backed types
+ * (`assist.*`, `app.*`, `fleet.*`, `e2ee.rekey*`, `security.watermark.config`)
+ * are intercepted before this fallback.
+ */
+const V8_RELAY_TYPES = new Set<string>([
+  "fs.list", "fs.list.res", "fs.mkdir", "fs.rename", "fs.remove", "fs.stat", "fs.op.res",
+  "file.transfer.config",
+  "pty.window.new", "pty.window.close", "pty.pane.split", "pty.pane.close", "pty.pane.focus",
+  "pty.layout.sync", "pty.capture",
+  "input.mouse_mode", "cursor.shape.meta",
+  "audio.mic.state", "audio.mixer.set",
+  "media.codec.offer", "media.codec.answer", "media.nack", "media.pli", "media.fec.config",
+  "app.catalog.query",
+  "keymap.profile.sync", "keymap.share.code",
+  "proc.list.req", "proc.list.res", "proc.kill", "proc.kill.res",
+]);
+
+/** v8 types the agent may originate (replies) in the relay fallback. */
+const V8_AGENT_ORIGIN_TYPES = new Set<string>([
+  "fs.list.res", "fs.op.res", "pty.layout.sync", "cursor.shape.meta",
+  "input.mouse_mode", "audio.mic.state", "audio.mixer.set",
+  "media.codec.offer", "media.codec.answer", "media.fec.config",
+  "proc.list.res", "proc.kill.res", "keymap.share.code",
+]);
+
+/** v8 types the controller may originate in the relay fallback. */
+const V8_CONTROLLER_ORIGIN_TYPES = new Set<string>([
+  "fs.list", "fs.mkdir", "fs.rename", "fs.remove", "fs.stat", "file.transfer.config",
+  "pty.window.new", "pty.window.close", "pty.pane.split", "pty.pane.close", "pty.pane.focus",
+  "pty.capture", "input.mouse_mode", "audio.mic.state", "audio.mixer.set", "media.codec.offer",
+  "media.codec.answer", "media.nack", "media.pli", "media.fec.config", "app.catalog.query",
+  "keymap.profile.sync", "keymap.share.code", "proc.list.req", "proc.kill",
+]);
+
+/** Controller-originated v8 types that mutate host state (active controller + share perm). */
+const V8_CONTROLLER_ONLY = new Set<string>([
+  "fs.mkdir", "fs.rename", "fs.remove", "file.transfer.config",
+  "pty.window.new", "pty.window.close", "pty.pane.split", "pty.pane.close", "pty.capture",
+  "audio.mixer.set", "media.fec.config", "keymap.profile.sync", "keymap.share.code",
+  "proc.kill", "proc.list.req",
+]);
+
 export interface RelayStats {
   bytesPerSec: number;
   framesPerSec: number;
@@ -108,6 +189,22 @@ export class RelayHub {
   readonly wss: WebSocketServer;
   readonly policy = new SessionPolicyEngine();
   readonly shares = new DeviceShareEngine();
+  /** v8 zero-trust facade (TOTP / sessions / CIDR / audit / rekey / watermark). */
+  readonly zeroTrust: ZeroTrustEngine;
+  /** v8 guest quick-assist engine (9-digit code, dual PIN, confirm flow). */
+  readonly guestAssist: GuestAssistEngine;
+  /** v8 seamless RemoteApp catalog/pin/launch registry. */
+  readonly remoteApps: RemoteAppRegistry;
+  /** v8 multi-device fleet wall + broadcast + batch jobs. */
+  readonly fleetWall: FleetWallEngine;
+  /** v8 assist.join ticketId parked per guest socket (zero-account guests). */
+  private assistGuestTickets = new Map<RoleSocket, string>();
+  /** v8 pending assist.join sockets keyed by requestId (awaiting host confirm). */
+  private pendingAssistSockets = new Map<string, { ws: RoleSocket; guestName: string }>();
+  /** v8 frame roomIdHash -> roomId index for binary routing. */
+  private roomIdByHash = new Map<number, string>();
+  /** v8 engines supplied (or default-constructed) at boot. */
+  private v8Opts: HubV8Options;
   /** deviceId -> live agent socket */
   private agents = new Map<string, RoleSocket>();
   /** controller socket -> state */
@@ -135,11 +232,28 @@ export class RelayHub {
 
   private stats = { bytes: 0, frames: 0, lastBytesPerSec: 0, lastFramesPerSec: 0, totalBytes: 0, totalFrames: 0, dropped: 0 };
 
-  constructor(server: Server, store: Store, auth: Auth, rooms: RoomRegistry, relayPool?: RelayPool) {
+  constructor(server: Server, store: Store, auth: Auth, rooms: RoomRegistry, relayPool?: RelayPool, v8Opts: HubV8Options = {}) {
     this.store = store;
     this.auth = auth;
     this.rooms = rooms;
     this.relayPool = relayPool;
+    this.v8Opts = v8Opts;
+    this.zeroTrust = v8Opts.zeroTrust ?? new ZeroTrustEngine();
+    this.guestAssist = v8Opts.guestAssist ?? new GuestAssistEngine();
+    const access = checkerFromShareEngine(this.shares, (id) => store.getDeviceById(id)?.ownerId ?? null);
+    this.remoteApps =
+      v8Opts.remoteApps ??
+      new RemoteAppRegistry({
+        access,
+        onAudit: (kind, actor, detail) => this.zeroTrust.auditEvent(kind, actor, { detail }),
+      });
+    this.fleetWall =
+      v8Opts.fleetWall ??
+      new FleetWallEngine({
+        access,
+        isOnline: (id) => this.agents.has(id),
+        onAudit: (kind, actor, detail) => this.zeroTrust.auditEvent(kind, actor, { detail }),
+      });
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
@@ -202,6 +316,15 @@ export class RelayHub {
         ws.__device = device;
         this.agents.set(device.id, ws);
         this.store.audit("agent.online", account.username, { deviceId: device.id, detail: device.name });
+        // v8: register the guest-assist identity + fleet presence.
+        try {
+          this.guestAssist.registerIdentity({
+            deviceId: device.id,
+            hostName: device.name,
+            platform: device.os,
+          });
+        } catch {}
+        this.fleetWall.noteDeviceSeen(device.id, true);
         this.send(ws, {
           v: 1,
           type: "auth.ok",
@@ -259,7 +382,10 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isAgentV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
+        const msgType = (msg as { type?: unknown }).type;
+        if (isV8MessageType(msgType) || msgType === "proc.kill.res" || msgType === "ability.v8.report") {
+          this.onAgentV8Message(ws, msg as unknown as Record<string, unknown>);
+        } else if (isAgentV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
@@ -343,6 +469,7 @@ export class RelayHub {
         if (state.roomId) this.rooms.end(state.roomId, "replaced by new room");
         const quality = msg.quality && isQuality(msg.quality) ? msg.quality : "hd";
         const room = this.rooms.create(device.id, device.name, state.username, quality);
+        this.registerRoomHash(room);
         const member = this.rooms.addController(room, ws, state.memberName);
         this.rooms.attachAgent(room, agentWs);
         state.roomId = room.id;
@@ -404,7 +531,9 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isControllerV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
+        if (isV8MessageType((msg as { type?: unknown }).type)) {
+          this.onV8Message(ws, msg as unknown as Record<string, unknown>);
+        } else if (isControllerV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onV2Message(ws, msg as unknown as Record<string, unknown>);
         }
         break;
@@ -460,6 +589,7 @@ export class RelayHub {
         if (!targetRoom) {
           const dev = this.store.getDeviceById(inv.deviceId);
           targetRoom = this.rooms.create(inv.deviceId, dev?.name ?? "remote", inv.ownerId, "hd");
+          this.registerRoomHash(targetRoom);
           this.rooms.attachAgent(targetRoom, agentWs);
           this.send(agentWs, { v: 1, type: "room.request", roomId: targetRoom.id, quality: "hd" });
         }
@@ -777,13 +907,40 @@ export class RelayHub {
     const header = decodeHeader(buf);
     if (!header) return;
 
-    // Controller -> Agent binary frames: FILE_CHUNK uploads and v3 TUNNEL_DATA.
+    // v8 binary types routed by direction (FrameType 9..13).
+    const isV8AgentToController =
+      header.type === FrameType.VIDEO_H265 ||
+      header.type === FrameType.VIDEO_AV1 ||
+      header.type === FrameType.CURSOR_SHAPE ||
+      header.type === FrameType.MEDIA_FEEDBACK;
+    const isV8ControllerToAgent =
+      header.type === FrameType.MEDIA_FEEDBACK || header.type === FrameType.AUDIO_MIC_OPUS;
+
+    // Controller -> Agent binary frames: FILE_CHUNK uploads, v3 TUNNEL_DATA,
+    // and v8 MEDIA_FEEDBACK (NACK/PLI/FIR/FEC) + AUDIO_MIC_OPUS.
     if (ws.__role === "controller") {
-      if (header.type !== FrameType.FILE_CHUNK && header.type !== FrameType.TUNNEL_DATA) return;
+      const allowedTypes = new Set<number>([FrameType.FILE_CHUNK, FrameType.TUNNEL_DATA]);
+      if (isV8ControllerToAgent) allowedTypes.add(header.type);
+      if (!allowedTypes.has(header.type)) return;
       const state = this.controllers.get(ws);
-      const room = state?.roomId ? this.rooms.get(state.roomId) : null;
+      const keyed = this.roomByFrameHash(header.roomId);
+      const room = keyed ?? (state?.roomId ? this.rooms.get(state.roomId) : null);
       if (!room || !room.agent || !this.isOpen(room.agent)) return;
-      if (!this.rooms.isController(room, ws)) return;
+      // Membership is mandatory — never relay into a room the sender is not in.
+      if (!room.members.has(ws.__socketId ?? "")) {
+        // Legacy fallback: state roomId membership via roomsOfController.
+        if (!this.rooms.roomsOfController(ws).some((r) => r.id === room.id)) return;
+      }
+      if (header.type === FrameType.FILE_CHUNK || header.type === FrameType.TUNNEL_DATA) {
+        if (!this.rooms.isController(room, ws)) return;
+      } else if (header.type === FrameType.AUDIO_MIC_OPUS) {
+        // Mic needs input-capable controller (or a live control guest ticket).
+        const ticketId = this.assistGuestTickets.get(ws);
+        const guestCan = ticketId ? this.guestAssist.canGuestInput(ticketId) : false;
+        const shareOk = state ? this.hasShareActionPermission(room.deviceId, state.username, "canInput") : false;
+        if (!guestCan && !shareOk && !this.rooms.isController(room, ws)) return;
+        if (!this.rooms.isController(room, ws) && !guestCan && state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) return;
+      }
       room.agent.send(buf, { binary: true });
       this.stats.bytes += buf.length;
       this.stats.frames++;
@@ -794,19 +951,19 @@ export class RelayHub {
       return;
     }
 
-    // Agent -> Controllers binary fan-out.
+    // Agent -> Controllers binary fan-out (v1..v8).
     if (ws.__role !== "agent" || !ws.__device) return;
-    const room = this.rooms.byAgent(ws);
+    const keyedRoom = this.roomByFrameHash(header.roomId);
+    const room = keyedRoom ?? this.rooms.byAgent(ws);
     if (!room) return;
+    if (keyedRoom && room.agent !== ws) return;
+    // AUDIO_MIC_OPUS is controller->agent only; drop agent-originated copies.
+    if (header.type === FrameType.AUDIO_MIC_OPUS) return;
+    void isV8AgentToController;
 
     const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
     const isTunnel = header.type === FrameType.TUNNEL_DATA;
-    const neverDrop =
-      isKeyframe ||
-      isTunnel ||
-      header.type === FrameType.FILE_CHUNK ||
-      header.type === FrameType.AUDIO_OPUS ||
-      header.type === FrameType.E2EE_WRAPPED;
+    const neverDrop = isKeyframe || isTunnel || header.type === FrameType.FILE_CHUNK || header.type === FrameType.AUDIO_OPUS || header.type === FrameType.E2EE_WRAPPED || header.type === FrameType.CURSOR_SHAPE || header.type === FrameType.MEDIA_FEEDBACK;
     let delivered = 0;
 
     for (const m of room.members.values()) {
@@ -877,6 +1034,66 @@ export class RelayHub {
     if (!agentWs || !this.isOpen(agentWs)) return false;
     this.send(agentWs, { ...msg, v: 1, deviceId });
     return true;
+  }
+
+  // --- v8 public helpers (REST layer in index.ts) --------------------------
+
+  /** Whether an agent socket is live for a device. */
+  isAgentOnline(deviceId: string): boolean {
+    const ws = this.agents.get(deviceId);
+    return !!ws && this.isOpen(ws);
+  }
+
+  /** Send an arbitrary control message to a live agent by deviceId. */
+  sendToAgent(deviceId: string, msg: Record<string, unknown>): boolean {
+    const agentWs = this.agents.get(deviceId);
+    if (!agentWs || !this.isOpen(agentWs)) return false;
+    this.send(agentWs, { ...msg, v: 1, deviceId });
+    return true;
+  }
+
+  /** Attach a controller socket to an existing room as viewer (REST fleet/wall). */
+  attachControllerToRoom(roomId: string, ws: RoleSocket, name: string): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    const member = this.rooms.addViewer(room, ws, name);
+    const state = this.controllers.get(ws);
+    if (state) {
+      state.roomId = room.id;
+      state.memberId = member.id;
+    }
+    this.broadcastMembers(room);
+    return true;
+  }
+
+  /** Room meta lookup for REST handlers. */
+  getRoom(roomId: string): Room | null {
+    return this.rooms.get(roomId);
+  }
+
+  getRoomByDevice(deviceId: string): Room | null {
+    return this.rooms.getByDevice(deviceId);
+  }
+
+  /** Push a watermark config to room members + agent (REST /security/watermark). */
+  pushWatermark(roomId: string, cfg: Record<string, unknown>): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    const msg = { ...cfg, v: 1, roomId: room.id };
+    this.sendToMembers(room, msg);
+    if (room.agent && this.isOpen(room.agent)) this.send(room.agent, msg);
+    return true;
+  }
+
+  /** Mirror a store audit event into the hash-chained v8 ledger. */
+  mirrorAudit(kind: string, actor: string, opts?: { deviceId?: string; detail?: string; ip?: string }): void {
+    try {
+      this.zeroTrust.auditEvent(kind, actor, {
+        ...(opts?.deviceId ? { deviceId: opts.deviceId } : {}),
+        ...(opts?.ip ? { ip: opts.ip } : {}),
+        ...(opts?.detail !== undefined ? { detail: opts.detail } : {}),
+      });
+    } catch {}
   }
 
   listRelayNodes(roomId?: string) {
@@ -972,7 +1189,7 @@ export class RelayHub {
     }));
     const seen = new Set(owned.map((d) => d.id));
     const sharedItems = [];
-    for (const grant of this.shares.listSharesForUser(username)) {
+    for (const grant of this.shares.listSharedDevicesForUser(username)) {
       if (seen.has(grant.deviceId)) continue;
       const d = this.store.getDeviceById(grant.deviceId);
       if (!d) continue;
@@ -1015,6 +1232,15 @@ export class RelayHub {
     for (const [gid, entry] of this.pendingGuestSockets) {
       if (entry.ws === sock) this.pendingGuestSockets.delete(gid);
     }
+    // v8: clean up pending assist joins + revoke the guest ticket.
+    for (const [rid, entry] of [...this.pendingAssistSockets]) {
+      if (entry.ws === sock) this.pendingAssistSockets.delete(rid);
+    }
+    const assistTicketId = this.assistGuestTickets.get(sock);
+    if (assistTicketId) {
+      this.assistGuestTickets.delete(sock);
+      this.guestAssist.revokeTicket(assistTicketId, "guest disconnected");
+    }
     const cState = this.controllers.get(sock);
     if (cState) {
       this.controllers.delete(sock);
@@ -1033,12 +1259,660 @@ export class RelayHub {
     const device = sock.__device;
     if (device) {
       if (this.agents.get(device.id) === sock) this.agents.delete(device.id);
+      this.fleetWall.noteDeviceSeen(device.id, false);
       this.store.markOffline(device.id);
       const fresh = this.store.getDeviceById(device.id);
       if (fresh) this.broadcastDeviceStatus(fresh);
       this.rooms.detachAgent(sock);
       console.log(`[hub] agent offline: ${device.name}`);
     }
+  }
+
+  // --- v8 routing (Wave 2C): assist.* / app.* / fleet.* / relay / rekey ---
+  // Inserted before handleConfirmReply; see onControllerV8 below.
+
+  private v8Error(ws: RoleSocket, code: string, message: string, extra: Record<string, unknown> = {}) {
+    this.send(ws, { v: 1, type: "error", code, message, ...extra });
+  }
+
+  private v8RoomFor(msg: Record<string, unknown>, state?: ControllerState | null): Room | null {
+    const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : state?.roomId ?? "";
+    return roomId ? this.rooms.get(roomId) : null;
+  }
+
+  /** Map engine pinMode (incl. "both") onto the 3-value wire AssistInfo pinMode. */
+  private v8AssistPinMode(identityPinMode: unknown): "none" | "temporary" | "custom" {
+    if (identityPinMode === "none") return "none";
+    if (identityPinMode === "custom") return "custom";
+    return "temporary"; // "temporary" | "both" | unknown
+  }
+
+  private v8AssistInfoPayload(deviceId: string): Record<string, unknown> | null {
+    const identity = this.guestAssist.getIdentity(deviceId);
+    if (!identity) return null;
+    const dev = this.store.getDeviceById(deviceId);
+    return {
+      v: 1,
+      type: "assist.info",
+      deviceId,
+      deviceCode: identity.deviceCode,
+      hostName: identity.hostName || dev?.name || "",
+      platform: identity.platform || dev?.os || "",
+      pinMode: this.v8AssistPinMode(identity.pinMode),
+      controlMode: identity.defaultControlMode,
+      confirmTimeoutSec: identity.confirmTimeoutSec,
+      ...(identity.codeExpiresAt !== undefined ? { expiresAt: identity.codeExpiresAt } : {}),
+      maxGuests: identity.maxGuests,
+    };
+  }
+
+  /** Send the current assist.info (+ host-only PIN display fields) to owner or agent. */
+  private sendAssistInfo(ws: RoleSocket, deviceId: string) {
+    const info = this.v8AssistInfoPayload(deviceId);
+    if (!info) return;
+    const identity = this.guestAssist.getIdentity(deviceId);
+    const extra: Record<string, unknown> = {};
+    if (identity?.temporaryPin) extra.pin = identity.temporaryPin;
+    if (identity?.customPinHash) extra.customPinSet = true;
+    this.send(ws, { ...info, ...extra });
+  }
+
+  private requireV8DeviceAccess(ws: RoleSocket, state: ControllerState | null, deviceId: string): boolean {
+    if (!state) {
+      this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
+      return false;
+    }
+    const dev = this.store.getDeviceById(deviceId);
+    if (!dev) {
+      this.v8Error(ws, ErrorCodes.DEVICE_NOT_FOUND, "设备不存在");
+      return false;
+    }
+    if (dev.ownerId !== state.username && !this.shares.getEffectiveAccess(deviceId, state.username, dev.ownerId).allowed) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权访问该设备");
+      return false;
+    }
+    return true;
+  }
+
+  private handleAssistJoin(ws: RoleSocket, msg: Record<string, unknown>) {
+    const code = typeof msg.deviceCode === "string" ? msg.deviceCode : typeof msg.code === "string" ? msg.code : "";
+    const guestId = typeof msg.guestId === "string" && msg.guestId ? msg.guestId : `guest-${ws.__socketId ?? Math.random().toString(36).slice(2, 10)}`;
+    const guestName = typeof msg.guestName === "string" && msg.guestName ? msg.guestName : "guest";
+    const invite = typeof msg.invite === "string" ? msg.invite : typeof msg.token === "string" ? msg.token : undefined;
+    const pin = typeof msg.pin === "string" ? msg.pin : undefined;
+    const requestedMode = (msg.requestedMode === "view" || msg.requestedMode === "control" || msg.requestedMode === "disabled"
+      ? msg.requestedMode
+      : undefined) as GuestControlMode | undefined;
+    const result = invite
+      ? this.guestAssist.requestJoinByInvite(invite, { guestId, guestName, requestedMode })
+      : this.guestAssist.requestJoin({ deviceCode: code, pin, guestId, guestName, requestedMode });
+    if (!result.ok) {
+      this.zeroTrust.auditEvent("assist.join.denied", guestId, { result: result.code, detail: result.message });
+      return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, result.message, {
+        assistCode: result.code,
+        ...(result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {}),
+      });
+    }
+    const deviceId = result.deviceId;
+    let room: Room | null = this.rooms.getByDevice(deviceId);
+    const agentWs = this.agents.get(deviceId);
+    if (!room) {
+      if (!agentWs || !this.isOpen(agentWs)) {
+        return this.v8Error(ws, ErrorCodes.DEVICE_OFFLINE, "设备不在线");
+      }
+      const dev = this.store.getDeviceById(deviceId);
+      room = this.rooms.create(deviceId, dev?.name ?? "remote", dev?.ownerId ?? guestId, "hd");
+      this.rooms.attachAgent(room, agentWs);
+      this.registerRoomHash(room);
+      this.send(agentWs, { v: 1, type: "room.request", roomId: room.id, quality: "hd" });
+    }
+    if (result.state === "pending_confirm" && result.pending) {
+      const pending = result.pending;
+      // Park the guest socket keyed by requestId for accept/reject delivery.
+      this.pendingAssistSockets.set(pending.requestId, { ws, guestName });
+      const confirmMsg = {
+        v: 1,
+        type: "assist.confirm.request",
+        roomId: room.id,
+        requestId: pending.requestId,
+        deviceId,
+        guestId: pending.guestId,
+        guestName: pending.guestName ?? guestName,
+        from: pending.guestName ?? guestName,
+        requestedMode: pending.requestedMode,
+        countdownSec: pending.countdownSec,
+      };
+      if (room.agent && this.isOpen(room.agent)) this.send(room.agent, confirmMsg);
+      this.sendToMembers(room, confirmMsg);
+      this.send(ws, { v: 1, type: "assist.join.pending", requestId: pending.requestId, roomId: room.id, deviceId, countdownSec: pending.countdownSec });
+      return;
+    }
+    const ticket = result.ticket!;
+    this.guestAssist.bindTicketToRoom(ticket.ticketId, room.id);
+    this.assistGuestTickets.set(ws, ticket.ticketId);
+    this.attachAssistGuest(room, ws, guestName, ticket.controlMode);
+    this.zeroTrust.auditEvent("assist.join", guestId, { deviceId, result: "joined", detail: `room=${room.id}` });
+  }
+
+  private attachAssistGuest(room: Room, ws: RoleSocket, guestName: string, controlMode: GuestControlMode) {
+    let state = this.controllers.get(ws);
+    if (!state) {
+      state = { username: guestName, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: guestName };
+      this.controllers.set(ws, state);
+    }
+    const member = controlMode === "control" && room.controller === null
+      ? this.rooms.addController(room, ws, guestName)
+      : this.rooms.addViewer(room, ws, guestName);
+    state.roomId = room.id;
+    state.memberId = member.id;
+    state.memberName = guestName;
+    this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(room, 0, 0) });
+    this.broadcastMembers(room);
+  }
+
+  private handleAssistConfirm(ws: RoleSocket, msg: Record<string, unknown>, fromAgent: Room | null) {
+    const body = msg as unknown as { requestId?: string; guestId?: string; roomId?: string; approved?: boolean; mode?: string; reason?: string };
+    const room = fromAgent ?? (typeof body.roomId === "string" ? this.rooms.get(body.roomId) : null);
+    if (!room) return;
+    // Accept either pending requestId (engine) or legacy guestId (room.confirm).
+    let requestId = typeof body.requestId === "string" ? body.requestId : "";
+    if (!requestId) {
+      const gid = typeof body.guestId === "string" ? body.guestId : "";
+      for (const p of this.guestAssist.listPendingByDevice(room.deviceId)) {
+        if (p.guestId === gid) { requestId = p.requestId; break; }
+      }
+    }
+    if (!requestId) return;
+    const approved = body.approved === true;
+    const mode = (body.mode === "view" || body.mode === "control" || body.mode === "disabled" ? body.mode : undefined) as GuestControlMode | undefined;
+    if (!approved) {
+      const rejected = this.guestAssist.rejectPending(requestId, typeof body.reason === "string" ? body.reason : undefined);
+      void rejected;
+      const parked = this.pendingAssistSockets.get(requestId);
+      this.pendingAssistSockets.delete(requestId);
+      if (parked && this.isOpen(parked.ws)) {
+        this.send(parked.ws, { v: 1, type: "assist.cancel", deviceId: room.deviceId, guestId: typeof body.guestId === "string" ? body.guestId : "", reason: body.reason ?? "被控端拒绝了远程协助请求" });
+        this.v8Error(parked.ws, ErrorCodes.PERMISSION_DENIED, body.reason ?? "被控端拒绝了远程协助请求");
+      }
+      return;
+    }
+    const accepted = this.guestAssist.acceptPending(requestId, mode ? { mode } : {});
+    if (!accepted.ok) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, accepted.message);
+      return;
+    }
+    const ticket = accepted.ticket;
+    this.guestAssist.bindTicketToRoom(ticket.ticketId, room.id);
+    const parked = this.pendingAssistSockets.get(requestId);
+    this.pendingAssistSockets.delete(requestId);
+    const pinned = parked?.ws ?? this.findControllerByGuestId(ticket.guestId);
+    if (pinned) {
+      this.assistGuestTickets.set(pinned, ticket.ticketId);
+      this.attachAssistGuest(room, pinned, ticket.guestName ?? ticket.guestId, ticket.controlMode);
+    }
+    const confirmMsg = {
+      v: 1,
+      type: "assist.confirm",
+      roomId: room.id,
+      deviceId: room.deviceId,
+      guestId: ticket.guestId,
+      approved: true,
+      mode: ticket.controlMode,
+    };
+    if (room.agent && this.isOpen(room.agent)) this.send(room.agent, confirmMsg);
+    if (pinned && this.isOpen(pinned)) this.send(pinned, confirmMsg);
+  }
+
+  private findControllerByGuestId(guestId: string): RoleSocket | null {
+    for (const [ws, state] of this.controllers) {
+      if (state.username === guestId) return ws;
+    }
+    return null;
+  }
+
+  private handleAssistControlMode(ws: RoleSocket, msg: Record<string, unknown>, fromAgent: Room | null) {
+    const guestId = typeof msg.guestId === "string" ? msg.guestId : "";
+    const mode = msg.mode as GuestControlMode | undefined;
+    if (mode !== "view" && mode !== "control" && mode !== "disabled") return;
+    const room = fromAgent ?? this.v8RoomFor(msg, this.controllers.get(ws) ?? null);
+    if (!room) return;
+    const ticketId = this.assistGuestTickets.get(ws) ?? (guestId ? this.ticketIdForGuest(room, guestId) : undefined);
+    if (!ticketId) return this.v8Error(ws, ErrorCodes.NOT_SUPPORTED, "assist ticket not found");
+    const res = this.guestAssist.setControlMode(ticketId, mode);
+    if (!res.ok || !res.ticket) return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, res.message);
+    // Keep room roles consistent with the granted mode.
+    const member = this.rooms.memberOf(room, ws);
+    if (member) {
+      if (mode === "control") {
+        if (room.controller === null) this.rooms.setControl(room, member.id);
+      } else if (room.controller === ws) {
+        member.role = "viewer";
+        room.controller = null;
+        room.controllerId = null;
+      }
+      this.broadcastMembers(room);
+    }
+    const out = {
+      v: 1,
+      type: "assist.control_mode",
+      roomId: room.id,
+      deviceId: room.deviceId,
+      guestId: res.ticket.guestId,
+      mode: res.ticket.controlMode,
+      previousMode: res.previousMode,
+    };
+    this.sendToMembers(room, out);
+    if (room.agent && this.isOpen(room.agent)) this.send(room.agent, out);
+    this.zeroTrust.auditEvent("assist.control_mode", res.ticket.guestId, { deviceId: room.deviceId, detail: `mode=${res.ticket.controlMode}` });
+  }
+
+  private ticketIdForGuest(room: Room, guestId: string): string | undefined {
+    return this.guestAssist.listLiveTicketsByRoom(room.id).find((t) => t.guestId === guestId)?.ticketId;
+  }
+
+  private handleAssistCancel(ws: RoleSocket, msg: Record<string, unknown>, fromAgent: Room | null) {
+    const roomId = typeof msg.roomId === "string" ? msg.roomId : fromAgent?.id;
+    const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : roomId ? this.rooms.get(roomId)?.deviceId : undefined;
+    const res = this.guestAssist.cancelRemoteAssist({
+      roomId,
+      deviceId,
+      reason: typeof msg.reason === "string" ? msg.reason : undefined,
+    });
+    const out = { v: 1, type: "assist.cancel", ...(roomId ? { roomId } : {}), ...(deviceId ? { deviceId } : {}) };
+    if (roomId) {
+      const room = this.rooms.get(roomId);
+      if (room) {
+        this.sendToMembers(room, out);
+        if (room.agent && this.isOpen(room.agent)) this.send(room.agent, out);
+      }
+    }
+    // Detach guest sockets whose tickets were revoked.
+    for (const [sock, ticketId] of [...this.assistGuestTickets]) {
+      const ticket = this.guestAssist.getTicket(ticketId);
+      if (ticket?.revoked) {
+        this.assistGuestTickets.delete(sock);
+        if (this.isOpen(sock)) this.send(sock, out);
+      }
+    }
+    for (const [, parked] of [...this.pendingAssistSockets]) {
+      void parked;
+    }
+    this.zeroTrust.auditEvent("assist.cancel", deviceId ?? roomId ?? "-", { deviceId, detail: `revoked=${res.revokedTickets} pendings=${res.cancelledPendings}` });
+  }
+
+  private handleAssistRefresh(ws: RoleSocket, msg: Record<string, unknown>) {
+    const state = this.controllers.get(ws) ?? null;
+    const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : this.v8RoomFor(msg, state)?.deviceId ?? "";
+    if (!deviceId || !this.requireV8DeviceAccess(ws, state, deviceId)) return;
+    // pinMode toggle (UI) vs plain code rotation (button).
+    const pinModeRaw = typeof msg.pinMode === "string" ? msg.pinMode : undefined;
+    if (pinModeRaw !== undefined && pinModeRaw !== "") {
+      const wireMode = pinModeRaw === "none" ? "none" : pinModeRaw === "custom" ? "custom" : "temporary";
+      const identity = this.guestAssist.getIdentity(deviceId);
+      if (identity && this.v8AssistPinMode(identity.pinMode) !== wireMode) {
+        // Keep engine semantics: temporary <-> custom; "both" only via customPin set.
+        this.guestAssist.registerIdentity({ deviceId, pinMode: wireMode as never });
+      }
+    }
+    let identity: ReturnType<GuestAssistEngine["getIdentity"]>;
+    try {
+      identity = this.guestAssist.refreshDeviceCode(deviceId);
+    } catch (err) {
+      return this.v8Error(ws, ErrorCodes.DEVICE_NOT_FOUND, err instanceof Error ? err.message : "设备不存在");
+    }
+    const refresh = {
+      v: 1,
+      type: "assist.refresh",
+      deviceId,
+      deviceCode: identity.deviceCode,
+      pinMode: this.v8AssistPinMode(identity.pinMode),
+      controlMode: identity.defaultControlMode,
+      confirmTimeoutSec: identity.confirmTimeoutSec,
+      ...(identity.codeExpiresAt !== undefined ? { expiresAt: identity.codeExpiresAt } : {}),
+    };
+    this.send(ws, refresh);
+    // Host display PIN (if any) arrives on assist.info right after.
+    this.sendAssistInfo(ws, deviceId);
+    this.zeroTrust.auditEvent("assist.refresh", state?.username ?? "-", { deviceId, detail: `code=${identity.deviceCode}` });
+  }
+
+  private forwardAppDispatch(record: AppLaunchRecord) {
+    const audio = record.kind === "launch"
+      ? { v: 1, type: "app.launch", roomId: record.roomId, deviceId: record.deviceId, appId: record.appId, ...(record.args ? { args: record.args } : {}), ...(record.cwd ? { cwd: record.cwd } : {}) }
+      : { v: 1, type: "app.action", roomId: record.roomId, deviceId: record.deviceId, appId: record.appId, action: record.action ?? "focus", ...(record.params ? { params: record.params } : {}) };
+    const room = record.roomId ? this.rooms.get(record.roomId) : this.rooms.getByDevice(record.deviceId);
+    const agentWs = room?.agent ?? this.agents.get(record.deviceId);
+    if (agentWs && this.isOpen(agentWs as RoleSocket)) this.send(agentWs as RoleSocket, audio);
+  }
+
+  private forwardFleetBroadcast(deviceId: string, msg: Record<string, unknown>) {
+    const agentWs = this.agents.get(deviceId);
+    if (agentWs && this.isOpen(agentWs)) this.send(agentWs, { ...msg, v: 1 });
+  }
+
+  private forwardFleetJob(leg: FleetJobLeg) {
+    const agentWs = this.agents.get(leg.deviceId);
+    if (!agentWs || !this.isOpen(agentWs)) return;
+    this.send(agentWs, {
+      v: 1,
+      type: "fleet.job.dispatch",
+      fleetId: leg.fleetId,
+      jobId: leg.jobId,
+      deviceId: leg.deviceId,
+      jobType: leg.jobType,
+      ...(leg.payload ? { payload: leg.payload } : {}),
+      ...(leg.timeoutMs !== undefined ? { timeoutMs: leg.timeoutMs } : {}),
+    });
+  }
+
+  private registerRoomHash(room: Room) {
+    this.roomIdByHash.set(roomIdHash(room.id), room.id);
+  }
+
+  private roomByFrameHash(hash: number): Room | null {
+    const id = this.roomIdByHash.get(hash);
+    return id ? this.rooms.get(id) : null;
+  }
+
+  /** Controller-originated v8 messages. Returns true when handled. */
+  private onV8Message(ws: RoleSocket, msg: Record<string, unknown>): boolean {
+    const type = String(msg.type ?? "");
+    const state = this.controllers.get(ws) ?? null;
+
+    if (type === "assist.join") {
+      this.handleAssistJoin(ws, msg);
+      return true;
+    }
+
+    if (type === "assist.info") {
+      const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : this.v8RoomFor(msg, state)?.deviceId ?? "";
+      if (!deviceId || !this.requireV8DeviceAccess(ws, state, deviceId)) return true;
+      this.sendAssistInfo(ws, deviceId);
+      return true;
+    }
+
+    if (type === "assist.refresh") {
+      this.handleAssistRefresh(ws, msg);
+      return true;
+    }
+
+    if (type === "assist.confirm") {
+      // Host-side controller confirming a pending guest (socket may be the owner).
+      this.handleAssistConfirm(ws, msg, null);
+      return true;
+    }
+
+    if (type === "assist.control_mode") {
+      this.handleAssistControlMode(ws, msg, null);
+      return true;
+    }
+
+    if (type === "assist.cancel") {
+      this.handleAssistCancel(ws, msg, null);
+      return true;
+    }
+
+    if (type === "app.catalog.query") {
+      const deviceId = typeof msg.deviceId === "string" ? msg.deviceId : "";
+      if (!deviceId || !this.requireV8DeviceAccess(ws, state, deviceId)) return true;
+      const agentWs = this.agents.get(deviceId);
+      if (!agentWs || !this.isOpen(agentWs)) return this.v8Error(ws, ErrorCodes.DEVICE_OFFLINE, "设备不在线"), true;
+      this.send(agentWs, { ...msg, v: 1, deviceId });
+      return true;
+    }
+
+    if (type === "app.pin") {
+      if (!isAppPinMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid app.pin"), true;
+      const deviceId = String(msg.deviceId);
+      if (!this.requireV8DeviceAccess(ws, state, deviceId)) return true;
+      try {
+        const pins = this.remoteApps.handlePin(msg as never, state?.username ?? "");
+        const out = { v: 1, type: "app.pin", deviceId, appId: String(msg.appId), pinned: Boolean(msg.pinned), pins };
+        this.send(ws, out);
+        const agentWs = this.agents.get(deviceId);
+        if (agentWs && this.isOpen(agentWs)) this.send(agentWs, out);
+      } catch (err) {
+        const status = err instanceof RegistryError ? err.status : 400;
+        this.v8Error(ws, status === 403 ? ErrorCodes.PERMISSION_DENIED : ErrorCodes.BAD_REQUEST, err instanceof Error ? err.message : String(err));
+      }
+      return true;
+    }
+
+    if (type === "app.launch" || type === "app.action") {
+      const isLaunch = type === "app.launch";
+      if (isLaunch ? !isAppLaunchMsg(msg) : !isAppActionMsg(msg)) {
+        return this.v8Error(ws, ErrorCodes.BAD_REQUEST, isLaunch ? "invalid app.launch" : "invalid app.action"), true;
+      }
+      const room = this.v8RoomFor(msg, state);
+      if (!room) return this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在"), true;
+      const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room.deviceId;
+      if (room.deviceId !== deviceId) {
+        return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "device mismatch for room"), true;
+      }
+      try {
+        const record = isLaunch
+          ? this.remoteApps.dispatchLaunch(msg as never, state?.username ?? "")
+          : this.remoteApps.dispatchAction(msg as never, state?.username ?? "");
+        this.forwardAppDispatch(record);
+        // Echo to the requesting controller for UI bookkeeping.
+        this.send(ws, { ...msg, v: 1, roomId: room.id });
+      } catch (err) {
+        if (err instanceof RegistryError) {
+          const code = err.code === "FORBIDDEN" ? ErrorCodes.PERMISSION_DENIED : err.code === "APP_NOT_FOUND" || err.code === "DEVICE_NOT_FOUND" ? ErrorCodes.DEVICE_NOT_FOUND : ErrorCodes.BAD_REQUEST;
+          this.v8Error(ws, code, err.message);
+        } else {
+          this.v8Error(ws, ErrorCodes.BAD_REQUEST, err instanceof Error ? err.message : String(err));
+        }
+      }
+      return true;
+    }
+
+    if (type === "fleet.broadcast.input") {
+      if (!isFleetBroadcastInputMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid fleet.broadcast.input"), true;
+      if (!state) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
+      try {
+        const result = this.fleetWall.broadcastInput(msg as never, state.username);
+        for (const deliveredId of result.delivered) this.forwardFleetBroadcast(deliveredId, msg);
+        const out = { v: 1, type: "fleet.broadcast.result", fleetId: result.fleetId, accepted: result.accepted, rejected: result.rejected, delivered: result.delivered };
+        this.send(ws, out);
+        // Also fan out to the originating room members (CLI/UI room sessions).
+        const room = this.v8RoomFor(msg, state);
+        if (room) this.sendToMembers(room, out);
+      } catch (err) {
+        const code = err instanceof FleetError && err.code === "FORBIDDEN" ? ErrorCodes.PERMISSION_DENIED : ErrorCodes.BAD_REQUEST;
+        this.v8Error(ws, code, err instanceof Error ? err.message : String(err));
+      }
+      return true;
+    }
+
+    if (type === "fleet.job.dispatch") {
+      if (!isFleetJobDispatchMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid fleet.job.dispatch"), true;
+      if (!state) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
+      try {
+        const leg = this.fleetWall.dispatchJobFromMsg(msg as never, state.username);
+        const statusMsg = {
+          v: 1,
+          type: "fleet.job.status",
+          fleetId: leg.fleetId,
+          jobId: leg.jobId,
+          deviceId: leg.deviceId,
+          status: leg.status,
+          progressPct: leg.progressPct,
+          ...(leg.message ? { message: leg.message } : {}),
+          ...(leg.error ? { message: leg.error } : {}),
+          timestamp: Date.now(),
+        };
+        this.send(ws, statusMsg);
+        const room = this.v8RoomFor(msg, state);
+        if (room) this.sendToMembers(room, statusMsg);
+        if (leg.status === "queued") this.forwardFleetJob(leg);
+      } catch (err) {
+        const code = err instanceof FleetError && err.code === "DUPLICATE_JOB" ? ErrorCodes.BAD_REQUEST : ErrorCodes.BAD_REQUEST;
+        this.v8Error(ws, code, err instanceof Error ? err.message : String(err));
+      }
+      return true;
+    }
+
+    if (type === "e2ee.rekey" || type === "e2ee.rekey.ack" || type === "security.watermark.config") {
+      const room = this.v8RoomFor(msg, state);
+      if (!room) return this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在"), true;
+      if (type === "e2ee.rekey") {
+        if (!isE2eeRekeyMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid e2ee.rekey"), true;
+        if (!this.rooms.isController(room, ws)) return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权执行此操作"), true;
+        try {
+          if (!this.zeroTrust.rekey.hasRoom(room.id)) {
+            this.zeroTrust.rekey.establish(room.id, `yoyoremote-room:${room.id}`);
+          }
+          const ack = this.zeroTrust.rekey.handleRekey(room.id, msg);
+          // Relay the validated rekey to the agent, ack back to controllers.
+          if (room.agent && this.isOpen(room.agent)) this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+          this.sendToMembers(room, ack);
+          if (!ack.ok) this.v8Error(ws, ErrorCodes.BAD_REQUEST, ack.message ?? "rekey rejected");
+        } catch (err) {
+          this.v8Error(ws, ErrorCodes.BAD_REQUEST, err instanceof Error ? err.message : String(err));
+        }
+        return true;
+      }
+      if (type === "e2ee.rekey.ack") {
+        if (!isE2eeRekeyAckMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid e2ee.rekey.ack"), true;
+        const res = this.zeroTrust.rekey.handleRekeyAck(room.id, msg);
+        if (room.agent && this.isOpen(room.agent)) this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+        this.sendToMembers(room, { v: 1, type: "e2ee.rekey.ack", roomId: room.id, epoch: typeof msg.epoch === "number" ? msg.epoch : 0, ok: res.ok, ...(res.message ? { message: res.message } : {}) });
+        return true;
+      }
+      // security.watermark.config from controller = policy push to agent+peers.
+      if (!isSecurityWatermarkConfigMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid security.watermark.config"), true;
+      if (room.agent && this.isOpen(room.agent)) this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+      this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+      return true;
+    }
+
+    if (V8_RELAY_TYPES.has(type)) {
+      if (!V8_CONTROLLER_ORIGIN_TYPES.has(type)) return true; // agent-only replies from controllers: drop
+      const room = this.v8RoomFor(msg, state);
+      if (!room) return this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在"), true;
+      if (V8_CONTROLLER_ONLY.has(type) && !this.rooms.isController(room, ws)) {
+        return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权执行此操作"), true;
+      }
+      if (state) {
+        const permKey = this.requiredSharePermissionFor(type) ?? this.v8SharePermissionFor(type);
+        if (permKey && !this.hasShareActionPermission(room.deviceId, state.username, permKey)) {
+          return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "共享权限不足"), true;
+        }
+      }
+      if (room.agent && this.isOpen(room.agent)) this.send(room.agent, { ...msg, v: 1, roomId: room.id });
+      return true;
+    }
+
+    return false;
+  }
+
+  private v8SharePermissionFor(type: string): keyof SharePermissions | null {
+    if (type.startsWith("fs.") || type === "file.transfer.config") return "canTransferFiles";
+    if (type.startsWith("pty.") || type === "proc.list.req" || type === "proc.kill") return "canRunTerminal";
+    if (type === "input.mouse_mode" || type === "audio.mixer.set" || type === "keymap.profile.sync") return "canInput";
+    if (type === "app.catalog.query") return "canInput";
+    return null;
+  }
+
+  /** Agent-originated v8 messages. */
+  private onAgentV8Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = String(msg.type ?? "");
+    const deviceId = ws.__device?.id ?? "";
+
+    if (type === "app.catalog.report") {
+      if (!isAppCatalogReportMsg(msg)) return;
+      const report = { ...(msg as unknown as Record<string, unknown>), deviceId: deviceId || String(msg.deviceId ?? "") };
+      this.remoteApps.ingestCatalogReport(report as never);
+      // Fan the normalized catalog out to controllers that can see this device.
+      const room = this.rooms.byAgent(ws) ?? (typeof report.deviceId === "string" ? this.rooms.getByDevice(report.deviceId) : null);
+      const catalogMsg = { ...report, v: 1, deviceId: String(report.deviceId) };
+      if (room) {
+        this.sendToMembers(room, catalogMsg);
+      } else if (typeof report.deviceId === "string") {
+        const dev = this.store.getDeviceById(report.deviceId);
+        if (dev) {
+          for (const [cws, cstate] of this.controllers) {
+            if ((cstate.username === dev.ownerId || this.shares.getEffectiveAccess(report.deviceId, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
+              this.send(cws, catalogMsg);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (type === "assist.confirm") {
+      if (!isAssistConfirmMsg(msg)) return;
+      const room = this.rooms.get(String(msg.roomId ?? "")) ?? this.rooms.byAgent(ws);
+      this.handleAssistConfirm(ws, msg, room);
+      return;
+    }
+
+    if (type === "assist.control_mode") {
+      if (!isAssistControlModeMsg(msg)) return;
+      const room = this.rooms.get(String(msg.roomId ?? "")) ?? this.rooms.byAgent(ws);
+      this.handleAssistControlMode(ws, msg, room);
+      return;
+    }
+
+    if (type === "assist.cancel") {
+      if (!isAssistCancelMsg(msg)) return;
+      const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
+      this.handleAssistCancel(ws, msg, room);
+      return;
+    }
+
+    if (type === "fleet.job.status") {
+      if (!isFleetJobStatusMsg(msg)) return;
+      const leg = this.fleetWall.applyJobStatus(msg as never);
+      const out = { ...msg, v: 1, ...(leg ? { status: leg.status, progressPct: leg.progressPct } : {}) };
+      const room = typeof msg.deviceId === "string" ? this.rooms.getByDevice(String(msg.deviceId)) : null;
+      if (room) this.sendToMembers(room, out);
+      // Authorized controllers observing this device also receive the status.
+      if (typeof msg.deviceId === "string") {
+        const dev = this.store.getDeviceById(String(msg.deviceId));
+        if (dev) {
+          for (const [cws, cstate] of this.controllers) {
+            if (room && room.members.has(cws.__socketId ?? "")) continue;
+            if ((cstate.username === dev.ownerId || this.shares.getEffectiveAccess(dev.id, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
+              this.send(cws, out);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (type === "e2ee.rekey.ack") {
+      if (!isE2eeRekeyAckMsg(msg)) return;
+      const room = this.rooms.get(String(msg.roomId ?? "")) ?? this.rooms.byAgent(ws);
+      if (!room) return;
+      const res = this.zeroTrust.rekey.handleRekeyAck(room.id, msg);
+      this.sendToMembers(room, { v: 1, type: "e2ee.rekey.ack", roomId: room.id, epoch: typeof msg.epoch === "number" ? msg.epoch : 0, ok: res.ok, ...(res.message ? { message: res.message } : {}) });
+      return;
+    }
+
+    if (type === "e2ee.rekey") {
+      if (!isE2eeRekeyMsg(msg)) return;
+      const room = this.rooms.get(String(msg.roomId ?? "")) ?? this.rooms.byAgent(ws);
+      if (!room) return;
+      if (!this.zeroTrust.rekey.hasRoom(room.id)) this.zeroTrust.rekey.establish(room.id, `yoyoremote-room:${room.id}`);
+      const ack = this.zeroTrust.rekey.handleRekey(room.id, msg);
+      this.sendToMembers(room, ack);
+      return;
+    }
+
+    if (V8_RELAY_TYPES.has(type)) {
+      if (!V8_AGENT_ORIGIN_TYPES.has(type)) return;
+      const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
+      if (!room) return;
+      this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+      return;
+    }
+    // Unknown/other v8 types: room relay as last resort (agent reply).
+    const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
+    if (room) this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
   }
 }
 

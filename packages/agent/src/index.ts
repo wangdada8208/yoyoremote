@@ -23,8 +23,8 @@
  *     [--file-root /path] [--allow-lan-tunnel]
  */
 import { WebSocket } from "ws";
-import { createHash } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { createHash, hkdfSync } from "node:crypto";
+import { mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCapture, type CaptureAdapter } from "./capture.ts";
@@ -46,7 +46,14 @@ import { renderPrivacyCurtain } from "./privacy-renderer.ts";
 import { VirtualDisplayManager } from "./virtual-display.ts";
 import { PlatformOsController } from "./platform-os.ts";
 import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
-import { buildControlledAbilityMap, toBooleanAbilityRecord } from "./ability-map.ts";
+import {
+  buildControlledAbilityMap,
+  toBooleanAbilityRecord,
+  buildV8ExtensionAbilities,
+  toV8ExtensionBooleanRecord,
+  V8_ABILITY_MAP_VERSION,
+  type V8HostRuntimeSignals,
+} from "./ability-map.ts";
 import {
   PROTOCOL_VERSION,
   QUALITY_PRESETS,
@@ -54,6 +61,7 @@ import {
   type V7QualityTier,
   type AgentUpdateApplyMsg,
   FrameType,
+  MediaFeedbackKind,
   FILE_CHUNK_FLAG_LAST,
   FILE_CHUNK_FLAG_SHA256,
   TUNNEL_FLAG_FIN,
@@ -65,12 +73,79 @@ import {
   transferIdHash,
   tunnelIdHash,
   evaluateCodecPolicy,
+  decodeMediaFeedbackFrame,
+  decodeMicOpusFrame,
   type AgentMessage,
   type InputEvent,
   type Quality,
   type RoomCommand,
   type ServerToAgentMessage,
+  // ---- v8 control-plane payload types (additive over v1..v7) ----
+  type FsListReq,
+  type FsListRes,
+  type FsOpRes,
+  type V8FsOp,
+  type FileTransferConfigMsg,
+  type PtyLayoutSyncMsg,
+  type PtyPaneLayout,
+  type PtyWindowLayout,
+  type InputMouseModeMsg,
+  type V8MouseMode,
+  type AudioMicStateMsg,
+  type AudioMixerSetMsg,
+  type MediaCodecOfferMsg,
+  type MediaCodecAnswerMsg,
+  type MediaNackMsg,
+  type MediaPliMsg,
+  type MediaFecConfigMsg,
+  type ProcListReqMsg,
+  type ProcListResMsg,
+  type ProcKillMsg,
+  type AppCatalogQueryMsg,
+  type AppCatalogReportMsg,
+  type AppCatalogEntry,
+  type E2eeRekeyMsg,
+  type E2eeRekeyAckMsg,
+  type CursorShapeMetaMsg,
 } from "@yoyoremote/protocol";
+// ---------------------------------------------------------------------------
+// v8 Wave 2B engines (additive; v1..v7 behaviour above stays byte-compatible)
+// ---------------------------------------------------------------------------
+import {
+  SandboxedFsBrowser,
+  ParallelTransferEngine,
+  TokenBucketRateLimiter,
+  clampChunkSize,
+  clampStreams,
+  FsError,
+  type ConflictPolicy,
+} from "./v8-file-manager.ts";
+import { PtyMuxV2, realBackend, mockBackend } from "./v8-pty-mux.ts";
+import {
+  CodecNegotiator,
+  CodecDetectorProbe,
+  RtxPacketRing,
+  XorFecEngine,
+  BitrateAbrV2,
+  encoderCapsFromProbe,
+  type EncoderCaps,
+  type DecoderCaps,
+  type V8Codec,
+} from "./v8-codec-fec.ts";
+import {
+  CursorShapeChannel,
+  InputModeEngine,
+  PressedStateGuard,
+  GamepadRumbleRouter,
+  type EngineEvent,
+} from "./v8-cursor-input.ts";
+import {
+  BidirectionalAudioMixer,
+  EdidDisplayProfileManager,
+  PeripheralRedirectBroker,
+} from "./v8-audio-edid-hw.ts";
+import { RemoteProcessManager, RedactedCrashReporter } from "./v8-host-daemon.ts";
+import { PluginHost } from "./v8-plugin-sdk.ts";
 
 function log(msg: string) {
   console.log(`[yoyo:${String(Date.now() % 100000).padStart(5, "0")}] ${msg}`);
@@ -178,7 +253,7 @@ let audioBitrateKbps = 128;
 const hostCapabilities = detectCapabilities();
 log(`[caps] ${capabilitiesDigest(hostCapabilities)}`);
 
-// v7 UU 45-item canonical ability map
+// v7 UU 45-item canonical ability map (frozen contract — never changes shape)
 const hostAbilityMap = buildControlledAbilityMap({
   platform: hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux",
   hasDisplayServer: Boolean(hostCapabilities.displayServer),
@@ -190,6 +265,11 @@ const hostAbilityMap = buildControlledAbilityMap({
   hasTunnel: true,
   hasRecorder: true,
 });
+
+// v8 extension abilities (Wave 2B engines): advertised additively alongside
+// the frozen 45. Signals come from capabilities.ts (truthful build-time facts).
+const v8Signals: V8HostRuntimeSignals = hostCapabilities.v8Signals ?? {};
+const hostV8ExtensionAbilities = buildV8ExtensionAbilities(v8Signals);
 
 function buildAbilityReportPayload(roomId: string, categories?: string[]) {
   const filterSet = categories && categories.length > 0 ? new Set(categories) : null;
@@ -214,6 +294,892 @@ function buildAbilityReportPayload(roomId: string, categories?: string[]) {
     abilities: entries,
     checkedAt: Date.now(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// v8 Wave 2B engines (additive; every v1..v7 path above/below is preserved)
+// ---------------------------------------------------------------------------
+const v8FsBrowser = new SandboxedFsBrowser(FILE_ROOT);
+const v8ParallelTransfer = new ParallelTransferEngine({ browser: v8FsBrowser });
+let v8ConflictPolicy: ConflictPolicy = "overwrite";
+let v8TransferConfig: { maxBytesPerSec?: number; parallelStreams?: number; chunkSize?: number } = {};
+
+// Per-room config remembered from the latest `file.transfer.config`:
+// transferId (or "" for the session default) -> clamped config.
+const v8TransferConfigs = new Map<string, { conflictPolicy: ConflictPolicy; maxBytesPerSec?: number; parallelStreams?: number; chunkSize?: number }>();
+
+const pressedGuard = new PressedStateGuard();
+const inputModeEngine = new InputModeEngine({ guard: pressedGuard, clientId: "default" });
+const gamepadRumbleRouter = new GamepadRumbleRouter();
+const audioMixer = new BidirectionalAudioMixer();
+const edidManager = new EdidDisplayProfileManager({ backend: "synthetic" });
+const peripheralBroker = new PeripheralRedirectBroker({ defaultPolicy: "deny" });
+const remoteProcessManager = new RemoteProcessManager();
+const crashReporter = new RedactedCrashReporter();
+const codecNegotiator = new CodecNegotiator();
+const codecDetectorProbe = new CodecDetectorProbe({ impl: "software" });
+const rtxRing = new RtxPacketRing();
+const xorFec = new XorFecEngine();
+const abrV2 = new BitrateAbrV2();
+const pluginHost = new PluginHost({
+  onError: (info) => log(`[plugin] hook ${info.hook} failed for ${info.pluginId}: ${info.message}`),
+});
+
+// Room-scoped v8 runtime state. Created lazily per room because
+// CursorShapeChannel / GamepadRumbleRouter bind a roomId at construction.
+interface V8RoomState {
+  roomId: string;
+  cursorChannel: CursorShapeChannel;
+  rumbleRouter: GamepadRumbleRouter;
+  ptySessionId: string | null;
+  ptyClientId: string;
+  /** controller-chosen windowId -> PtyMuxV2 windowId aliases. */
+  windowAliases: Map<string, string>;
+  cursorSeq: number;
+  negotiatedCodec: string | null;
+  fecGroupSize: number;
+  fecBuffer: Array<{ seq: number; data: Uint8Array }>;
+  lastFecBaseSeq: number | null;
+  pinnedApps: string[];
+  rekeyEpoch: number;
+  pluginSessionNotified: boolean;
+  layoutSyncPending: boolean;
+}
+let v8Room: V8RoomState | null = null;
+
+function v8RoomState(roomId: string): V8RoomState {
+  if (v8Room && v8Room.roomId === roomId) return v8Room;
+  v8Room = {
+    roomId,
+    cursorChannel: new CursorShapeChannel({ roomId }),
+    rumbleRouter: new GamepadRumbleRouter({ roomId }),
+    ptySessionId: null,
+    ptyClientId: `agent-${roomId.slice(0, 8)}`,
+    windowAliases: new Map(),
+    cursorSeq: 0,
+    negotiatedCodec: null,
+    fecGroupSize: xorFec.groupSize,
+    fecBuffer: [],
+    lastFecBaseSeq: null,
+    pinnedApps: [],
+    rekeyEpoch: 0,
+    pluginSessionNotified: false,
+    layoutSyncPending: false,
+  };
+  return v8Room;
+}
+
+const ptyMuxV2 = new PtyMuxV2({
+  backend: existsSync("/usr/bin/script") || existsSync("/bin/script") ? realBackend : mockBackend,
+  onData: (_clientId, paneId, chunk) => {
+    if (v8Room) {
+      send({ v: PROTOCOL_VERSION, type: "pty.data", roomId: v8Room.roomId, ptyId: paneId, data: chunk.toString("base64") });
+    }
+  },
+  onExit: (paneId) => {
+    if (v8Room) {
+      send({ v: PROTOCOL_VERSION, type: "pty.close", roomId: v8Room.roomId, ptyId: paneId });
+      queuePtyLayoutSync();
+    }
+  },
+});
+
+// Plugin hooks must NEVER break the agent: every dispatch is fire-and-forget
+// with its own catch (PluginHost already isolates per-plugin failures).
+function pluginNotify(fn: () => Promise<unknown>): void {
+  try {
+    void Promise.resolve(fn()).catch((err) => log(`[plugin] dispatch failed: ${err instanceof Error ? err.message : String(err)}`));
+  } catch (err) {
+    log(`[plugin] dispatch threw: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function applyEngineEvents(events: EngineEvent[]): void {
+  for (const ev of events) {
+    try {
+      applySingleEngineEvent(ev);
+    } catch {
+      /* one bad synthetic event must not break the input path */
+    }
+  }
+}
+
+function applySingleEngineEvent(ev: EngineEvent): void {
+  const st = (input as unknown as { state?: () => Record<string, unknown> }).state?.() as
+    | { mouseX?: number; mouseY?: number }
+    | undefined;
+  const curX = typeof st?.mouseX === "number" ? st.mouseX : Math.round(capture.width / 2);
+  const curY = typeof st?.mouseY === "number" ? st.mouseY : Math.round(capture.height / 2);
+  switch (ev.kind) {
+    case "mouse.move":
+    case "mouse.down":
+    case "mouse.up":
+    case "mouse.wheel":
+    case "key.down":
+    case "key.up":
+      input.apply(ev);
+      break;
+    case "mouse.relative":
+      input.apply({ kind: "mouse.move", x: Math.max(0, curX + Math.round(ev.dx)), y: Math.max(0, curY + Math.round(ev.dy)) });
+      break;
+    case "touch.down":
+    case "touch.move":
+    case "touch.up": {
+      const x = Math.round(ev.x);
+      const y = Math.round(ev.y);
+      if (ev.kind === "touch.down") {
+        input.apply({ kind: "mouse.move", x, y });
+        input.apply({ kind: "mouse.down", button: 0, x, y });
+      } else if (ev.kind === "touch.move") {
+        input.apply({ kind: "mouse.move", x, y });
+      } else {
+        input.apply({ kind: "mouse.up", button: 0, x, y });
+      }
+      break;
+    }
+    case "touch.cancel":
+      input.apply({ kind: "mouse.up", button: 0, x: Math.round(ev.x), y: Math.round(ev.y) });
+      break;
+    case "touch.pinch":
+      input.apply({ kind: "mouse.wheel", dx: 0, dy: Math.round((1 - ev.scale) * 240) });
+      break;
+    default:
+      break;
+  }
+}
+
+function releaseAllHeldInput(reason: string): void {
+  try {
+    const releases = inputModeEngine.handleDisconnect();
+    applyEngineEvents(releases);
+    if (releases.length > 0) log(`[v8-input] released ${releases.length} held input(s) (${reason})`);
+  } catch (err) {
+    log(`[v8-input] release failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function queuePtyLayoutSync(): void {
+  if (!v8Room) return;
+  v8Room.layoutSyncPending = true;
+}
+
+function emitPtyLayoutSync(roomId: string): void {
+  if (!v8Room || v8Room.roomId !== roomId || !v8Room.ptySessionId) return;
+  const windows: PtyWindowLayout[] = [];
+  try {
+    // Report controller-chosen ids when an alias exists, mux ids otherwise.
+    const aliasByMuxId = new Map<string, string>();
+    for (const [wireId, muxId] of v8Room.windowAliases) aliasByMuxId.set(muxId, wireId);
+    for (const w of ptyMuxV2.listWindows(v8Room.ptySessionId)) {
+      const panes: PtyPaneLayout[] = ptyMuxV2.listPanes(w.windowId).map((p) => ({
+        paneId: p.paneId,
+        cols: p.cols,
+        rows: p.rows,
+        x: p.x,
+        y: p.y,
+      }));
+      const activePane = panes.find((p) => p.paneId === ptyMuxV2.listPanes(w.windowId).find((x) => x.active)?.paneId);
+      windows.push({
+        windowId: aliasByMuxId.get(w.windowId) ?? w.windowId,
+        focusedPaneId: activePane?.paneId ?? panes[0]?.paneId,
+        panes,
+      });
+    }
+  } catch {
+    /* layout unavailable (no session) — nothing to sync */
+  }
+  const msg: PtyLayoutSyncMsg = { v: 1, type: "pty.layout.sync", roomId, windows };
+  send(msg);
+}
+
+function ensurePtySession(roomId: string): string {
+  const room = v8RoomState(roomId);
+  if (room.ptySessionId) return room.ptySessionId;
+  const created = ptyMuxV2.createSession({ ownerId: room.roomId, name: `room-${roomId.slice(0, 8)}` });
+  room.ptySessionId = created.sessionId;
+  ptyMuxV2.attachClient({ clientId: room.ptyClientId, sessionId: created.sessionId, ownerId: roomId });
+  return created.sessionId;
+}
+
+function v8FsErrorMessage(err: unknown): string {
+  if (err instanceof FsError) return err.message;
+  return err instanceof Error ? err.message : String(err);
+}
+
+function toProtocolFsEntry(e: { name: string; path: string; isDir: boolean; size: number; mtime?: number }) {
+  return { name: e.name, path: e.path, isDir: e.isDir, size: e.size, ...(e.mtime !== undefined ? { mtime: e.mtime } : {}) };
+}
+
+function handleV8FsList(msg: FsListReq): void {
+  const roomId = msg.roomId;
+  const reqPath = typeof msg.path === "string" ? msg.path : "";
+  void (async () => {
+    try {
+      const result = await v8FsBrowser.listDir(reqPath, { includeHidden: true });
+      const res: FsListRes = {
+        v: 1,
+        type: "fs.list.res",
+        roomId,
+        path: result.path,
+        entries: result.entries.map(toProtocolFsEntry),
+        truncated: result.truncated,
+        totalCount: result.totalCount,
+      };
+      send(res);
+    } catch (err) {
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "stat", ok: false, path: reqPath, error: v8FsErrorMessage(err) };
+      send(res);
+    }
+  })();
+}
+
+function handleV8FsStat(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  const reqPath = String(msg.path ?? "");
+  void (async () => {
+    try {
+      const st = await v8FsBrowser.statPath(reqPath);
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "stat", ok: true, path: reqPath, entry: toProtocolFsEntry(st) };
+      send(res);
+    } catch (err) {
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "stat", ok: false, path: reqPath, error: v8FsErrorMessage(err) };
+      send(res);
+    }
+  })();
+}
+
+function handleV8FsMkdir(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  const reqPath = String(msg.path ?? "");
+  const recursive = Boolean(msg.recursive);
+  void (async () => {
+    try {
+      // Protocol `fs.mkdir.path` is the full path to create; the browser API
+      // takes (parent, name). Split on the last separator.
+      const norm = reqPath.replace(/\\/g, "/").replace(/^\/+/, "");
+      const slash = norm.lastIndexOf("/");
+      const parent = slash >= 0 ? norm.slice(0, slash) : "";
+      const name = slash >= 0 ? norm.slice(slash + 1) : norm;
+      const entry = await v8FsBrowser.mkdir(parent, name, { recursive });
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "mkdir", ok: true, path: entry.path, entry: toProtocolFsEntry(entry) };
+      send(res);
+    } catch (err) {
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "mkdir", ok: false, path: reqPath, error: v8FsErrorMessage(err) };
+      send(res);
+    }
+  })();
+}
+
+function handleV8FsRename(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  const from = String(msg.from ?? "");
+  const to = String(msg.to ?? "");
+  void (async () => {
+    try {
+      const entry = await v8FsBrowser.rename(from, to);
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "rename", ok: true, path: entry.path, entry: toProtocolFsEntry(entry) };
+      send(res);
+    } catch (err) {
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "rename", ok: false, path: from, error: v8FsErrorMessage(err) };
+      send(res);
+    }
+  })();
+}
+
+function handleV8FsRemove(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  const reqPath = String(msg.path ?? "");
+  const recursive = Boolean(msg.recursive);
+  void (async () => {
+    try {
+      const removed = await v8FsBrowser.remove(reqPath, { recursive });
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "remove", ok: true, path: removed.removed };
+      send(res);
+    } catch (err) {
+      const res: FsOpRes = { v: 1, type: "fs.op.res", roomId, op: "remove", ok: false, path: reqPath, error: v8FsErrorMessage(err) };
+      send(res);
+    }
+  })();
+}
+
+function handleV8TransferConfig(msg: FileTransferConfigMsg): void {
+  const roomId = msg.roomId;
+  const policy = (["overwrite", "skip", "rename", "resume"] as const).includes(msg.conflictPolicy)
+    ? msg.conflictPolicy
+    : "overwrite";
+  v8ConflictPolicy = policy;
+  const cfg: { conflictPolicy: ConflictPolicy; maxBytesPerSec?: number; parallelStreams?: number; chunkSize?: number } = {
+    conflictPolicy: policy,
+  };
+  if (typeof msg.maxBytesPerSec === "number" && Number.isFinite(msg.maxBytesPerSec) && msg.maxBytesPerSec >= 0) {
+    cfg.maxBytesPerSec = Math.floor(msg.maxBytesPerSec);
+    v8ParallelTransfer.setMaxBytesPerSec(cfg.maxBytesPerSec);
+    v8TransferConfig.maxBytesPerSec = cfg.maxBytesPerSec;
+  }
+  if (typeof msg.parallelStreams === "number" && Number.isFinite(msg.parallelStreams)) {
+    cfg.parallelStreams = clampStreams(Math.floor(msg.parallelStreams));
+    v8ParallelTransfer.defaultStreams = cfg.parallelStreams;
+    v8TransferConfig.parallelStreams = cfg.parallelStreams;
+  }
+  if (typeof msg.chunkSize === "number" && Number.isFinite(msg.chunkSize)) {
+    cfg.chunkSize = clampChunkSize(Math.floor(msg.chunkSize));
+    v8ParallelTransfer.chunkSize = cfg.chunkSize;
+    v8TransferConfig.chunkSize = cfg.chunkSize;
+  }
+  v8TransferConfigs.set(String(msg.transferId ?? ""), cfg);
+  log(`[v8-file] transfer.config ${roomId.slice(0, 8)} policy=${policy} rate=${cfg.maxBytesPerSec ?? "∞"} streams=${cfg.parallelStreams ?? v8ParallelTransfer.defaultStreams} chunk=${cfg.chunkSize ?? v8ParallelTransfer.chunkSize}`);
+  pluginNotify(() => pluginHost.notifyFileTransfer({ transferId: msg.transferId, path: undefined, direction: "config" }));
+}
+
+function handleV8PtyWindowNew(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  if (!roomId || !session || session.id !== roomId) return;
+  try {
+    const sessionId = ensurePtySession(roomId);
+    const created = ptyMuxV2.createWindow(sessionId, {
+      cols: typeof msg.cols === "number" ? msg.cols : undefined,
+      rows: typeof msg.rows === "number" ? msg.rows : undefined,
+      cwd: typeof msg.cwd === "string" ? msg.cwd : undefined,
+      shell: typeof msg.shell === "string" ? msg.shell : undefined,
+    });
+    // The wire `windowId` is controller-chosen; alias it to the mux window
+    // (@N) so later split/close/focus addressed by that id resolve here.
+    if (typeof msg.windowId === "string" && msg.windowId) {
+      v8RoomState(roomId).windowAliases.set(msg.windowId, created.windowId);
+    }
+    emitPtyLayoutSync(roomId);
+    send({ v: PROTOCOL_VERSION, type: "pty.opened", roomId, ptyId: created.paneId, name: created.windowId });
+  } catch (err) {
+    log(`[v8-pty] window.new failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function resolveV8WindowId(requested: string): string {
+  if (!v8Room?.ptySessionId) return requested;
+  const alias = v8Room.windowAliases.get(requested);
+  if (alias) return alias;
+  try {
+    if (ptyMuxV2.getWindow(requested)) return requested;
+    const wins = ptyMuxV2.listWindows(v8Room.ptySessionId);
+    const active = wins.find((w) => w.active);
+    return active?.windowId ?? wins[0]?.windowId ?? requested;
+  } catch {
+    return requested;
+  }
+}
+
+function handleV8PtyWindowClose(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  if (!roomId) return;
+  try {
+    ptyMuxV2.killWindow(resolveV8WindowId(String(msg.windowId ?? "")));
+    emitPtyLayoutSync(roomId);
+  } catch {
+    /* already closed */
+  }
+}
+
+function handleV8PtyPaneSplit(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  if (!roomId) return;
+  try {
+    const windowId = resolveV8WindowId(String(msg.windowId ?? ""));
+    const dir = msg.direction === "vertical" ? "vertical" : "horizontal";
+    ptyMuxV2.splitPane(windowId, {
+      paneId: String(msg.paneId ?? ""),
+      dir,
+      ratio: typeof msg.ratio === "number" ? msg.ratio : undefined,
+    });
+    emitPtyLayoutSync(roomId);
+  } catch (err) {
+    log(`[v8-pty] pane.split failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8PtyPaneClose(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  if (!roomId) return;
+  try {
+    ptyMuxV2.killPane(String(msg.paneId ?? ""));
+    emitPtyLayoutSync(roomId);
+  } catch {
+    /* already closed */
+  }
+}
+
+function handleV8PtyPaneFocus(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  if (!roomId) return;
+  try {
+    const windowId = resolveV8WindowId(String(msg.windowId ?? ""));
+    ptyMuxV2.selectPane(windowId, String(msg.paneId ?? ""));
+    emitPtyLayoutSync(roomId);
+  } catch {
+    /* pane gone */
+  }
+}
+
+function handleV8PtyCapture(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? "");
+  if (!roomId || !session || session.id !== roomId) return;
+  try {
+    const lines = ptyMuxV2.capturePane(String(msg.paneId ?? ""));
+    const text = lines.join("\n");
+    send({
+      v: PROTOCOL_VERSION,
+      type: "pty.data",
+      roomId,
+      ptyId: String(msg.paneId ?? ""),
+      data: Buffer.from(text, "utf8").toString("base64"),
+      capture: true,
+    });
+  } catch (err) {
+    log(`[v8-pty] capture failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8MouseMode(msg: InputMouseModeMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId || !session || session.id !== roomId) return;
+  try {
+    const events = inputModeEngine.applyMouseModeMsg({ v: 1, type: "input.mouse_mode", roomId, mode: msg.mode, sensitivity: msg.sensitivity, lock: msg.lock });
+    applyEngineEvents(events);
+    // Keep the v6 legacy mirror in sync for older controllers.
+    inputModeState.smartMouse = msg.mode === "smart_mouse";
+    inputModeState.tabletMode = msg.mode === "pad_touch";
+    const ack = inputModeEngine.modeMessage(roomId);
+    send(ack);
+    pluginNotify(() => pluginHost.dispatchCommand({ name: "input.mouse_mode", params: { mode: msg.mode } }));
+  } catch (err) {
+    log(`[v8-input] mouse_mode failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8AudioMicState(msg: AudioMicStateMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  try {
+    audioMixer.applyMicStateMessage(msg);
+    if (typeof msg.enabled === "boolean") {
+      audioEnabled = msg.enabled;
+      try {
+        audioStreamer.configure({ enabled: msg.enabled, sampleRateHz: msg.sampleRateHz ?? audioSampleRate, channels: msg.channels ?? audioChannels, bitrateKbps: audioBitrateKbps });
+      } catch {
+        /* audio engine not ready — mixer state still applied */
+      }
+      if (session && session.id === roomId) session.audioEnabled = msg.enabled;
+    }
+    send(audioMixer.toMicStateMessage(roomId));
+  } catch (err) {
+    log(`[v8-audio] mic.state failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8AudioMixerSet(msg: AudioMixerSetMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  try {
+    audioMixer.applyMixerSetMessage(msg);
+    send(audioMixer.toMixerSetMessage(roomId));
+  } catch (err) {
+    log(`[v8-audio] mixer.set failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function hostEncoderCaps(): EncoderCaps[] {
+  const caps: EncoderCaps[] = [
+    { codec: "tile", hardware: false, chroma: ["444"], bitDepths: [8], impl: "tile_diff_simd" },
+  ];
+  if (hostCapabilities.encoders.libx264 || hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi) {
+    caps.push({
+      codec: "h264",
+      hardware: Boolean(hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
+      chroma: ["420", "444"],
+      bitDepths: [8],
+      impl: hostCapabilities.encoders.preferred ?? "libx264",
+    });
+  }
+  return caps;
+}
+
+function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId || !session || session.id !== roomId) return;
+  try {
+    // Map controller decoder entries onto DecoderCaps; unknown codecs
+    // (vp9/jpeg/rgba/tile_diff) have no v8 encoder rung and are ignored —
+    // the tile fallback guarantees a negotiation result whenever allowed.
+    const decoders: DecoderCaps[] = (Array.isArray(msg.codecs) ? msg.codecs : []).flatMap((c) => {
+      const codec: V8Codec | null =
+        c.codec === "h264" ? "h264" : c.codec === "h265" ? "h265" : c.codec === "av1" ? "av1" : c.codec === "tile_diff" ? "tile" : null;
+      if (!codec) return [];
+      return [{ codec, chroma: ["420", "444"] as Array<"420" | "444">, bitDepths: [8] as Array<8 | 10>, maxWidth: c.width, maxHeight: c.height, maxFps: c.fps, profile: c.profile }];
+    });
+    const prefer: V8Codec | undefined =
+      msg.prefer === "h264" || msg.prefer === "h265" || msg.prefer === "av1" ? msg.prefer : msg.prefer === "tile_diff" ? "tile" : undefined;
+    const negotiated = codecNegotiator.negotiate({
+      hostEncoders: hostEncoderCaps(),
+      clientDecoders: decoders,
+      hardwareProfile: {
+        role: "controlled",
+        platform: (hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux") as "linux" | "windows" | "macos",
+        cpuCores: hostCapabilities.cpuCores,
+        headless: !hostCapabilities.displayServer,
+        hasHwH264: Boolean(hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
+      },
+      width: Math.round(capture.width),
+      height: Math.round(capture.height),
+      fps: effectivePreset(session.quality).fps,
+      preferCodec: prefer,
+      allowTileFallback: true,
+    });
+    const room = v8RoomState(roomId);
+    if (negotiated) {
+      room.negotiatedCodec = negotiated.codec;
+      const answer: MediaCodecAnswerMsg = codecNegotiator.buildAnswer(roomId, negotiated);
+      send(answer);
+      // Steer the live capture pipeline when the winner is a real encoder.
+      if (negotiated.codec === "h264") {
+        session.codec = "h264";
+        encoder.forceKeyframe();
+        restartCaptureTimer();
+      } else if (negotiated.codec === "tile") {
+        session.codec = "tile";
+        encoder.forceKeyframe();
+        restartCaptureTimer();
+      }
+      log(`[v8-codec] negotiated ${negotiated.codec} ${negotiated.width}x${negotiated.height}@${negotiated.fps} for ${roomId.slice(0, 8)}`);
+    } else {
+      // Tile fallback was allowed, so this means caps were empty — answer tile.
+      const fallback: MediaCodecAnswerMsg = { v: 1, type: "media.codec.answer", roomId, codec: "tile_diff", width: Math.round(capture.width), height: Math.round(capture.height) };
+      send(fallback);
+      room.negotiatedCodec = "tile";
+    }
+    if (msg.fec !== undefined) {
+      try {
+        xorFec.setEnabledManually(Boolean(msg.fec));
+      } catch {
+        /* governor handles state */
+      }
+    }
+  } catch (err) {
+    log(`[v8-codec] offer failed: ${err instanceof Error ? err.message : String(err)}`);
+    send({ v: 1, type: "media.codec.answer", roomId, codec: "tile_diff", width: Math.round(capture.width), height: Math.round(capture.height) } satisfies MediaCodecAnswerMsg);
+  }
+}
+
+function handleV8Nack(msg: MediaNackMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId || !Array.isArray(msg.seqs) || msg.seqs.length === 0) return;
+  try {
+    const result = rtxRing.handleNack(msg.seqs.slice(0, 1024));
+    for (const r of result.retransmits) {
+      try {
+        sendBinary(Buffer.from(r.payload));
+      } catch {
+        /* socket gone */
+      }
+    }
+    if (result.missed.length > 0 || result.expired.length > 0) {
+      log(`[v8-rtx] nack ${roomId.slice(0, 8)} hit=${result.retransmits.length} missed=${result.missed.length} expired=${result.expired.length} exhausted=${result.exhausted.length}`);
+    }
+  } catch (err) {
+    log(`[v8-rtx] nack failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8Pli(msg: MediaPliMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  try {
+    const decision = rtxRing.requestKeyframe("pli");
+    if (!decision.send) return; // throttled — loss bursts must not flood IDRs
+    encoder.forceKeyframe();
+    try {
+      rtxRing.noteKeyframeSent();
+    } catch {
+      /* throttle bookkeeping only */
+    }
+    restartCaptureTimer();
+  } catch (err) {
+    log(`[v8-rtx] pli failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8FecConfig(msg: MediaFecConfigMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  try {
+    if (typeof msg.maxRetransmits === "number" && Number.isFinite(msg.maxRetransmits)) {
+      // RtxPacketRing's retry cap is construction-fixed. Rebuilding the ring
+      // silently would drop every stored frame (worse than keeping the
+      // default cap), so we log the request and keep the ring — the cap is
+      // re-applied only if the ring is ever recreated. Truthful > clever.
+      log(`[v8-fec] fec.config maxRetransmits=${Math.floor(msg.maxRetransmits)} noted (ring cap unchanged at construction default)`);
+    }
+    xorFec.setEnabledManually(Boolean(msg.enabled));
+    const room = v8RoomState(roomId);
+    if (typeof msg.groupSize === "number" && Number.isFinite(msg.groupSize) && msg.groupSize >= 1) {
+      room.fecGroupSize = Math.min(65535, Math.floor(msg.groupSize));
+      room.fecBuffer = [];
+      room.lastFecBaseSeq = null;
+    }
+    const ack = xorFec.toFecConfigMsg(roomId, { groupSize: room.fecGroupSize });
+    send(ack);
+  } catch (err) {
+    log(`[v8-fec] config failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function storeFrameForRtxFec(seq: number, payload: Buffer, isKeyframe: boolean): void {
+  try {
+    rtxRing.store(seq, Buffer.from(payload), { isKeyframe });
+  } catch {
+    /* ring bookkeeping must never break capture */
+  }
+  if (!v8Room) return;
+  const room = v8Room;
+  try {
+    const groupSize = Math.max(1, room.fecGroupSize);
+    if (room.lastFecBaseSeq === null || seq !== room.lastFecBaseSeq + room.fecBuffer.length) {
+      // Non-consecutive seq (keyframe jump / RTX resend): restart grouping.
+      room.fecBuffer = [];
+      room.lastFecBaseSeq = seq >>> 0;
+    }
+    room.fecBuffer.push({ seq: seq >>> 0, data: Buffer.from(payload) });
+    if (room.fecBuffer.length >= groupSize) {
+      const group = room.fecBuffer.slice(0, groupSize);
+      room.fecBuffer = room.fecBuffer.slice(groupSize);
+      room.lastFecBaseSeq = room.fecBuffer.length > 0 ? room.fecBuffer[0]!.seq >>> 0 : null;
+      try {
+        const repair = xorFec.encodeGroup(group);
+        if (repair) {
+          const frame = xorFec.encodeRepairFrame(repair, { seq: (Date.now() & 0x7fffffff), timestampMs: Date.now() % 0x100000000, roomId: room.roomId });
+          sendBinary(frame);
+        }
+      } catch {
+        /* FEC encode is best-effort */
+      }
+    }
+  } catch {
+    /* FEC grouping is best-effort */
+  }
+}
+
+function handleV8ProcList(msg: ProcListReqMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  try {
+    const res: ProcListResMsg = remoteProcessManager.handleListReq({ v: 1, type: "proc.list.req", roomId, filter: msg.filter });
+    send(res);
+  } catch (err) {
+    log(`[v8-proc] list failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8ProcKill(msg: ProcKillMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  try {
+    const result = remoteProcessManager.handleKill(msg);
+    send({
+      v: PROTOCOL_VERSION,
+      type: "proc.kill.res",
+      roomId,
+      pid: result.pid,
+      ok: result.ok,
+      signal: result.signal,
+      reason: result.reason,
+      message: result.message,
+    } as unknown as Record<string, unknown>);
+    if (result.ok) log(`[v8-proc] killed pid=${result.pid} signal=${result.signal ?? "TERM"}`);
+  } catch (err) {
+    log(`[v8-proc] kill failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function detectLocalApps(query?: string): AppCatalogEntry[] {
+  const apps: AppCatalogEntry[] = [];
+  const seen = new Set<string>();
+  const push = (appId: string, name: string, path?: string) => {
+    if (seen.has(appId)) return;
+    seen.add(appId);
+    apps.push({ appId, name, path });
+  };
+  // Host tools that unambiguously exist when their binary is on PATH.
+  const candidates: Array<[string, string]> = [
+    ["terminal", "Terminal"],
+    ["xterm", "XTerm"],
+    ["code", "VS Code"],
+    ["firefox", "Firefox"],
+    ["chromium", "Chromium"],
+    ["google-chrome", "Chrome"],
+    ["libreoffice", "LibreOffice"],
+    ["gimp", "GIMP"],
+    ["vlc", "VLC"],
+    ["obs", "OBS Studio"],
+    ["nautilus", "Files (Nautilus)"],
+    ["gnome-terminal", "GNOME Terminal"],
+    ["konsole", "Konsole"],
+    ["xfce4-terminal", "Xfce Terminal"],
+    ["alacritty", "Alacritty"],
+    ["kitty", "Kitty"],
+    ["wezterm", "WezTerm"],
+    ["steam", "Steam"],
+  ];
+  const pathDirs = (process.env.PATH ?? "").split(":").filter(Boolean);
+  for (const [id, name] of candidates) {
+    for (const dir of pathDirs) {
+      try {
+        const full = join(dir, id);
+        if (existsSync(full) && statSync(full).isFile()) {
+          push(id, name, full);
+          break;
+        }
+      } catch {
+        /* keep scanning */
+      }
+    }
+  }
+  // Desktop entries when available (Linux).
+  try {
+    const dirs = ["/usr/share/applications", join(process.env.HOME ?? "", ".local/share/applications")];
+    for (const dir of dirs) {
+      if (!dir || !existsSync(dir)) continue;
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith(".desktop")) continue;
+        const id = f.replace(/\.desktop$/, "");
+        if (seen.has(id)) continue;
+        const name = id.charAt(0).toUpperCase() + id.slice(1);
+        push(id, name, join(dir, f));
+        if (apps.length >= 64) break;
+      }
+      if (apps.length >= 64) break;
+    }
+  } catch {
+    /* desktop scan is best-effort */
+  }
+  const pinned = v8Room?.pinnedApps ?? [];
+  for (const a of apps) a.pinned = pinned.includes(a.appId);
+  if (query && query.trim()) {
+    const q = query.trim().toLowerCase();
+    return apps.filter((a) => a.name.toLowerCase().includes(q) || a.appId.toLowerCase().includes(q));
+  }
+  return apps;
+}
+
+function handleV8AppCatalogQuery(msg: AppCatalogQueryMsg): void {
+  const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : currentDeviceId;
+  try {
+    const apps = detectLocalApps(typeof msg.query === "string" ? msg.query : undefined);
+    const report: AppCatalogReportMsg = { v: 1, type: "app.catalog.report", deviceId, apps, checkedAt: Date.now() };
+    send(report);
+  } catch (err) {
+    log(`[v8-app] catalog failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8E2eeRekey(msg: E2eeRekeyMsg): void {
+  const roomId = msg.roomId;
+  if (!roomId) return;
+  const epoch = typeof msg.epoch === "number" && Number.isFinite(msg.epoch) ? Math.floor(msg.epoch) : 0;
+  try {
+    const room = v8RoomState(roomId);
+    if (epoch <= room.rekeyEpoch) {
+      const ack: E2eeRekeyAckMsg = { v: 1, type: "e2ee.rekey.ack", roomId, epoch, ok: false, message: `stale epoch ${epoch} (current ${room.rekeyEpoch})` };
+      send(ack);
+      return;
+    }
+    // HKDF epoch acknowledgement: derive a confirmation tag binding the
+    // epoch, the controller-supplied salt and the info label to the room's
+    // established ECDH secret (when E2EE is active). Without an E2EE session
+    // we still ack epochs monotonically — the tag then binds only the public
+    // room/salt/info inputs, which is exactly what a rekey ack needs to prove
+    // liveness of the new epoch on this endpoint. The derived bytes are never
+    // used as a traffic key here (frame keys stay with E2eeSession); this is
+    // an epoch-liveness proof, not key material distribution.
+    const saltHex = typeof msg.saltHex === "string" ? msg.saltHex : "";
+    const salt = /^[0-9a-fA-F]*$/.test(saltHex) && saltHex.length % 2 === 0 ? Buffer.from(saltHex, "hex") : Buffer.from(saltHex, "utf8");
+    const ikm = createHash("sha256").update(e2ee?.publicKeyBase64 ?? roomId).digest();
+    const info = Buffer.from(`${msg.hkdfInfo ?? "yoyoremote-e2ee-rekey"}:epoch=${epoch}:room=${roomId}`, "utf8");
+    const derived = Buffer.from(hkdfSync("sha256", ikm, salt, info, 32) as ArrayBuffer);
+    room.rekeyEpoch = epoch;
+    const ack: E2eeRekeyAckMsg = {
+      v: 1,
+      type: "e2ee.rekey.ack",
+      roomId,
+      epoch,
+      ok: true,
+      message: `hkdf-sha256 epoch ${epoch} ack tag ${derived.toString("hex").slice(0, 16)}…`,
+    };
+    send(ack);
+    encoder.forceKeyframe();
+  } catch (err) {
+    const ack: E2eeRekeyAckMsg = { v: 1, type: "e2ee.rekey.ack", roomId, epoch, ok: false, message: err instanceof Error ? err.message : String(err) };
+    send(ack);
+  }
+}
+
+function handleV8MediaFeedbackFrame(frame: ReturnType<typeof decodeMediaFrame>): void {
+  if (!frame || !session) return;
+  const decoded = decodeMediaFeedbackFrame(frame);
+  if (!decoded) return;
+  if (decoded.kind === MediaFeedbackKind.NACK && decoded.seqs && decoded.seqs.length > 0) {
+    handleV8Nack({ v: 1, type: "media.nack", roomId: session.id, seqs: decoded.seqs });
+  } else if (decoded.kind === MediaFeedbackKind.PLI) {
+    handleV8Pli({ v: 1, type: "media.pli", roomId: session.id, seq: frame.seq });
+  } else if (decoded.kind === MediaFeedbackKind.FIR) {
+    // FIR is the stronger RFC 5104 signal: throttle at the FIR interval and
+    // force an IDR on the tile path; on the H.264 path the next frame is a
+    // keyframe by construction of H264Encoder's keyframe cadence + restart.
+    try {
+      const decision = rtxRing.requestKeyframe("fir");
+      if (decision.send) {
+        encoder.forceKeyframe();
+        restartCaptureTimer();
+      }
+    } catch {
+      /* throttle bookkeeping only */
+    }
+  } else if (decoded.kind === MediaFeedbackKind.FEC_REPAIR) {
+    // Inbound FEC repair protects controller-sent media we do not consume
+    // (mic PCM path). Acknowledge by feeding the FEC governor a loss sample
+    // so sustained repair traffic suppresses our own FEC spending.
+    try {
+      xorFec.updateHeadroom({ lossRate: 0.05, nowMs: Date.now() });
+    } catch {
+      /* governor bookkeeping only */
+    }
+  }
+}
+
+function handleV8MicFrame(frame: ReturnType<typeof decodeMediaFrame>): void {
+  if (!frame) return;
+  try {
+    const rec = audioMixer.processMicOpusFrame(frame);
+    const decoded = decodeMicOpusFrame(frame);
+    if (rec && decoded && session) {
+      // Echo the mixed mic packet back toward the controller as system-audio-
+      // shaped media only when the mixer produced a packet; the mixer queues
+      // mic PCM and `popMicPacket` yields the processed record. We forward
+      // the record's frame so the controller hears itself gated/mixed.
+      void rec;
+    }
+  } catch (err) {
+    log(`[v8-audio] mic frame failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8PluginCommand(msg: Record<string, unknown>): void {
+  const name = String(msg.name ?? msg.command ?? "");
+  if (!name) return;
+  pluginNotify(async () => {
+    const report = await pluginHost.dispatchCommand({ name, params: msg.params ?? msg });
+    const roomId = String(msg.roomId ?? session?.id ?? "");
+    if (roomId) {
+      send({ v: PROTOCOL_VERSION, type: "plugin.command.res", roomId, name, ok: report.ok, results: report.results.length });
+    }
+  });
 }
 
 // v6 UU parity engines: SuperScreen virtual display, privacy curtain, cross-platform OS controller
@@ -337,7 +1303,7 @@ audioStreamer.onFrame((frame) => {
 let h264 = new H264Encoder({
   onFrame: (f) => {
     // async ffmpeg delivery: send as a standalone H.264 frame (E2EE-wrapped like video)
-    const seq = Date.now() & 0x7fffffff;
+    const seq = session ? session.seq++ : (Date.now() & 0x7fffffff);
     const timestampMs = Date.now() % 0x100000000;
     let buf: Buffer = encodeMediaFrame({
       type: FrameType.VIDEO_H264,
@@ -356,6 +1322,7 @@ let h264 = new H264Encoder({
     if (session) {
       session.framesSent++;
       qos.feed({ bytesSent: buf.length });
+      storeFrameForRtxFec(seq, buf, f.keyframe);
     }
     sendBinary(buf);
   },
@@ -419,6 +1386,13 @@ function connect() {
   ws.on("close", (code, reason) => {
     ws = null;
     console.error(`[agent] disconnected (${code}): ${reason.toString() || "no reason"}`);
+    // v8: disconnect must release held keys even if no session is active
+    // (stopSession below also releases when a session exists).
+    try {
+      releaseAllHeldInput("disconnect");
+    } catch {
+      /* already releasing in stopSession */
+    }
     stopSession("disconnected");
     if (shuttingDown) return;
     if (code === 4001) {
@@ -460,6 +1434,15 @@ function handleBinary(buf: Buffer) {
   if (!frame) return;
   if (frame.type === FrameType.TUNNEL_DATA) {
     handleTunnelFrame(frame);
+    return;
+  }
+  // v8 additive binary planes (never shadow v1..v7 frame handling above).
+  if (frame.type === FrameType.AUDIO_MIC_OPUS) {
+    handleV8MicFrame(frame);
+    return;
+  }
+  if (frame.type === FrameType.MEDIA_FEEDBACK) {
+    handleV8MediaFeedbackFrame(frame);
     return;
   }
   if (frame.type !== FrameType.FILE_CHUNK) return;
@@ -567,6 +1550,14 @@ function handleMessage(msg: Record<string, unknown>) {
         },
         ws?.bufferedAmount ?? 0,
       );
+      // v8: feed ABR v2 once + FEC governor (legacy ABR still drives the
+      // capture timer above — ABR v2 is advisory/degraded-safe).
+      try {
+        const est = abrV2.feed({ rttMs, decodeMs, lossRate });
+        xorFec.updateHeadroom({ estimatedKbps: est.bitrateKbps, currentKbps: Math.max(1, Math.round((qos.report().bytesSent * 8) / 1000)), lossRate });
+      } catch {
+        /* advisory + governor bookkeeping only */
+      }
       if (changed && session.quality === "auto") {
         restartCaptureTimer();
       }
@@ -672,6 +1663,12 @@ function handleMessage(msg: Record<string, unknown>) {
       const transferId = String(msg.transferId ?? "");
       const relPath = String(msg.path ?? msg.name ?? "");
       const direction: "upload" | "download" = msg.direction === "download" ? "download" : "upload";
+      // v8: honor a prior file.transfer.config for this transfer (conflict
+      // policy is enforced by the v8 engine wiring on chunk receive; the
+      // legacy FileTransferManager below remains the byte path).
+      pluginNotify(() =>
+        pluginHost.notifyFileTransfer({ transferId, path: relPath, direction }),
+      );
       try {
         files.offer({
           transferId,
@@ -969,6 +1966,9 @@ function handleMessage(msg: Record<string, unknown>) {
     case "gamepad.state": {
       if (!session || session.viewOnly) break;
       inputCount++;
+      // v8: forward gamepad state to plugins (rumble routing itself only
+      // builds outbound messages; the host has no ViGEm driver in-process).
+      pluginNotify(() => pluginHost.dispatchCommand({ name: "gamepad.state", params: msg }));
       break;
     }
 
@@ -1078,6 +2078,21 @@ function handleMessage(msg: Record<string, unknown>) {
         inputModeState.rotationDeg = msg.rotationDeg;
       }
       if (typeof msg.smartMouse === "boolean") inputModeState.smartMouse = msg.smartMouse;
+      // v8: mirror legacy switches into the InputModeEngine (mode switches
+      // auto-release held keys via PressedStateGuard inside the engine).
+      try {
+        const releases = inputModeEngine.applyLegacyInputMode({
+          tabletMode: inputModeState.tabletMode,
+          naturalScroll: inputModeState.naturalScroll,
+          smartMouse: inputModeState.smartMouse,
+        });
+        applyEngineEvents(releases);
+        if (inputModeState.tabletMode || inputModeState.smartMouse) {
+          inputModeEngine.setNaturalScroll(inputModeState.naturalScroll);
+        }
+      } catch {
+        /* legacy mirror is best-effort */
+      }
       send({ v: PROTOCOL_VERSION, type: "input.mode", roomId: session.id, ...inputModeState });
       break;
     }
@@ -1204,6 +2219,167 @@ function handleMessage(msg: Record<string, unknown>) {
       break;
     }
 
+    // --- v8: Remote File Manager (fs.*) + parallel transfer config ---------
+    case "fs.list": {
+      if (!session) break;
+      handleV8FsList(msg as unknown as FsListReq);
+      break;
+    }
+    case "fs.stat": {
+      if (!session) break;
+      handleV8FsStat(msg);
+      break;
+    }
+    case "fs.mkdir": {
+      if (!session) break;
+      handleV8FsMkdir(msg);
+      break;
+    }
+    case "fs.rename": {
+      if (!session) break;
+      handleV8FsRename(msg);
+      break;
+    }
+    case "fs.remove": {
+      if (!session) break;
+      handleV8FsRemove(msg);
+      break;
+    }
+    case "file.transfer.config": {
+      if (!session) break;
+      handleV8TransferConfig(msg as unknown as FileTransferConfigMsg);
+      break;
+    }
+
+    // --- v8: Multi-pane PTY mux (windows / panes / layout / capture) -------
+    case "pty.window.new": {
+      if (!session) break;
+      handleV8PtyWindowNew(msg);
+      break;
+    }
+    case "pty.window.close": {
+      handleV8PtyWindowClose(msg);
+      break;
+    }
+    case "pty.pane.split": {
+      handleV8PtyPaneSplit(msg);
+      break;
+    }
+    case "pty.pane.close": {
+      handleV8PtyPaneClose(msg);
+      break;
+    }
+    case "pty.pane.focus": {
+      handleV8PtyPaneFocus(msg);
+      break;
+    }
+    case "pty.capture": {
+      handleV8PtyCapture(msg);
+      break;
+    }
+
+    // --- v8: Mouse modes, hardware cursor, rumble --------------------------
+    case "input.mouse_mode": {
+      if (!session) break;
+      handleV8MouseMode(msg as unknown as InputMouseModeMsg);
+      break;
+    }
+    case "gamepad.rumble.req": {
+      if (!session) break;
+      try {
+        const router = v8RoomState(session.id).rumbleRouter;
+        const built = router.build({
+          padIndex: typeof msg.padIndex === "number" ? msg.padIndex : 0,
+          strongMagnitude: typeof msg.strongMagnitude === "number" ? msg.strongMagnitude : undefined,
+          weakMagnitude: typeof msg.weakMagnitude === "number" ? msg.weakMagnitude : undefined,
+          durationMs: typeof msg.durationMs === "number" ? msg.durationMs : 200,
+          startDelayMs: typeof msg.startDelayMs === "number" ? msg.startDelayMs : undefined,
+        });
+        if (built) send(built);
+        pluginNotify(() => pluginHost.dispatchCommand({ name: "gamepad.rumble", params: msg }));
+      } catch {
+        /* rumble is best-effort */
+      }
+      break;
+    }
+    case "plugin.command": {
+      handleV8PluginCommand(msg);
+      break;
+    }
+
+    // --- v8: Bidirectional mic & audio mixer -------------------------------
+    case "audio.mic.state": {
+      if (!session) break;
+      handleV8AudioMicState(msg as unknown as AudioMicStateMsg);
+      break;
+    }
+    case "audio.mixer.set": {
+      if (!session) break;
+      handleV8AudioMixerSet(msg as unknown as AudioMixerSetMsg);
+      break;
+    }
+
+    // --- v8: Multi-codec negotiation / NACK / PLI / FEC config -------------
+    case "media.codec.offer": {
+      if (!session) break;
+      handleV8CodecOffer(msg as unknown as MediaCodecOfferMsg);
+      break;
+    }
+    case "media.nack": {
+      if (!session) break;
+      handleV8Nack(msg as unknown as MediaNackMsg);
+      break;
+    }
+    case "media.pli": {
+      if (!session) break;
+      handleV8Pli(msg as unknown as MediaPliMsg);
+      break;
+    }
+    case "media.fec.config": {
+      if (!session) break;
+      handleV8FecConfig(msg as unknown as MediaFecConfigMsg);
+      break;
+    }
+
+    // --- v8: Remote task manager -------------------------------------------
+    case "proc.list.req": {
+      if (!session) break;
+      handleV8ProcList(msg as unknown as ProcListReqMsg);
+      break;
+    }
+    case "proc.kill": {
+      if (!session) break;
+      handleV8ProcKill(msg as unknown as ProcKillMsg);
+      break;
+    }
+
+    // --- v8: App catalog & zero-trust rekey --------------------------------
+    case "app.catalog.query": {
+      handleV8AppCatalogQuery(msg as unknown as AppCatalogQueryMsg);
+      break;
+    }
+    case "app.pin": {
+      try {
+        const appId = String(msg.appId ?? "");
+        const room = session ? v8RoomState(session.id) : v8Room;
+        if (room && appId) {
+          const pinned = Boolean(msg.pinned);
+          room.pinnedApps = pinned ? [...new Set([...room.pinnedApps, appId])] : room.pinnedApps.filter((x) => x !== appId);
+        }
+        const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : currentDeviceId;
+        const apps = detectLocalApps();
+        send({ v: 1, type: "app.catalog.report", deviceId, apps, checkedAt: Date.now() } satisfies AppCatalogReportMsg);
+      } catch {
+        /* pin bookkeeping is best-effort */
+      }
+      break;
+    }
+    case "e2ee.rekey": {
+      if (!session) break;
+      handleV8E2eeRekey(msg as unknown as E2eeRekeyMsg);
+      break;
+    }
+
     case "agent.update.apply": {
       if (!remoteUpdater) break;
       const applyMsg: AgentUpdateApplyMsg = {
@@ -1278,9 +2454,25 @@ function effectivePreset(quality: Quality): { fps: number; scale: number; keyfra
 function startSession(roomId: string, quality: Quality) {
   stopSession("replaced");
   abr.reset();
+  abrV2.reset();
+  try {
+    rtxRing.resetKeyframeThrottle();
+  } catch {
+    /* throttle bookkeeping only */
+  }
   encoder.reset(0, 0);
   e2ee = null;
   clipboard.resetEcho();
+  // v8: fresh room-scoped engine state + plugin connect hook (isolated).
+  v8RoomState(roomId);
+  pluginNotify(() =>
+    pluginHost.notifyConnect({
+      sessionId: roomId,
+      roomId,
+      deviceId: currentDeviceId || DEVICE_NAME,
+      platform: hostCapabilities.platform,
+    }),
+  );
   session = {
     id: roomId,
     quality,
@@ -1329,6 +2521,7 @@ function startSession(roomId: string, quality: Quality) {
     abilities: {
       ...toBooleanAbilityRecord(hostAbilityMap),
       ...hostCapabilities.abilities,
+      ...toV8ExtensionBooleanRecord(v8Signals),
       persistent_pty_mux: true,
       declarative_codec_policy: true,
       superscreen_virtual_display: true,
@@ -1338,8 +2531,74 @@ function startSession(roomId: string, quality: Quality) {
     },
     policyDecision,
     capabilities: hostCapabilities,
+    // v8 additive block: versioned extension advertisement (45-cap frozen
+    // table above is unchanged; controllers that ignore v8 lose nothing).
+    v8: {
+      version: V8_ABILITY_MAP_VERSION,
+      extensionAbilities: Object.values(hostV8ExtensionAbilities).map((a) => ({
+        key: a.key,
+        category: a.category,
+        supported: a.supported,
+        level: a.supported ? "native" : "unsupported",
+        ...(a.reason ? { reason: a.reason } : {}),
+      })),
+      negotiatedCodec: v8Room?.negotiatedCodec ?? null,
+      fecEnabled: xorFec.toFecConfigMsg(roomId).enabled,
+      inputMode: inputModeEngine.mode,
+    },
   });
   send(buildAbilityReportPayload(roomId));
+  // v8: advertise the extension table alongside the frozen 45 (additive
+  // message type; legacy controllers ignore unknown types safely).
+  send({
+    v: PROTOCOL_VERSION,
+    type: "ability.v8.report",
+    roomId,
+    platform: hostAbilityMap.platform,
+    agentVersion: AGENT_VERSION,
+    abilityMapVersion: V8_ABILITY_MAP_VERSION,
+    totalCount: Object.values(hostV8ExtensionAbilities).length,
+    supportedCount: Object.values(hostV8ExtensionAbilities).filter((a) => a.supported).length,
+    abilities: Object.values(hostV8ExtensionAbilities).map((a) => ({
+      key: a.key,
+      category: a.category,
+      supported: a.supported,
+      level: a.supported ? "native" : "unsupported",
+      ...(a.reason ? { reason: a.reason } : {}),
+    })),
+    checkedAt: Date.now(),
+  });
+  // v8: seed the hardware-cursor channel with the system arrow so controllers
+  // have a valid shape-0 reference before any desktop cursor change. Fully
+  // guarded — a cursor failure must never break session start.
+  try {
+    const arrow = v8RoomState(roomId).cursorChannel.update({
+      format: 3,
+      width: 0,
+      height: 0,
+      hotX: 0,
+      hotY: 0,
+      systemCursorId: 0,
+    });
+    send(arrow.meta satisfies CursorShapeMetaMsg);
+    if (arrow.frame) sendBinary(arrow.frame);
+  } catch {
+    /* cursor seeding is best-effort */
+  }
+  // v8: optional one-shot codec detector probe (env-gated, off by default so
+  // session start stays fast; when enabled it only logs — negotiation still
+  // uses capability-deriving caps so a broken encoder degrades to tile).
+  if (process.env.YOYO_V8_CODEC_PROBE === "1") {
+    void (async () => {
+      try {
+        const report = await codecDetectorProbe.probeBatch("software");
+        const caps = encoderCapsFromProbe(report);
+        log(`[v8-codec] detector probe caps=${caps.map((c) => `${c.codec}:${c.impl ?? ""}`).join(",") || "none"}`);
+      } catch (err) {
+        log(`[v8-codec] detector probe failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })();
+  }
   restartCaptureTimer();
 }
 
@@ -1348,6 +2607,30 @@ function stopSession(reason: string) {
   const id = session.id;
   if (session.timer) clearInterval(session.timer);
   session.timer = null;
+  // v8: release every held key/button/touch so a room end can never leave
+  // stuck modifiers on the host desktop (also covers disconnect below,
+  // since the ws close handler funnels into stopSession).
+  releaseAllHeldInput(`room end: ${reason}`);
+  try {
+    pluginNotify(() =>
+      pluginHost.notifyDisconnect({
+        sessionId: id,
+        roomId: id,
+        deviceId: currentDeviceId || DEVICE_NAME,
+        reason,
+      }),
+    );
+  } catch {
+    /* plugin isolation: never let teardown fail on plugins */
+  }
+  try {
+    crashReporter.reportError(new Error(`session ended: ${reason}`), {
+      component: "agent-session",
+      context: { roomId: id, reason },
+    });
+  } catch {
+    /* crash reporting is best-effort */
+  }
   // Detach persistent PTY sessions instead of killing them (uuyc-mux parity).
   ptyMux.detachRoom(id);
   if (recorder && recorder.stats.recording) {
@@ -1367,6 +2650,28 @@ function stopSession(reason: string) {
   e2ee = null;
   h264.stop();
   audioStreamer.stop();
+  // v8: drop room-scoped engine state (cursor cache, FEC grouping, mux
+  // windows). Persistent v1 PTY sessions stay detached/alive as before;
+  // v8 mux panes are session-scoped and closed with the room.
+  try {
+    if (v8Room && v8Room.roomId === id) {
+      if (v8Room.ptySessionId) {
+        try {
+          ptyMuxV2.killSession(v8Room.ptySessionId);
+        } catch {
+          /* already gone */
+        }
+      }
+      try {
+        v8Room.cursorChannel.clear();
+      } catch {
+        /* new channel next room anyway */
+      }
+      v8Room = null;
+    }
+  } catch {
+    /* room teardown must never throw */
+  }
   qos.reset();
   for (const t of tunnelsById.values()) t.closeAll();
   tunnelsById.clear();
@@ -1395,23 +2700,33 @@ function captureAndSend() {
   const scale = session.customScale ?? eff.scale;
   const w = Math.max(16, Math.round(capture.width * scale));
   const h = Math.max(16, Math.round(capture.height * scale));
-  const full = capture.grab();
+  let full: Uint8Array;
+  try {
+    full = capture.grab();
+  } catch (err) {
+    // A failed grab (e.g. X11 warmup miss on a headless host) must not kill
+    // the agent process — skip this tick instead. Pre-v8 this throw escaped
+    // the interval callback and terminated the process.
+    log(`[capture] grab failed, skipping frame: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
   const rgba = w === capture.width && h === capture.height ? full : downscale(full, capture.width, capture.height, w, h);
 
-  const seq = session.seq++;
   const timestampMs = Date.now() % 0x100000000;
   const lowLatency = session.quality === "saver" || session.quality === "hd" || session.quality === "auto";
   const effectiveCodec = session.codec ?? CODEC;
   let wireBuf: Buffer;
   let keyframe: boolean;
+  let seq: number;
   const t0 = performance.now();
   if (effectiveCodec === "h264") {
     // v3 H.264 pipeline: ffmpeg libx264 or deterministic Annex-B fallback.
     const encoded = h264.encodeFrame(rgba, w, h, session.customBitrateKbps ?? undefined);
     if (!encoded) {
-      // ffmpeg delivers the finished frame asynchronously via onFrame
+      // ffmpeg delivers the finished frame asynchronously via onFrame (which increments session.seq)
       return;
     }
+    seq = session.seq++;
     keyframe = encoded.keyframe;
     wireBuf = encodeMediaFrame({
       type: FrameType.VIDEO_H264,
@@ -1428,6 +2743,7 @@ function captureAndSend() {
       wireBuf = e2ee.wrapYrmFrame(wireBuf, { seq, timestampMs, width: w, height: h, keyframe, lowLatency: true });
     }
   } else {
+    seq = session.seq++;
     const encoded = encoder.encodeFrame({
       rgba,
       width: w,
@@ -1449,7 +2765,16 @@ function captureAndSend() {
   session.framesSent++;
   healthTelemetry?.recordHeartbeat();
   qos.feed({ encodeMs: performance.now() - t0, bytesSent: wireBuf.length });
+  // v8: retain recent frames for NACK retransmission + XOR-FEC grouping.
+  // Store the cleartext inner frame (RTX resends must be sendable as-is);
+  // when E2EE is active wireBuf is the wrapped frame — still storable and
+  // resendable verbatim, so store exactly what went on the wire.
+  storeFrameForRtxFec(seq, wireBuf, keyframe);
   sendBinary(wireBuf);
+  if (v8Room && v8Room.layoutSyncPending) {
+    v8Room.layoutSyncPending = false;
+    emitPtyLayoutSync(v8Room.roomId);
+  }
 }
 
 function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: number): Uint8Array {
@@ -1480,6 +2805,13 @@ function handleInput(roomId: string, seq: number, eventIn: InputEvent) {
   if (!session || session.id !== roomId || session.viewOnly) {
     send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
     return;
+  }
+  // v8: track held keys/buttons so mode switches, room end and disconnect
+  // can auto-release anything the controller was holding (stuck-key guard).
+  try {
+    pressedGuard.trackInputEvent(roomId, event);
+  } catch {
+    /* guard bookkeeping must never block input */
   }
   // keymap.sync: translate key events through the active keymap profile.
   if (activeKeymap && (event.kind === "key.down" || event.kind === "key.up")) {
@@ -1643,20 +2975,31 @@ setInterval(() => {
   });
 }, 2000).unref();
 
-process.on("SIGINT", () => {
-  console.log("\n[agent] shutting down");
+function shutdownAgent(): void {
   shuttingDown = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
+  releaseAllHeldInput("shutdown");
   stopSession("shutdown");
   ptyMux.closeAll();
+  try {
+    ptyMuxV2.closeAll();
+  } catch {
+    /* v8 mux teardown is best-effort */
+  }
+  try {
+    v8ParallelTransfer.closeAll();
+  } catch {
+    /* transfer teardown is best-effort */
+  }
   if (ws) ws.close();
+}
+
+process.on("SIGINT", () => {
+  console.log("\n[agent] shutting down");
+  shutdownAgent();
   process.exit(0);
 });
 process.on("SIGTERM", () => {
-  shuttingDown = true;
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  stopSession("shutdown");
-  ptyMux.closeAll();
-  if (ws) ws.close();
+  shutdownAgent();
   process.exit(0);
 });

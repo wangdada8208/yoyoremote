@@ -8,6 +8,7 @@
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/v6-uu.css" />
+  <link rel="stylesheet" href="/v8-styles.css" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 </head>
 <body>
@@ -201,6 +202,16 @@
         </div>
       </div>
       <button type="button" id="uu-floating-pill" class="uu-floating-pill is-hidden" hidden title="展开远程工具栏">⚡ YoYo 工具栏</button>
+      <div id="v8-watermark-layer" class="v8-watermark-layer" aria-hidden="true"></div>
+      <div id="v8-cursor-layer" class="v8-cursor-layer" aria-hidden="true"></div>
+      <div id="v8-viewport-controls" class="v8-viewport-controls" aria-label="画面缩放与画中画控制台">
+        <button type="button" class="btn small" id="btn-v8-zoom-fit" title="适应窗口">适应</button>
+        <button type="button" class="btn small" id="btn-v8-zoom-actual" title="100% 原始尺寸">100%</button>
+        <button type="button" class="btn small" id="btn-v8-zoom-in" title="放大">＋</button>
+        <button type="button" class="btn small" id="btn-v8-zoom-out" title="缩小">－</button>
+        <span class="v8-zoom-readout" id="v8-zoom-readout">100%</span>
+        <button type="button" class="btn small" id="btn-v8-pip" title="画中画迷你窗">PiP</button>
+      </div>
       <div id="session-overlay" class="overlay">等待画面…</div>
 
       <!-- 虚拟手柄叠加层（游戏模式） -->
@@ -299,6 +310,12 @@
         <button type="button" class="drawer-tab-btn" data-drawer="tunnel" title="端口映射">🔌</button>
         <button type="button" class="drawer-tab-btn" data-drawer="chat" title="会话协作聊天">💬<span class="chat-badge" id="chat-unread-badge" hidden>0</span></button>
         <button type="button" class="drawer-tab-btn" data-drawer="qos" title="延迟诊断 / 中转节点 / 7档画质">📡</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="fs-v8" title="双栏文件管理 (v8)">🗂</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="mux-v8" title="分屏终端 (v8)">🧩</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="fleet-v8" title="设备墙与远端应用坞 (v8)">🌐</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="assist-v8" title="访客快速协助 (v8)">🛟</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="keymap-v8" title="键位工作室 v2 (v8)">⌘</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="pro-v8" title="Pro 控制 / 任务管理 / 麦克风 / 零信任 (v8)">⚙</button>
       </div>
       <div class="drawer-panel" id="drawer-monitor" hidden>
         <div class="drawer-title">多显示器切换</div>
@@ -362,6 +379,32 @@
         <div id="v7-relay-selector"></div>
         <div class="drawer-subtitle">7档画质 / 144Hz 自定义</div>
         <div id="v7-quality-panel"></div>
+      </div>
+      <div class="drawer-panel drawer-fs-v8" id="drawer-fs-v8" hidden>
+        <div class="drawer-title">双栏文件管理 (v8)</div>
+        <div id="v8-file-manager-root"></div>
+      </div>
+      <div class="drawer-panel drawer-mux-v8" id="drawer-mux-v8" hidden>
+        <div class="drawer-title">分屏终端 (v8)</div>
+        <div id="v8-terminal-mux-root"></div>
+      </div>
+      <div class="drawer-panel drawer-fleet-v8" id="drawer-fleet-v8" hidden>
+        <div class="drawer-title">设备墙与远端应用 (v8)</div>
+        <div id="v8-fleet-wall-root"></div>
+        <div class="drawer-subtitle">远端应用坞</div>
+        <div id="v8-remoteapp-dock-root"></div>
+      </div>
+      <div class="drawer-panel drawer-assist-v8" id="drawer-assist-v8" hidden>
+        <div class="drawer-title">访客快速协助 (v8)</div>
+        <div id="v8-guest-assist-root"></div>
+      </div>
+      <div class="drawer-panel drawer-keymap-v8" id="drawer-keymap-v8" hidden>
+        <div class="drawer-title">键位工作室 v2 (v8)</div>
+        <div id="v8-keymap-studio-root"></div>
+      </div>
+      <div class="drawer-panel drawer-pro-v8" id="drawer-pro-v8" hidden>
+        <div class="drawer-title">Pro 控制 · 任务管理 · 麦克风 · 零信任 (v8)</div>
+        <div id="v8-pro-controls-root"></div>
       </div>
     </div>
 
@@ -660,6 +703,19 @@
   <script src="/v7-collab.js"></script>
   <script src="/v7-replay-ui.js"></script>
   <script src="/v7-qos-relay.js"></script>
+  <!-- v8 UMD studios (classic scripts): window.YoYoBridge / YoYoFileManagerV8 / YoYoTerminalMuxV8 -->
+  <script src="/v8-bridge.js" defer></script>
+  <script src="/v8-file-manager.js" defer></script>
+  <script src="/v8-terminal-mux.js" defer></script>
+  <!-- v8 ES-module studios (type="module" required — `export` at EOF would be a
+       SyntaxError as classic scripts; each also sets its window.YoYo*V8 global).
+       Module execution is deferred by spec, so app.js (classic, below) must
+       tolerate their absence and bind lazily — see bindV8Features() in app.js. -->
+  <script type="module" src="/v8-fleet-wall.js"></script>
+  <script type="module" src="/v8-guest-assist.js"></script>
+  <script type="module" src="/v8-watermark.js"></script>
+  <script type="module" src="/v8-keymap-studio.js"></script>
+  <script type="module" src="/v8-pro-controls.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

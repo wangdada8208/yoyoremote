@@ -362,6 +362,11 @@ function handleControl(msg) {
           console.warn("[v3] qos update failed:", err);
         }
       }
+      if (state.v7DelayWindow && typeof state.v7DelayWindow.update === "function") {
+        try {
+          state.v7DelayWindow.update(msg);
+        } catch {}
+      }
       break;
     case "capabilities.report":
       if (state.v3Qos && typeof state.v3Qos.setAbilities === "function") {
@@ -406,6 +411,9 @@ function handleControl(msg) {
       break;
     case "clipboard.sync":
       if (state.drawers) state.drawers.setRemoteClipboard(msg.text || "");
+      if (state.v7ClipHistory && typeof msg.text === "string" && msg.text.length > 0) {
+        state.v7ClipHistory.push({ kind: "text", text: msg.text, label: msg.text.slice(0, 80) });
+      }
       break;
     case "clipboard.image": {
       const imgEl = document.getElementById("clipboard-remote-img");
@@ -414,6 +422,16 @@ function handleControl(msg) {
         imgEl.src = `data:${mime};base64,${msg.base64}`;
         imgEl.hidden = false;
         toast("已识别远端图片剪贴板内容");
+        if (state.v7ClipHistory) {
+          state.v7ClipHistory.push({ kind: "image", mime, base64: msg.base64, sha256: msg.sha256, label: `图片 (${mime})` });
+        }
+      }
+      break;
+    }
+    case "clipboard.files": {
+      if (state.v7ClipHistory && Array.isArray(msg.files) && msg.files.length > 0) {
+        const label = msg.files.map((f) => f.name).join(", ");
+        state.v7ClipHistory.push({ kind: "file", files: msg.files, sha256: msg.sha256, label });
       }
       break;
     }
@@ -550,6 +568,91 @@ function handleControl(msg) {
       if (tm && typeof msg.tabletMode === "boolean") tm.checked = msg.tabletMode;
       const sm = document.getElementById("chk-smart-mouse");
       if (sm && typeof msg.smartMouse === "boolean") sm.checked = msg.smartMouse;
+      break;
+    }
+    case "chat.message": {
+      if (state.v7Chat && typeof state.v7Chat.receiveMessage === "function") {
+        state.v7Chat.receiveMessage({
+          msgId: msg.msgId,
+          sender: msg.senderName || msg.sender || "远端",
+          text: msg.text || "",
+          timestampMs: msg.timestamp || Date.now(),
+        });
+      }
+      break;
+    }
+    case "diag.latency": {
+      if (state.v7DelayWindow && typeof state.v7DelayWindow.update === "function") {
+        const reasonMap = {
+          healthy: "healthy",
+          host_cpu_encode: "encoder_slow",
+          host_gpu_capture: "encoder_slow",
+          client_decode: "decoder_slow",
+          local_wifi: "packet_loss",
+          isp_congestion: "high_rtt",
+          relay_overload: "relay_congested",
+        };
+        state.v7DelayWindow.update({
+          delayReason: reasonMap[msg.rootCause] || "healthy",
+          rttMs: msg.totalRttMs,
+          encodeMs: msg.encodeMs,
+          decodeMs: msg.decodeMs,
+          lossRate: typeof msg.lossPct === "number" ? msg.lossPct / 100 : 0,
+          fps: msg.fps,
+          bitrateKbps: msg.bitrateKbps,
+        });
+      }
+      break;
+    }
+    case "relay.nodes": {
+      if (state.v7RelaySelector && Array.isArray(msg.nodes)) {
+        state.v7RelaySelector.setNodes(
+          msg.nodes.map((n) => ({
+            id: n.id,
+            region: n.region || n.label || n.id,
+            rttMs: n.rttMs,
+            load: typeof n.loadPct === "number" ? n.loadPct / 100 : 0,
+            healthy: n.available !== false,
+          })),
+          msg.currentNodeId,
+        );
+      }
+      break;
+    }
+    case "relay.switch.ack": {
+      if (msg.message) toast(msg.message);
+      break;
+    }
+    case "ability.report": {
+      state.v7AbilityReport = msg;
+      const abEl = document.getElementById("hud-abilities");
+      if (abEl && typeof msg.totalCount === "number") {
+        abEl.setAttribute("data-ability-count", `${msg.supportedCount}/${msg.totalCount}`);
+      }
+      break;
+    }
+    case "gamepad.rumble": {
+      try {
+        const pads = typeof navigator !== "undefined" && navigator.getGamepads ? navigator.getGamepads() : [];
+        const pad = pads && pads[msg.padIndex || 0];
+        if (pad && pad.vibrationActuator && typeof pad.vibrationActuator.playEffect === "function") {
+          pad.vibrationActuator.playEffect("dual-rumble", {
+            startDelay: msg.startDelayMs || 0,
+            duration: msg.durationMs || 200,
+            strongMagnitude: msg.strongMagnitude || 0.5,
+            weakMagnitude: msg.weakMagnitude || 0.5,
+          });
+        }
+      } catch {}
+      break;
+    }
+    case "agent.health": {
+      state.v7LastAgentHealth = msg;
+      break;
+    }
+    case "agent.update.status": {
+      state.v7LastUpdateStatus = msg;
+      if (msg.message) toast(`[更新:${msg.stage}] ${msg.message}`);
       break;
     }
     case "error":
@@ -2216,6 +2319,195 @@ function bindV6Features() {
   }
 }
 
+function bindV7Features() {
+  // 1. In-session collaboration chat + multi-entry clipboard history
+  if (window.YoYoCollab) {
+    if (typeof window.YoYoCollab.SessionChatPanel === "function") {
+      try {
+        state.v7Chat = new window.YoYoCollab.SessionChatPanel({
+          doc: document,
+          listEl: document.getElementById("chat-list"),
+          inputEl: document.getElementById("chat-input"),
+          sendBtnEl: document.getElementById("btn-chat-send"),
+          badgeEl: document.getElementById("chat-unread-badge"),
+          selfName: state.username || "主控端",
+          open: false,
+          hooks: {
+            sendChat: (payload) => {
+              if (!state.roomId) return;
+              send({
+                v: 1,
+                type: "chat.message",
+                roomId: state.roomId,
+                msgId: payload.msgId,
+                senderId: state.username || "controller",
+                senderName: payload.sender || state.username || "主控端",
+                senderRole: "controller",
+                text: payload.text,
+                timestamp: payload.timestampMs || Date.now(),
+              });
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v7] SessionChatPanel unavailable:", err);
+      }
+    }
+
+    if (typeof window.YoYoCollab.ClipboardHistory === "function") {
+      try {
+        state.v7ClipHistory = new window.YoYoCollab.ClipboardHistory({
+          doc: document,
+          listEl: document.getElementById("clipboard-history-list"),
+          hooks: {
+            onResend: (entry) => {
+              if (!state.roomId || !entry) return;
+              if (entry.kind === "text" && entry.text) {
+                send({ v: 1, type: "clipboard.sync", roomId: state.roomId, direction: "to_agent", text: entry.text });
+                toast("已重发历史文本到远端剪贴板");
+              } else if (entry.kind === "image" && entry.base64) {
+                send({
+                  v: 1,
+                  type: "clipboard.image",
+                  roomId: state.roomId,
+                  direction: "to_agent",
+                  mime: entry.mime || "image/png",
+                  base64: entry.base64,
+                  sha256: entry.sha256 || "",
+                });
+                toast("已重发历史图片到远端剪贴板");
+              }
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v7] ClipboardHistory unavailable:", err);
+      }
+    }
+  }
+
+  // 2. Interactive .yrmrec Replay Modal Controller
+  if (window.YoYoReplayUI && typeof window.YoYoReplayUI.ReplayModalController === "function") {
+    try {
+      state.v7ReplayModal = new window.YoYoReplayUI.ReplayModalController({
+        doc: document,
+        modalEl: document.getElementById("replay-modal"),
+        player: state.v6RecordingPlayer || null,
+      });
+    } catch (err) {
+      console.warn("[v7] ReplayModalController unavailable:", err);
+    }
+  }
+  document.getElementById("btn-replay")?.addEventListener("click", () => {
+    const modal = document.getElementById("replay-modal");
+    if (modal) modal.hidden = false;
+  });
+  document.getElementById("replay-file-input")?.addEventListener("change", async (ev) => {
+    const file = ev.target && ev.target.files && ev.target.files[0];
+    if (!file || !state.v7ReplayModal) return;
+    try {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const res = await state.v7ReplayModal.loadBuffer(buf, { fileName: file.name });
+      if (!res || !res.ok) toast(`录像加载失败: ${res?.error || "格式无效"}`);
+    } catch (err) {
+      toast(`录像读取失败: ${err?.message || err}`);
+    }
+  });
+
+  // 3. DelayReasonWindow + RelayNodeSelector + 7-tier CustomQualityPanel
+  if (window.YoYoQosRelay) {
+    if (typeof window.YoYoQosRelay.DelayReasonWindow === "function") {
+      try {
+        state.v7DelayWindow = new window.YoYoQosRelay.DelayReasonWindow({
+          doc: document,
+          containerEl: document.getElementById("v7-delay-window"),
+          visible: true,
+          hooks: {
+            onOptimize: (reason) => {
+              if (!state.roomId) return;
+              if (reason === "high_rtt" || reason === "relay_congested") {
+                send({ v: 1, type: "relay.nodes", roomId: state.roomId });
+                toast("正在拉取低延迟中转节点…");
+              } else {
+                send({ v: 1, type: "room.quality", roomId: state.roomId, quality: "auto" });
+                toast("已切换为自动(ABR)智能优化画质");
+              }
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v7] DelayReasonWindow unavailable:", err);
+      }
+    }
+
+    if (typeof window.YoYoQosRelay.RelayNodeSelector === "function") {
+      try {
+        state.v7RelaySelector = new window.YoYoQosRelay.RelayNodeSelector({
+          doc: document,
+          containerEl: document.getElementById("v7-relay-selector"),
+          hooks: {
+            onSelectNode: (targetNodeId) => {
+              if (!state.roomId) return;
+              send({ v: 1, type: "relay.switch", roomId: state.roomId, targetNodeId, reason: "manual" });
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v7] RelayNodeSelector unavailable:", err);
+      }
+    }
+
+    if (typeof window.YoYoQosRelay.CustomQualityPanel === "function") {
+      try {
+        state.v7QualityPanel = new window.YoYoQosRelay.CustomQualityPanel({
+          doc: document,
+          containerEl: document.getElementById("v7-quality-panel"),
+          hooks: {
+            onSelectTier: (tier) => {
+              if (!state.roomId) return;
+              const mappedTier = tier === "eco" ? "smooth" : tier === "custom" ? "esports144" : tier;
+              send({ v: 1, type: "quality.custom", roomId: state.roomId, tier: mappedTier });
+            },
+            onApplyCustom: (preset) => {
+              if (!state.roomId) return;
+              send({
+                v: 1,
+                type: "quality.custom",
+                roomId: state.roomId,
+                tier: preset.fps >= 120 ? "esports144" : "master",
+                fps: preset.fps,
+                bitrateKbps: preset.bitrateKbps,
+                scale: preset.scale,
+                lowLatencyMode: preset.fps >= 90,
+              });
+              toast(`已应用自定义画质: ${preset.fps}fps / ${(preset.bitrateKbps / 1000).toFixed(1)}Mbps`);
+            },
+          },
+        });
+      } catch (err) {
+        console.warn("[v7] CustomQualityPanel unavailable:", err);
+      }
+    }
+  }
+
+  // Sync drawer tab transitions for v7 chat unread badge & relay node fetch
+  const tabs = document.getElementById("drawer-tabs");
+  if (tabs) {
+    tabs.addEventListener("click", (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest("[data-drawer]") : null;
+      if (!btn) return;
+      const which = btn.getAttribute("data-drawer");
+      if (state.v7Chat) {
+        const panel = document.getElementById("drawer-chat");
+        state.v7Chat.setOpen(which === "chat" && panel ? !panel.hidden : false);
+      }
+      if (which === "qos" && state.roomId) {
+        send({ v: 1, type: "relay.nodes", roomId: state.roomId });
+      }
+    });
+  }
+}
+
 // ---------------------------------------------------------------------------
 // boot
 // ---------------------------------------------------------------------------
@@ -2223,6 +2515,7 @@ function bindV6Features() {
 initDeviceGroupsBar();
 bindV3Features();
 bindV6Features();
+bindV7Features();
 renderDeviceGroups();
 
 if (state.token) {

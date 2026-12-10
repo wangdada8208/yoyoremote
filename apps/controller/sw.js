@@ -11,7 +11,7 @@
 
 "use strict";
 
-const VERSION = "v6-uu-1";
+const VERSION = "v7-uu-1";
 const STATIC_CACHE = `yoyo-static-${VERSION}`;
 const RUNTIME_CACHE = `yoyo-runtime-${VERSION}`;
 
@@ -28,6 +28,9 @@ const SHELL_ASSETS = [
   "/v4-pro.js",
   "/v6-annotate.js",
   "/v6-uu-ux.js",
+  "/v7-collab.js",
+  "/v7-replay-ui.js",
+  "/v7-qos-relay.js",
   "/app.js",
   "/manifest.json",
 ];

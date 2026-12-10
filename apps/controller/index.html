@@ -297,6 +297,8 @@
         <button type="button" class="drawer-tab-btn" data-drawer="files" title="文件传输">📁</button>
         <button type="button" class="drawer-tab-btn" data-drawer="terminal" title="远程终端">⌨</button>
         <button type="button" class="drawer-tab-btn" data-drawer="tunnel" title="端口映射">🔌</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="chat" title="会话协作聊天">💬<span class="chat-badge" id="chat-unread-badge" hidden>0</span></button>
+        <button type="button" class="drawer-tab-btn" data-drawer="qos" title="延迟诊断 / 中转节点 / 7档画质">📡</button>
       </div>
       <div class="drawer-panel" id="drawer-monitor" hidden>
         <div class="drawer-title">多显示器切换</div>
@@ -313,6 +315,8 @@
         </div>
         <div class="clip-remote" id="clipboard-remote">（远端剪贴板为空）</div>
         <img id="clipboard-remote-img" class="clip-remote-img" hidden alt="远端图片剪贴板" />
+        <div class="drawer-subtitle">多条剪贴板历史（点击重发）</div>
+        <div class="clip-history-list" id="clipboard-history-list"></div>
       </div>
       <div class="drawer-panel drawer-files" id="drawer-files" hidden>
         <div class="drawer-title">文件传输（SHA-256 校验）</div>
@@ -343,6 +347,22 @@
         <pre class="term-output" id="term-output"></pre>
         <input type="text" class="term-input" id="term-input" placeholder="输入命令后回车…" autocomplete="off" />
       </div>
+      <div class="drawer-panel drawer-chat" id="drawer-chat" hidden>
+        <div class="drawer-title">会话实时协作聊天</div>
+        <div class="chat-list" id="chat-list"></div>
+        <div class="drawer-row">
+          <input type="text" id="chat-input" placeholder="发送协作消息…" autocomplete="off" />
+          <button type="button" class="btn small primary" id="btn-chat-send">发送</button>
+        </div>
+      </div>
+      <div class="drawer-panel drawer-qos" id="drawer-qos" hidden>
+        <div class="drawer-title">延迟根因诊断 · 中转切线 · 7档自定义画质</div>
+        <div id="v7-delay-window"></div>
+        <div class="drawer-subtitle">中转节点切换</div>
+        <div id="v7-relay-selector"></div>
+        <div class="drawer-subtitle">7档画质 / 144Hz 自定义</div>
+        <div id="v7-quality-panel"></div>
+      </div>
     </div>
 
     <!-- 底部浮动工具栏（对齐 UU 远程会话工具条 + v2 专业扩展） -->
@@ -371,6 +391,10 @@
         <button type="button" class="tb-btn toggle" id="btn-record-toggle" title="会话录制 (.yrmrec)">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>
           <span>录制</span>
+        </button>
+        <button type="button" class="tb-btn" id="btn-replay" title="回放 .yrmrec 录像文件">
+          <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><polygon points="7,5 15,10 7,15" fill="currentColor"/></svg>
+          <span>回放</span>
         </button>
         <button type="button" class="tb-btn toggle" id="btn-annotate" title="实时/延迟屏幕批注白板">
           <svg viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path d="M4 15.5l2.5-.5L15 6.5 13 4.5 4.5 13z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
@@ -597,6 +621,29 @@
       </div>
     </div>
 
+    <!-- v7 .yrmrec 交互式录像回放弹窗 -->
+    <div class="modal-mask" id="replay-modal" hidden>
+      <div class="modal-box modal-wide">
+        <div class="modal-title">录像回放 (.yrmrec)</div>
+        <div class="drawer-row">
+          <input type="file" id="replay-file-input" accept=".yrmrec,application/octet-stream" />
+          <span id="replay-sha-badge"></span>
+        </div>
+        <div class="modal-msg" id="replay-meta">请选择 .yrmrec 录像文件</div>
+        <canvas id="replay-canvas" width="640" height="360"></canvas>
+        <input type="range" id="replay-scrubber" min="0" max="0" value="0" />
+        <div class="modal-actions">
+          <button type="button" class="modal-btn primary" id="btn-replay-play">播放</button>
+          <button type="button" class="modal-btn" id="btn-replay-pause">暂停</button>
+          <button type="button" class="modal-btn" id="btn-replay-step">单帧步进</button>
+          <button type="button" class="modal-btn" data-replay-speed="0.5">0.5x</button>
+          <button type="button" class="modal-btn active" data-replay-speed="1">1x</button>
+          <button type="button" class="modal-btn" data-replay-speed="2">2x</button>
+          <button type="button" class="modal-btn" id="btn-replay-close">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <div class="session-hint">鼠标 / 键盘输入实时同步。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
   </div>
 
@@ -610,6 +657,9 @@
   <script src="/v4-pro.js"></script>
   <script src="/v6-annotate.js"></script>
   <script src="/v6-uu-ux.js"></script>
+  <script src="/v7-collab.js"></script>
+  <script src="/v7-replay-ui.js"></script>
+  <script src="/v7-qos-relay.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

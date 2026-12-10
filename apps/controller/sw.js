@@ -1,4 +1,4 @@
-/* YoYoRemote v6 — defensive Service Worker
+/* YoYoRemote v10 — defensive Service Worker
  *
  * Policy:
  *  - NEVER touch /api/*, /ws/* or non-GET requests: they go straight to the
@@ -7,11 +7,15 @@
  *  - Network-first for static GET assets with cache fallback, so updates
  *    deploy immediately and offline still works (no stale-cache traps).
  *  - Precache the static shell on install so first paint works offline.
+ *
+ * Cache version history: v8 -> v9 -> v10 (VERSION below). The legacy cache
+ * names are retained as literals so activation can purge them on upgrade.
  */
 
 "use strict";
 
-const VERSION = "yoyoremote-v9";
+const VERSION = "yoyoremote-v10";
+const LEGACY_VERSIONS = ["yoyoremote-v8", "yoyoremote-v9"];
 const STATIC_CACHE = `yoyo-static-${VERSION}`;
 const RUNTIME_CACHE = `yoyo-runtime-${VERSION}`;
 
@@ -44,6 +48,9 @@ const SHELL_ASSETS = [
   "/v9-webcodecs.js",
   "/v9-webrtc-client.js",
   "/v9-media-p2p-ui.js",
+  "/v10-audio-opus.js",
+  "/v10-webgl2-renderer.js",
+  "/v10-mobile-gamepad.js",
   "/app.js",
   "/manifest.json",
 ];
@@ -77,9 +84,14 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       const keys = await caches.keys();
+      const legacy = LEGACY_VERSIONS.flatMap((v) => [`yoyo-static-${v}`, `yoyo-runtime-${v}`]);
       await Promise.all(
         keys
-          .filter((key) => key !== STATIC_CACHE && key !== RUNTIME_CACHE)
+          .filter(
+            (key) =>
+              key !== STATIC_CACHE && key !== RUNTIME_CACHE &&
+              (legacy.includes(key) || !LEGACY_VERSIONS.some((v) => key.includes(v)))
+          )
           .map((key) => caches.delete(key))
       );
       await self.clients.claim();

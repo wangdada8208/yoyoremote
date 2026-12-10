@@ -1,8 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# YoYoRemote v9（GPU 多厂商硬编 + WebCodecs 硬解 + 真 WebRTC P2P/STUN/TURN + 弱网交织 FEC + 跨平台原生托盘与一键安装包）
+# YoYoRemote v10（真 UDP WebRTC DTLS-SCTP + 内嵌 RFC 5766 TURN + C11 N-API 原生核 + 持久 ffmpeg/WebCodecs/WebGL2 HDR 全栈直播）
 
-> **免费开源、默认零知识端到端加密、零构建浏览器 / PWA 直连的高性能远程桌面平台** —— 基于对网易 **UU 远程 4.50** 的完整 REA（`reverse-engineer-anything`）深度逆向审计（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md)：**84 个 REA `evidence_id`，横跨 29 个 UU 二进制/工件**，12 份子系统证据报告合成），以 clean-room 方式 1:1 复刻 UU 的契约面（动词、状态机、字段语汇与端点形状），并在零信任安全、舰队运维、文件/终端内核与插件生态上**全面超越 UU 本身及其全部竞品**（RustDesk OSS/Pro、Parsec、Sunshine+Moonlight、AnyDesk、ToDesk）。v9 在 v8 全栈之上落地 **GPU 多厂商硬编 + WebCodecs 硬解**、**真 WebRTC P2P（内嵌 RFC 5389 STUN + HMAC-SHA1 TURN）**、**弱网 GF(2) 交织 FEC** 与 **跨平台原生托盘（`yoyo-tray`）+ 一键安装包**（[`docs/re-deep-audit-v9.md`](docs/re-deep-audit-v9.md)：83 个完整 REA `evidence_id` + 1 个截断 ID，§2 传输 / §1 硬编硬解 / §3 托盘安装器 / §4 SLA 蓝图）。
+> **免费开源、默认零知识端到端加密、零构建浏览器 / PWA 直连的高性能远程桌面平台** —— 基于对网易 **UU 远程 4.50** 的完整 REA（`reverse-engineer-anything`）深度逆向审计（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md)：**84 个 REA `evidence_id`，横跨 29 个 UU 二进制/工件**，12 份子系统证据报告合成），以 clean-room 方式 1:1 复刻 UU 的契约面（动词、状态机、字段语汇与端点形状），并在零信任安全、舰队运维、文件/终端内核与插件生态上**全面超越 UU 本身及其全部竞品**（RustDesk OSS/Pro、Parsec、Sunshine+Moonlight、AnyDesk、ToDesk）。v10 在 v9 全栈之上落地 **真 UDP WebRTC（`werift` Agent ↔ 浏览器 `RTCPeerConnection`）**、**内嵌 RFC 5766 UDP TURN 中继服务器**、**编译 C11 N-API 原生核三件套**与 **持久 `ffmpeg` H.264/H.265/AV1 直播 + WebGL2 HDR10/HLG ACES 渲染**（协议规范见 [`docs/protocol-spec.md`](docs/protocol-spec.md) §8）。
 
 ---
 
@@ -20,6 +20,12 @@
 
 每项突破均有 REA 证据锚（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md) §0/§1，84 个 `evidence_id`；v9 传输/编解码/托盘/SLA 见 [`docs/re-deep-audit-v9.md`](docs/re-deep-audit-v9.md) §1–§4）：
 
+- **v10 真 UDP WebRTC + 内嵌 TURN + `<5ms` WS 热备**（[`v10-real-webrtc.ts`](packages/agent/src/v10-real-webrtc.ts) / [`v10-turn-server.ts`](packages/server/src/v10-turn-server.ts)，规范 [`docs/protocol-spec.md`](docs/protocol-spec.md) §8.1–§8.3）：
+  - **真实 DTLS-SCTP 数据面**：`werift` Agent ↔ 浏览器 `RTCPeerConnection` 走真实 UDP ICE/DTLS 1.2/SCTP（标准 SDP + BUNDLE + trickle ICE，与 Chromium 互通），双通道单 PC：`yoyo-media`（无序、`maxRetransmits:0`，二进制媒体帧）+ `yoyo-ctrl`（有序可靠控制 JSON）。`>16 KiB` 帧经 8 字节 **`YC`** 重组头分片（`u24BE totalLen` + `u16BE chunkIdx` + `u8 frameSeq`，每片 wire ≤16 KiB、载荷 ≤16376 B），接收端乱序重组、16 MiB 上限、5s 装配 TTL——任一 SCTP 消息永不越过对端 `a=max-message-size`。通道未开时同步回退 WS 热备，切换实测记入 `rtc.failover.switchoverMs`（设计目标 `<5ms`）。
+  - **内嵌 RFC 5766 UDP4 TURN**（零依赖 `node:dgram`/`node:crypto`，端口经 `YOYO_TURN_PORT` / `EmbeddedTurnServerOptions.port`）：`401` + `REALM`/`NONCE` 挑战 → `HMAC-SHA1` 长期凭证（`MD5(user:realm:credential)`）验签 → `Allocate`/`Refresh`/`CreatePermission`/`ChannelBind`/`Send`/`Data`/`ChannelData` 全面，对称×对称 NAT 亦可自托管中继、零 coturn 依赖；附真实 `TurnUdpClient` 对环。
+- **v10 C11 N-API 原生核 + 持久直播 + WebGL2 HDR**（`npm run build:native` 生成 `packages/native-core/build/` 三件套：
+  - **`yoyo_native.node`**（[`build.mjs`](packages/native-core/build.mjs)）：SIMD tile-diff / RGBA downscale / `u64` 向量化 XOR-FEC parity；**`yoyo_opus.node`**（[`opus.ts`](packages/native-core/opus.ts) `buildOpusAddon()`）：dlopen 系统 libopus（1.5.2 桥接面）真编解码，默认 48 kHz RESTRICTED_LOWDELAY 32 kbps、`null` 包 = PLC；**`yoyo_x11_hid.node`**（[`x11-hid.ts`](packages/native-core/x11-hid.ts)）：`XShmGetImage` 零拷贝 MIT-SHM（`XGetImage` 兜底）截图 + XTest 注入 + `/dev/uinput` 真常量探测。缺 gcc/头时警告跳过并服务 JS 兜底，绝不硬失败安装。
+  - **持久 `ffmpeg` 直播**（[`v10-live-codec-stream.ts`](packages/agent/src/v10-live-codec-stream.ts)）：每世代一个常驻子进程，软编 libx264/libx265/libsvtav1（硬件厂商可选），关键帧 AU 自足供 WebCodecs 直解；控制器 **WebGL2**（[`v10-webgl2-renderer.js`](apps/controller/v10-webgl2-renderer.js)）做 HDR10(PQ)/HLG → SDR ACES Filmic + CAS 对比度自适应锐化 + GPU 旋转，**WebCodecs Opus**（[`v10-audio-opus.js`](apps/controller/v10-audio-opus.js)）低延迟音频，**120 Hz** 手柄轮询 + 双振子震动 + 触控手势 + 陀螺瞄准（[`v10-mobile-gamepad.js`](apps/controller/v10-mobile-gamepad.js)）。详见 [`docs/protocol-spec.md`](docs/protocol-spec.md) §8.4–§8.5。
 - **v9 真 WebRTC P2P + 内嵌 STUN/TURN + `<50ms` 热故障转移**（[`packages/protocol/src/v9-types.ts`](packages/protocol/src/v9-types.ts) §7，`rtc.*` 8 种）：
   - **自管 ICE 基础设施**：内嵌 **RFC 5389 STUN**（UDP+TCP `:3478`，Binding-only、逐 IP 限流、防放大）+ **HMAC-SHA1 TURN** 临时凭证（`username="<exp>:<userId>:<roomHash>"`、`credential=base64(HMAC(secret,username))`、TTL 3600s、房间作用域）——删除浏览器默认的第三方 Google STUN，对标并超越 UU 的服务端下发 `iceServers` 面。`rtc.ice.config`/`rtc.turn.credentials` 经 `GET /api/v1/ice-config` 下发，`rtc.offer`/`rtc.answer`/`rtc.candidate`（trickle）/`rtc.state`/`rtc.stats` 构成完整协商面，活跃路径 `p2p_direct → p2p_stun → turn_relay → ws_relay`。
   - **双 DataChannel**：`yoyo-media`（无序、`maxRetransmits:0`、尽力而为，latest-wins 跳帧）+ `yoyo-ctrl`（有序可靠）单 PC 并存——消除 v8 单有序通道的队头阻塞（UU 为 5 逻辑通道 × SCTP/QUIC/KCP 三可选传输，其中 QUIC 承载 DataChannel 流而非媒体面，v9 以 SCTP 无序通道 + 应用级 FEC 承担同等弱网容忍角色）。
@@ -177,6 +183,18 @@ npm run tray -- --port 0 --device-id <ID> # 自定义回环端口 / 设备标识
 # 安全契约：仅绑 127.0.0.1、x-yoyo-tray-token 逐启动 CSPRNG token、Host 白名单防 DNS 重绑定（docs/protocol-spec.md §7.4）
 ```
 
+### YoYoRemote v10 Quickstart（真 WebRTC + 内嵌 TURN + 原生核）
+
+```bash
+npm run build:native        # 编译三件套至 packages/native-core/build/（yoyo_native/yoyo_opus/yoyo_x11_hid.node）
+
+# 内嵌 TURN 中继（RFC 5766 UDP4，端口经 YOYO_TURN_PORT；其余 YOYO_TURN_SECRET/YOYO_TURN_URLS/YOYO_TURN_TTL_SEC 见 server 配置）
+YOYO_TURN_PORT=3479 npm run server
+
+npm run e2e:v10:chromium    # werift Agent ↔ 真 Chromium RTCPeerConnection 端到端（YC 分片/双通道/WS 热备）
+npm run bench:v10           # 原生核微基准（SIMD tile-diff / downscale / XOR-FEC + libopus 编解码）
+```
+
 ### 生产级 Docker Compose 一键部署
 
 ```bash
@@ -214,6 +232,9 @@ npm run bench           # 1080p 原始 RGBA vs SIMD Tile Diff 带宽与耗时基
 npm run e2e:v9          # v9 全栈集成测试（真 WebRTC P2P/STUN/TURN/热故障转移、硬编硬解协商、弱网交织 FEC、托盘守护进程回环契约、一键安装器幂等）
 npm run ui:test:v9      # v9 Web 控制端 P2P/媒体测试（双 DC yoyo-media/yoyo-ctrl、WebCodecs 硬解、HDR 色调映射）
 npm run bench:v9        # v9 弱网 5 档 SLA 基准（LAN/Fiber/4G LTE/Congested WiFi/10% Gilbert-Elliott Burst；退出码 0 过门 / 1 门失败 / 2 环境缺失，--selftest 自检）
+npm run build:native        # v10 原生核构建（yoyo_native.node / yoyo_opus.node / yoyo_x11_hid.node → packages/native-core/build/，幂等；缺 gcc/头时警告跳过）
+npm run e2e:v10:chromium    # v10 真 Chromium 端到端（node scripts/v10-real-chromium-e2e.mjs：werift ↔ Chromium RTCPeerConnection、YC 分片重组、双 DC、<5ms WS 热备）
+npm run bench:v10           # v10 原生核基准（node scripts/v10-native-bench.ts：SIMD tile-diff/downscale/XOR-FEC + libopus）
 npm run tray            # yoyo-tray 原生托盘守护进程（回环控制台 + 8 动作菜单，--no-open/--port/--device-id/--device-name/--help）
 npm run dissect -- --hex <hex>  # YRP 全 13 帧类型二进制抓包解析 CLI
 ```
@@ -238,6 +259,7 @@ yoyoremote/
 │   ├── agent/                # 采集 / TileDiff / H.264 / Opus / ABR / QoS / TCP隧道 / PtyMux / 录制器 / 隐私渲染器 / 超级屏 / 跨平台OS / 图片剪贴板 / 沙箱文件 / E2EE
 │   │                         #   + v8-codec-fec.ts（协商/探测/NACK-RTX/FEC）+ v8-file-manager.ts + v8-pty-mux.ts + v8-cursor-input.ts
 │   │                         #   + v8-audio-edid-hw.ts（混音器/EDID/外设经纪）+ v8-host-daemon.ts（监督者/任务管理器）+ v8-plugin-sdk.ts
+│   ├── native-core/            # v10 C11 N-API 原生核（build.mjs / opus.ts / x11-hid.ts + src/*.c → build/{yoyo_native,yoyo_opus,yoyo_x11_hid}.node，npm run build:native）
 │   ├── cli/                  # yoyo-cli 零依赖自动化前门（index.ts + client.ts，--json 信封 + 退出码 0–8）
 │   └── desktop/              # yoyo-tray 跨平台原生托盘（index.ts 入口 + tray-daemon.ts 回环守护 + tray-ui.ts + autostart.ts + tcc-permissions.ts + installer-engine.ts）
 ├── deploy/                   # Prometheus 采集配置 + 加固型 systemd 生产单元 (server / agent) + yoyoremote-v9.nsi Windows NSIS 一键安装包 + com.yoyoremote.agent.plist macOS launchd 单元

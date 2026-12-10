@@ -698,6 +698,59 @@ export class TurnCredentialBroker {
     return parsed !== null && nowSec < parsed.expiresAtSec;
   }
 
+  /**
+   * Expected TURN credential(s) for `username`: the exact base64
+   * HMAC-SHA1(secret, username) password (this broker's primary
+   * secret first, then the previous-secret rotation candidate when one is
+   * configured).
+   *
+   * This is the exact contract `EmbeddedTurnServer` (v10-turn-server.ts)
+   * consumes: it calls `expectedCredentialsFor(username)` expecting an
+   * array of candidate credential strings so it can recompute the
+   * long-term MESSAGE-INTEGRITY key MD5(username:realm:credential)
+   * without the client re-sending the credential.
+   *
+   * Returns [] when the username is malformed (`expiry:userId` does not
+   * parse) or expired (`expiry <= nowSec`).
+   */
+  expectedCredentialsFor(
+    username: string,
+    nowSec: number = Math.floor(this.nowFn() / 1000),
+  ): string[] {
+    if (!this.isUnexpired(username, nowSec)) return [];
+    const out = [turnCredentialForUsername(this.secret, username)];
+    if (this.previousSecret) {
+      out.push(turnCredentialForUsername(this.previousSecret, username));
+    }
+    return out;
+  }
+
+  /**
+   * Primary-secret expected credential for `username`, or null when the
+   * username is malformed or expired. Mirrors the singular helper name
+   * `EmbeddedTurnServer` also probes (`expectedCredentialFor`).
+   */
+  expectedCredentialFor(
+    username: string,
+    nowSec: number = Math.floor(this.nowFn() / 1000),
+  ): string | null {
+    const all = this.expectedCredentialsFor(username, nowSec);
+    return all[0] ?? null;
+  }
+
+  /**
+   * Pair-shaped view of the expected credential:
+   * `{ username: string; password: string }`, or null when the username
+   * is malformed or expired (`expiry <= nowSec`).
+   */
+  expectedCredentialPairFor(
+    username: string,
+    nowSec: number = Math.floor(this.nowFn() / 1000),
+  ): { username: string; password: string; credential: string } | null {
+    const credential = this.expectedCredentialFor(username, nowSec);
+    return credential ? { username, password: credential, credential } : null;
+  }
+
   /** Protocol-valid `rtc.turn.credentials` message for a user. */
   toTurnCredentialsMsg(
     userId: string,

@@ -6,13 +6,19 @@
  * display indicator) that visually responds to injected mouse/keyboard
  * events - the whole control loop is observable without a real display.
  *
- * X11Capture spawns `ffmpeg -f x11grab` and reads raw RGBA frames from its
- * stdout when DISPLAY and ffmpeg are available.
+ * NativeX11CaptureAdapter (v10 fast path) grabs live RGBA frames directly
+ * via the compiled `yoyo_x11_hid.node` addon (XShm/XGetImage, ~89 FPS on
+ * Xvfb) when `--capture x11` / `captureMode === "x11"` and DISPLAY is set.
+ * Any open/grab failure falls back gracefully (see createCapture).
+ *
+ * X11Capture (legacy) spawns `ffmpeg -f x11grab` and reads raw RGBA frames
+ * from its stdout when DISPLAY and ffmpeg are available.
  *
  * Selection: `--capture synthetic|x11|auto` CLI flag or YOYO_CAPTURE env,
  * default `auto` (real X11 when possible, clean fallback to synthetic).
  */
 import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 
 export interface CaptureAdapter {
   readonly width: number;
@@ -354,6 +360,103 @@ export class SyntheticCapture implements CaptureAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// Native X11 adapter (v10 fast path): yoyo_x11_hid.node XShm/XGetImage
+// ---------------------------------------------------------------------------
+
+/** Structural view of the native capture handle (avoids a hard import). */
+interface NativeGrabFrame {
+  width: number;
+  height: number;
+  data: Buffer;
+  usingShm: boolean;
+}
+interface NativeX11CaptureLike {
+  readonly width: number;
+  readonly height: number;
+  readonly usingShm: boolean;
+  grabFrameRgba(): NativeGrabFrame;
+  close(): boolean;
+}
+
+let nativeCaptureCtor: (new (displayName?: string) => NativeX11CaptureLike) | null | undefined;
+
+/**
+ * Lazily resolve the native `NativeX11Capture` class. Uses a synchronous
+ * createRequire of the workspace TS module when available under Node's
+ * type-stripping loader; returns null (→ graceful fallback) when the
+ * addon isn't built or DISPLAY can't be opened. Never throws.
+ */
+function loadNativeX11CaptureCtor(): (new (displayName?: string) => NativeX11CaptureLike) | null {
+  if (nativeCaptureCtor !== undefined) return nativeCaptureCtor;
+  nativeCaptureCtor = null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/x11-hid.ts") as {
+      NativeX11Capture?: new (d?: string) => NativeX11CaptureLike;
+    };
+    if (typeof mod?.NativeX11Capture === "function") nativeCaptureCtor = mod.NativeX11Capture;
+  } catch {
+    nativeCaptureCtor = null;
+  }
+  return nativeCaptureCtor;
+}
+
+/** True when the native X11 addon class can be loaded at all. */
+export function isNativeX11CaptureAvailable(): boolean {
+  return loadNativeX11CaptureCtor() !== null;
+}
+
+/**
+ * CaptureAdapter backed by `NativeX11Capture`. Construction opens the X
+ * display eagerly and throws when it cannot — `createCapture` catches
+ * that and falls back. `grab()` returns tight RGBA8888.
+ */
+export class NativeX11CaptureAdapter implements CaptureAdapter {
+  readonly width: number;
+  readonly height: number;
+  readonly usingShm: boolean;
+  private inner: NativeX11CaptureLike;
+  private closed = false;
+  private state: RemoteState | null = null;
+
+  constructor(displayName?: string) {
+    const Ctor = loadNativeX11CaptureCtor();
+    if (!Ctor) throw new Error("NativeX11Capture addon unavailable (yoyo_x11_hid.node not built)");
+    this.inner = new Ctor(displayName ?? process.env.DISPLAY ?? ":0");
+    this.width = this.inner.width;
+    this.height = this.inner.height;
+    this.usingShm = this.inner.usingShm;
+  }
+
+  setState(s: RemoteState): void {
+    this.state = s;
+  }
+
+  grab(): Uint8Array {
+    if (this.closed) throw new Error("NativeX11CaptureAdapter: closed");
+    const frame = this.inner.grabFrameRgba();
+    // Native addon already returns tight RGBA; copy so callers may retain
+    // the buffer across grabs (encoder keeps `prev` snapshots).
+    return new Uint8Array(frame.data);
+  }
+
+  /** Last remote state pushed via setState (diagnostics). */
+  get remoteState(): RemoteState | null {
+    return this.state;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.inner.close();
+    } catch {
+      /* display already gone */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // X11 adapter: ffmpeg x11grab -> raw RGBA from stdout
 // ---------------------------------------------------------------------------
 
@@ -435,11 +538,47 @@ export function haveFfmpeg(): boolean {
 
 export type CaptureKind = "synthetic" | "x11" | "auto";
 
+const CAPTURE_FALLBACK_WARNED = new Set<string>();
+
+function warnCaptureFallback(kind: string, err: unknown): void {
+  const key = `${kind}:${err instanceof Error ? err.message : String(err)}`;
+  if (CAPTURE_FALLBACK_WARNED.has(key)) return;
+  CAPTURE_FALLBACK_WARNED.add(key);
+  console.log(
+    `[capture] native X11 capture unavailable (${err instanceof Error ? err.message : String(err)}); falling back`,
+  );
+}
+
+/**
+ * Try the native X11 fast path; on any failure fall back to the legacy
+ * ffmpeg X11Capture when DISPLAY+ffmpeg exist, else synthetic. Never throws.
+ */
+function tryNativeX11OrFallback(display?: string): CaptureAdapter {
+  try {
+    return new NativeX11CaptureAdapter(display);
+  } catch (err) {
+    warnCaptureFallback("x11-native", err);
+  }
+  if (process.env.DISPLAY && haveFfmpeg()) {
+    try {
+      return new X11Capture(1280, 720, display ?? process.env.DISPLAY);
+    } catch (err) {
+      warnCaptureFallback("x11-ffmpeg", err);
+    }
+  }
+  return new SyntheticCapture();
+}
+
 export function createCapture(kindArg?: string): CaptureAdapter {
   const kind = (kindArg ?? process.env.YOYO_CAPTURE ?? "auto") as CaptureKind;
-  if (kind === "x11") return new X11Capture();
+  if (kind === "x11") {
+    // `--capture x11`: native fast path first (when DISPLAY is set),
+    // graceful fallback to ffmpeg/synthetic if X11 open fails.
+    if (process.env.DISPLAY) return tryNativeX11OrFallback();
+    return new X11Capture();
+  }
   if (kind === "synthetic") return new SyntheticCapture();
-  // auto: real X11 when DISPLAY + ffmpeg exist, otherwise synthetic
-  if (process.env.DISPLAY && haveFfmpeg()) return new X11Capture();
+  // auto: native X11 when DISPLAY set, else ffmpeg X11, else synthetic
+  if (process.env.DISPLAY) return tryNativeX11OrFallback();
   return new SyntheticCapture();
 }

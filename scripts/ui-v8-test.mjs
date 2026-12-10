@@ -598,22 +598,29 @@ async function main() {
   // ------------------------------------------------------------------
   section("7. Keymap Studio v2 (presets, YYK8: share code, sync)");
   $(`[data-drawer="keymap-v8"]`).click();
-  // app.js bindV8KeymapStudio calls the class as a factory without `new`
-  // (throws, caught + warned by app.js) — so app.js leaves the drawer root
-  // empty in a real browser too. Prove the studio itself via a correct
-  // `new` construction + the createKeymapStudioV2 factory, and prove the
-  // app.js binder degrades without uncaught errors.
+  // app.js bindV8KeymapStudio mounts a studio into #v8-keymap-studio-root
+  // via createKeymapStudioV2. It appends (never clears) its DOM, so building
+  // a second studio into that same root yields 6 preset buttons and DOM
+  // clicks hit whichever instance was appended first. Keep the app-wired
+  // instance untouched (asserted in the render check below) and mount the
+  // direct instance under test into a fresh scratch root — the same
+  // pattern as the direct FM/mux/fleet/pro instances above. All kmRoot
+  // queries below are subtree-scoped, so they only ever see this instance.
   const kmSent = [];
+  const kmDirectRoot = mkScratch("keymap-direct");
   const studio = new win.YoYoKeymapStudioV8({
-    doc: win.document, containerEl: $("#v8-keymap-studio-root"), stageEl: $("#v8-keymap-studio-root"),
+    doc: win.document, containerEl: kmDirectRoot, stageEl: kmDirectRoot,
     roomId: "room-1", hooks: { send: (m) => kmSent.push(m) },
   });
   check("KeymapStudioV2 factory (createKeymapStudioV2) constructs",
     typeof win.YoYoKeymapV8.createKeymapStudioV2 === "function");
-  const kmRoot = $("#v8-keymap-studio-root");
+  const kmRoot = kmDirectRoot;
+  const drawerKmRoot = $("#v8-keymap-studio-root");
   check("keymap studio renders preset toolbar + share box",
     !!within(kmRoot, ".v8-keymap-studio") && all(kmRoot, ".v8-keymap-preset-btn").length === 3 &&
-    !!within(kmRoot, "[data-keymap-share-text]"));
+    !!within(kmRoot, "[data-keymap-share-text]") &&
+    all(drawerKmRoot, ".v8-keymap-studio").length === 1 &&
+    all(drawerKmRoot, ".v8-keymap-preset-btn").length === 3);
   check("preset list is FPS/MOBA/MMO",
     JSON.stringify(studio.listPresets()) === JSON.stringify(["FPS Shooter", "MOBA Arena", "MMO Productivity"]));
   const fpsCount = studio.applyPreset("FPS") && studio.getBindings().length;

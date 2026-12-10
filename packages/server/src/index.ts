@@ -20,6 +20,7 @@ import { RegistryError, FleetError, type WallLayout } from "./v8-remoteapp-fleet
 import type { GuestControlMode } from "./v8-guest-assist.ts";
 import { ZeroTrustEngine } from "./v8-zero-trust.ts";
 import { EmbeddedStunServer } from "./v9-ice-turn.ts";
+import { EmbeddedTurnServer } from "./v10-turn-server.ts";
 import { isRtcIceConfigMsg, isRtcTurnCredentialsMsg, type V9NatType } from "@yoyoremote/protocol";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -195,6 +196,34 @@ function embeddedStunUrl(): string | null {
   return `stun:${host}:${stunServer.port}`;
 }
 
+// ---------------------------------------------------------------------------
+// v10 embedded TURN relay server (RFC 5766 UDP4).
+// Enabled when YOYO_TURN_PORT is set ("" = unset; "0" = ephemeral). The
+// broker is hub.turnBroker so credentials minted via REST/WS verify here.
+// ---------------------------------------------------------------------------
+let turnServer: EmbeddedTurnServer | null = null;
+let turnStartError: string | null = null;
+
+function embeddedTurnUrl(): string | null {
+  if (!turnServer || !turnServer.isListening) return null;
+  const host = process.env.YOYO_TURN_HOST?.trim() || "127.0.0.1";
+  return `turn:${host}:${turnServer.port}`;
+}
+
+/** Inject the live embedded TURN URL into an iceServers list (idempotent). */
+function injectEmbeddedTurnUrl<T extends { urls: string[] }>(iceServers: T[]): void {
+  const live = embeddedTurnUrl();
+  if (!live) return;
+  // Append to the first TURN entry when one exists (preserving any
+  // externally configured YOYO_TURN_URLS); otherwise add a TURN entry.
+  const turnEntry = iceServers.find((s) => s.urls.some((u) => u.startsWith("turn:")));
+  if (turnEntry) {
+    if (!turnEntry.urls.includes(live)) turnEntry.urls.push(live);
+  } else {
+    iceServers.push({ urls: [live] } as T);
+  }
+}
+
 /** Build a protocol-valid rtc.ice.config including the live embedded STUN URL. */
 function buildRestIceConfig(opts: {
   userId: string;
@@ -221,6 +250,7 @@ function buildRestIceConfig(opts: {
   } else if (live) {
     msg.iceServers.unshift({ urls: [live] });
   }
+  injectEmbeddedTurnUrl(msg.iceServers);
   if (!isRtcIceConfigMsg(msg)) throw new Error("invalid rtc.ice.config generated");
   return msg;
 }
@@ -231,6 +261,44 @@ async function closeStun(): Promise<void> {
       await stunServer.close();
     } catch {}
     stunServer = null;
+  }
+}
+
+async function closeTurn(): Promise<void> {
+  const pending = turnServer;
+  if (pending) {
+    turnServer = null;
+    try {
+      await pending.close();
+    } catch {}
+  }
+}
+
+// Start the embedded TURN server when YOYO_TURN_PORT is set (0 = ephemeral).
+// Failure to bind must not take down the HTTP/WS server (log + health reports
+// turnPort=null). The broker option is `broker` per EmbeddedTurnServerOptions.
+if (process.env.YOYO_TURN_PORT !== undefined && process.env.YOYO_TURN_PORT !== "") {
+  const turnPortNum = Number(process.env.YOYO_TURN_PORT);
+  if (Number.isInteger(turnPortNum) && turnPortNum >= 0 && turnPortNum <= 65535) {
+    turnServer = new EmbeddedTurnServer({
+      port: turnPortNum,
+      address: process.env.YOYO_TURN_BIND?.trim() || "0.0.0.0",
+      realm: process.env.YOYO_TURN_REALM || "yoyoremote",
+      broker: hub.turnBroker,
+    });
+    turnServer.listen().then(
+      (port) => {
+        console.log(`[yoyoremote] embedded TURN listening on udp://${process.env.YOYO_TURN_BIND || "0.0.0.0"}:${port}`);
+      },
+      (err) => {
+        turnStartError = err instanceof Error ? err.message : String(err);
+        console.error(`[yoyoremote] embedded TURN failed to start: ${turnStartError}`);
+        turnServer = null;
+      },
+    );
+  } else {
+    turnStartError = `invalid YOYO_TURN_PORT: ${process.env.YOYO_TURN_PORT}`;
+    console.error(`[yoyoremote] embedded TURN disabled: ${turnStartError}`);
   }
 }
 
@@ -251,6 +319,8 @@ async function handleApi(
       persistent: store.persistent,
       uptimeMs: Date.now() - STARTED_AT,
       stunPort: stunServer?.isListening ? stunServer.port : null,
+      v10: true,
+      turnPort: turnServer?.isListening ? turnServer.port : null,
     });
   }
 
@@ -293,6 +363,14 @@ async function handleApi(
       if (!isRtcTurnCredentialsMsg(credentials)) {
         return json(res, 500, { ok: false, error: "invalid rtc.turn.credentials generated" });
       }
+      // Advertise the live embedded TURN server (preserving YOYO_TURN_URLS).
+      {
+        const liveTurn = embeddedTurnUrl();
+        if (liveTurn && !credentials.urls.includes(liveTurn)) credentials.urls.push(liveTurn);
+        if (!isRtcTurnCredentialsMsg(credentials)) {
+          return json(res, 500, { ok: false, error: "invalid rtc.turn.credentials generated" });
+        }
+      }
       store.audit("rtc.turn.credentials.issue", username, { detail: roomId ? `room=${roomId}` : "" });
       return json(res, 200, { ok: true, credentials });
     } catch (err) {
@@ -313,6 +391,15 @@ async function handleApi(
           metrics: stunServer.getMetrics(),
         }
       : { listening: false, port: null, url: null, error: stunStartError, metrics: null };
+    const turn = turnServer
+      ? {
+          listening: turnServer.isListening,
+          port: turnServer.isListening ? turnServer.port : null,
+          url: embeddedTurnUrl(),
+          error: turnStartError,
+          metrics: turnServer.getMetrics(),
+        }
+      : { listening: false, port: null, url: null, error: turnStartError, metrics: null };
     const topo = hub.getIceTopology();
     const roomsList = roomId
       ? (() => {
@@ -328,6 +415,7 @@ async function handleApi(
     return json(res, 200, {
       ok: true,
       stun,
+      turn,
       turnUrls: topo.turnUrls,
       stunUrls: topo.stunUrls,
       embeddedStunUrl: embeddedStunUrl(),
@@ -1543,18 +1631,16 @@ server.listen(Number(PORT), HOST, () => {
   console.log(`[yoyoremote] controller: ws://${HOST}:${PORT}/ws/controller`);
 });
 
-process.on("SIGINT", () => {
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log("\n[yoyoremote] shutting down…");
   store.saveNow();
-  void closeStun().finally(() => {
+  void Promise.allSettled([closeStun(), closeTurn()]).finally(() => {
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(0), 1000).unref();
   });
-});
-process.on("SIGTERM", () => {
-  store.saveNow();
-  void closeStun().finally(() => {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1000).unref();
-  });
-});
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

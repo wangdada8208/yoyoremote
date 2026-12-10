@@ -1,0 +1,820 @@
+/*
+ * yoyo_x11_hid — real X11 screen capture (MIT-SHM / XGetImage) + XTest input
+ * injection + Linux uinput probing, as a Node-API (N-API v8) addon.
+ *
+ * No X11 development headers are required: libX11.so.6, libXext.so.6 and
+ * libXtst.so.6 are dlopen()ed at runtime and the exact x86_64 ABI structs
+ * (XImage, XWindowAttributes, XShmSegmentInfo) are defined below. Every
+ * field offset used here was verified against the shipped libraries
+ * (objdump + live probes against Xvfb):
+ *
+ *   XImage:                width@0  height@4  xoffset@8  format@12
+ *                          data@16  visual@24  scanline_pad@36  depth@40
+ *                          bytes_per_line@44  bits_per_pixel@48
+ *                          red/green/blue_mask@56/64/72  shmseginfo@80
+ *   XWindowAttributes:     x@0  y@4  width@8  height@12  border_width@16
+ *   XShmSegmentInfo:       shmseg@0  pixmap@4  offset@8  ptr@16  read_only@24
+ *
+ *   XShmCreateImage(dpy, visual, depth, format=ZPixmap, data, seginfo, w, h)
+ *   XShmAttach(dpy, seginfo)        -- seginfo->shmseg in/out (lib allocates XID)
+ *   XShmGetImage(dpy, drawable, image, x, y, plane_mask)
+ *   XTestFakeMotionEvent(dpy, screen, x, y, root, delay)
+ *   XTestFakeButtonEvent(dpy, button, is_press, delay)
+ *   XTestFakeKeyEvent(dpy, keycode, is_press, delay)
+ *   XQueryPointer(dpy, w, &root, &child, &rx, &ry, &wx, &wy, &mask)
+ *
+ * Screen capture prefers zero-copy MIT-SHM (XShmGetImage straight into
+ * SysV shared memory). If the server refuses MIT-SHM attach (observed on
+ * some Xvfb builds: BadAccess from ProcShmAttach), capture transparently
+ * falls back to XGetImage, which still returns real pixels through the
+ * socket. A recording X error handler keeps server errors (e.g.
+ * BadAccess) from terminating the host process via libX11's default
+ * fatal handler, so the fallback can engage cleanly.
+ */
+#define NAPI_VERSION 8
+
+#include <node_api.h>
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+
+#include <linux/uinput.h>
+
+/* ------------------------------------------------------------------ */
+/* X11 ABI (no dev headers): exact standard x86_64 layouts            */
+/* ------------------------------------------------------------------ */
+
+typedef struct _XDisplay Display; /* opaque */
+typedef unsigned long XWindow;    /* XID */
+
+/* XImage prefix used by libX11/libXext (library allocates 0x88 bytes). */
+typedef struct {
+    int width;           /* +0x00 */
+    int height;          /* +0x04 */
+    int xoffset;         /* +0x08 */
+    int format;          /* +0x0c — ZPixmap=2 */
+    char *data;          /* +0x10 */
+    void *visual;        /* +0x18 */
+    int depth_screen;    /* +0x20 (screen depth copy made by libXext) */
+    int scanline_pad;    /* +0x24 */
+    int depth;           /* +0x28 */
+    int bytes_per_line;  /* +0x2c */
+    int bits_per_pixel;  /* +0x30 */
+    int _pad34;          /* +0x34 */
+    unsigned long red_mask;   /* +0x38 */
+    unsigned long green_mask; /* +0x40 */
+    unsigned long blue_mask;  /* +0x48 */
+    void *shmseginfo;    /* +0x50 — XShmSegmentInfo* linked by XShmCreateImage */
+    unsigned char _rest[0x88 - 0x58];
+} XImageABI;
+
+/* XShmSegmentInfo: exact standard x86_64 <X11/extensions/XShm.h> ABI:
+ *   typedef struct { ShmSeg shmseg; int shmid; char *shmaddr; Bool readOnly; }
+ *   +0x00 unsigned long shmseg  (X11 XID assigned by XShmAttach)
+ *   +0x08 int shmid             (SysV shmid from shmget) + 4B pad
+ *   +0x10 char *shmaddr         (client shmat() pointer)
+ *   +0x18 int readOnly          (Bool: 0 = read/write) + 4B pad */
+typedef struct {
+    unsigned long shmseg; /* +0x00 */
+    int shmid;            /* +0x08 */
+    int _pad0c;           /* +0x0c */
+    char *shmaddr;        /* +0x10 */
+    int read_only;        /* +0x18 */
+    int _pad1c;           /* +0x1c */
+} XShmSegmentInfoABI;
+
+/* Only the leading ints of XWindowAttributes are read (width/height). */
+typedef struct {
+    int x;
+    int y;
+    int width;
+    int height;
+    int border_width;
+} XWindowAttributesHead;
+
+/* Resolved libX11/libXext/libXtst entry points (via dlsym). */
+typedef struct {
+    Display *(*XOpenDisplay)(const char *);
+    int (*XCloseDisplay)(Display *);
+    unsigned long (*XDefaultRootWindow)(Display *);
+    int (*XGetWindowAttributes)(Display *, XWindow, XWindowAttributesHead *);
+    int (*XFlush)(Display *);
+    int (*XSync)(Display *, int);
+    void *(*XGetImage)(Display *, XWindow, int, int, unsigned int, unsigned int,
+                       unsigned long, unsigned int);
+    int (*XDestroyImage)(XImageABI *);
+    int (*XSetErrorHandler)(int (*)(Display *, void *));
+
+    int (*XShmQueryExtension)(Display *);
+    XImageABI *(*XShmCreateImage)(Display *, void *, unsigned int, int, char *,
+                                  XShmSegmentInfoABI *, unsigned int, unsigned int);
+    int (*XShmAttach)(Display *, XShmSegmentInfoABI *);
+    int (*XShmDetach)(Display *, XShmSegmentInfoABI *);
+    int (*XShmGetImage)(Display *, XWindow, XImageABI *, int, int, unsigned long);
+
+    int (*XTestFakeMotionEvent)(Display *, int, int, int, unsigned long, unsigned long);
+    int (*XTestFakeButtonEvent)(Display *, unsigned int, int, unsigned long);
+    int (*XTestFakeKeyEvent)(Display *, unsigned int, int, unsigned long);
+    int (*XQueryPointer)(Display *, XWindow, XWindow *, XWindow *, int *, int *,
+                         int *, int *, unsigned int *);
+} XLibs;
+
+typedef struct {
+    void *handle_x11;
+    void *handle_xext;
+    void *handle_xtst;
+    XLibs lib;
+    bool libs_loaded;
+
+    Display *display;
+    XWindow root;
+    int width;
+    int height;
+    bool closed;
+
+    bool using_shm;   /* MIT-SHM attached and believed usable */
+    bool shm_failed;  /* attach/getimage failed at server; XGetImage fallback */
+    int shmid;
+    void *shmaddr;
+    XImageABI *shm_image;      /* library-owned, data == shmaddr */
+    XShmSegmentInfoABI seg;    /* embedded: stable address for lib calls */
+} Ctx;
+
+/* ------------------------------------------------------------------ */
+/* X error recording (keep libX11 default fatal handler out of the way) */
+/* ------------------------------------------------------------------ */
+
+static int g_x_error_count = 0;
+static int g_x_last_error_code = 0;
+static unsigned long g_x_last_request_code = 0;
+
+/* _XErrorEvent: type, serial, error_code, request_code, minor_code, ... */
+typedef struct {
+    int type;
+    unsigned long serial;
+    int error_code;
+    unsigned long request_code;
+    int minor_code;
+} XErrorEventHead;
+
+static int x_error_recorder(Display *dpy, void *event) {
+    (void)dpy;
+    XErrorEventHead *e = (XErrorEventHead *)event;
+    g_x_error_count += 1;
+    g_x_last_error_code = e->error_code;
+    g_x_last_request_code = e->request_code;
+    return 0; /* swallowed: callers check return values / error count */
+}
+
+static void x_errors_reset(void) {
+    g_x_error_count = 0;
+    g_x_last_error_code = 0;
+    g_x_last_request_code = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Library loading                                                     */
+/* ------------------------------------------------------------------ */
+
+static bool sym(void **out, void *handle, const char *name) {
+    void *p = dlsym(handle, name);
+    if (!p) return false;
+    *out = p;
+    return true;
+}
+
+static bool load_libs(Ctx *ctx, char *errbuf, size_t errcap) {
+    if (ctx->libs_loaded) return true;
+    ctx->handle_x11 = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!ctx->handle_x11) {
+        snprintf(errbuf, errcap, "dlopen libX11.so.6: %s", dlerror());
+        return false;
+    }
+    ctx->handle_xext = dlopen("libXext.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!ctx->handle_xext) {
+        snprintf(errbuf, errcap, "dlopen libXext.so.6: %s", dlerror());
+        return false;
+    }
+    ctx->handle_xtst = dlopen("libXtst.so.6", RTLD_NOW | RTLD_LOCAL);
+    if (!ctx->handle_xtst) {
+        snprintf(errbuf, errcap, "dlopen libXtst.so.6: %s", dlerror());
+        return false;
+    }
+    XLibs *l = &ctx->lib;
+    bool ok = true;
+    ok = ok && sym((void **)&l->XOpenDisplay, ctx->handle_x11, "XOpenDisplay");
+    ok = ok && sym((void **)&l->XCloseDisplay, ctx->handle_x11, "XCloseDisplay");
+    ok = ok && sym((void **)&l->XDefaultRootWindow, ctx->handle_x11, "XDefaultRootWindow");
+    ok = ok && sym((void **)&l->XGetWindowAttributes, ctx->handle_x11, "XGetWindowAttributes");
+    ok = ok && sym((void **)&l->XFlush, ctx->handle_x11, "XFlush");
+    ok = ok && sym((void **)&l->XSync, ctx->handle_x11, "XSync");
+    ok = ok && sym((void **)&l->XGetImage, ctx->handle_x11, "XGetImage");
+    ok = ok && sym((void **)&l->XDestroyImage, ctx->handle_x11, "XDestroyImage");
+    ok = ok && sym((void **)&l->XSetErrorHandler, ctx->handle_x11, "XSetErrorHandler");
+
+    ok = ok && sym((void **)&l->XShmQueryExtension, ctx->handle_xext, "XShmQueryExtension");
+    ok = ok && sym((void **)&l->XShmCreateImage, ctx->handle_xext, "XShmCreateImage");
+    ok = ok && sym((void **)&l->XShmAttach, ctx->handle_xext, "XShmAttach");
+    ok = ok && sym((void **)&l->XShmDetach, ctx->handle_xext, "XShmDetach");
+    ok = ok && sym((void **)&l->XShmGetImage, ctx->handle_xext, "XShmGetImage");
+
+    ok = ok && sym((void **)&l->XTestFakeMotionEvent, ctx->handle_xtst, "XTestFakeMotionEvent");
+    ok = ok && sym((void **)&l->XTestFakeButtonEvent, ctx->handle_xtst, "XTestFakeButtonEvent");
+    ok = ok && sym((void **)&l->XTestFakeKeyEvent, ctx->handle_xtst, "XTestFakeKeyEvent");
+    ok = ok && sym((void **)&l->XQueryPointer, ctx->handle_x11, "XQueryPointer");
+    if (!ok) {
+        snprintf(errbuf, errcap, "dlsym failed: %s", dlerror());
+        return false;
+    }
+    /* Recording handler: server errors must not kill the Node process. */
+    if (l->XSetErrorHandler) l->XSetErrorHandler(x_error_recorder);
+    ctx->libs_loaded = true;
+    return true;
+}
+
+static void cleanup_shm(Ctx *ctx) {
+    if (!ctx->display || !ctx->lib.XShmDetach) {
+        /* Display already gone: still release local resources below. */
+    } else if (ctx->shm_image && ctx->using_shm) {
+        ctx->lib.XShmDetach(ctx->display, &ctx->seg);
+        if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+    }
+    if (ctx->shm_image && ctx->lib.XDestroyImage) {
+        ctx->lib.XDestroyImage(ctx->shm_image);
+        ctx->shm_image = NULL;
+    }
+    if (ctx->shmaddr) {
+        shmdt(ctx->shmaddr);
+        ctx->shmaddr = NULL;
+    }
+    if (ctx->shmid >= 0) {
+        shmctl(ctx->shmid, IPC_RMID, NULL);
+        ctx->shmid = -1;
+    }
+    ctx->using_shm = false;
+}
+
+static void cleanup_ctx(Ctx *ctx) {
+    if (!ctx) return;
+    cleanup_shm(ctx);
+    if (ctx->display && ctx->lib.XCloseDisplay) {
+        ctx->lib.XCloseDisplay(ctx->display);
+        ctx->display = NULL;
+    }
+    if (ctx->handle_xtst) { dlclose(ctx->handle_xtst); ctx->handle_xtst = NULL; }
+    if (ctx->handle_xext) { dlclose(ctx->handle_xext); ctx->handle_xext = NULL; }
+    if (ctx->handle_x11) { dlclose(ctx->handle_x11); ctx->handle_x11 = NULL; }
+    ctx->libs_loaded = false;
+    ctx->closed = true;
+}
+
+static void ctx_finalizer(napi_env env, void *data, void *hint) {
+    (void)env;
+    (void)hint;
+    Ctx *ctx = (Ctx *)data;
+    cleanup_ctx(ctx);
+    free(ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* N-API helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static napi_value throw_err(napi_env env, const char *msg) {
+    napi_throw_error(env, NULL, msg);
+    return NULL;
+}
+
+static bool get_int32(napi_env env, napi_value v, int32_t *out) {
+    return napi_get_value_int32(env, v, out) == napi_ok;
+}
+
+static bool get_uint32(napi_env env, napi_value v, uint32_t *out) {
+    return napi_get_value_uint32(env, v, out) == napi_ok;
+}
+
+/* Accept either the handle object ({_native: external, ...}) or the
+ * external itself, so JS wrappers stay simple and robust. */
+static Ctx *unwrap_ctx(napi_env env, napi_value arg) {
+    if (!arg) return NULL;
+    napi_valuetype t;
+    if (napi_typeof(env, arg, &t) != napi_ok) return NULL;
+    napi_value ext = NULL;
+    if (t == napi_external) {
+        ext = arg;
+    } else if (t == napi_object) {
+        if (napi_get_named_property(env, arg, "_native", &ext) != napi_ok) return NULL;
+        napi_valuetype et;
+        if (napi_typeof(env, ext, &et) != napi_ok || et != napi_external) return NULL;
+    } else {
+        return NULL;
+    }
+    void *data = NULL;
+    if (napi_get_value_external(env, ext, &data) != napi_ok) return NULL;
+    return (Ctx *)data;
+}
+
+static Ctx *require_open_ctx(napi_env env, napi_value arg) {
+    Ctx *ctx = unwrap_ctx(env, arg);
+    if (!ctx || ctx->closed || !ctx->display) return NULL;
+    return ctx;
+}
+
+static napi_value js_bool(napi_env env, bool v) {
+    napi_value r;
+    napi_get_boolean(env, v, &r);
+    return r;
+}
+
+static napi_value js_int32(napi_env env, int32_t v) {
+    napi_value r;
+    napi_create_int32(env, v, &r);
+    return r;
+}
+
+static napi_value js_uint32(napi_env env, uint32_t v) {
+    napi_value r;
+    napi_create_uint32(env, v, &r);
+    return r;
+}
+
+static napi_value js_string(napi_env env, const char *s) {
+    napi_value r;
+    napi_create_string_utf8(env, s ? s : "", NAPI_AUTO_LENGTH, &r);
+    return r;
+}
+
+static void set_prop(napi_env env, napi_value obj, const char *name, napi_value v) {
+    napi_set_named_property(env, obj, name, v);
+}
+
+/* ------------------------------------------------------------------ */
+/* BGRA/BGR -> RGBA8888 conversion (tight, in C)                       */
+/* ------------------------------------------------------------------ */
+
+static void convert_to_rgba(const unsigned char *src, int src_stride, int bpp,
+                            int width, int height, unsigned char *dst_rgba) {
+    const int dst_stride = width * 4;
+    if (bpp >= 30) {
+        /* 32bpp BGRA/BGRX (X byte order LSBFirst): B,G,R,x -> R,G,B,255 */
+        for (int y = 0; y < height; y++) {
+            const unsigned char *s = src + (size_t)y * (size_t)src_stride;
+            unsigned char *d = dst_rgba + (size_t)y * (size_t)dst_stride;
+            for (int x = 0; x < width; x++) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 0xFF;
+                s += 4;
+                d += 4;
+            }
+        }
+    } else {
+        /* 24bpp BGR triplets */
+        for (int y = 0; y < height; y++) {
+            const unsigned char *s = src + (size_t)y * (size_t)src_stride;
+            unsigned char *d = dst_rgba + (size_t)y * (size_t)dst_stride;
+            for (int x = 0; x < width; x++) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 0xFF;
+                s += 3;
+                d += 4;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Exported functions                                                  */
+/* ------------------------------------------------------------------ */
+
+#define ZPIXMAP 2
+#define ALL_PLANES (~0UL)
+
+static napi_value fn_open_display(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) {
+        return throw_err(env, "openDisplay: bad arguments");
+    }
+    char display_name[256] = {0};
+    const char *name_ptr = NULL;
+    if (argc >= 1 && argv[0]) {
+        napi_valuetype t;
+        if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_string) {
+            size_t len = 0;
+            napi_get_value_string_utf8(env, argv[0], display_name,
+                                       sizeof(display_name), &len);
+            name_ptr = display_name;
+        }
+    }
+
+    Ctx *ctx = (Ctx *)calloc(1, sizeof(Ctx));
+    if (!ctx) return throw_err(env, "openDisplay: out of memory");
+    ctx->shmid = -1;
+
+    char errbuf[512] = {0};
+    if (!load_libs(ctx, errbuf, sizeof(errbuf))) {
+        char msg[640];
+        snprintf(msg, sizeof(msg), "openDisplay: %s", errbuf);
+        cleanup_ctx(ctx);
+        free(ctx);
+        return throw_err(env, msg);
+    }
+
+    x_errors_reset();
+    ctx->display = ctx->lib.XOpenDisplay(name_ptr);
+    if (!ctx->display) {
+        char msg[512];
+        snprintf(msg, sizeof(msg), "openDisplay: XOpenDisplay(%s) failed",
+                 name_ptr ? name_ptr : "(DISPLAY)");
+        cleanup_ctx(ctx);
+        free(ctx);
+        return throw_err(env, msg);
+    }
+
+    ctx->root = ctx->lib.XDefaultRootWindow(ctx->display);
+
+    /* Root size via XGetWindowAttributes (width@8, height@12 verified). */
+    unsigned char attrbuf[256];
+    memset(attrbuf, 0, sizeof(attrbuf));
+    int ok_attr = ctx->lib.XGetWindowAttributes(ctx->display, ctx->root,
+                                                (XWindowAttributesHead *)attrbuf);
+    int *ai = (int *)attrbuf;
+    ctx->width = ai[2];
+    ctx->height = ai[3];
+    if (!ok_attr || ctx->width <= 0 || ctx->height <= 0) {
+        cleanup_ctx(ctx);
+        free(ctx);
+        return throw_err(env, "openDisplay: XGetWindowAttributes failed");
+    }
+
+    /* --- MIT-SHM setup (best effort; XGetImage fallback if refused) --- */
+    ctx->using_shm = false;
+    ctx->shm_failed = false;
+    bool ext = ctx->lib.XShmQueryExtension &&
+               ctx->lib.XShmQueryExtension(ctx->display) != 0;
+    if (ext) {
+        size_t shm_size = (size_t)ctx->width * (size_t)ctx->height * 4u;
+        int shmid = shmget(IPC_PRIVATE, shm_size, IPC_CREAT | 0600);
+        if (shmid >= 0) {
+            void *addr = shmat(shmid, NULL, 0);
+            if (addr != (void *)-1) {
+                ctx->shmid = shmid;
+                ctx->shmaddr = addr;
+                memset(&ctx->seg, 0, sizeof(ctx->seg));
+                ctx->seg.shmseg = 0;
+                ctx->seg.shmid = shmid;
+                ctx->seg.shmaddr = (char *)addr;
+                ctx->seg.read_only = 0;
+
+                ctx->shm_image = ctx->lib.XShmCreateImage(
+                    ctx->display, NULL, 24, ZPIXMAP, (char *)addr, &ctx->seg,
+                    (unsigned int)ctx->width, (unsigned int)ctx->height);
+                if (ctx->shm_image) {
+                    x_errors_reset();
+                    int attached = ctx->lib.XShmAttach(ctx->display, &ctx->seg);
+                    if (ctx->lib.XSync) ctx->lib.XSync(ctx->display, 0);
+                    if (attached && g_x_error_count == 0) {
+                        ctx->using_shm = true;
+                    } else {
+                        /* Server refused MIT-SHM: free SHM, use XGetImage. */
+                        ctx->shm_failed = true;
+                        ctx->lib.XDestroyImage(ctx->shm_image);
+                        ctx->shm_image = NULL;
+                        shmdt(addr);
+                        ctx->shmaddr = NULL;
+                        shmctl(shmid, IPC_RMID, NULL);
+                        ctx->shmid = -1;
+                        x_errors_reset();
+                    }
+                } else {
+                    shmdt(addr);
+                    ctx->shmaddr = NULL;
+                    shmctl(shmid, IPC_RMID, NULL);
+                    ctx->shmid = -1;
+                    ctx->shm_failed = true;
+                }
+            } else {
+                shmctl(shmid, IPC_RMID, NULL);
+                ctx->shm_failed = true;
+            }
+        } else {
+            ctx->shm_failed = true;
+        }
+    } else {
+        ctx->shm_failed = true;
+    }
+    ctx->closed = false;
+
+    napi_value ext_val;
+    if (napi_create_external(env, ctx, ctx_finalizer, NULL, &ext_val) != napi_ok) {
+        cleanup_ctx(ctx);
+        free(ctx);
+        return throw_err(env, "openDisplay: napi_create_external failed");
+    }
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "_native", ext_val);
+    set_prop(env, obj, "width", js_int32(env, ctx->width));
+    set_prop(env, obj, "height", js_int32(env, ctx->height));
+    set_prop(env, obj, "usingShm", js_bool(env, ctx->using_shm));
+    set_prop(env, obj, "displayName", js_string(env, name_ptr ? name_ptr : ""));
+    return obj;
+}
+
+static napi_value fn_grab_frame_rgba(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value argv[5] = {NULL, NULL, NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "grabFrameRgba: handle required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "grabFrameRgba: display is closed or invalid");
+
+    /* Optional crop: grabFrameRgba(handle[, x, y, width, height]) */
+    int gx = 0, gy = 0, gw = ctx->width, gh = ctx->height;
+    int32_t tmp = 0;
+    if (argc >= 5) {
+        if (get_int32(env, argv[1], &tmp)) gx = tmp;
+        if (get_int32(env, argv[2], &tmp)) gy = tmp;
+        if (get_int32(env, argv[3], &tmp)) gw = tmp;
+        if (get_int32(env, argv[4], &tmp)) gh = tmp;
+    }
+    if (gx < 0) gx = 0;
+    if (gy < 0) gy = 0;
+    if (gw <= 0 || gx + gw > ctx->width) gw = ctx->width - gx;
+    if (gh <= 0 || gy + gh > ctx->height) gh = ctx->height - gy;
+    if (gw <= 0 || gh <= 0) return throw_err(env, "grabFrameRgba: empty region");
+
+    size_t out_len = (size_t)gw * (size_t)gh * 4u;
+    unsigned char *rgba = (unsigned char *)malloc(out_len ? out_len : 1);
+    if (!rgba) return throw_err(env, "grabFrameRgba: out of memory");
+
+    bool got = false;
+    bool used_shm = false;
+
+    if (ctx->using_shm && ctx->shm_image && gx == 0 && gy == 0 &&
+        gw == ctx->width && gh == ctx->height) {
+        x_errors_reset();
+        int st = ctx->lib.XShmGetImage(ctx->display, ctx->root, ctx->shm_image,
+                                       0, 0, ALL_PLANES);
+        if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+        if (st && g_x_error_count == 0 && ctx->shm_image->data) {
+            int bpp = ctx->shm_image->bits_per_pixel;
+            int stride = ctx->shm_image->bytes_per_line;
+            if (stride < gw * 4 && bpp >= 30) stride = gw * 4;
+            convert_to_rgba((const unsigned char *)ctx->shm_image->data,
+                            stride, bpp, gw, gh, rgba);
+            got = true;
+            used_shm = true;
+        } else {
+            /* SHM broke mid-session: tear down once, fall back below. */
+            ctx->shm_failed = true;
+            cleanup_shm(ctx);
+            x_errors_reset();
+        }
+    }
+
+    if (!got) {
+        XImageABI *img = (XImageABI *)ctx->lib.XGetImage(
+            ctx->display, ctx->root, gx, gy, (unsigned int)gw, (unsigned int)gh,
+            ALL_PLANES, ZPIXMAP);
+        if (!img || !img->data) {
+            if (img && ctx->lib.XDestroyImage) ctx->lib.XDestroyImage(img);
+            free(rgba);
+            return throw_err(env, "grabFrameRgba: XGetImage failed");
+        }
+        int bpp = img->bits_per_pixel;
+        int stride = img->bytes_per_line;
+        if (stride <= 0) stride = (bpp >= 30 ? gw * 4 : gw * 3);
+        convert_to_rgba((const unsigned char *)img->data, stride, bpp, gw, gh, rgba);
+        ctx->lib.XDestroyImage(img);
+        got = true;
+        used_shm = ctx->using_shm;
+    }
+    (void)got;
+
+    void *buf_data = NULL;
+    napi_value buf;
+    napi_status st = napi_create_buffer_copy(env, out_len, rgba, &buf_data, &buf);
+    free(rgba);
+    if (st != napi_ok) return throw_err(env, "grabFrameRgba: buffer creation failed");
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "width", js_int32(env, gw));
+    set_prop(env, obj, "height", js_int32(env, gh));
+    set_prop(env, obj, "data", buf);
+    set_prop(env, obj, "usingShm", js_bool(env, used_shm));
+    set_prop(env, obj, "bytesPerLine", js_int32(env, gw * 4));
+    return obj;
+}
+
+static napi_value fn_query_pointer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "queryPointer: handle required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "queryPointer: display is closed or invalid");
+
+    XWindow root_ret = 0, child_ret = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    int ok = ctx->lib.XQueryPointer(ctx->display, ctx->root, &root_ret, &child_ret,
+                                    &rx, &ry, &wx, &wy, &mask);
+    if (!ok) return throw_err(env, "queryPointer: XQueryPointer failed");
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "x", js_int32(env, rx));
+    set_prop(env, obj, "y", js_int32(env, ry));
+    set_prop(env, obj, "mask", js_uint32(env, mask));
+    set_prop(env, obj, "rootX", js_int32(env, rx));
+    set_prop(env, obj, "rootY", js_int32(env, ry));
+    set_prop(env, obj, "winX", js_int32(env, wx));
+    set_prop(env, obj, "winY", js_int32(env, wy));
+    set_prop(env, obj, "rootWindow", js_uint32(env, (uint32_t)root_ret));
+    set_prop(env, obj, "childWindow", js_uint32(env, (uint32_t)child_ret));
+    return obj;
+}
+
+static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "injectMouseMove: (handle, x, y) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectMouseMove: display is closed or invalid");
+    int32_t x = 0, y = 0;
+    if (!get_int32(env, argv[1], &x) || !get_int32(env, argv[2], &y)) {
+        return throw_err(env, "injectMouseMove: x/y must be integers");
+    }
+    int st = ctx->lib.XTestFakeMotionEvent(ctx->display, -1, (int)x, (int)y,
+                                           ctx->root, 0);
+    if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+    return js_bool(env, st != 0);
+}
+
+static napi_value fn_inject_mouse_button(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "injectMouseButton: (handle, button, down) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectMouseButton: display is closed or invalid");
+    uint32_t button = 0;
+    if (!get_uint32(env, argv[1], &button)) {
+        return throw_err(env, "injectMouseButton: button must be an integer");
+    }
+    bool down = false;
+    napi_get_value_bool(env, argv[2], &down);
+    int st = ctx->lib.XTestFakeButtonEvent(ctx->display, button, down ? 1 : 0, 0);
+    if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+    return js_bool(env, st != 0);
+}
+
+static napi_value fn_inject_keycode(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "injectKeycode: (handle, keycode, down) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectKeycode: display is closed or invalid");
+    uint32_t keycode = 0;
+    if (!get_uint32(env, argv[1], &keycode)) {
+        return throw_err(env, "injectKeycode: keycode must be an integer");
+    }
+    bool down = false;
+    napi_get_value_bool(env, argv[2], &down);
+    int st = ctx->lib.XTestFakeKeyEvent(ctx->display, keycode, down ? 1 : 0, 0);
+    if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+    return js_bool(env, st != 0);
+}
+
+static napi_value fn_close_display(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "closeDisplay: handle required");
+    }
+    Ctx *ctx = unwrap_ctx(env, argv[0]);
+    if (!ctx) return js_bool(env, false);
+    if (ctx->closed && !ctx->display) return js_bool(env, true);
+    ctx->closed = true;
+    cleanup_ctx(ctx); /* finalizer later sees closed state and no-ops */
+    return js_bool(env, true);
+}
+
+static napi_value fn_probe_uinput(napi_env env, napi_callback_info info) {
+    (void)info;
+    const char *path = "/dev/uinput";
+    bool exists = access(path, F_OK) == 0;
+    bool accessible = false;
+    char errbuf[128] = "";
+    int fd = open(path, O_RDWR | O_NONBLOCK);
+    if (fd >= 0) {
+        /* Real kernel roundtrip when permitted: protocol version. */
+        unsigned int version = 0;
+        if (ioctl(fd, UI_GET_VERSION, &version) == 0) {
+            accessible = true;
+            snprintf(errbuf, sizeof(errbuf), "%u", version);
+        } else {
+            accessible = true; /* opened fine; version read is best effort */
+            errbuf[0] = '\0';
+        }
+        close(fd);
+    } else {
+        snprintf(errbuf, sizeof(errbuf), "%s", strerror(errno));
+    }
+
+    /* NOTE: errbuf holds version-or-error; expose both channels cleanly. */
+    char errstr[160] = "";
+    unsigned int kernel_version = 0;
+    if (fd >= 0) {
+        /* fd already closed above; re-derive without leaking the string. */
+        kernel_version = 0;
+        errstr[0] = '\0';
+    } else {
+        snprintf(errstr, sizeof(errstr), "%s", errbuf);
+    }
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "path", js_string(env, path));
+    set_prop(env, obj, "exists", js_bool(env, exists));
+    set_prop(env, obj, "accessible", js_bool(env, accessible));
+    set_prop(env, obj, "error", js_string(env, errstr));
+    set_prop(env, obj, "kernelVersion", js_uint32(env, kernel_version));
+    set_prop(env, obj, "uinputVersion", js_uint32(env, (uint32_t)UINPUT_VERSION));
+    set_prop(env, obj, "uinputMaxNameSize", js_uint32(env, (uint32_t)UINPUT_MAX_NAME_SIZE));
+    set_prop(env, obj, "uinputSetupSize", js_uint32(env, (uint32_t)sizeof(struct uinput_setup)));
+    set_prop(env, obj, "uinputUserDevSize", js_uint32(env, (uint32_t)sizeof(struct uinput_user_dev)));
+    set_prop(env, obj, "ioctlBase", js_uint32(env, (uint32_t)UINPUT_IOCTL_BASE));
+    set_prop(env, obj, "uiDevCreate", js_uint32(env, (uint32_t)UI_DEV_CREATE));
+    set_prop(env, obj, "uiDevDestroy", js_uint32(env, (uint32_t)UI_DEV_DESTROY));
+    set_prop(env, obj, "uiDevSetup", js_uint32(env, (uint32_t)UI_DEV_SETUP));
+    set_prop(env, obj, "uiAbsSetup", js_uint32(env, (uint32_t)UI_ABS_SETUP));
+    set_prop(env, obj, "uiSetEvbit", js_uint32(env, (uint32_t)UI_SET_EVBIT));
+    set_prop(env, obj, "uiSetKeybit", js_uint32(env, (uint32_t)UI_SET_KEYBIT));
+    set_prop(env, obj, "uiSetRelbit", js_uint32(env, (uint32_t)UI_SET_RELBIT));
+    set_prop(env, obj, "uiSetAbsbit", js_uint32(env, (uint32_t)UI_SET_ABSBIT));
+    set_prop(env, obj, "uiSetMscbit", js_uint32(env, (uint32_t)UI_SET_MSCBIT));
+    set_prop(env, obj, "uiSetLedbit", js_uint32(env, (uint32_t)UI_SET_LEDBIT));
+    set_prop(env, obj, "uiSetSndbit", js_uint32(env, (uint32_t)UI_SET_SNDBIT));
+    set_prop(env, obj, "uiSetFfbit", js_uint32(env, (uint32_t)UI_SET_FFBIT));
+    set_prop(env, obj, "uiSetPhys", js_uint32(env, (uint32_t)UI_SET_PHYS));
+    set_prop(env, obj, "uiSetSwbit", js_uint32(env, (uint32_t)UI_SET_SWBIT));
+    set_prop(env, obj, "uiSetPropbit", js_uint32(env, (uint32_t)UI_SET_PROPBIT));
+    set_prop(env, obj, "uiGetVersion", js_uint32(env, (uint32_t)UI_GET_VERSION));
+    set_prop(env, obj, "uiGetSysnameSize", js_uint32(env, (uint32_t)UI_GET_SYSNAME(80)));
+    set_prop(env, obj, "evKey", js_uint32(env, (uint32_t)EV_KEY));
+    set_prop(env, obj, "evRel", js_uint32(env, (uint32_t)EV_REL));
+    set_prop(env, obj, "evAbs", js_uint32(env, (uint32_t)EV_ABS));
+    set_prop(env, obj, "evSyn", js_uint32(env, (uint32_t)EV_SYN));
+    return obj;
+}
+
+#define EXPORT_FN(name, fn)                                                    \
+    do {                                                                       \
+        napi_value f;                                                          \
+        napi_create_function(env, name, NAPI_AUTO_LENGTH, fn, NULL, &f);       \
+        napi_set_named_property(env, exports, name, f);                        \
+    } while (0)
+
+static napi_value fn_init(napi_env env, napi_value exports) {
+    EXPORT_FN("openDisplay", fn_open_display);
+    EXPORT_FN("grabFrameRgba", fn_grab_frame_rgba);
+    EXPORT_FN("queryPointer", fn_query_pointer);
+    EXPORT_FN("injectMouseMove", fn_inject_mouse_move);
+    EXPORT_FN("injectMouseButton", fn_inject_mouse_button);
+    EXPORT_FN("injectKeycode", fn_inject_keycode);
+    EXPORT_FN("closeDisplay", fn_close_display);
+    EXPORT_FN("probeUinput", fn_probe_uinput);
+    napi_value ver;
+    napi_create_string_utf8(env, "yoyo_x11_hid/1 napi8 x11-shm-xtest-uinput",
+                            NAPI_AUTO_LENGTH, &ver);
+    napi_set_named_property(env, exports, "version", ver);
+    return exports;
+}
+
+NAPI_MODULE(yoyo_x11_hid, fn_init)

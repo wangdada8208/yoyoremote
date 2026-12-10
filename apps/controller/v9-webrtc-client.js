@@ -95,6 +95,25 @@
     return p === "p2p_direct" || p === "p2p_stun" || p === "turn_relay";
   }
 
+  /* Client states in which an existing PC is live and must NOT be torn
+   * down by a duplicate start()/startOffer() for the same room. Terminal
+   * states (failed / closed / idle / disconnected / relay_fallback) are
+   * deliberately absent: a fresh start may legitimately replace them. */
+  function isLiveP2pState(st) {
+    return st === "gathering" || st === "offering" || st === "connecting" ||
+      st === "checking" || st === "connected" || st === "completed" ||
+      st === "degraded" || st === "new";
+  }
+
+  function warnStale(what, gen, err) {
+    try {
+      if (typeof console !== "undefined" && console.warn) {
+        console.warn("[v9-webrtc] " + what + " ignored/rejected (pcGen=" + gen + ")" +
+          (err ? ": " + (err && err.message ? err.message : String(err)) : ""));
+      }
+    } catch (e) { /* logging must never break signaling */ }
+  }
+
   function isBinaryData(data) {
     if (!data || typeof data !== "object") return false;
     if (typeof ArrayBuffer !== "undefined" && ArrayBuffer.isView && ArrayBuffer.isView(data)) return true;
@@ -103,11 +122,120 @@
     return typeof data.byteLength === "number" && "buffer" in data;
   }
 
+  /* ------------------------------------------------- v10 YC chunk framing
+   * Exact mirror of packages/agent/src/v10-real-webrtc.ts (RealWebRtcPeer):
+   *  - frames <= 16 KiB travel as the raw YRM1 bytes (no header);
+   *  - larger frames are split into <= 16 KiB SCTP messages, each carrying
+   *    an 8-byte big-endian reassembly header:
+   *        [0..1] "YC" magic (0x59 0x43)
+   *        [2..4] totalLen u24BE   [5..6] chunkIdx u16BE   [7] frameSeq u8
+   *    with CHUNK_PAYLOAD_MAX = 16384 - 8 payload bytes per chunk.
+   *  - chunkIdx 0 (and any non-chunk packet) must pass straight through to
+   *    onMedia untouched for legacy/partial peers; a complete chunk set
+   *    reassembles out-of-order into the exact original frame.
+   *  - assemblies expire after ASSEMBLY_TTL_MS and the store is capped, so
+   *    a dropped UDP chunk never leaks memory.
+   */
+  var MEDIA_DIRECT_MAX = 16 * 1024;
+  var CHUNK_WIRE_MAX = 16 * 1024;
+  var REASSEMBLY_HEADER_LEN = 8;
+  var CHUNK_PAYLOAD_MAX = CHUNK_WIRE_MAX - REASSEMBLY_HEADER_LEN;
+  var REASSEMBLY_MAGIC_0 = 0x59; // "Y"
+  var REASSEMBLY_MAGIC_1 = 0x43; // "C"
+  var MAX_ASSEMBLED_LEN = 16 * 1024 * 1024;
+  var ASSEMBLY_TTL_MS = 5000;
+  var MAX_ASSEMBLIES = 32;
+
+  function isYcChunk(bytes) {
+    return !!bytes && bytes.length >= REASSEMBLY_HEADER_LEN &&
+      bytes[0] === REASSEMBLY_MAGIC_0 && bytes[1] === REASSEMBLY_MAGIC_1;
+  }
+
+  /* Manual UTF-8 codec fallbacks: some vm test sandboxes expose no
+   * TextEncoder/TextDecoder globals. Prefer the platform codecs.
+   */
+  function encodeUtf8(str) {
+    if (typeof TextEncoder !== "undefined") {
+      try { return new TextEncoder().encode(str); } catch (e) { /* manual below */ }
+    }
+    var bytes = [];
+    for (var i = 0; i < str.length; i++) {
+      var cp = str.codePointAt(i);
+      if (cp > 0xffff) i++; // skip low surrogate
+      if (cp < 0x80) bytes.push(cp);
+      else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
+      else if (cp < 0x10000) { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+      else { bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+    }
+    var out = new Uint8Array(bytes.length);
+    for (var j = 0; j < bytes.length; j++) out[j] = bytes[j];
+    return out;
+  }
+
+  function decodeUtf8(bytes) {
+    if (typeof TextDecoder !== "undefined") {
+      try { return new TextDecoder().decode(bytes); } catch (e) { /* manual below */ }
+    }
+    var s = "";
+    var i = 0;
+    while (i < bytes.length) {
+      var b0 = bytes[i];
+      var cp, len;
+      if (b0 < 0x80) { cp = b0; len = 1; }
+      else if ((b0 & 0xe0) === 0xc0) { cp = b0 & 0x1f; len = 2; }
+      else if ((b0 & 0xf0) === 0xe0) { cp = b0 & 0x0f; len = 3; }
+      else { cp = b0 & 0x07; len = 4; }
+      for (var k = 1; k < len && i + k < bytes.length; k++) cp = (cp << 6) | (bytes[i + k] & 0x3f);
+      i += len;
+      if (cp > 0xffff) {
+        cp -= 0x10000;
+        s += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      } else {
+        s += String.fromCharCode(cp);
+      }
+    }
+    return s;
+  }
+
+  function bytesEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  function copyU8(bytes, off, len) {
+    var out = new Uint8Array(len);
+    out.set(bytes.subarray(off, off + len));
+    return out;
+  }
+
+  /* Normalize an inbound DataChannel message to a plain Uint8Array view
+   * over its own backing buffer copy. ArrayBuffer messages arrive with
+   * byteOffset 0; Uint8Array/Blob-ish views are re-based so the 8-byte
+   * chunk header always sits at offset 0. */
+  function toU8(data) {
+    if (!isBinaryData(data)) return null;
+    if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) {
+      return new Uint8Array(data);
+    }
+    if (ArrayBuffer.isView && ArrayBuffer.isView(data)) {
+      var src = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      var out = new Uint8Array(src.length);
+      out.set(src);
+      return out;
+    }
+    // Cross-realm ArrayBuffer duck-type (vm test contexts).
+    if (typeof data.byteLength === "number" && data.buffer) {
+      try { return new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength); } catch (e) { return null; }
+    }
+    return null;
+  }
+
   function WebRtcP2pClient(opts) {
     opts = opts || {};
     this._now = typeof opts.now === "function" ? opts.now : nowDefault;
-    this._setInterval = opts.setInterval || setInterval;
-    this._clearInterval = opts.clearInterval || clearInterval;
+    this._setInterval = opts.setInterval || function (fn, ms) { return setInterval(fn, ms); };
+    this._clearInterval = opts.clearInterval || function (id) { return clearInterval(id); };
     this._pcFactory = typeof opts.peerConnectionFactory === "function" ? opts.peerConnectionFactory : null;
     this._pcImpl = resolvePCImpl(opts);
     this.supported = !!(this._pcImpl || this._pcFactory);
@@ -148,6 +276,14 @@
     }
 
     this.pc = null;
+    // `_pc` mirrors `pc` (canonical name kept for external probes); every
+    // new RTCPeerConnection bumps `_pcGen` so stale async offer/answer/
+    // candidate callbacks from a torn-down generation are ignored instead
+    // of being misapplied to the current PC (Chrome↔werift DTLS churn).
+    this._pc = null;
+    this._pcGen = 0;
+    this._pcRoomId = null;
+    this._offerSdp = null;
     this.mediaChannel = null;
     this.ctrlChannel = null;
     this.dataChannels = { media: null, ctrl: null };
@@ -168,6 +304,11 @@
     this._lastStateKey = null;
     this._statsTimer = null;
     this._lossSpikeSamples = 0;
+    // v10 YC reassembly stores (media binary frames + ctrl JSON text).
+    this._mediaAssembly = new Map();
+    this._ctrlAssembly = new Map();
+    this._mediaFrameSeqOut = 0;
+    this._ctrlFrameSeqOut = 0;
 
     this.switchTimestamps = [];
     this.lastSwitchAt = 0;
@@ -194,6 +335,19 @@
   };
 
   WebRtcP2pClient.prototype.setRoomId = function (roomId) { this.roomId = roomId || null; };
+
+  /* True iff `pc`/`gen` still describe the current PC generation. Async
+   * signaling callbacks capture (pc, gen) at entry and re-check before
+   * touching shared state, so a torn-down PC's late createOffer/answer/
+   * candidate work can never land on its replacement. */
+  WebRtcP2pClient.prototype._isCurrentGen = function (pc, gen) {
+    if (this.destroyed) return false;
+    if (pc && this.pc !== pc) return false;
+    if (gen !== undefined && gen !== null && gen !== this._pcGen) return false;
+    return true;
+  };
+
+  WebRtcP2pClient.prototype.getPcGen = function () { return this._pcGen; };
 
   WebRtcP2pClient.prototype.isWsRelayWarm = function () {
     if (this._wsRelaySend) return true;
@@ -298,7 +452,23 @@
     return new this._pcImpl(config);
   };
 
-  WebRtcP2pClient.prototype.start = function (roomId) {
+  /* v10 brief alias: startOffer(roomId?, opts?) === start(roomId, opts).
+   * Idempotent for the same room (see start): a second call while the
+   * current PC is gathering/connecting/connected is a no-op, so the
+   * v9 + v10 startup paths can never emit competing offers. */
+  WebRtcP2pClient.prototype.startOffer = function (roomId, opts) { return this.start(roomId, opts); };
+
+  WebRtcP2pClient.prototype.start = function (roomId, opts) {
+    var force = opts === true || !!(opts && opts.force === true);
+    var targetRoom = roomId || this._room() || "";
+    // Exactly-once per room: if a live PC already exists for this room,
+    // keep it (and its in-flight offer/DTLS) instead of tearing it down
+    // and emitting a competing offer with a fresh ICE ufrag.
+    if (!force && this.pc && targetRoom && this._pcRoomId === targetRoom &&
+        isLiveP2pState(this.state) && !this.destroyed) {
+      if (roomId) this.roomId = roomId;
+      return true;
+    }
     if (roomId) this.roomId = roomId;
     this.destroyed = false;
     this.wsStandbyWarm = this.isWsRelayWarm();
@@ -324,6 +494,11 @@
       return this.start(roomId);
     }
     this.pc = pc;
+    this._pc = pc;
+    this._pcGen += 1;
+    this._pcRoomId = targetRoom || this._room() || null;
+    this._offerSdp = null;
+    var gen = this._pcGen;
     this._remoteDescriptionSet = false;
     this._wirePc(pc, this._room());
 
@@ -344,12 +519,16 @@
     var offerPromise = null;
     try { offerPromise = pc.createOffer(); } catch (e) { offerPromise = null; }
     Promise.resolve(offerPromise)
-      .then(function (offer) { return pc.setLocalDescription(offer); })
+      .then(function (offer) {
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        return pc.setLocalDescription(offer);
+      })
       .then(function () {
-        if (self.pc !== pc || self.destroyed) return;
+        if (!self._isCurrentGen(pc, gen)) return;
         var desc = pc.localDescription || null;
         var sdp = desc && desc.sdp ? desc.sdp : null;
         if (!sdp && arguments.length === 0) { /* mock may resolve without body */ }
+        self._offerSdp = sdp || "";
         self._sendSignal({
           type: "rtc.offer",
           roomId: self._room(),
@@ -359,7 +538,11 @@
         });
         started = true;
       })
-      .catch(function () {});
+      .catch(function (err) {
+        // A stale generation's failure is expected noise; a current-gen
+        // offer failure is logged, never silently swallowed.
+        if (self._isCurrentGen(pc, gen)) warnStale("createOffer/setLocalDescription failed", gen, err);
+      });
 
     this._emitState("gathering", this.activePath, null);
     if (this._statsPollingEnabled) this.startStatsPolling();
@@ -369,12 +552,13 @@
   };
 
   // Alias matching the older transport's vocabulary.
-  WebRtcP2pClient.prototype.connect = function (roomId) { return this.start(roomId); };
+  WebRtcP2pClient.prototype.connect = function (roomId, opts) { return this.start(roomId, opts); };
 
   WebRtcP2pClient.prototype._wirePc = function (pc, roomId) {
     var self = this;
     pc.onicecandidate = function (e) {
       if (!e) return;
+      if (self.pc !== pc) return; // stale PC generation: never signal its candidates
       if (e.candidate) {
         var c = e.candidate;
         self._sendSignal({
@@ -396,20 +580,86 @@
       }
     };
     pc.onconnectionstatechange = function () {
+      if (self.pc !== pc) return;
       var st = pc.connectionState;
-      self._handlePcState(st);
+      self._handlePcState(st, pc);
     };
     pc.oniceconnectionstatechange = function () {
+      if (self.pc !== pc) return;
       var st = pc.iceConnectionState;
-      if (st === "connected" || st === "completed") self._handlePcState("connected");
-      else if (st === "disconnected") self._handlePcState("disconnected");
-      else if (st === "failed") self._handlePcState("failed");
-      else if (st === "checking") self._handlePcState("checking");
+      if (st === "connected" || st === "completed") self._handlePcState("connected", pc);
+      else if (st === "disconnected") self._handlePcState("disconnected", pc);
+      else if (st === "failed") self._handlePcState("failed", pc);
+      else if (st === "checking") self._handlePcState("checking", pc);
     };
     pc.ondatachannel = function (ev) {
       if (!ev || !ev.channel) return;
+      if (self.pc !== pc) return;
       self._wireChannel(ev.channel, self._planeForLabel(ev.channel.label));
     };
+  };
+
+  /* v10 YC reassembly (agent-mirroring). Returns the reassembled payload
+   * when `bytes` completes a chunked frame, `bytes` itself for non-YC
+   * packets, or null while a chunked frame is still incomplete / invalid /
+   * expired. Mirrors the agent's reassemble() exactly: EVERY YC packet
+   * (including idx 0) is a chunk; non-YC packets pass through untouched. */
+  WebRtcP2pClient.prototype._reassemble = function (store, bytes) {
+    if (!isYcChunk(bytes)) return bytes;
+    var chunkIdx = (bytes[5] << 8) | bytes[6];
+    var total = (bytes[2] << 16) | (bytes[3] << 8) | bytes[4];
+    var seq = bytes[7];
+    if (total <= MEDIA_DIRECT_MAX || total > MAX_ASSEMBLED_LEN) return null;
+    var now = Date.now();
+    store.forEach(function (a, k) { if (now - a.createdAt > ASSEMBLY_TTL_MS) store.delete(k); });
+    var key = seq + ":" + total;
+    var assembly = store.get(key);
+    if (!assembly) {
+      if (store.size >= MAX_ASSEMBLIES) {
+        var oldestKey = null, oldestAt = Infinity;
+        store.forEach(function (a, k) { if (a.createdAt < oldestAt) { oldestAt = a.createdAt; oldestKey = k; } });
+        if (oldestKey !== null) store.delete(oldestKey);
+      }
+      assembly = { total: total, parts: new Map(), createdAt: now };
+      store.set(key, assembly);
+    }
+    assembly.parts.set(chunkIdx, copyU8(bytes, REASSEMBLY_HEADER_LEN, bytes.length - REASSEMBLY_HEADER_LEN));
+    var expected = Math.ceil(total / CHUNK_PAYLOAD_MAX);
+    if (assembly.parts.size < expected) return null;
+    var out = new Uint8Array(total);
+    var off = 0;
+    for (var i = 0; i < expected; i++) {
+      var part = assembly.parts.get(i);
+      if (!part) { store.delete(key); return null; }
+      out.set(part, off);
+      off += part.length;
+    }
+    store.delete(key);
+    return off === total ? out : null;
+  };
+
+  /* Split a payload for SCTP sending exactly like the v10 agent: direct
+   * when <= 16 KiB, else YC chunks of CHUNK_PAYLOAD_MAX with a cycling
+   * u8 frameSeq per chunked frame. */
+  WebRtcP2pClient.prototype._sendChunked = function (ch, payload, seqHolder) {
+    if (payload.length <= MEDIA_DIRECT_MAX) { ch.send(payload); return; }
+    var total = payload.length;
+    var seq = seqHolder.value & 0xff;
+    seqHolder.value = (seq + 1) & 0xff;
+    for (var off = 0, idx = 0; off < total; off += CHUNK_PAYLOAD_MAX, idx++) {
+      var sliceLen = Math.min(CHUNK_PAYLOAD_MAX, total - off);
+      var wire = new Uint8Array(REASSEMBLY_HEADER_LEN + sliceLen);
+      wire[0] = REASSEMBLY_MAGIC_0;
+      wire[1] = REASSEMBLY_MAGIC_1;
+      wire[2] = (total >> 16) & 0xff;
+      wire[3] = (total >> 8) & 0xff;
+      wire[4] = total & 0xff;
+      wire[5] = (idx >> 8) & 0xff;
+      wire[6] = idx & 0xff;
+      wire[7] = seq;
+      wire.set(payload.subarray(off, off + sliceLen), REASSEMBLY_HEADER_LEN);
+      ch.send(wire);
+    }
   };
 
   WebRtcP2pClient.prototype._planeForLabel = function (label) {
@@ -420,6 +670,11 @@
   WebRtcP2pClient.prototype._wireChannel = function (ch, plane) {
     var self = this;
     if (!ch) return;
+    var pcAtWire = this.pc;
+    var genAtWire = this._pcGen;
+    var isStaleChannel = function () {
+      return !!(pcAtWire && (self.pc !== pcAtWire || self._pcGen !== genAtWire));
+    };
     if (plane === "media") {
       this.mediaChannel = ch;
       this.dataChannels.media = ch;
@@ -427,10 +682,23 @@
     } else {
       this.ctrlChannel = ch;
       this.dataChannels.ctrl = ch;
+      try { ch.binaryType = "arraybuffer"; } catch (e) {}
     }
     ch.onopen = function () {
+      if (isStaleChannel()) return;
       self._flushControlQueue();
       self._maybeMarkP2pConnected();
+      try {
+        self.onState({
+          type: "rtc.state",
+          roomId: self._room() || "",
+          state: self.state,
+          activePath: self.activePath,
+          p2pActive: self.p2pActive,
+          mediaChannelOpen: !!(self.mediaChannel && self.mediaChannel.readyState === "open"),
+          ctrlChannelOpen: !!(self.ctrlChannel && self.ctrlChannel.readyState === "open"),
+        });
+      } catch (e) {}
     };
     ch.onclose = function () {
       if (self._activeChannel() === ch) {
@@ -438,10 +706,32 @@
       }
     };
     ch.onmessage = function (ev) {
+      if (isStaleChannel()) return;
       var data = ev ? ev.data : undefined;
       if (plane === "media") {
+        // v10: reassemble YC chunked frames (idx 0 / non-YC pass through
+        // untouched); incomplete chunks are held until the set completes.
+        var u8 = toU8(data);
+        var assembled = u8 ? self._reassemble(self._mediaAssembly, u8) : null;
+        if (assembled !== null && assembled !== undefined) {
+          try { self.onMedia(assembled, ch.label); } catch (e) {}
+          try { self.onMessage(assembled, ch.label); } catch (e) {}
+          return;
+        }
+        if (u8 && isYcChunk(u8)) return; // incomplete chunk: hold, no callback
         try { self.onMedia(data, ch.label); } catch (e) {}
       } else {
+        // Ctrl plane: JSON text passes through; YC chunked JSON reassembles.
+        var cu8 = toU8(data);
+        if (cu8 && isYcChunk(cu8)) {
+          var cassette = self._reassemble(self._ctrlAssembly, cu8);
+          if (cassette === null || cassette === undefined) return;
+          var ctext = null;
+          try { ctext = decodeUtf8(cassette); } catch (e) { ctext = null; }
+          try { self.onControl(ctext !== null ? ctext : cassette, ch.label); } catch (e) {}
+          try { self.onMessage(ctext !== null ? ctext : cassette, ch.label); } catch (e) {}
+          return;
+        }
         try { self.onControl(data, ch.label); } catch (e) {}
       }
       try { self.onMessage(data, ch.label); } catch (e) {}
@@ -452,8 +742,9 @@
     return isP2pPath(this.activePath) ? this.ctrlChannel : null;
   };
 
-  WebRtcP2pClient.prototype._handlePcState = function (st) {
+  WebRtcP2pClient.prototype._handlePcState = function (st, pc) {
     if (!st || this.destroyed) return;
+    if (pc && this.pc !== pc) return; // stale PC generation
     if (st === "connected" || st === "completed") {
       this.state = "connected";
       if (!isP2pPath(this.activePath)) {
@@ -482,7 +773,7 @@
 
   WebRtcP2pClient.prototype._maybeMarkP2pConnected = function () {
     if (this.pc && this.pc.connectionState === "connected" && !isP2pPath(this.activePath)) {
-      this._handlePcState("connected");
+      this._handlePcState("connected", this.pc);
     }
   };
 
@@ -533,6 +824,10 @@
     try { pc = this._createPC(this.buildRtcConfig()); } catch (e) { pc = null; }
     if (!pc) { this.supported = false; return null; }
     this.pc = pc;
+    this._pc = pc;
+    this._pcGen += 1;
+    this._pcRoomId = roomId || this._room() || null;
+    this._offerSdp = null;
     this._remoteDescriptionSet = false;
     this._wirePc(pc, roomId || this._room());
     if (this._statsPollingEnabled) this.startStatsPolling();
@@ -551,16 +846,27 @@
     var pc = this._ensurePc(msg.roomId);
     if (!pc) return true;
     var self = this;
+    var gen = this._pcGen;
     Promise.resolve()
-      .then(function () { return pc.setRemoteDescription(self._descFrom(msg, "offer") || { type: "offer", sdp: String(msg.sdp) }); })
       .then(function () {
-        self._remoteDescriptionSet = true;
-        return self._flushCandidates();
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        return pc.setRemoteDescription(self._descFrom(msg, "offer") || { type: "offer", sdp: String(msg.sdp) });
       })
-      .then(function () { return pc.createAnswer(); })
-      .then(function (ans) { return pc.setLocalDescription(ans); })
       .then(function () {
-        if (self.pc !== pc) return;
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        self._remoteDescriptionSet = true;
+        return self._flushCandidates(pc, gen);
+      })
+      .then(function () {
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        return pc.createAnswer();
+      })
+      .then(function (ans) {
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        return pc.setLocalDescription(ans);
+      })
+      .then(function () {
+        if (!self._isCurrentGen(pc, gen)) return;
         var desc = pc.localDescription || null;
         self._sendSignal({
           type: "rtc.answer",
@@ -569,7 +875,9 @@
           acceptedTransport: "webrtc_dc",
         });
       })
-      .catch(function () {});
+      .catch(function (err) {
+        if (self._isCurrentGen(pc, gen)) warnStale("rtc.offer handling failed", gen, err);
+      });
     return true;
   };
 
@@ -577,13 +885,30 @@
     if (!msg || !msg.sdp || !this.pc) return true;
     var self = this;
     var pc = this.pc;
+    var gen = this._pcGen;
+    // Wrong-generation / wrong-state answers must never be misapplied:
+    // in a real browser the local side of an outstanding offer is
+    // "have-local-offer"; anything else means this answer does not
+    // belong to the current PC (e.g. it answered a torn-down offer).
+    // Mocks without signalingState skip the check. Log, do not apply.
+    var sig = pc.signalingState;
+    if (typeof sig === "string" && sig !== "have-local-offer") {
+      warnStale("rtc.answer for pcGen with signalingState=" + sig + " not applied", gen, null);
+      return true;
+    }
     Promise.resolve()
-      .then(function () { return pc.setRemoteDescription(self._descFrom(msg, "answer") || { type: "answer", sdp: String(msg.sdp) }); })
       .then(function () {
-        self._remoteDescriptionSet = true;
-        return self._flushCandidates();
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        return pc.setRemoteDescription(self._descFrom(msg, "answer") || { type: "answer", sdp: String(msg.sdp) });
       })
-      .catch(function () {});
+      .then(function () {
+        if (!self._isCurrentGen(pc, gen)) return undefined;
+        self._remoteDescriptionSet = true;
+        return self._flushCandidates(pc, gen);
+      })
+      .catch(function (err) {
+        if (self._isCurrentGen(pc, gen)) warnStale("rtc.answer rejected (SDP mismatch?)", gen, err);
+      });
     return true;
   };
 
@@ -600,7 +925,7 @@
       sdpMLineIndex: isNum(msg.sdpMLineIndex) ? msg.sdpMLineIndex : raw && isNum(raw.sdpMLineIndex) ? raw.sdpMLineIndex : null,
     };
     if (this.pc && (this._remoteDescriptionSet || this.pc.remoteDescription)) {
-      this._addIceCandidate(cand);
+      this._addIceCandidate(cand, this.pc, this._pcGen);
     } else {
       // Early candidate: browsers reject addIceCandidate before a remote
       // description exists, so buffer and flush in arrival order.
@@ -609,21 +934,25 @@
     return true;
   };
 
-  WebRtcP2pClient.prototype._flushCandidates = function () {
+  WebRtcP2pClient.prototype._flushCandidates = function (pc, gen) {
     var self = this;
+    var targetPc = pc || this.pc;
+    var targetGen = gen === undefined ? this._pcGen : gen;
     var queued = this._pendingCandidates;
     this._pendingCandidates = [];
     var chain = Promise.resolve();
     queued.forEach(function (cand) {
-      chain = chain.then(function () { return self._addIceCandidate(cand); });
+      chain = chain.then(function () { return self._addIceCandidate(cand, targetPc, targetGen); });
     });
     return chain;
   };
 
-  WebRtcP2pClient.prototype._addIceCandidate = function (cand) {
-    if (!this.pc) return Promise.resolve();
+  WebRtcP2pClient.prototype._addIceCandidate = function (cand, pc, gen) {
+    var target = pc || this.pc;
+    if (!target) return Promise.resolve();
+    if (!this._isCurrentGen(target, gen === undefined ? this._pcGen : gen)) return Promise.resolve();
     try {
-      return Promise.resolve(this.pc.addIceCandidate(cand)).catch(function () {});
+      return Promise.resolve(target.addIceCandidate(cand)).catch(function () {});
     } catch (e) {
       return Promise.resolve();
     }
@@ -637,10 +966,14 @@
   WebRtcP2pClient.prototype.setRemoteDescription = function (desc) {
     var self = this;
     var pc = this.pc;
+    var gen = this._pcGen;
     if (!pc || !desc) return Promise.resolve();
     return Promise.resolve(pc.setRemoteDescription(desc)).then(function () {
+      if (!self._isCurrentGen(pc, gen)) return undefined;
       self._remoteDescriptionSet = true;
-      return self._flushCandidates();
+      return self._flushCandidates(pc, gen);
+    }).catch(function (err) {
+      if (self._isCurrentGen(pc, gen)) warnStale("setRemoteDescription rejected", gen, err);
     });
   };
 
@@ -847,9 +1180,12 @@
       return Promise.resolve(null);
     }
     var timestamp = this._now();
+    var pcAtPoll = this.pc;
+    var genAtPoll = this._pcGen;
     var reportPromise;
     try { reportPromise = this.pc.getStats(); } catch (e) { return Promise.resolve(null); }
     return Promise.resolve(reportPromise).then(function (report) {
+      if (!self._isCurrentGen(pcAtPoll, genAtPoll)) return null; // stale PC generation
       var stats = self.extractStats(report, self._now());
       var hasPair = stats._hasPair;
       var selectedPair = stats.selectedPair;
@@ -1040,7 +1376,15 @@
       var ok = false;
       if (isP2pPath(this.activePath) && this.ctrlChannel && this.ctrlChannel.readyState === "open") {
         try {
-          this.ctrlChannel.send(typeof data === "string" ? data : JSON.stringify(data));
+          var wire = typeof data === "string" ? data : JSON.stringify(data);
+          var wu8 = encodeUtf8(wire);
+          if (wu8.length > MEDIA_DIRECT_MAX) {
+            var holder = { value: this._ctrlFrameSeqOut };
+            this._sendChunked(this.ctrlChannel, wu8, holder);
+            this._ctrlFrameSeqOut = holder.value;
+          } else {
+            this.ctrlChannel.send(wire);
+          }
           ok = true;
         } catch (e) { ok = false; }
       } else if (this.activePath === "ws_relay") {
@@ -1058,9 +1402,17 @@
    * failover — never silently dropped. Returns true iff handed to a
    * transport immediately. */
   WebRtcP2pClient.prototype.sendControl = function (data) {
-    if (isP2pPath(this.activePath) && this.ctrlChannel && this.ctrlChannel.readyState === "open") {
+    if (this.ctrlChannel && this.ctrlChannel.readyState === "open") {
       try {
-        this.ctrlChannel.send(typeof data === "string" ? data : JSON.stringify(data));
+        var wire = typeof data === "string" ? data : JSON.stringify(data);
+        var wu8 = encodeUtf8(wire);
+        if (wu8.length > MEDIA_DIRECT_MAX) {
+          var holder = { value: this._ctrlFrameSeqOut };
+          this._sendChunked(this.ctrlChannel, wu8, holder);
+          this._ctrlFrameSeqOut = holder.value;
+        } else {
+          this.ctrlChannel.send(wire);
+        }
         return true;
       } catch (e) { /* fall through to queue */ }
     } else if (this.activePath === "ws_relay") {
@@ -1073,8 +1425,18 @@
   /* Media plane: best-effort. Unordered/unreliable by design, so a frame
    * with no open path is dropped and counted rather than stalling control. */
   WebRtcP2pClient.prototype.sendMedia = function (data) {
-    if (isP2pPath(this.activePath) && this.mediaChannel && this.mediaChannel.readyState === "open") {
-      try { this.mediaChannel.send(data); return true; } catch (e) { /* count below */ }
+    if (this.mediaChannel && this.mediaChannel.readyState === "open") {
+      try {
+        var u8 = toU8(data);
+        if (u8) {
+          var holder = { value: this._mediaFrameSeqOut };
+          this._sendChunked(this.mediaChannel, u8, holder);
+          this._mediaFrameSeqOut = holder.value;
+        } else {
+          this.mediaChannel.send(data);
+        }
+        return true;
+      } catch (e) { /* count below */ }
     } else if (this.activePath === "ws_relay") {
       if (this._sendViaWs(data, "media")) return true;
     }
@@ -1092,6 +1454,10 @@
   /* ----------------------------------------------------------------- state */
 
   WebRtcP2pClient.prototype._emitState = function (state, activePath, selectedPair) {
+    // Keep client.state in lockstep with the emitted state (start()
+    // emits "gathering" without a prior assignment; telemetry probes
+    // read client.state directly and must not stay stuck at "new").
+    if (state) this.state = state;
     var msg = {
       v: 1,
       type: "rtc.state",
@@ -1128,12 +1494,20 @@
     try { if (this.ctrlChannel) this.ctrlChannel.close(); } catch (e) {}
     try { if (this.pc) this.pc.close(); } catch (e) {}
     this.pc = null;
+    // Invalidate any in-flight async callbacks from the torn-down PC:
+    // `_pcGen` only ever increases, never resets to a reusable value.
+    this._pc = null;
+    this._pcGen += 1;
+    this._pcRoomId = null;
+    this._offerSdp = null;
     this.mediaChannel = null;
     this.ctrlChannel = null;
     this.dataChannels.media = null;
     this.dataChannels.ctrl = null;
     this._remoteDescriptionSet = false;
     this._pendingCandidates = [];
+    if (this._mediaAssembly) this._mediaAssembly.clear();
+    if (this._ctrlAssembly) this._ctrlAssembly.clear();
   };
 
   WebRtcP2pClient.prototype.close = function () {
@@ -1152,7 +1526,18 @@
   var api = {
     WebRtcP2pClient: WebRtcP2pClient,
     RtcTransportV9: WebRtcP2pClient,
+    MEDIA_DIRECT_MAX: MEDIA_DIRECT_MAX,
+    CHUNK_WIRE_MAX: CHUNK_WIRE_MAX,
+    REASSEMBLY_HEADER_LEN: REASSEMBLY_HEADER_LEN,
+    CHUNK_PAYLOAD_MAX: CHUNK_PAYLOAD_MAX,
+    MAX_ASSEMBLED_LEN: MAX_ASSEMBLED_LEN,
+    ASSEMBLY_TTL_MS: ASSEMBLY_TTL_MS,
+    isYcChunk: isYcChunk,
+    toU8: toU8,
+    encodeUtf8: encodeUtf8,
+    decodeUtf8: decodeUtf8,
     classifyActivePath: classifyActivePath,
+    isLiveP2pState: isLiveP2pState,
     parseCandidateType: parseCandidateType,
     normalizeCandidateType: normalizeCandidateType,
     isP2pPath: isP2pPath,

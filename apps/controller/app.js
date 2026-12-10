@@ -138,6 +138,9 @@ const state = {
   // bound lazily by bindV9Features(); every consumer must null-check so
   // absent modules degrade silently (happy-dom).
   v9: null,
+  // v10 (Opus audio/mic + WebGL2 renderer + mobile gamepad/touch/gyro) —
+  // bound lazily by bindV10Features(); see the v10 section below.
+  v10: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -307,11 +310,19 @@ function connectWs() {
       }
       handleControl(msg);
     } else {
+      // v10 telemetry: WS-relay binary frames (P2P frames bump p2pFramesReceived).
+      try { noteV10Frame("ws"); } catch {}
       handleFrame(ev.data);
     }
   };
 
   ws.onclose = () => {
+    // Stale-socket guard: connectWs() runs again after a drop, so a
+    // previous socket's late close must never end the (new) session or
+    // spawn a second reconnect loop. ICE failover never reaches here:
+    // it flips the client to the WS relay and leaves this socket (and
+    // state.roomId) untouched.
+    if (ws !== state.ws) return;
     if (state.roomId) endSessionLocal("远程控制已断开");
     setTimeout(() => {
       if (state.token && els.viewLogin.hidden) connectWs();
@@ -337,6 +348,10 @@ function handleControl(msg) {
       break;
     case "device.status":
       upsertDevice(msg.device);
+      break;
+    case "session.ready":
+    case "session.started":
+      onSessionStarted(msg.room || msg.session || msg);
       break;
     case "room.joined":
       onSessionStarted(msg.room);
@@ -644,6 +659,13 @@ function handleControl(msg) {
     }
     case "gamepad.rumble": {
       try {
+        if (state.v10 && state.v10.gamepad) {
+          const gp = state.v10.gamepad;
+          if (typeof gp.handleRumble === "function") gp.handleRumble(msg);
+          else if (typeof gp.applyRumble === "function") gp.applyRumble(msg);
+          else if (typeof gp.rumble === "function") gp.rumble(msg.padIndex || 0, msg);
+          break;
+        }
         const pads = typeof navigator !== "undefined" && navigator.getGamepads ? navigator.getGamepads() : [];
         const pad = pads && pads[msg.padIndex || 0];
         if (pad && pad.vibrationActuator && typeof pad.vibrationActuator.playEffect === "function") {
@@ -708,6 +730,7 @@ function handleControl(msg) {
     case "rtc.offer":
     case "rtc.answer":
     case "rtc.candidate":
+    case "rtc.ice":
     case "rtc.state":
     case "rtc.stats":
     case "rtc.failover":
@@ -957,6 +980,10 @@ function onSessionStarted(session) {
   state.sessionStart = sessionStart;
   resetToolbar();
   initV2SessionTools(session.roomId);
+  // v10: (re)bind feature modules for this room and auto-start the real
+  // UDP WebRTC P2P offer (ICE config fetched with the bearer token).
+  try { bindV10Features(); } catch (err) { console.warn("[v10] bind failed:", err); }
+  try { startV10AutoP2p(); } catch (err) { console.warn("[v10] auto P2P failed:", err); }
   if (!sessionTimer) sessionTimer = setTimeout(tickSession, 1000);
   updateStatsPanel();
 }
@@ -981,6 +1008,8 @@ function resetToolbar() {
 
 function endSessionLocal(reason) {
   state.roomId = null;
+  state._p2pStartedRoom = null;
+  state._p2pStartingRoom = null;
   els.sessionState.classList.remove("live");
   els.statsFps.textContent = "-- fps";
   els.statsLatency.textContent = "-- ms";
@@ -996,6 +1025,7 @@ function endSessionLocal(reason) {
     state.feedbackTimer = null;
   }
   if (state.rtc) state.rtc.close();
+  teardownV10Session();
   if (state.v9) {
     try {
       if (state.v9.webrtc && typeof state.v9.webrtc.close === "function") state.v9.webrtc.close();
@@ -1030,6 +1060,8 @@ function recordFrameMetrics(wireBytes, decodeMs, codecLabel) {
   state.byteWindow.push({ t: now, bytes: wireBytes });
   state.lastDecodeMs = decodeMs;
   state.lastCodec = codecLabel || state.lastCodec;
+  // v10 telemetry: count decoded video frames + last codec/size live.
+  try { noteV10Frame(state._v10FrameSource || "ws", state.lastCodec); } catch {}
   els.statsFps.textContent = `${state.fpsWindow.length} fps`;
   updateStatsPanel();
   if (state.hud) {
@@ -1208,6 +1240,11 @@ function initV2SessionTools(roomId) {
       onAudioChunk: (chunk) => {
         if (window.YoYoV3 && window.YoYoV3.onAudioChunk) window.YoYoV3.onAudioChunk(chunk);
       },
+      // v10: AUDIO_OPUS (5) frames route to OpusAudioPlayerV10 first
+      // (decoder.js falls back to its legacy player when unavailable).
+      onAudioOpus: (frame) => {
+        try { routeAudioOpusToV10(frame); } catch {}
+      },
     });
     if (window.YoYoDecoder.cryptoAvailable) {
       state.e2ee.init().then((hello) => {
@@ -1217,7 +1254,7 @@ function initV2SessionTools(roomId) {
       });
     }
   }
-  if (window.YoYoRtc && !state.rtc) {
+  if (window.YoYoRtc && !window.YoYoWebRtcV9 && !state.rtc) {
     state.rtc = new window.YoYoRtc.RtcTransport({
       getSocket: () => state.ws,
       getRoomId: () => state.roomId,
@@ -1242,6 +1279,9 @@ function initV2SessionTools(roomId) {
   bindV9Features();
   sendV9RoomId();
   startV9WebRtc();
+  // v10: bind Opus/WebGL2/mobile pieces for this room (auto P2P starts in
+  // onSessionStarted via startV10AutoP2p()).
+  try { bindV10Features(); } catch {}
 
   if (state.feedbackTimer) clearInterval(state.feedbackTimer);
   state.feedbackTimer = setInterval(() => {
@@ -1466,6 +1506,17 @@ window.addEventListener("keyup", (ev) => {
 });
 
 function send(msg) {
+  // v10: prefer the yoyo-ctrl SCTP channel for input/control JSON when it
+  // is open; fall back to the WS relay transparently (zero-downtime).
+  if (msg && typeof msg === "object" && isV10ControlMessage(msg)) {
+    try {
+      const client = (state.v10 && state.v10.webrtc) || (state.v9 && state.v9.webrtc);
+      const ctrl = client && (client.ctrlChannel || (client.dataChannels && client.dataChannels.ctrl));
+      if (client && ctrl && ctrl.readyState === "open" && typeof client.sendControl === "function") {
+        if (client.sendControl(msg) === true) return;
+      }
+    } catch {}
+  }
   if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(msg));
 }
 
@@ -1809,11 +1860,15 @@ for (const item of els.popoverPower.querySelectorAll("[data-power]")) {
 // 声音开关（远端声音转发：静音/恢复）
 els.btnAudio.addEventListener("click", () => {
   sendCommand({ kind: "mute", on: state.audioOn });
+  // v10: resume the Opus player context on the user gesture (autoplay policy).
+  try { if (state.v10 && state.v10.audioPlayer && typeof state.v10.audioPlayer.resume === "function") state.v10.audioPlayer.resume(); } catch {}
 });
 
 // 麦克风开关
 els.btnMic.addEventListener("click", () => {
   sendCommand({ kind: "mic", on: !state.micOn });
+  // v10: start/stop local Opus mic capture (emits AUDIO_MIC_OPUS frames).
+  try { toggleV10MicCapture(!state.micOn); } catch {}
 });
 
 for (const item of document.querySelectorAll(".pop-item")) {
@@ -2260,6 +2315,12 @@ function bindV6Features() {
           : ((state.rotationDeg || 0) + 90) % 360;
       state.rotationDeg = nextDeg;
       if (els.canvas) els.canvas.style.transform = state.rotationDeg ? `rotate(${state.rotationDeg}deg)` : "";
+      // v10: mirror the rotation into the WebGL2 renderer when enabled
+      // (GPU UV rotation; the CSS transform above stays the 2D fallback).
+      try {
+        const r = state.v10 && state.v10.renderer;
+        if (r && typeof r.setRotation === "function") r.setRotation(state.rotationDeg);
+      } catch {}
       if (state.roomId) {
         send({ v: 1, type: "input.mode", roomId: state.roomId, rotationDeg: state.rotationDeg });
       }
@@ -3194,12 +3255,28 @@ function bindV9WebCodecs() {
       onFrame: (stats) => {
         try {
           v9.lastWebCodecsStats = stats;
+          // v10 telemetry: decoded video frame dims from the HW pipeline.
+          if (stats && stats.width && stats.height) {
+            syncV10Telemetry({ lastFrameWidth: stats.width, lastFrameHeight: stats.height });
+          }
+          if (typeof stats.decodedFrames === "number") {
+            syncV10Telemetry({ decodedVideoFrames: stats.decodedFrames });
+          }
         } catch {}
       },
       onError: (err, stage) => {
         console.warn(`[v9] WebCodecs ${stage || "decode"} failed:`, err);
       },
       onStatus: () => {},
+      // v10: when the WebGL2 renderer is enabled, hand each decoded
+      // VideoFrame to it BEFORE the pipeline closes it (zero-copy path).
+      // The pipeline's own 2D/WebGL path still runs afterwards.
+      onGlFrame: (frame) => {
+        try {
+          const r = state.v10 && state.v10.renderer;
+          if (r && typeof r.renderVideoFrame === "function") r.renderVideoFrame(frame);
+        } catch {}
+      },
     });
     // Brief-facing alias: the pipeline's feed method is decode(frame).
     if (pipeline && typeof pipeline.decodeFrame !== "function" && typeof pipeline.decode === "function") {
@@ -3270,9 +3347,115 @@ function routeVideoCodecFrameToV9(info) {
  * relay standby (make-before-break, wsRelaySend below). Media-plane
  * frames arriving over the P2P data channel reuse the normal frame path.
  */
+/** The single shared P2P client (v9 and v10 paths adopt the same instance). */
+function getP2pClient() {
+  return (state.v10 && state.v10.webrtc) || (state.v9 && state.v9.webrtc) || null;
+}
+
+/** True iff `client` already holds a live PC for `roomId` (any non-terminal
+ *  state). A live client must never be torn down and re-offered: that was
+ *  the triple-offer churn (v9 start + v10 startOffer + poll retries in
+ *  ~230ms, three ICE ufrags, answers landing on wrong-generation PCs). */
+function p2pLiveForRoom(client, roomId) {
+  if (!client || !roomId) return false;
+  const pc = client.pc || client._pc || null;
+  if (!pc) return false;
+  let room = client._pcRoomId || client.roomId || "";
+  if (!room && typeof client._room === "function") {
+    try { room = client._room() || ""; } catch {}
+  }
+  if (room && room !== roomId) return false;
+  const st = client.state || "";
+  return !(st === "failed" || st === "disconnected" || st === "closed" || st === "idle" || st === "relay_fallback");
+}
+
+/**
+ * Single-owner P2P startup: exactly ONE offer per room join.
+ * Both legacy entry points (bindV9WebRtc/startV9WebRtc and
+ * startV10AutoP2p) funnel here. The first caller claims the room
+ * (`_p2pStartingRoom`), fetches+applies the server ICE config, then
+ * calls client.start(room) once — the client itself is also idempotent
+ * per room+PC generation (v9-webrtc-client.js). Later callers for the
+ * same room are no-ops while the claim lives; the claim is released
+ * only when the session ends, so an ICE failure mid-session can never
+ * trigger a restart loop — the client hot-fails-over to the WS relay
+ * and the session (state.roomId + control WS) stays up.
+ */
+async function startP2pOnce(reason) {
+  const room = state.roomId;
+  if (!room) return false;
+  let client = getP2pClient();
+  if (!client) {
+    if (typeof RTCPeerConnection !== "function") return false;
+    try { bindV9WebRtc(); } catch {}
+    client = getP2pClient();
+    if (!client && typeof getOrCreateV10WebRtcClient === "function") {
+      try { client = getOrCreateV10WebRtcClient(); } catch {}
+    }
+    if (!client) return false;
+  }
+  try { ensureV9State(); } catch {}
+  try { ensureV10State(); } catch {}
+  if (state.v9 && !state.v9.webrtc) state.v9.webrtc = client;
+  if (state.v10 && !state.v10.webrtc) state.v10.webrtc = client;
+  // Live telemetry even when start() is a no-op below (adopted client).
+  try { chainV10Telemetry(client); } catch {}
+  try { syncV10Telemetry({}); } catch {}
+  const markStarted = () => {
+    state._p2pStartedRoom = room;
+    if (state.v9) state.v9._webrtcStartedRoom = room;
+    if (state.v10) state.v10._autoP2pStartedRoom = room;
+  };
+  if (p2pLiveForRoom(client, room)) {
+    markStarted();
+    try { syncV10Telemetry({}); } catch {}
+    return true;
+  }
+  if (state._p2pStartedRoom === room || state._p2pStartingRoom === room) {
+    // Already claimed for this room. Even if the PC has since failed,
+    // do NOT restart here: the WS relay carries the session (no offer
+    // churn, no WS close, state.roomId untouched).
+    try { syncV10Telemetry({}); } catch {}
+    return true;
+  }
+  state._p2pStartingRoom = room;
+  try {
+    try {
+      await Promise.race([
+        fetchV10IceConfig(room, client),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    } catch {}
+    if (state.roomId !== room) return false;
+    if (p2pLiveForRoom(client, room)) {
+      markStarted();
+      return true;
+    }
+    if (typeof client.start === "function") client.start(room);
+    else if (typeof client.startOffer === "function") client.startOffer(room);
+    else return false;
+    markStarted();
+    try { syncV10Telemetry({ webrtcState: client.state || "gathering" }); } catch {}
+    return true;
+  } catch (err) {
+    console.warn("[v10] auto P2P start failed:", err);
+    return false;
+  } finally {
+    if (state._p2pStartingRoom === room) state._p2pStartingRoom = null;
+  }
+}
+
 function bindV9WebRtc() {
   const v9 = state.v9;
   if (!v9 || v9.webrtc) return;
+  // Adopt the v10-created client instead of constructing a second one:
+  // two clients for one room is what produced competing offers.
+  if (state.v10 && state.v10.webrtc) {
+    v9.webrtc = state.v10.webrtc;
+    try { chainV10Telemetry(v9.webrtc); } catch {}
+    startV9WebRtc();
+    return;
+  }
   const api = window.YoYoWebRtcV9;
   const Ctor = api && api.WebRtcP2pClient;
   if (typeof Ctor !== "function") return;
@@ -3291,6 +3474,9 @@ function bindV9WebRtc() {
       onStats: (msg) => updateV9Pill(msg),
       onFailover: (msg) => {
         updateV9Pill(msg);
+        // ICE failure ONLY flips media to the WS relay. This handler must
+        // never end the session, close the control WS, or clear
+        // state.roomId — the session stays live on the relay.
         // Hot-failover fallback: when the client reports a failover onto
         // the WS relay, keep the warm standby pinned there; when it
         // reports recovery onto P2P, mirror the new active path.
@@ -3315,20 +3501,33 @@ function bindV9WebRtc() {
       },
       onMessage: () => {},
     });
+    // v10 telemetry rides this client too (chained, never replaced).
+    try { chainV10Telemetry(v9.webrtc); } catch {}
     startV9WebRtc();
   } catch (err) {
     console.warn("[v9] WebRtcP2pClient unavailable:", err);
   }
 }
 
-/** Start (once per room) the P2P offerer for the active session. */
+/** Start (once per room) the P2P offerer for the active session.
+ *  Delegates to the single-owner starter shared with the v10 auto-P2P
+ *  path: whichever path fires first claims the room and starts the
+ *  shared client exactly once; every later call for the same room is
+ *  a no-op (live client or existing claim), so v9+v10 can never emit
+ *  competing offers for one room join. */
 function startV9WebRtc() {
   const v9 = state.v9;
   if (!v9 || !v9.webrtc || !state.roomId) return;
   if (v9._webrtcStartedRoom === state.roomId) return;
-  try {
-    if (typeof v9.webrtc.start === "function") v9.webrtc.start(state.roomId);
+  if (state._p2pStartedRoom === state.roomId || state._p2pStartingRoom === state.roomId) {
     v9._webrtcStartedRoom = state.roomId;
+    return;
+  }
+  try {
+    const started = startP2pOnce("v9");
+    if (started && typeof started.catch === "function") {
+      started.catch((err) => console.warn("[v9] WebRtcP2pClient start failed:", err));
+    }
   } catch (err) {
     console.warn("[v9] WebRtcP2pClient start failed:", err);
   }
@@ -3373,6 +3572,13 @@ function routeV9Message(msg) {
   } catch (err) {
     console.warn("[v9] WebRTC signaling failed:", err);
   }
+  // v10: legacy rtc.ice (+ rtc.answer/candidate) also route to v10 client.
+  try {
+    if ((msg.type === "rtc.ice" || msg.type === "rtc.answer" || msg.type === "rtc.candidate") &&
+        routeV10RtcSignal(msg)) {
+      handled = true;
+    }
+  } catch {}
   try {
     if (v9.hud && typeof v9.hud.handleMessage === "function") {
       handled = v9.hud.handleMessage(msg) || handled;
@@ -3430,6 +3636,608 @@ function bindV9Features() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v10 Opus audio/mic + WebGL2 HDR renderer + mobile gamepad/touch/gyro
+// + auto real-UDP WebRTC P2P (window.__yoyoV10 live telemetry)
+// ---------------------------------------------------------------------------
+//
+// Loading contract (see index.html): v10-audio-opus.js /
+// v10-webgl2-renderer.js / v10-mobile-gamepad.js are classic UMD scripts
+// loaded BEFORE app.js, so their globals (window.YoYoAudioOpusV10 /
+// YoYoWebGl2V10 / YoYoMobileGamepadV10) are normally present already;
+// bindV10Features() still runs lazily + on DOMContentLoaded + bounded
+// poll so happy-dom (which never fetches scripts) degrades silently.
+// Every piece is null-checked: absent WebCodecs/AudioContext/gamepads
+// simply leave the v1-v9 WS-relay + decoder.js paths untouched.
+
+function ensureV10State() {
+  if (!state.v10) {
+    state.v10 = {
+      audioPlayer: null,
+      micCapture: null,
+      renderer: null,
+      rendererCanvas: null,
+      gamepad: null,
+      touch: null,
+      gyro: null,
+      mobileEngine: null,
+      webrtc: null,
+      _pollTimer: null,
+      _autoP2pStartedRoom: null,
+      _autoP2pStartingRoom: null,
+      _webrtcState: "new",
+      _lastCodec: "RGBA",
+    };
+  }
+  return state.v10;
+}
+
+function isV10ControlMessage(msg) {
+  if (!msg || typeof msg.type !== "string") return false;
+  const t = msg.type;
+  return (
+    t === "input" || t.startsWith("input.") ||
+    t === "mouse.wheel" || t === "gamepad.state" || t === "gyro.aim" ||
+    t === "zoom" || t === "shortcut" || t === "gesture"
+  );
+}
+
+function ensureYoyoV10Telemetry() {
+  try {
+    const w = typeof window !== "undefined" ? window : globalThis;
+    if (!w.__yoyoV10 || typeof w.__yoyoV10 !== "object") {
+      w.__yoyoV10 = {
+        webrtcState: "new",
+        mediaChannelOpen: false,
+        ctrlChannelOpen: false,
+        p2pFramesReceived: 0,
+        wsFramesReceived: 0,
+        decodedVideoFrames: 0,
+        decodedAudioFrames: 0,
+        lastFrameWidth: 0,
+        lastFrameHeight: 0,
+        lastCodec: "RGBA",
+        rendererBackend: "canvas2d",
+        activeTransport: "ws_relay",
+      };
+    }
+    return w.__yoyoV10;
+  } catch {
+    return null;
+  }
+}
+
+function syncV10Telemetry(patch) {
+  try {
+    const t = ensureYoyoV10Telemetry();
+    if (!t) return;
+    if (patch && typeof patch === "object") {
+      for (const k of Object.keys(patch)) t[k] = patch[k];
+    }
+    const v10 = state.v10 || {};
+    const client = v10.webrtc || (state.v9 && state.v9.webrtc) || null;
+    const mediaCh = client && (client.mediaChannel || (client.dataChannels && client.dataChannels.media));
+    const ctrlCh = client && (client.ctrlChannel || (client.dataChannels && client.dataChannels.ctrl));
+    t.webrtcState = (client && client.state) || v10._webrtcState || "new";
+    t.mediaChannelOpen = Boolean(mediaCh && mediaCh.readyState === "open");
+    t.ctrlChannelOpen = Boolean(ctrlCh && ctrlCh.readyState === "open");
+    if (client && typeof client.activePath === "string") t.activeTransport = client.activePath;
+    else if (state.v9 && state.v9.webrtc && typeof state.v9.webrtc.activePath === "string") t.activeTransport = state.v9.webrtc.activePath;
+    if (v10.audioPlayer && typeof v10.audioPlayer.getStats === "function") {
+      try {
+        const s = v10.audioPlayer.getStats();
+        const decoded = s && (s.decodedFrames ?? s.scheduledFrames ?? s.framesDecoded);
+        if (typeof decoded === "number") t.decodedAudioFrames = decoded;
+      } catch {}
+    }
+    if (v10.renderer && typeof v10.renderer.getStats === "function") {
+      try {
+        const rs = v10.renderer.getStats();
+        if (rs && typeof rs.backend === "string") t.rendererBackend = rs.backend;
+        if (rs && typeof rs.framesRendered === "number") t.decodedVideoFrames = Math.max(t.decodedVideoFrames || 0, rs.framesRendered);
+      } catch {}
+    }
+    if (typeof state.canvasW === "number" && state.canvasW > 0) t.lastFrameWidth = state.canvasW;
+    if (typeof state.canvasH === "number" && state.canvasH > 0) t.lastFrameHeight = state.canvasH;
+    if (typeof state.lastCodec === "string" && state.lastCodec) t.lastCodec = state.lastCodec;
+    else if (typeof v10._lastCodec === "string" && v10._lastCodec) t.lastCodec = v10._lastCodec;
+  } catch {}
+}
+
+function noteV10Frame(source, codecLabel) {
+  try {
+    const t = ensureYoyoV10Telemetry();
+    if (!t) return;
+    if (source === "p2p") t.p2pFramesReceived = (t.p2pFramesReceived || 0) + 1;
+    else t.wsFramesReceived = (t.wsFramesReceived || 0) + 1;
+    t.decodedVideoFrames = (t.decodedVideoFrames || 0) + 1;
+    if (codecLabel) {
+      t.lastCodec = codecLabel;
+      if (state.v10) state.v10._lastCodec = codecLabel;
+    }
+    if (state.canvasW > 0) t.lastFrameWidth = state.canvasW;
+    if (state.canvasH > 0) t.lastFrameHeight = state.canvasH;
+    t.activeTransport = source === "p2p" ? t.activeTransport : "ws_relay";
+  } catch {}
+}
+
+function bumpV10AudioTelemetry() {
+  try {
+    const t = ensureYoyoV10Telemetry();
+    if (t) t.decodedAudioFrames = (t.decodedAudioFrames || 0) + 1;
+  } catch {}
+}
+
+/** Inbound AUDIO_OPUS (5) frames: real Opus decode when bound. */
+function routeAudioOpusToV10(frame) {
+  try {
+    bumpV10AudioTelemetry();
+    const v10 = state.v10;
+    if (v10 && v10.audioPlayer) {
+      v10.audioPlayer.play(frame);
+      return true;
+    }
+    if (state.decoder && typeof state.decoder._ensureOpusPlayer === "function") {
+      const p = state.decoder._ensureOpusPlayer();
+      if (p) { p.play(frame); return true; }
+    }
+  } catch {}
+  return false;
+}
+
+/** Mic toggle -> OpusMicCaptureV10 (AUDIO_MIC_OPUS (13) uplink frames). */
+function toggleV10MicCapture(on) {
+  try {
+    const v10 = ensureV10State();
+    const mic = v10.micCapture;
+    if (!mic) return false;
+    if (on) {
+      const p = mic.start && mic.start();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } else if (typeof mic.stop === "function") {
+      mic.stop();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function bindV10Audio() {
+  const v10 = state.v10;
+  if (!v10 || v10.audioPlayer) return;
+  const api = typeof window !== "undefined" ? window.YoYoAudioOpusV10 : null;
+  const PlayerCtor = api && api.OpusAudioPlayerV10;
+  if (typeof PlayerCtor !== "function") return;
+  try {
+    v10.audioPlayer = new PlayerCtor({
+      roomId: state.roomId || "",
+      onError: () => {},
+      onDecoded: () => bumpV10AudioTelemetry(),
+    });
+    try { v10.audioPlayer.init && v10.audioPlayer.init().catch(() => {}); } catch {}
+  } catch (err) {
+    console.warn("[v10] OpusAudioPlayerV10 unavailable:", err);
+    v10.audioPlayer = null;
+  }
+  const MicCtor = api && api.OpusMicCaptureV10;
+  if (typeof MicCtor === "function" && !v10.micCapture) {
+    try {
+      v10.micCapture = new MicCtor({
+        roomId: state.roomId || "",
+        onMicFrame: (frame) => sendV10MicFrame(frame),
+        onError: () => {},
+      });
+    } catch (err) {
+      console.warn("[v10] OpusMicCaptureV10 unavailable:", err);
+      v10.micCapture = null;
+    }
+  }
+}
+
+/** AUDIO_MIC_OPUS uplink: prefer yoyo-media, else WS binary (never JSON). */
+function sendV10MicFrame(frame) {
+  try {
+    const u8 = frame instanceof Uint8Array ? frame : new Uint8Array(frame.buffer || frame);
+    const client = (state.v10 && state.v10.webrtc) || (state.v9 && state.v9.webrtc) || null;
+    const mediaCh = client && (client.mediaChannel || (client.dataChannels && client.dataChannels.media));
+    if (client && mediaCh && mediaCh.readyState === "open" && typeof client.sendMedia === "function") {
+      if (client.sendMedia(u8) === true) return;
+    }
+    if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(u8);
+  } catch {}
+}
+
+/**
+ * WebGL2 renderer on a DEDICATED overlay canvas (created lazily, hidden
+ * until enableV10WebGl2Renderer()). The main #remote-canvas stays
+ * 2D-compatible (getContext('2d') + getImageData keep working headless
+ * and in happy-dom); enabling WebGL2 shows the overlay instance.
+ */
+function bindV10WebGl2() {
+  const v10 = state.v10;
+  if (!v10 || v10.renderer) return;
+  const api = typeof window !== "undefined" ? window.YoYoWebGl2V10 : null;
+  const Ctor = api && api.WebGl2VideoRenderer;
+  if (typeof Ctor !== "function") return;
+  try {
+    let canvas = document.getElementById("v10-webgl2-canvas");
+    if (!canvas) {
+      canvas = document.createElement("canvas");
+      canvas.id = "v10-webgl2-canvas";
+      canvas.width = els.canvas.width || 1280;
+      canvas.height = els.canvas.height || 720;
+      canvas.style.display = "none";
+      if (els.canvas && els.canvas.parentNode) els.canvas.parentNode.insertBefore(canvas, els.canvas.nextSibling);
+    }
+    v10.rendererCanvas = canvas;
+    v10.renderer = new Ctor(canvas, {
+      rotation: state.rotationDeg || 0,
+      sharpness: 0.5,
+      hdrMode: 0,
+    });
+    syncV10Telemetry({ rendererBackend: v10.renderer.backend || "none" });
+  } catch (err) {
+    console.warn("[v10] WebGl2VideoRenderer unavailable:", err);
+    v10.renderer = null;
+  }
+}
+
+function enableV10WebGl2Renderer(opts) {
+  try {
+    bindV10WebGl2();
+    const v10 = state.v10;
+    if (!v10 || !v10.renderer) return false;
+    const o = opts || {};
+    if (typeof v10.renderer.setHdrMode === "function" && o.hdrMode !== undefined) v10.renderer.setHdrMode(o.hdrMode);
+    if (typeof v10.renderer.setSharpness === "function" && o.sharpness !== undefined) v10.renderer.setSharpness(o.sharpness);
+    if (typeof v10.renderer.setRotation === "function") v10.renderer.setRotation(state.rotationDeg || 0);
+    if (v10.rendererCanvas) v10.rendererCanvas.style.display = "";
+    syncV10Telemetry({ rendererBackend: v10.renderer.backend || "canvas2d" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function disableV10WebGl2Renderer() {
+  try {
+    const v10 = state.v10;
+    if (v10 && v10.rendererCanvas) v10.rendererCanvas.style.display = "none";
+    syncV10Telemetry({ rendererBackend: "canvas2d" });
+  } catch {}
+}
+
+function bindV10Mobile() {
+  const v10 = state.v10;
+  if (!v10) return;
+  const api = typeof window !== "undefined" ? window.YoYoMobileGamepadV10 : null;
+  if (!api) return;
+  const sendCtl = (msg) => {
+    try { send(msg); } catch {}
+  };
+  // Physical gamepad bridge (120 Hz poll, delta-deduped gamepad.state).
+  if (typeof api.GamepadBridgeV10 === "function" && !v10.gamepad) {
+    try {
+      v10.gamepad = new api.GamepadBridgeV10({
+        roomId: state.roomId || "",
+        onGamepadState: (msg) => sendCtl(msg),
+      });
+      if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
+        try { v10.gamepad.start(); } catch {}
+      }
+    } catch (err) {
+      console.warn("[v10] GamepadBridgeV10 unavailable:", err);
+      v10.gamepad = null;
+    }
+  }
+  // Touch gestures on the session canvas (guarded: happy-dom has no
+  // Touch constructor, attach() simply no-ops there).
+  if (typeof api.MobileTouchGestureV10 === "function" && !v10.touch) {
+    try {
+      v10.touch = new api.MobileTouchGestureV10({
+        roomId: state.roomId || "",
+        onEvent: (evt) => routeV10TouchEvent(evt),
+      });
+      if (els.canvas && typeof v10.touch.attach === "function") {
+        try { v10.touch.attach(els.canvas); } catch {}
+      }
+    } catch (err) {
+      console.warn("[v10] MobileTouchGestureV10 unavailable:", err);
+      v10.touch = null;
+    }
+  }
+  // Gyro aim (deviceorientation; inert unless the permission flow grants).
+  if (typeof api.GyroAimControllerV10 === "function" && !v10.gyro) {
+    try {
+      v10.gyro = new api.GyroAimControllerV10({
+        roomId: state.roomId || "",
+        enabled: false,
+        onAim: (evt) => { if (evt && evt.type === "gyro.aim") sendCtl(evt); },
+      });
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function" &&
+          typeof window.DeviceOrientationEvent !== "undefined") {
+        try { v10.gyro.attach(window); } catch {}
+      }
+    } catch (err) {
+      console.warn("[v10] GyroAimControllerV10 unavailable:", err);
+      v10.gyro = null;
+    }
+  }
+}
+
+function routeV10TouchEvent(evt) {
+  try {
+    if (!evt || typeof evt !== "object" || !state.roomId || state.viewOnly) return;
+    if (evt.type === "shortcut") {
+      if (evt.action === "show-keyboard") {
+        const b = document.getElementById("btn-vkb");
+        if (b) b.click();
+      } else if (evt.action === "escape") {
+        endSession();
+      }
+      return;
+    }
+    if (evt.type === "zoom") {
+      send(evt);
+      return;
+    }
+    if (evt.type === "mouse.wheel" || evt.type === "input.touch") {
+      send(evt);
+    }
+  } catch {}
+}
+
+/** Route inbound gamepad.rumble to the v10 bridge (applyRumble alias). */
+function applyV10Rumble(msg) {
+  try {
+    const gp = state.v10 && state.v10.gamepad;
+    if (!gp) return false;
+    if (typeof gp.handleRumble === "function") return gp.handleRumble(msg);
+    if (typeof gp.applyRumble === "function") return gp.applyRumble(msg);
+    if (typeof gp.rumble === "function") return gp.rumble((msg && msg.padIndex) || 0, msg);
+  } catch {}
+  return false;
+}
+
+/**
+ * Auto real-UDP WebRTC P2P on session start via the single-owner
+ * starter (shared with the v9 path): fetch server ICE config (bearer
+ * token; graceful STUN fallback), then start the shared client exactly
+ * once per room. Guarded so happy-dom / insecure contexts without
+ * RTCPeerConnection stay WS-only.
+ */
+async function startV10AutoP2p() {
+  ensureV10State();
+  ensureYoyoV10Telemetry();
+  if (!state.roomId) return false;
+  if (typeof RTCPeerConnection !== "function") return false;
+  if (typeof window === "undefined" || !window.YoYoWebRtcV9) return false;
+  const client = getOrCreateV10WebRtcClient();
+  if (!client) return false;
+  // Single-owner startup shared with the v9 path: whichever path fires
+  // first for a room fetches the ICE config and starts the shared
+  // client exactly once (startP2pOnce also no-ops on a live client);
+  // the other path never emits a competing offer or tears the PC down.
+  return startP2pOnce("v10-auto");
+}
+
+/**
+ * Chain v10 live-telemetry onto an existing (v9-created) P2P client
+ * WITHOUT dropping its original callbacks: previously the v10 path
+ * adopted the v9 client as-is, so window.__yoyoV10.webrtcState stayed
+ * stuck at "new" and media/ctrl channel flags never updated. Each
+ * wrapped callback runs the previous handler first, then syncs
+ * telemetry. Idempotent via `_v10TelemetryChained` (v10-native clients
+ * set the flag at construction because their callbacks already sync).
+ */
+function chainV10Telemetry(client) {
+  if (!client || client._v10TelemetryChained) return client;
+  client._v10TelemetryChained = true;
+  const prev = {
+    onState: typeof client.onState === "function" ? client.onState : null,
+    onMedia: typeof client.onMedia === "function" ? client.onMedia : null,
+    onControl: typeof client.onControl === "function" ? client.onControl : null,
+    onFailover: typeof client.onFailover === "function" ? client.onFailover : null,
+    onBadge: typeof client.onBadge === "function" ? client.onBadge : null,
+    onStats: typeof client.onStats === "function" ? client.onStats : null,
+  };
+  client.onState = (msg) => {
+    try { if (prev.onState) prev.onState(msg); } catch {}
+    try { syncV10Telemetry({ webrtcState: (msg && msg.state) || client.state || "new" }); } catch {}
+  };
+  client.onFailover = (msg) => {
+    try { if (prev.onFailover) prev.onFailover(msg); } catch {}
+    // ICE failure only: flip telemetry to the WS relay. Never end the
+    // session, never close the control WS, never clear state.roomId.
+    try { syncV10Telemetry({ activeTransport: (msg && (msg.toPath || msg.activePath)) || client.activePath || "ws_relay" }); } catch {}
+  };
+  client.onBadge = (badge) => {
+    try { if (prev.onBadge) prev.onBadge(badge); } catch {}
+    try { syncV10Telemetry({}); } catch {}
+  };
+  client.onStats = (msg) => {
+    try { if (prev.onStats) prev.onStats(msg); } catch {}
+    try { syncV10Telemetry({}); } catch {}
+  };
+  client.onMedia = (data, label) => {
+    try {
+      state._v10FrameSource = "p2p";
+      noteV10Frame("p2p");
+      syncV10Telemetry({});
+    } catch {}
+    try { if (prev.onMedia) prev.onMedia(data, label); } catch {}
+  };
+  client.onControl = (data, label) => {
+    try { if (prev.onControl) prev.onControl(data, label); } catch {}
+    try { syncV10Telemetry({}); } catch {}
+  };
+  try { syncV10Telemetry({}); } catch {}
+  return client;
+}
+
+function getOrCreateV10WebRtcClient() {
+  const v10 = ensureV10State();
+  if (v10.webrtc) return v10.webrtc;
+  if (state.v9 && state.v9.webrtc) {
+    v10.webrtc = state.v9.webrtc;
+    // Adopted v9 client: chain (never replace) its callbacks so v10
+    // telemetry (webrtcState / channel flags / activeTransport) tracks
+    // live state changes instead of staying stuck at "new".
+    try { chainV10Telemetry(v10.webrtc); } catch {}
+    try { syncV10Telemetry({}); } catch {}
+    return v10.webrtc;
+  }
+  const api = typeof window !== "undefined" ? window.YoYoWebRtcV9 : null;
+  const Ctor = api && api.WebRtcP2pClient;
+  if (typeof Ctor !== "function") return null;
+  try {
+    const client = new Ctor({
+      getSocket: () => state.ws,
+      getRoomId: () => state.roomId || "",
+      roomId: state.roomId || "",
+      sendSignal: (msg) => { sendV9(msg); return true; },
+      wsRelaySend: (data) => sendV9Relay(data),
+      onBadge: (badge) => { updateV9Pill(badge); syncV10Telemetry({}); },
+      onState: (msg) => { updateV9Pill(msg); syncV10Telemetry({ webrtcState: (msg && msg.state) || "new" }); },
+      onStats: (msg) => { updateV9Pill(msg); syncV10Telemetry({}); },
+      onFailover: (msg) => { updateV9Pill(msg); syncV10Telemetry({ activeTransport: (msg && (msg.toPath || msg.activePath)) || "ws_relay" }); },
+      onMedia: (data) => {
+        try {
+          state._v10FrameSource = "p2p";
+          noteV10Frame("p2p");
+          handleFrame(data);
+        } catch {}
+      },
+      onControl: (data) => {
+        try {
+          const msg = typeof data === "string" ? JSON.parse(data) : data;
+          if (msg && typeof msg.type === "string") handleControl(msg);
+        } catch {}
+      },
+      onMessage: () => {},
+    });
+    v10.webrtc = client;
+    // v10-native callbacks above already sync telemetry; mark chained
+    // so the v9 binder's adoption path never wraps them a second time
+    // (which would double-count P2P frames).
+    client._v10TelemetryChained = true;
+    if (state.v9) state.v9.webrtc = client;
+    syncV10Telemetry({});
+    return client;
+  } catch (err) {
+    console.warn("[v10] WebRtcP2pClient unavailable:", err);
+    return null;
+  }
+}
+
+async function fetchV10IceConfig(roomId, client) {
+  const v10 = ensureV10State();
+  if (v10._iceConfigFetchedRoom === roomId) return;
+  v10._iceConfigFetchedRoom = roomId;
+  const fallback = [{ urls: ["stun:stun.l.google.com:19302"] }];
+  try {
+    const headers = {};
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    const url = `/api/v1/rtc/ice-config?roomId=${encodeURIComponent(roomId || "")}`;
+    const res = await fetch(url, { headers });
+    if (!res || !res.ok) throw new Error(`ice-config HTTP ${res && res.status}`);
+    const body = await res.json().catch(() => null);
+    const cfg = (body && (body.config || body)) || null;
+    if (!cfg || !Array.isArray(cfg.iceServers) || cfg.iceServers.length === 0) throw new Error("ice-config empty");
+    if (client && typeof client.applyIceConfig === "function") client.applyIceConfig(cfg);
+    syncV10Telemetry({});
+  } catch {
+    // Graceful fallback: default public STUN so host/srflx gathering works
+    // even when the REST endpoint is unreachable or unauthenticated.
+    try {
+      if (client && typeof client.applyIceConfig === "function") {
+        client.applyIceConfig({ v: 1, type: "rtc.ice.config", iceServers: fallback, iceTransportPolicy: "all" });
+      }
+    } catch {}
+  }
+}
+
+/** Route inbound WS rtc.answer / rtc.ice (+ candidate) into the P2P client. */
+function routeV10RtcSignal(msg) {
+  try {
+    if (!msg || typeof msg.type !== "string") return false;
+    const client = (state.v10 && state.v10.webrtc) || (state.v9 && state.v9.webrtc) || null;
+    if (client && typeof client.handleSignal === "function") {
+      return client.handleSignal(msg) === true;
+    }
+  } catch {}
+  return false;
+}
+
+function teardownV10Session() {
+  try {
+    const v10 = state.v10;
+    if (!v10) return;
+    try { if (v10.gamepad && typeof v10.gamepad.stop === "function") v10.gamepad.stop(); } catch {}
+    try { if (v10.micCapture && typeof v10.micCapture.stop === "function") v10.micCapture.stop(); } catch {}
+    try { if (v10.touch && typeof v10.touch.detach === "function") v10.touch.detach(); } catch {}
+    try { if (v10.gyro && typeof v10.gyro.detach === "function") v10.gyro.detach(); } catch {}
+    try { if (v10.audioPlayer && typeof v10.audioPlayer.destroy === "function") v10.audioPlayer.destroy(); } catch {}
+    try {
+      if (v10.renderer && v10.rendererCanvas) {
+        v10.rendererCanvas.style.display = "none";
+      }
+    } catch {}
+    v10.audioPlayer = null;
+    v10.micCapture = null;
+    v10.gamepad = null;
+    v10.touch = null;
+    v10.gyro = null;
+    v10._autoP2pStartedRoom = null;
+    v10._autoP2pStartingRoom = null;
+    state._p2pStartedRoom = null;
+    state._p2pStartingRoom = null;
+    syncV10Telemetry({ webrtcState: "disconnected", activeTransport: "ws_relay" });
+  } catch {}
+}
+
+function v10AllBound() {
+  const v10 = state.v10;
+  return Boolean(v10 && v10.audioPlayer && v10.renderer && v10.gamepad && v10.touch && v10.gyro && v10.webrtc);
+}
+
+/**
+ * Idempotent v10 binder. Safe to call repeatedly: each piece constructs
+ * at most once per session; absent globals (happy-dom) are skipped.
+ */
+function bindV10Features() {
+  ensureV10State();
+  ensureYoyoV10Telemetry();
+  bindV10Audio();
+  bindV10WebGl2();
+  bindV10Mobile();
+  getOrCreateV10WebRtcClient();
+  // Keep roomIds aligned so stamped messages route to the right room.
+  try {
+    const v10 = state.v10;
+    if (state.roomId) {
+      if (v10.gamepad && typeof v10.gamepad.setRoomId === "function") v10.gamepad.setRoomId(state.roomId);
+      if (v10.touch) v10.touch.roomId = state.roomId;
+      if (v10.gyro) v10.gyro.roomId = state.roomId;
+    }
+  } catch {}
+  syncV10Telemetry({});
+  if (!v10AllBound() && !state.v10._pollTimer) {
+    let attempts = 0;
+    const poll = () => {
+      attempts += 1;
+      bindV10Features();
+      if (v10AllBound() || attempts >= 20) {
+        state.v10._pollTimer = null;
+        return;
+      }
+      state.v10._pollTimer = setTimeout(poll, 250);
+    };
+    state.v10._pollTimer = setTimeout(poll, 250);
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // boot
@@ -3441,9 +4249,11 @@ bindV6Features();
 bindV7Features();
 bindV8Features();
 bindV9Features();
+bindV10Features();
 if (typeof document !== "undefined" && document.addEventListener) {
   document.addEventListener("DOMContentLoaded", () => bindV8Features());
   document.addEventListener("DOMContentLoaded", () => bindV9Features());
+  document.addEventListener("DOMContentLoaded", () => bindV10Features());
 }
 renderDeviceGroups();
 

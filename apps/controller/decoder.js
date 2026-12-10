@@ -642,6 +642,13 @@
     this.onMediaFeedback = typeof opts.onMediaFeedback === "function" ? opts.onMediaFeedback : null;
     this.onVideoCodecFrame = typeof opts.onVideoCodecFrame === "function" ? opts.onVideoCodecFrame : null;
     this.onMicOpus = typeof opts.onMicOpus === "function" ? opts.onMicOpus : null;
+    // v10: optional Opus playback via YoYoAudioOpusV10.OpusAudioPlayerV10
+    // (real WebCodecs AudioDecoder + jitter buffer when present; the
+    // legacy decodeAudioData player below stays as the fallback). Hosts
+    // inject a player instance or let the decoder construct one lazily.
+    this.onAudioOpus = typeof opts.onAudioOpus === "function" ? opts.onAudioOpus : null;
+    this._opusPlayer = opts.opusPlayer || null;
+    this._opusPlayerTried = !!this._opusPlayer;
     this.e2ee = opts.e2ee || null;
 
     // Real WebCodecs H.264 decode path; safe no-op when unavailable.
@@ -693,7 +700,15 @@
     }
 
     if (frame.type === FrameType.AUDIO_OPUS) {
-      if (this._audio && this._audio.supported) this._audio.play(frame.payload);
+      var played = false;
+      if (this.onAudioOpus) {
+        try { this.onAudioOpus(frame); } catch (e) { /* consumer bugs must not break decoding */ }
+      }
+      var player = this._ensureOpusPlayer();
+      if (player) {
+        try { played = player.play(frame) !== false; } catch (e) { played = false; }
+      }
+      if (!played && this._audio && this._audio.supported) this._audio.play(frame.payload);
       return frame;
     }
 
@@ -905,6 +920,28 @@
    * otherwise a safe no-op that still advances the frame counter so metrics and
    * the codec badge stay live.
    */
+  /** Lazily construct the v10 Opus player when the UMD global is present.
+   * Never throws; returns null (legacy fallback) when unavailable — e.g.
+   * happy-dom / Node vm contexts where v10-audio-opus.js was never loaded. */
+  FrameDecoder.prototype._ensureOpusPlayer = function () {
+    if (this._opusPlayer) return this._opusPlayer;
+    if (this._opusPlayerTried) return null;
+    this._opusPlayerTried = true;
+    var api = null;
+    try { api = (typeof window !== "undefined" ? window.YoYoAudioOpusV10 : null) || null; } catch (e) { api = null; }
+    if (!api && typeof globalThis !== "undefined") {
+      try { api = globalThis.YoYoAudioOpusV10 || null; } catch (e) { api = null; }
+    }
+    var Ctor = api && api.OpusAudioPlayerV10;
+    if (typeof Ctor !== "function") return null;
+    try {
+      this._opusPlayer = new Ctor({ roomId: "" });
+    } catch (e) {
+      this._opusPlayer = null;
+    }
+    return this._opusPlayer;
+  };
+
   FrameDecoder.prototype._decodeH264 = function (frame) {
     if (this._h264 && this._h264.available) {
       return this._h264.decode(frame);
@@ -916,6 +953,10 @@
   /** Release decoder + audio resources; call when the stream ends. */
   FrameDecoder.prototype.dispose = function () {
     if (this._h264) this._h264.destroy();
+    if (this._opusPlayer) {
+      try { this._opusPlayer.destroy(); } catch (e) { /* already gone */ }
+      this._opusPlayer = null;
+    }
     if (this._audio) this._audio.close();
   };
 
@@ -974,6 +1015,12 @@
     audioContextAvailable: AUDIO_CONTEXT_AVAILABLE,
     createH264Decoder: createH264Decoder,
     createAudioPlayer: createAudioPlayer,
+    // v10 YC chunk framing constants (mirror v9-webrtc-client.js /
+    // packages/agent/src/v10-real-webrtc.ts).
+    YC_MAGIC: "YC",
+    YC_HEADER_LEN: 8,
+    YC_DIRECT_MAX: 16 * 1024,
+    YC_CHUNK_PAYLOAD_MAX: 16 * 1024 - 8,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

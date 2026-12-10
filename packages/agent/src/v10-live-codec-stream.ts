@@ -1,0 +1,699 @@
+/**
+ * YoYoRemote v10 — Real Persistent Multi-Codec Live Video Streaming Pipeline.
+ *
+ * Spawns ONE persistent `ffmpeg` child per codec generation:
+ *
+ *   ffmpeg -f rawvideo -pix_fmt rgba -s WxH -r FPS -i pipe:0
+ *     -an -c:v <encoder> <zerolatency opts> -f h264|hevc|ivf pipe:1
+ *
+ * and continuously drains its stdout into clean, WebCodecs-ready access
+ * units:
+ *
+ *   - H.264  (`libx264`, Annex-B): SPS(7)+PPS(8)+SEI+IDR(5) bundled into
+ *     ONE keyframe AU; `slices=1` keeps one slice NAL per picture so an AU
+ *     boundary is unambiguous (an IDR AU ends at the next slice NAL).
+ *   - H.265  (`libx265`, Annex-B): VPS(32)+SPS(33)+PPS(34)+SEI+IDR(20)
+ *     bundled into ONE keyframe AU.
+ *   - AV1    (`libsvtav1`, IVF): the 32-byte IVF header is consumed once,
+ *     each 12-byte frame header yields one temporal unit; keyframe AUs
+ *     carry the Sequence Header OBU (type 1).
+ *
+ * Hardware vendor selection (`opts.vendor`: nvenc|vaapi|qsv|vulkan|amf|
+ * videotoolbox|software) maps to `h264_nvenc`/`h264_vaapi`/`h264_qsv`/
+ * `h264_vulkan`, `hevc_*`, `av1_*` with zero-delay presets. Software
+ * defaults are always available where ffmpeg ships libx264/libx265/
+ * libsvtav1; HW encoders are opt-in (they need a GPU/driver/device).
+ *
+ * Every emitted AU is wrapped in a YRM1 `encodeMediaFrame` buffer
+ * (VIDEO_H264=4 / VIDEO_H265=9 / VIDEO_AV1=10) so the first AU of each
+ * codec generation is a self-contained keyframe a Chromium 152
+ * `WebCodecs VideoDecoder` can configure+decode from without missing
+ * parameter sets, and `scripts/yrp-dissector.ts` `dissectFrame` sees
+ * SPS/PPS/VPS/Sequence-Header on it.
+ */
+
+import { spawn, type ChildProcess } from "node:child_process";
+import {
+  FrameType,
+  encodeMediaFrame,
+} from "@yoyoremote/protocol";
+
+export type LiveCodec = "h264" | "h265" | "av1";
+export type LiveVendor =
+  | "software"
+  | "nvenc"
+  | "vaapi"
+  | "qsv"
+  | "vulkan"
+  | "amf"
+  | "videotoolbox";
+
+/** One encoded access unit + its wire-ready YRM1 frame. */
+export interface LiveEncodedFrame {
+  codec: LiveCodec;
+  /** Raw access unit: Annex-B (h264/h265) or OBU temporal unit (av1). */
+  data: Buffer;
+  /** YRM1 encodeMediaFrame(VIDEO_H264|VIDEO_H265|VIDEO_AV1) buffer. */
+  frame: Buffer;
+  keyframe: boolean;
+  seq: number;
+  payloadBytes: number;
+}
+
+export interface LiveVideoStreamOptions {
+  codec?: LiveCodec;
+  width?: number;
+  height?: number;
+  fps?: number;
+  bitrateKbps?: number;
+  vendor?: LiveVendor | string;
+  /** Explicit ffmpeg `-c:v` override (wins over vendor mapping). */
+  encoder?: string;
+  roomId?: string;
+  ffmpegPath?: string;
+  /** GOP / keyframe interval in frames. Defaults to fps (1s). */
+  gop?: number;
+}
+
+export type LiveFrameCallback = (f: LiveEncodedFrame) => void;
+
+const DEFAULTS = { width: 640, height: 360, fps: 30, bitrateKbps: 2500 };
+
+function normCodec(c: string): LiveCodec {
+  const s = c.toLowerCase().replace(".", "").replace("-", "");
+  if (s === "h264" || s === "avc") return "h264";
+  if (s === "h265" || s === "hevc") return "h265";
+  if (s === "av1") return "av1";
+  throw new Error(`unsupported live codec "${c}" (expected h264|h265|av1)`);
+}
+
+function normVendor(v: string): LiveVendor {
+  const s = v.toLowerCase();
+  if (s === "software" || s === "sw" || s === "cpu") return "software";
+  if (s === "nvenc" || s === "nvidia" || s === "nv") return "nvenc";
+  if (s === "vaapi" || s === "va") return "vaapi";
+  if (s === "qsv" || s === "intel" || s === "quicksync") return "qsv";
+  if (s === "vulkan" || s === "vk") return "vulkan";
+  if (s === "amf" || s === "amd") return "amf";
+  if (s === "videotoolbox" || s === "vt" || s === "apple") return "videotoolbox";
+  throw new Error(`unsupported encoder vendor "${v}"`);
+}
+
+/** ffmpeg `-c:v` name for a (codec, vendor) pair. */
+export function ffmpegEncoderForLive(codec: LiveCodec, vendor: LiveVendor): string {
+  if (vendor === "software") {
+    return codec === "h264" ? "libx264" : codec === "h265" ? "libx265" : "libsvtav1";
+  }
+  const prefix = codec === "h264" ? "h264" : codec === "h265" ? "hevc" : "av1";
+  return `${prefix}_${vendor}`;
+}
+
+/**
+ * Exact ffmpeg argv for the persistent live encode of one codec generation.
+ * Raw RGBA in on pipe:0, muxed elementary stream out on pipe:1.
+ */
+export function buildLiveFfmpegArgs(opts: {
+  codec: LiveCodec;
+  vendor: LiveVendor;
+  encoder?: string;
+  width: number;
+  height: number;
+  fps: number;
+  bitrateKbps: number;
+  gop: number;
+}): string[] {
+  const { codec, vendor, width, height, fps, bitrateKbps, gop } = opts;
+  const enc = opts.encoder ?? ffmpegEncoderForLive(codec, vendor);
+  const args: string[] = [
+    "-hide_banner", "-loglevel", "error",
+    "-f", "rawvideo", "-pix_fmt", "rgba",
+    "-s", `${width}x${height}`, "-r", String(fps),
+    "-i", "pipe:0",
+    "-an", "-c:v", enc,
+  ];
+
+  if (enc === "libx264") {
+    args.push(
+      "-preset", "ultrafast", "-tune", "zerolatency",
+      "-profile:v", "baseline",
+      "-g", String(gop), "-bf", "0",
+      // repeat-headers: SPS/PPS precede every IDR AU (WebCodecs-ready).
+      // slices=1: single slice NAL per picture -> unambiguous AU split.
+      "-x264-params", "repeat-headers=1:scenecut=0:slices=1:open-gop=0",
+      "-b:v", `${bitrateKbps}k`, "-pix_fmt", "yuv420p",
+      "-f", "h264", "pipe:1",
+    );
+  } else if (enc === "libx265") {
+    args.push(
+      "-preset", "ultrafast", "-tune", "zerolatency",
+      "-forced-idr", "1",
+      "-x265-params",
+      `keyint=${gop}:min-keyint=${gop}:bframes=0:repeat-headers=1:scenecut=0`,
+      "-b:v", `${bitrateKbps}k`, "-pix_fmt", "yuv420p",
+      "-f", "hevc", "pipe:1",
+    );
+  } else if (enc === "libsvtav1") {
+    args.push(
+      "-preset", "12", "-crf", "40",
+      "-g", String(gop),
+      "-svtav1-params", `intra-period=${gop}:hierarchical-levels=0:lookahead=0:pred-struct=1`,
+      "-pix_fmt", "yuv420p",
+      "-f", "ivf", "pipe:1",
+    );
+  } else if (vendor === "nvenc") {
+    args.push("-preset", "p1", "-tune", "ull", "-rc", "cbr",
+      "-g", String(gop), "-bf", "0",
+      "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
+      "-pix_fmt", "yuv420p", "-f", codec === "av1" ? "ivf" : codec, "pipe:1");
+  } else if (vendor === "vaapi") {
+    args.push("-rc_mode", "CBR", "-async_depth", "1",
+      "-g", String(gop), "-bf", "0",
+      "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
+      "-pix_fmt", "yuv420p", "-f", codec === "av1" ? "ivf" : codec, "pipe:1");
+  } else if (vendor === "qsv" || vendor === "vulkan" || vendor === "amf" || vendor === "videotoolbox") {
+    args.push("-preset", "veryfast",
+      "-g", String(gop), "-bf", "0",
+      "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
+      "-pix_fmt", "yuv420p", "-f", codec === "av1" ? "ivf" : codec, "pipe:1");
+  } else {
+    throw new Error(`no live ffmpeg args for encoder "${enc}"`);
+  }
+  return args;
+}
+
+// ---------------------------------------------------------------------------
+// Annex-B access-unit splitters (streaming, hold-back safe)
+// ---------------------------------------------------------------------------
+
+interface NalSpan { start: number; header: number; end: number }
+
+function typeOf(codec: "h264" | "h265", headerByte: number): number {
+  return codec === "h264" ? headerByte & 0x1f : (headerByte >> 1) & 0x3f;
+}
+
+function isSliceNal(codec: "h264" | "h265", t: number): boolean {
+  return codec === "h264" ? t === 1 || t === 5 : t >= 0 && t <= 21;
+}
+function isKeySliceNal(codec: "h264" | "h265", t: number): boolean {
+  return codec === "h264" ? t === 5 : t === 19 || t === 20 || t === 21;
+}
+function isParamNal(codec: "h264" | "h265", t: number): boolean {
+  return codec === "h264" ? t === 7 || t === 8 : t === 32 || t === 33 || t === 34;
+}
+
+/**
+ * Split a concatenated Annex-B byte stream into NAL spans. Handles both
+ * 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes; a 4-byte
+ * start code's leading zero belongs to the previous NAL's trailing zeros
+ * and is trimmed (mirrors the yrp-dissector rule).
+ */
+function annexBSpans(buf: Buffer): NalSpan[] {
+  const spans: NalSpan[] = [];
+  let i = 0;
+  while (i + 3 <= buf.length) {
+    let scEnd = -1;
+    for (let j = i; j + 3 <= buf.length; j++) {
+      if (buf[j] === 0 && buf[j + 1] === 0 && buf[j + 2] === 1) { scEnd = j + 3; break; }
+    }
+    if (scEnd < 0 || scEnd >= buf.length) break;
+    let end = buf.length;
+    for (let j = scEnd; j + 3 <= buf.length; j++) {
+      if (buf[j] === 0 && buf[j + 1] === 0 && buf[j + 2] === 1) {
+        end = j > scEnd && buf[j - 1] === 0 ? j - 1 : j;
+        break;
+      }
+    }
+    if (end > scEnd) spans.push({ start: scEnd, header: scEnd, end });
+    i = scEnd;
+  }
+  return spans;
+}
+
+/** Parse OBU types of an AV1 temporal unit; reports Sequence Header presence. */
+export function av1ObuTypes(payload: Buffer): number[] {
+  const types: number[] = [];
+  let off = 0;
+  while (off < payload.length) {
+    const hb = payload[off++]!;
+    const t = (hb >> 3) & 0x0f;
+    const ext = (hb >> 2) & 1;
+    const hasSize = (hb >> 1) & 1;
+    if (ext) { if (off >= payload.length) break; off++; }
+    let size = -1;
+    if (hasSize) {
+      size = 0; let shift = 0; let done = false;
+      while (off < payload.length) {
+        const b = payload[off++]!;
+        if (shift < 56) size += (b & 0x7f) * 2 ** shift;
+        shift += 7;
+        if ((b & 0x80) === 0) { done = true; break; }
+        if (shift > 63) break;
+      }
+      if (!done) break;
+    }
+    types.push(t);
+    if (size < 0) break;
+    off += size;
+    if (off > payload.length) break;
+  }
+  return types;
+}
+
+/** True when an AV1 temporal unit carries a Sequence Header OBU (keyframe). */
+export function av1HasSequenceHeader(payload: Buffer): boolean {
+  return av1ObuTypes(payload).includes(1);
+}
+
+// ---------------------------------------------------------------------------
+// LiveVideoStreamEncoder
+// ---------------------------------------------------------------------------
+
+export class LiveVideoStreamEncoder {
+  readonly width: number;
+  readonly height: number;
+  readonly fps: number;
+  readonly bitrateKbps: number;
+  readonly roomId: string;
+
+  private codec: LiveCodec;
+  private vendor: LiveVendor;
+  private encoderOverride?: string;
+  private readonly gop: number;
+  private readonly ffmpegPath: string;
+
+  private proc: ChildProcess | null = null;
+  private splitter: AnnexBFrameSplitter | HevcAnnexBFrameSplitter | IvfAv1FrameSplitter | null = null;
+  private onFrameCb: LiveFrameCallback | null = null;
+  private seq = 0;
+  private framesPushed = 0;
+  private framesEmitted = 0;
+  private keyframesEmitted = 0;
+  private stopped = false;
+  private stopPromise: Promise<void> | null = null;
+  lastError: string | null = null;
+
+  constructor(opts: LiveVideoStreamOptions = {}) {
+    this.codec = opts.codec ? normCodec(opts.codec) : "h264";
+    this.vendor = opts.vendor ? normVendor(String(opts.vendor)) : "software";
+    this.encoderOverride = opts.encoder;
+    this.width = opts.width ?? DEFAULTS.width;
+    this.height = opts.height ?? DEFAULTS.height;
+    this.fps = opts.fps ?? DEFAULTS.fps;
+    this.bitrateKbps = opts.bitrateKbps ?? DEFAULTS.bitrateKbps;
+    this.roomId = opts.roomId ?? "v10-live-codec-room";
+    this.gop = opts.gop ?? this.fps;
+    this.ffmpegPath = opts.ffmpegPath ?? "ffmpeg";
+  }
+
+  get currentCodec(): LiveCodec { return this.codec; }
+  get currentVendor(): LiveVendor { return this.vendor; }
+  get pid(): number | null { return this.proc?.pid ?? null; }
+  get running(): boolean { return this.proc !== null && !this.stopped; }
+  get stats() {
+    return {
+      codec: this.codec,
+      vendor: this.vendor,
+      encoder: this.encoderOverride ?? ffmpegEncoderForLive(this.codec, this.vendor),
+      width: this.width, height: this.height, fps: this.fps,
+      framesPushed: this.framesPushed,
+      framesEmitted: this.framesEmitted,
+      keyframesEmitted: this.keyframesEmitted,
+      pid: this.pid,
+      running: this.running,
+      lastError: this.lastError,
+    };
+  }
+
+  /** Register the access-unit callback ( also settable via onFrame()). */
+  onFrame(cb: LiveFrameCallback): this {
+    this.onFrameCb = cb;
+    return this;
+  }
+
+  /** Lazily spawn the persistent ffmpeg child for the current codec. */
+  private ensureProc(): boolean {
+    if (this.proc && !this.stopped) return true;
+    this.stopped = false;
+    this.splitter = this.codec === "h264"
+      ? new AnnexBFrameSplitter("h264")
+      : this.codec === "h265"
+        ? new HevcAnnexBFrameSplitter()
+        : new IvfAv1FrameSplitter();
+    const args = buildLiveFfmpegArgs({
+      codec: this.codec, vendor: this.vendor, encoder: this.encoderOverride,
+      width: this.width, height: this.height, fps: this.fps,
+      bitrateKbps: this.bitrateKbps, gop: this.gop,
+    });
+    try {
+      this.proc = spawn(this.ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+    } catch (e) {
+      this.lastError = e instanceof Error ? e.message : String(e);
+      this.proc = null;
+      return false;
+    }
+    const proc = this.proc;
+    proc.stdin?.on("error", (e: Error) => { this.lastError = e.message; });
+    proc.stderr?.on("data", (d: Buffer) => {
+      const s = d.toString().trim();
+      if (s) this.lastError = s.slice(-500);
+    });
+    proc.stdout?.on("data", (d: Buffer) => this.onStdout(d));
+    proc.on("error", (e: Error) => { this.lastError = e.message; if (this.proc === proc) this.proc = null; });
+    proc.on("exit", () => { if (this.proc === proc) this.proc = null; });
+    return true;
+  }
+
+  private onStdout(chunk: Buffer): void {
+    if (!this.splitter) return;
+    const ready = this.splitter.push(chunk);
+    for (const unit of ready) this.emit(unit.data, unit.keyframe);
+  }
+
+  private emit(data: Buffer, keyframe: boolean): void {
+    if (data.length === 0) return;
+    const type = this.codec === "h264" ? FrameType.VIDEO_H264
+      : this.codec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
+    const frame = encodeMediaFrame({
+      type, payload: data,
+      seq: this.seq, timestampMs: Math.round((this.seq * 1000) / this.fps),
+      roomId: this.roomId, width: this.width, height: this.height,
+      keyframe, lowLatency: true,
+    });
+    const out: LiveEncodedFrame = {
+      codec: this.codec, data, frame, keyframe,
+      seq: this.seq, payloadBytes: data.length,
+    };
+    this.seq++;
+    this.framesEmitted++;
+    if (keyframe) this.keyframesEmitted++;
+    this.onFrameCb?.(out);
+  }
+
+  /**
+   * Push one raw RGBA8888 frame (width*height*4 bytes). Spawns ffmpeg on
+   * first use. Encoded access units arrive asynchronously via onFrame().
+   */
+  pushRgbaFrame(rgba: Uint8Array): boolean {
+    if (rgba.length !== this.width * this.height * 4) {
+      throw new Error(
+        `pushRgbaFrame: expected ${this.width * this.height * 4} bytes ` +
+        `(${this.width}x${this.height} RGBA), got ${rgba.length}`);
+    }
+    if (this.stopped) this.stopped = false;
+    if (!this.ensureProc() || !this.proc?.stdin) return false;
+    this.framesPushed++;
+    try {
+      this.proc.stdin.write(Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength));
+      return true;
+    } catch (e) {
+      this.lastError = e instanceof Error ? e.message : String(e);
+      return false;
+    }
+  }
+
+  /**
+   * Hot-switch codec: drains the old generation (its final AUs still emit
+   * under the old codec), ends its stdin, waits for exit, then respawns
+   * with the new codec so its first AU is a fresh bundled keyframe.
+   */
+  async switchCodec(
+    codec: LiveCodec | string,
+    opts: { vendor?: LiveVendor | string; encoder?: string } = {},
+  ): Promise<void> {
+    const next = normCodec(codec);
+    const nextVendor = opts.vendor ? normVendor(String(opts.vendor)) : this.vendor;
+    const nextEncoder = opts.encoder;
+    if (next === this.codec && nextVendor === this.vendor && nextEncoder === this.encoderOverride && this.proc) {
+      return;
+    }
+    // Capture the old generation's splitter so its tail AU still emits
+    // under the OLD codec, not the new one.
+    const oldCodec = this.codec;
+    const oldSplitter = this.splitter;
+    await this.drainAndStopChild();
+    this.codec = next;
+    this.vendor = nextVendor;
+    this.encoderOverride = nextEncoder;
+    this.stopped = false;
+    // ensureProc() installs the new splitter; flush old tail first.
+    {
+      const tail = oldSplitter?.flush();
+      if (tail) {
+        const type = oldCodec === "h264" ? FrameType.VIDEO_H264
+          : oldCodec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
+        const frame = encodeMediaFrame({
+          type, payload: tail.data,
+          seq: this.seq, timestampMs: Math.round((this.seq * 1000) / this.fps),
+          roomId: this.roomId, width: this.width, height: this.height,
+          keyframe: tail.keyframe, lowLatency: true,
+        });
+        const out: LiveEncodedFrame = {
+          codec: oldCodec, data: tail.data, frame, keyframe: tail.keyframe,
+          seq: this.seq, payloadBytes: tail.data.length,
+        };
+        this.seq++; this.framesEmitted++;
+        if (tail.keyframe) this.keyframesEmitted++;
+        this.onFrameCb?.(out);
+      }
+    }
+    this.ensureProc();
+  }
+
+  /** Flush remaining buffered access unit, if any (call before stop). */
+  flush(): void {
+    if (!this.splitter) return;
+    const rest = this.splitter.flush();
+    if (rest) this.emit(rest.data, rest.keyframe);
+  }
+
+  private drainAndStopChild(): Promise<void> {
+    const proc = this.proc;
+    if (!proc) return Promise.resolve();
+    this.proc = null;
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      proc.once("exit", finish);
+      proc.once("error", finish);
+      try { proc.stdin?.end(); } catch { /* ignore */ }
+      timer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        finish();
+      }, 1500);
+    });
+  }
+
+  /** Clean stop: end stdin, flush final AUs, SIGKILL after timeout. Idempotent. */
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopped = true;
+    const proc = this.proc;
+    this.proc = null;
+    if (!proc) {
+      this.flush();
+      this.stopPromise = Promise.resolve();
+      return this.stopPromise;
+    }
+    this.stopPromise = new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        // stdout 'end'/'close' may lag 'exit'; flush synchronously here so
+        // the tail AU (held back waiting for the next AU boundary) emits.
+        this.flush();
+        resolve();
+      };
+      proc.once("exit", finish);
+      proc.once("error", finish);
+      try { proc.stdin?.end(); } catch { /* ignore */ }
+      setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* ignore */ } finish(); }, 1500);
+    });
+    return this.stopPromise;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AnnexBFrameSplitter (H.264)
+// ---------------------------------------------------------------------------
+
+export interface SplitUnit { data: Buffer; keyframe: boolean; nalTypes: number[] }
+
+/**
+ * Streaming H.264 Annex-B splitter. Buffers arbitrarily chunked stdout,
+ * emits one access unit at a time. A new AU starts at a slice NAL that
+ * follows a slice NAL (slices=1 guarantees one slice per picture) or at
+ * parameter-set NALs (SPS/PPS) plus their following IDR. The last AU is
+ * held back until the next AU begins or flush() — so a complete
+ * SPS+PPS+IDR keyframe is NEVER split across WebCodecs decode calls.
+ */
+class AnnexBBaseSplitter {
+  protected codec: "h264" | "h265";
+  private buf: Buffer = Buffer.alloc(0);
+
+  constructor(codec: "h264" | "h265") { this.codec = codec; }
+
+  push(chunk: Buffer): SplitUnit[] {
+    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : Buffer.from(chunk);
+    return this.drain(false);
+  }
+
+  /** Emit the held-back final AU (end of stream). */
+  flush(): SplitUnit | null {
+    // Trim a dangling partial start code at the very end.
+    const units = this.drain(true);
+    return units.length ? units[units.length - 1]! : null;
+  }
+
+  private drain(final: boolean): SplitUnit[] {
+    const out: SplitUnit[] = [];
+    if (this.buf.length < 5) return out;
+    const spans = annexBSpans(this.buf);
+    if (spans.length === 0) {
+      if (final) this.buf = Buffer.alloc(0);
+      return out;
+    }
+    const types = spans.map((s) => typeOf(this.codec, this.buf[s.header]!));
+    // AU boundaries in NAL-index terms: index where a new AU begins.
+    // Parameter sets + the SEI that follows them are a PREFIX of the
+    // keyframe AU (x264/x265 emit SPS,PPS,SEI,IDR): a slice after
+    // params/SEI continues the current AU; a slice after a slice (or
+    // params after a slice/SEI tail) starts a new AU. Suffix SEI (H.265
+    // type 40) belongs to the preceding AU.
+    const bounds: number[] = [0];
+    for (let i = 1; i < spans.length; i++) {
+      const prev = types[i - 1]!;
+      const cur = types[i]!;
+      const prevIsSlice = isSliceNal(this.codec, prev);
+      const prevIsParam = isParamNal(this.codec, prev);
+      const curIsSlice = isSliceNal(this.codec, cur);
+      const curIsParamOrPrefixSei =
+        isParamNal(this.codec, cur) ||
+        (this.codec === "h264" ? cur === 6 : cur === 39);
+      if (curIsSlice && prevIsSlice) {
+        bounds.push(i);
+      } else if (curIsParamOrPrefixSei && (prevIsSlice || prev === 40)) {
+        bounds.push(i);
+      } else if (curIsSlice && prevIsParam) {
+        // continue current AU: params prefix the slice they precede
+      } else if (curIsSlice && (this.codec === "h264" ? prev === 6 : prev === 39)) {
+        // continue current AU: prefix SEI precedes its slice
+      }
+    }
+    // Streaming: emit all but the last AU (held back — its slice may still
+    // be arriving / a following AU boundary not yet seen). Final: emit all.
+    const emitUpTo = final ? bounds.length : Math.max(0, bounds.length - 1);
+    for (let b = 0; b < emitUpTo; b++) {
+      const from = bounds[b]!;
+      const to = b + 1 < bounds.length ? bounds[b + 1]! : spans.length;
+      const startByte = this.startCodeStart(spans[from]!.start);
+      const endSpan = spans[to - 1]!;
+      const data = Buffer.from(this.buf.subarray(startByte, endSpan.end));
+      const auTypes = types.slice(from, to);
+      const keyframe = auTypes.some((t) => isKeySliceNal(this.codec, t));
+      out.push({ data, keyframe, nalTypes: auTypes });
+    }
+    if (final) {
+      this.buf = Buffer.alloc(0);
+    } else if (emitUpTo > 0) {
+      const keepFrom = this.startCodeStart(spans[bounds[emitUpTo]!]!.start);
+      this.buf = Buffer.from(this.buf.subarray(keepFrom));
+    }
+    // emitUpTo===0 (single in-progress AU): keep the whole buffer.
+    return out;
+  }
+
+  /** Byte offset where the start code of the NAL at `header` begins. */
+  private startCodeStart(header: number): number {
+    let s = header;
+    // Walk back over the 00 00 01 marker (and its optional leading 00).
+    if (s >= 3 && this.buf[s - 1] === 1 && this.buf[s - 2] === 0 && this.buf[s - 3] === 0) {
+      s -= 3;
+      if (s >= 1 && this.buf[s - 1] === 0) s -= 1;
+    }
+    return s;
+  }
+}
+
+export class AnnexBFrameSplitter extends AnnexBBaseSplitter {
+  constructor(codec: "h264" | "h265" = "h264") { super(codec); }
+}
+
+/** H.265 Annex-B splitter: bundles VPS+SPS+PPS+SEI+IDR into one keyframe AU. */
+export class HevcAnnexBFrameSplitter extends AnnexBBaseSplitter {
+  constructor() { super("h265"); }
+}
+
+// ---------------------------------------------------------------------------
+// IvfAv1FrameSplitter
+// ---------------------------------------------------------------------------
+
+const IVF_HEADER_LEN = 32;
+const IVF_FRAME_HEADER_LEN = 12;
+
+/**
+ * Streaming IVF -> AV1 temporal-unit splitter. Consumes the 32-byte IVF
+ * header once, then yields one SplitUnit per 12-byte frame header +
+ * payload. Keyframe = carries a Sequence Header OBU.
+ */
+export class IvfAv1FrameSplitter {
+  private buf: Buffer = Buffer.alloc(0);
+  private headerSeen = false;
+
+  push(chunk: Buffer): SplitUnit[] {
+    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : Buffer.from(chunk);
+    const out: SplitUnit[] = [];
+    if (!this.headerSeen) {
+      if (this.buf.length < IVF_HEADER_LEN) return out;
+      // IVF signature "DKIF"; trust-but-verify.
+      if (this.buf.toString("ascii", 0, 4) !== "DKIF") {
+        // Not IVF: treat whole stream as one raw temporal unit chunk.
+        return out;
+      }
+      this.buf = this.buf.subarray(IVF_HEADER_LEN);
+      this.headerSeen = true;
+    }
+    while (this.buf.length >= IVF_FRAME_HEADER_LEN) {
+      const size = this.buf.readUInt32LE(0);
+      if (this.buf.length < IVF_FRAME_HEADER_LEN + size) break;
+      const payload = Buffer.from(this.buf.subarray(IVF_FRAME_HEADER_LEN, IVF_FRAME_HEADER_LEN + size));
+      this.buf = this.buf.subarray(IVF_FRAME_HEADER_LEN + size);
+      out.push({
+        data: payload,
+        keyframe: av1HasSequenceHeader(payload),
+        nalTypes: av1ObuTypes(payload),
+      });
+    }
+    return out;
+  }
+
+  flush(): SplitUnit | null {
+    if (!this.headerSeen || this.buf.length < IVF_FRAME_HEADER_LEN) return null;
+    const size = this.buf.readUInt32LE(0);
+    if (this.buf.length < IVF_FRAME_HEADER_LEN + size) return null;
+    const payload = Buffer.from(this.buf.subarray(IVF_FRAME_HEADER_LEN, IVF_FRAME_HEADER_LEN + size));
+    this.buf = Buffer.alloc(0);
+    return { data: payload, keyframe: av1HasSequenceHeader(payload), nalTypes: av1ObuTypes(payload) };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone helpers (also used by tests / browser-side parsers)
+// ---------------------------------------------------------------------------
+
+/** Split a complete Annex-B buffer into access units (final-flush semantics). */
+export function splitAnnexBAccessUnits(buf: Buffer, codec: "h264" | "h265"): SplitUnit[] {
+  const s = codec === "h264" ? new AnnexBFrameSplitter("h264") : new HevcAnnexBFrameSplitter();
+  const out = s.push(buf);
+  const tail = s.flush();
+  if (tail) out.push(tail);
+  return out;
+}
+
+export { annexBSpans as _annexBSpansForTest };

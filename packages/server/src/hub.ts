@@ -68,6 +68,8 @@ import {
   isSecurityWatermarkConfigMsg,
   isV9MessageType,
   V9_VALIDATORS,
+  isGamepadRumbleMsg,
+  type GamepadRumbleMsg,
   type V9MessageType,
   type V9NatType,
 } from "@yoyoremote/protocol";
@@ -485,7 +487,13 @@ export class RelayHub {
       }
       default: {
         const msgType = (msg as { type?: unknown }).type;
-        if (isV9MessageType(msgType)) {
+        if (msgType === "rtc.ice") {
+          this.relayLegacyRtcIce(ws, msg as unknown as Record<string, unknown>);
+        } else if (msgType === "gamepad.rumble") {
+          // Validated agent->controller haptics; invalid copies are dropped
+          // here so they never fall through to the unvalidated V2 relay.
+          this.relayGamepadRumbleAgent(ws, msg as unknown as Record<string, unknown>);
+        } else if (isV9MessageType(msgType)) {
           this.onAgentV9Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV8MessageType(msgType) || msgType === "proc.kill.res" || msgType === "ability.v8.report") {
           this.onAgentV8Message(ws, msg as unknown as Record<string, unknown>);
@@ -635,7 +643,13 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isV9MessageType((msg as { type?: unknown }).type)) {
+        if ((msg as { type?: unknown }).type === "rtc.ice") {
+          this.relayLegacyRtcIce(ws, msg as unknown as Record<string, unknown>);
+        } else if ((msg as { type?: unknown }).type === "gamepad.rumble") {
+          // Validated controller->agent haptics; invalid copies are dropped
+          // here so they never fall through to the unvalidated V2 relay.
+          this.relayGamepadRumbleController(ws, msg as unknown as Record<string, unknown>);
+        } else if (isV9MessageType((msg as { type?: unknown }).type)) {
           this.onControllerV9Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV8MessageType((msg as { type?: unknown }).type)) {
           this.onV8Message(ws, msg as unknown as Record<string, unknown>);
@@ -909,6 +923,9 @@ export class RelayHub {
       }
 
       default: {
+        if (type === "gamepad.rumble" && this.relayGamepadRumbleController(ws, msg)) {
+          return;
+        }
         if (!room || !room.agent || !this.isOpen(room.agent)) return;
         if (CONTROLLER_ONLY_V2.has(type) && !this.rooms.isController(room, ws)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
@@ -932,8 +949,41 @@ export class RelayHub {
     }
   }
 
+  /**
+   * Agent -> controller haptics: a valid v7 `gamepad.rumble` must reach the
+   * room's controllers verbatim (agent is the source; controllers vibrate).
+   * Returns true when handled. Validation via isGamepadRumbleMsg; room is
+   * resolved from msg.roomId, else the agent's live room.
+   */
+  private relayGamepadRumbleAgent(ws: RoleSocket, msg: Record<string, unknown>): boolean {
+    if (!isGamepadRumbleMsg(msg)) return false;
+    const rumble = msg as unknown as GamepadRumbleMsg;
+    const room =
+      (rumble.roomId ? this.rooms.get(rumble.roomId) : null) ?? this.rooms.byAgent(ws);
+    if (!room || room.agent !== ws) return false;
+    this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+    return true;
+  }
+
+  /** Controller-held pad slot (0..3) when msg carries otherwise-valid rumble fields. */
+  private relayGamepadRumbleController(ws: RoleSocket, msg: Record<string, unknown>): boolean {
+    if (!isGamepadRumbleMsg(msg)) return false;
+    const rumble = msg as unknown as GamepadRumbleMsg;
+    const state = this.controllers.get(ws) ?? null;
+    const roomId = rumble.roomId || state?.roomId || "";
+    const room = roomId ? this.rooms.get(roomId) : null;
+    if (!room || !this.rooms.memberOf(room, ws)) return false;
+    if (room.agent && this.isOpen(room.agent)) {
+      this.send(room.agent as RoleSocket, { ...msg, v: 1, roomId: room.id });
+    }
+    return true;
+  }
+
   private onAgentV2Message(ws: RoleSocket, msg: Record<string, unknown>) {
     const type = String(msg.type ?? "");
+    if (type === "gamepad.rumble" && this.relayGamepadRumbleAgent(ws, msg)) {
+      return;
+    }
     if (type === "room.confirm.reply") {
       this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined);
       return;
@@ -1445,6 +1495,34 @@ export class RelayHub {
           ? "controller"
           : "both";
     this.v9FanoutRtc(msg, target, from);
+  }
+
+  /**
+   * Legacy v1 `rtc.ice` trickle candidate relay (apps/controller/rtc.js
+   * emits `rtc.ice`, not v9 `rtc.candidate`). Relayed verbatim to the other
+   * room peer. Offer/answer/state ride the v9 paths above; `rtc.ice` has
+   * no v9 validator, so the v1 envelope is checked here.
+   */
+  private relayLegacyRtcIce(ws: RoleSocket, msg: Record<string, unknown>): boolean {
+    if (msg.type !== "rtc.ice") return false;
+    if (typeof msg.roomId !== "string" || !msg.roomId) return false;
+    if (typeof msg.candidate !== "string" || msg.candidate.length > 4096) return false;
+    if (!(msg.sdpMid === null || typeof msg.sdpMid === "string")) return false;
+    if (!(msg.sdpMLineIndex === null || (typeof msg.sdpMLineIndex === "number" && Number.isInteger(msg.sdpMLineIndex) && msg.sdpMLineIndex >= 0 && msg.sdpMLineIndex <= 65535))) return false;
+    const room = this.rooms.get(msg.roomId);
+    if (!room) return false;
+    const stamped = { ...msg, v: 1, roomId: room.id };
+    // Never echo to sender; offer/answer use the v9 paths, ice fans both ways.
+    if (ws.__role === "agent") {
+      if (room.agent !== ws) return false;
+      this.sendToMembers(room, stamped);
+      return true;
+    }
+    if (!this.rooms.memberOf(room, ws)) return false;
+    if (room.agent && room.agent !== ws && this.isOpen(room.agent)) {
+      this.send(room.agent as RoleSocket, stamped);
+    }
+    return true;
   }
 
   /** Relay one validated rtc.* message through the IceTopologyRouter. */

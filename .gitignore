@@ -1,5 +1,6 @@
 node_modules/
 .data/
+packages/native-core/build/
 *.log
 .DS_Store
 shots/

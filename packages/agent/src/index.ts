@@ -21,6 +21,19 @@
  *     --user alice --pass secret [--name my-desktop] [--os linux] \
  *     [--capture synthetic|x11|auto] [--codec tile|rgba|h264] \
  *     [--file-root /path] [--allow-lan-tunnel]
+ *
+ * v10 wiring (additive; v1..v9 wire behavior unchanged by default):
+ *   - Native SIMD tile-diff/downscale fast path when yoyo_native.node is
+ *     built (encoder.ts), JS fallback otherwise.
+ *   - Native X11 capture/input fast paths (yoyo_x11_hid.node) via
+ *     `--capture x11` / `--input x11` when DISPLAY is set.
+ *   - Persistent live H.264/H.265/AV1 streaming (LiveVideoStreamEncoder)
+ *     when a session selects h264/h265/av1; tile/rgba stays the default.
+ *   - Real libopus bidirectional audio (RealBidirectionalAudioEngine)
+ *     when audio is enabled; legacy AudioStreamer packets otherwise.
+ *   - Real UDP WebRTC P2P (RealWebRtcPeer/werift) on rtc.offer with a
+ *     real DTLS/ICE SDP; synthetic SDP falls back to the v9 engine.
+ *     Opt out with `--no-webrtc`.
  */
 import { WebSocket } from "ws";
 import { createHash, hkdfSync } from "node:crypto";
@@ -28,8 +41,13 @@ import { mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCapture, type CaptureAdapter } from "./capture.ts";
-import { createInput, SyntheticInput, type InputAdapter } from "./input.ts";
-import { TileDiffEncoder } from "./encoder.ts";
+import {
+  createInput,
+  SyntheticInput,
+  NativeX11InputAdapter,
+  type InputAdapter,
+} from "./input.ts";
+import { TileDiffEncoder, downscaleRgbaFast } from "./encoder.ts";
 import { AbrController } from "./abr.ts";
 import { listDisplays, selectDisplay, activeIndexGet } from "./displays.ts";
 import { Clipboard } from "./clipboard.ts";
@@ -188,6 +206,21 @@ import {
   buildHostDriverStatus,
 } from "./v9-native-io-bridge.ts";
 import { InterleavedFecCodec } from "./v9-weaknet-harness.ts";
+// ---------------------------------------------------------------------------
+// v10 engines (additive; constructed lazily per session/room so importing
+// this module never spawns ffmpeg, binds UDP, or opens X11 eagerly)
+// ---------------------------------------------------------------------------
+import {
+  LiveVideoStreamEncoder,
+  type LiveCodec,
+  type LiveEncodedFrame,
+} from "./v10-live-codec-stream.ts";
+import { RealBidirectionalAudioEngine } from "./v10-real-audio.ts";
+import {
+  RealWebRtcPeer,
+  type RtcSignalMsg,
+  type IceServerLike,
+} from "./v10-real-webrtc.ts";
 
 function log(msg: string) {
   console.log(`[yoyo:${String(Date.now() % 100000).padStart(5, "0")}] ${msg}`);
@@ -213,6 +246,9 @@ const CAPTURE_KIND = arg("capture", "auto");
 const CODEC_RAW = arg("codec", "tile");
 const CODEC: "tile" | "rgba" | "h264" =
   CODEC_RAW === "rgba" ? "rgba" : CODEC_RAW === "h264" ? "h264" : "tile";
+const INPUT_KIND_RAW = arg("input", "");
+const NO_WEBRTC =
+  process.argv.includes("--no-webrtc") || process.env.YOYO_NO_WEBRTC === "1";
 const ALLOW_LAN_TUNNEL = process.argv.includes("--allow-lan-tunnel");
 // v9: live native OS input injection (xdotool/ydotool/SendInput/CGEvent)
 // is opt-in. Default stays dry-run (specs recorded, never executed) so
@@ -242,7 +278,7 @@ interface ActiveSession {
   viewOnly: boolean;
   privacyScreen: boolean;
   startedAt: number;
-  codec: "tile" | "rgba" | "h264";
+  codec: "tile" | "rgba" | "h264" | "h265" | "av1";
   customFps: number | null;
   customBitrateKbps: number | null;
   customScale: number | null;
@@ -257,8 +293,20 @@ interface KeyMapProfile {
 }
 
 const capture: CaptureAdapter = createCapture(CAPTURE_KIND);
-const input: InputAdapter = createInput();
+// v10: `--input x11` (or YOYO_INPUT=x11), or X11 capture paired with a
+// live DISPLAY, selects the native XTest input fast path. No DISPLAY /
+// dry mode falls back to synthetic inside createInput (v1..v9 behavior).
+const input: InputAdapter = createInput(INPUT_KIND_RAW || undefined, {
+  captureKind: CAPTURE_KIND,
+});
 if (input instanceof SyntheticInput) input.attachCapture(capture);
+// NativeX11InputAdapter also tracks observable state for synthetic capture.
+void NativeX11InputAdapter;
+try {
+  (input as unknown as { attachCapture?: (c: CaptureAdapter) => void }).attachCapture?.(capture);
+} catch {
+  /* state mirroring is best-effort */
+}
 
 const encoder = new TileDiffEncoder();
 const abr = new AbrController();
@@ -462,6 +510,143 @@ let v9LastStages = { captureMs: 0, encodeMs: 0, packetizeMs: 0 };
 
 /** Cached HW probe report (keyed by vendor filter); null until first probe. */
 let v9HwReportCache: MediaHwReportMsg | null = null;
+// ---------------------------------------------------------------------------
+// v10 session engines (lazy; null until a session actually selects them)
+// ---------------------------------------------------------------------------
+
+/** Persistent live ffmpeg encoder (h264/h265/av1); rebuilt per codec/size. */
+let v10LiveEncoder: LiveVideoStreamEncoder | null = null;
+let v10LiveEncoderKey = "";
+/** Real libopus bidirectional engine; created when audio is enabled. */
+let v10AudioEngine: RealBidirectionalAudioEngine | null = null;
+let v10AudioEngineKey = "";
+/** Real werift WebRTC peer for the active room; null on v9 fallback. */
+let v10Peer: RealWebRtcPeer | null = null;
+let v10PeerRoomId = "";
+/** Serialized real-offer handling: offers run one-at-a-time through this
+ *  chain so a fresh offer can never race v10ClosePeer()/handleOffer() of
+ *  the previous one (Chrome↔werift DTLS churn under duplicate offers). */
+let v10OfferChain: Promise<boolean> = Promise.resolve(true);
+/** Rooms with a real offer queued on v10OfferChain but not yet executing. */
+const v10QueuedOfferRooms = new Set<string>();
+/** Room/SDP of the offer currently being set up (candidates buffer meanwhile). */
+let v10SetupRoomId = "";
+let v10SetupReady = false;
+/** SDP of the offer the live v10Peer was built from (duplicate detection). */
+let v10LiveOfferRoomId = "";
+let v10LiveOfferSdp = "";
+/** Remote candidates that arrived before their peer finished setup. */
+let v10PendingCandidates: Array<{ roomId: string; candidate: string; sdpMid?: string; sdpMLineIndex?: number }> = [];
+/** Reentrancy guard: peer wsFallbackSend re-enters sendBinary(). */
+let v10SendBinaryInPeer = false;
+/** ICE servers to offer werift (from rtc.ice.config / turn credentials). */
+let v10IceServers: IceServerLike[] = [];
+let v10IcePolicy: "all" | "relay" = "all";
+/** Guard: v10 audio failure must never break the legacy audio path. */
+let v10AudioFailed = false;
+
+function v10LiveCodecOf(codec: string | null | undefined): LiveCodec | null {
+  if (codec === "h264" || codec === "h265" || codec === "av1") return codec;
+  return null;
+}
+
+function v10IsRealSdp(sdp: unknown): sdp is string {
+  return (
+    typeof sdp === "string" &&
+    sdp.includes("a=fingerprint:") &&
+    sdp.includes("a=ice-ufrag:")
+  );
+}
+
+function v10IceServersFromConfig(): IceServerLike[] | undefined {
+  const fromMsg = v9IceConfig?.iceServers ?? [];
+  const servers: IceServerLike[] = [];
+  for (const s of fromMsg) {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    if (urls.length > 0) {
+      servers.push({
+        urls,
+        ...(s.username !== undefined ? { username: s.username } : {}),
+        ...(s.credential !== undefined ? { credential: s.credential } : {}),
+      });
+    }
+  }
+  for (const s of v10IceServers) {
+    if (!servers.some((x) => JSON.stringify(x.urls) === JSON.stringify(s.urls))) servers.push(s);
+  }
+  return servers.length > 0 ? servers : undefined;
+}
+
+async function v10ClosePeer(): Promise<void> {
+  const peer = v10Peer;
+  v10Peer = null;
+  v10PeerRoomId = "";
+  v10LiveOfferRoomId = "";
+  v10LiveOfferSdp = "";
+  v10SetupRoomId = "";
+  v10SetupReady = false;
+  v10PendingCandidates = [];
+  if (!peer) return;
+  try {
+    await peer.close();
+  } catch {
+    /* peer teardown is best-effort */
+  }
+}
+
+async function v10StopLiveEncoder(): Promise<void> {
+  const enc = v10LiveEncoder;
+  v10LiveEncoder = null;
+  v10LiveEncoderKey = "";
+  if (!enc) return;
+  try {
+    await enc.stop();
+  } catch {
+    /* encoder teardown is best-effort (zero orphan ffmpeg is the goal) */
+  }
+}
+
+function v10StopAudioEngine(): void {
+  const eng = v10AudioEngine;
+  v10AudioEngine = null;
+  v10AudioEngineKey = "";
+  if (!eng) return;
+  try {
+    eng.close();
+  } catch {
+    /* audio teardown is best-effort */
+  }
+}
+
+/** Ensure the real Opus engine exists for (room, rate, channels). Lazy. */
+function v10EnsureAudioEngine(roomId: string): RealBidirectionalAudioEngine | null {
+  if (v10AudioFailed) return null;
+  const key = `${roomId}|${audioSampleRate}|${audioChannels}|${audioBitrateKbps}`;
+  if (v10AudioEngine && v10AudioEngineKey === key) return v10AudioEngine;
+  v10StopAudioEngine();
+  try {
+    v10AudioEngine = new RealBidirectionalAudioEngine({
+      roomId,
+      sampleRate: audioSampleRate,
+      channels: audioChannels,
+      bitrateKbps: audioBitrateKbps,
+    });
+    v10AudioEngineKey = key;
+    return v10AudioEngine;
+  } catch (err) {
+    v10AudioFailed = true;
+    log(`[v10-audio] engine unavailable (${err instanceof Error ? err.message : String(err)}); legacy audio path stays active`);
+    return null;
+  }
+}
+
+/** Tear down every v10 realtime engine for the ending room (no orphans). */
+function v10TeardownSessionEngines(): void {
+  void v10ClosePeer();
+  void v10StopLiveEncoder();
+  v10StopAudioEngine();
+  v10AudioFailed = false;
+}
 let v9HwReportCacheKey = "";
 let v9HwProbeInFlight: Promise<MediaHwReportMsg> | null = null;
 
@@ -701,11 +886,241 @@ function handleV9DataChannelConfig(msg: MediaDataChannelConfigMsg): void {
 
 function handleV9IceConfig(msg: RtcIceConfigMsg): void {
   v9IceConfig = msg;
+  v10IcePolicy = msg.iceTransportPolicy === "relay" ? "relay" : "all";
+  v10IceServers = (msg.iceServers ?? []).flatMap((s) => {
+    const urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return urls.length > 0
+      ? [
+          {
+            urls,
+            ...(s.username !== undefined ? { username: s.username } : {}),
+            ...(s.credential !== undefined ? { credential: s.credential } : {}),
+          },
+        ]
+      : [];
+  });
   log(`[v9-rtc] ice.config policy=${msg.iceTransportPolicy} nat=${msg.natType} servers=${msg.iceServers.length}`);
+}
+
+/**
+ * Create a real werift peer for `roomId` and feed it the remote offer.
+ * Signaling (answer + trickled candidates) goes back over WS via send();
+ * wsFallbackSend reuses the same WS path when SCTP isn't open yet.
+ * Throws on synthetic/minimal SDP so the caller can fall back to v9.
+ */
+function v10CreateRealPeer(roomId: string, offerSdp: string): RealWebRtcPeer {
+  const peer = new RealWebRtcPeer({
+    roomId,
+    role: "answerer",
+    iceServers: v10IceServersFromConfig(),
+    iceTransportPolicy: v10IcePolicy,
+    onSignal: (m: RtcSignalMsg) => {
+      try {
+        send(m as unknown as Record<string, unknown>);
+      } catch {
+        /* signaling socket gone */
+      }
+    },
+    onMediaFrame: (buf) => {
+      // Media arriving over yoyo-media is controller→agent binary (mic,
+      // tunnel, file chunks) — same handler as WS binary.
+      try {
+        handleBinary(Buffer.from(buf));
+      } catch (err) {
+        log(`[v10-rtc] inbound media handler failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    onControlMsg: (msg) => {
+      // Control/input arriving over yoyo-ctrl joins the exact same
+      // dispatch path as WS control messages.
+      try {
+        handleMessage(msg);
+      } catch (err) {
+        log(`[v10-rtc] inbound ctrl handler failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    wsFallbackSend: (data) => {
+      if (data instanceof Uint8Array) {
+        sendBinary(Buffer.from(data));
+      } else {
+        send(data as Record<string, unknown>);
+      }
+    },
+    onError: (err) => {
+      log(`[v10-rtc] peer error: ${err instanceof Error ? err.message : String(err)}`);
+    },
+  });
+  return peer;
+}
+
+/**
+ * Normalize any candidate-ish input into `{ candidate, sdpMid?, sdpMLineIndex? }`.
+ * Accepts both wire shapes seen on the control socket:
+ *  - `{ candidate: "candidate:...", sdpMid, sdpMLineIndex }` (v9 rtc.candidate
+ *    and legacy rtc.ice forwarded verbatim by hub.ts), and
+ *  - `{ candidate: { candidate, sdpMid, sdpMLineIndex } }` (raw
+ *    RTCIceCandidateInit-shaped relays/tests).
+ * A bare candidate string is also accepted. Returns null when no string
+ * candidate can be extracted.
+ */
+function v10NormalizeCandidate(msg: unknown): { candidate: string; sdpMid?: string; sdpMLineIndex?: number } | null {
+  if (typeof msg === "string") return { candidate: msg };
+  if (!msg || typeof msg !== "object") return null;
+  const o = msg as Record<string, unknown>;
+  let candidate: string | null = null;
+  let sdpMid: string | undefined;
+  let sdpMLineIndex: number | undefined;
+  const raw = o.candidate;
+  if (typeof raw === "string") {
+    candidate = raw;
+  } else if (raw && typeof raw === "object") {
+    const r = raw as Record<string, unknown>;
+    if (typeof r.candidate === "string") candidate = r.candidate;
+    if (typeof r.sdpMid === "string") sdpMid = r.sdpMid;
+    else if (typeof r.sdpMid === "number") sdpMid = String(r.sdpMid);
+    if (typeof r.sdpMLineIndex === "number") sdpMLineIndex = r.sdpMLineIndex;
+  }
+  if (candidate === null && typeof (o as { toJSON?: unknown }).toJSON === "function") {
+    try {
+      const j = ((o as { toJSON: () => unknown }).toJSON() ?? {}) as Record<string, unknown>;
+      if (typeof j.candidate === "string") candidate = j.candidate;
+      if (sdpMid === undefined && typeof j.sdpMid === "string") sdpMid = j.sdpMid;
+      if (sdpMLineIndex === undefined && typeof j.sdpMLineIndex === "number") sdpMLineIndex = j.sdpMLineIndex;
+    } catch {
+      /* keep null */
+    }
+  }
+  if (typeof o.sdpMid === "string") sdpMid = o.sdpMid;
+  else if (typeof o.sdpMid === "number") sdpMid = String(o.sdpMid);
+  if (typeof o.sdpMLineIndex === "number") sdpMLineIndex = o.sdpMLineIndex;
+  if (candidate === null) return null;
+  return {
+    candidate,
+    ...(sdpMid !== undefined ? { sdpMid } : {}),
+    ...(sdpMLineIndex !== undefined ? { sdpMLineIndex } : {}),
+  };
+}
+
+/**
+ * Route one remote ICE candidate (rtc.candidate OR legacy rtc.ice, either
+ * candidate shape) to the live werift peer as a normalized
+ * `{ candidate, sdpMid, sdpMLineIndex }` init. Candidates arriving while
+ * their room's offer is queued or still mid-setup are buffered and flushed
+ * to the new peer in arrival order once its remote description is set —
+ * never dropped, never applied to a stale peer.
+ */
+function v10HandleCandidateMsg(roomId: string, msg: unknown): void {
+  const init = v10NormalizeCandidate(msg);
+  if (!init) return;
+  if (init.candidate) v9RemoteCandidates.push(init.candidate);
+  const peer = v10Peer;
+  const settingUp = v10SetupRoomId === roomId && !v10SetupReady;
+  const mayBeV10 =
+    (peer !== null && v10PeerRoomId === roomId) || v10SetupRoomId === roomId || v10QueuedOfferRooms.has(roomId);
+  if (mayBeV10) {
+    if (peer && v10PeerRoomId === roomId && !settingUp) {
+      void peer
+        .addRemoteCandidate({ ...init })
+        .catch((err) => log(`[v10-rtc] candidate failed: ${err instanceof Error ? err.message : String(err)}`));
+    } else if (v10PendingCandidates.length < 512) {
+      v10PendingCandidates.push({ roomId, ...init });
+    }
+    return;
+  }
+  v9EnsureP2p(roomId);
+}
+
+function v10FlushPendingCandidates(roomId: string, peer: RealWebRtcPeer): void {
+  if (v10PendingCandidates.length === 0) return;
+  const mine = v10PendingCandidates.filter((c) => c.roomId === roomId);
+  v10PendingCandidates = v10PendingCandidates.filter((c) => c.roomId !== roomId);
+  for (const c of mine) {
+    const init: { candidate: string; sdpMid?: string; sdpMLineIndex?: number } = { candidate: c.candidate };
+    if (c.sdpMid !== undefined) init.sdpMid = c.sdpMid;
+    if (c.sdpMLineIndex !== undefined) init.sdpMLineIndex = c.sdpMLineIndex;
+    void peer
+      .addRemoteCandidate(init)
+      .catch((err) => log(`[v10-rtc] buffered candidate failed: ${err instanceof Error ? err.message : String(err)}`));
+  }
+}
+
+/**
+ * Real-WebRTC offer handling; returns true when the real peer consumed it.
+ * Serialized per the chain above: concurrent offers queue instead of
+ * racing close/handleOffer. When the queued run executes:
+ *  - exact-duplicate SDP on a live peer for the same room → ignored
+ *    (answer already sent for that SDP; true);
+ *  - a different SDP while the live peer is connected → ignored (the
+ *    established DTLS session wins; a failed peer is replaced below);
+ *  - otherwise (no peer, other room, failed/disconnected/closed peer, or
+ *    a still-connecting peer with changed SDP) → serialized replace:
+ *    close old peer, create+answer the new one, flush buffered ICE.
+ */
+function v10HandleRealOffer(roomId: string, sdp: string): Promise<boolean> {
+  v10QueuedOfferRooms.add(roomId);
+  const run = async (): Promise<boolean> => {
+    v10QueuedOfferRooms.delete(roomId);
+    if (session && session.id !== roomId) return false; // stale queued offer for an ended room
+    const existing = v10Peer;
+    if (existing && v10PeerRoomId === roomId) {
+      const st = existing.connectionState;
+      const live = st === "new" || st === "connecting" || st === "connected" || st === "completed";
+      const sameSdp = v10LiveOfferRoomId === roomId && v10LiveOfferSdp !== "" && v10LiveOfferSdp === sdp;
+      if (live && sameSdp) {
+        log(`[v10-rtc] duplicate real offer ignored (same SDP, live peer) for room ${roomId.slice(0, 8)}`);
+        return true;
+      }
+      if (live && st === "connected") {
+        log(`[v10-rtc] real offer ignored (live connected peer, state=${st}) for room ${roomId.slice(0, 8)}`);
+        return true;
+      }
+      // Serialized replace: changed SDP on a connecting peer, or any SDP
+      // on a failed/disconnected/closed peer.
+    }
+    // Preserve candidates buffered for THIS room across the peer swap.
+    const buffered = v10PendingCandidates.filter((c) => c.roomId === roomId);
+    await v10ClosePeer();
+    v10PendingCandidates = buffered.concat(v10PendingCandidates);
+    const peer = v10CreateRealPeer(roomId, sdp);
+    v10Peer = peer;
+    v10PeerRoomId = roomId;
+    v10SetupRoomId = roomId;
+    v10SetupReady = false;
+    try {
+      await peer.handleOffer(sdp);
+      v10LiveOfferRoomId = roomId;
+      v10LiveOfferSdp = sdp;
+      v10SetupReady = true;
+      v10FlushPendingCandidates(roomId, peer);
+      log(`[v10-rtc] real WebRTC answer sent for room ${roomId.slice(0, 8)}`);
+      return true;
+    } catch (err) {
+      // Synthetic/minimal SDP (legacy v9 tests) → caller falls back to v9.
+      log(`[v10-rtc] real offer rejected (${err instanceof Error ? err.message : String(err)}); falling back to v9 engine`);
+      if (v10Peer === peer) await v10ClosePeer();
+      return false;
+    }
+  };
+  const result = v10OfferChain.then(run, run);
+  v10OfferChain = result.then(
+    () => true,
+    () => true,
+  );
+  return result;
 }
 
 function handleV9RtcOffer(msg: RtcOfferMsg): void {
   const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  // v10: a real DTLS/ICE offer is answered by the werift peer instead.
+  // handleV9Message intercepts rtc.offer before this point, so this guard
+  // only fires for direct/fallback calls — synthetic SDP (v9 E2E) always
+  // continues down the exact v9 path below.
+  if (!NO_WEBRTC && v10IsRealSdp(msg.sdp)) {
+    void v10HandleRealOffer(roomId, msg.sdp).then((handled) => {
+      if (!handled) handleV9RtcOffer(msg);
+    });
+    return;
+  }
   const transport = v9EnsureP2p(roomId);
   transport.beginGathering();
   // Answer immediately (never block signaling on STUN); trickle gathered
@@ -776,8 +1191,10 @@ function handleV9RtcAnswer(msg: RtcAnswerMsg): void {
 
 function handleV9RtcCandidate(msg: RtcCandidateMsg): void {
   const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
-  v9EnsureP2p(roomId);
-  if (msg.candidate) v9RemoteCandidates.push(msg.candidate);
+  // Both candidate shapes (`candidate:"..."` and `candidate:{...}`) are
+  // normalized inside; a live/queued/setup werift peer receives
+  // `{ candidate, sdpMid, sdpMLineIndex }`, others fall back to v9.
+  v10HandleCandidateMsg(roomId, msg);
 }
 
 function handleV9RtcFailover(msg: RtcFailoverMsg): void {
@@ -855,9 +1272,25 @@ function handleV9Message(msg: Record<string, unknown>): boolean {
         issuedAt: Date.now(),
       };
       return true;
-    case "rtc.offer":
-      handleV9RtcOffer(msg as unknown as RtcOfferMsg);
+    case "rtc.offer": {
+      const offerMsg = msg as unknown as RtcOfferMsg;
+      const offerRoom = roomIdOf(msg, session?.id ?? "default");
+      if (!NO_WEBRTC && v10IsRealSdp(offerMsg.sdp)) {
+        void v10HandleRealOffer(offerRoom, offerMsg.sdp).then((handled) => {
+          if (!handled) handleV9RtcOffer(offerMsg);
+        });
+      } else {
+        handleV9RtcOffer(offerMsg);
+      }
       return true;
+    }
+    case "rtc.ice": {
+      // Legacy alias for rtc.candidate: same normalized routing to the
+      // werift peer (string OR object candidate shapes), else v9.
+      const iceRoom = roomIdOf(msg, session?.id ?? "default");
+      v10HandleCandidateMsg(iceRoom, msg);
+      return true;
+    }
     case "rtc.answer":
       handleV9RtcAnswer(msg as unknown as RtcAnswerMsg);
       return true;
@@ -1346,8 +1779,11 @@ function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
       const answer: MediaCodecAnswerMsg = codecNegotiator.buildAnswer(roomId, negotiated);
       send(answer);
       // Steer the live capture pipeline when the winner is a real encoder.
-      if (negotiated.codec === "h264") {
-        session.codec = "h264";
+      if (negotiated.codec === "h264" || negotiated.codec === "h265" || negotiated.codec === "av1") {
+        // v10: h265/av1 winners now steer the live pipeline too (capture
+        // loop routes them into LiveVideoStreamEncoder). h264 keeps the
+        // same session.codec value it always had.
+        session.codec = negotiated.codec as ActiveSession["codec"];
         encoder.forceKeyframe();
         restartCaptureTimer();
       } else if (negotiated.codec === "tile") {
@@ -1662,6 +2098,22 @@ function handleV8MediaFeedbackFrame(frame: ReturnType<typeof decodeMediaFrame>):
 
 function handleV8MicFrame(frame: ReturnType<typeof decodeMediaFrame>): void {
   if (!frame) return;
+  // v10: decode inbound mic Opus through the real libopus engine first
+  // (clean decode even when the legacy mixer path also runs).
+  if (session) {
+    try {
+      const eng = v10AudioEngine ?? v10EnsureAudioEngine(session.id);
+      if (eng) {
+        const decoded = eng.processInboundMicFrame(frame as unknown as Uint8Array);
+        if (decoded) {
+          // PCM is consumed locally (mixer/loopback); keep it observable.
+          void decoded;
+        }
+      }
+    } catch (err) {
+      log(`[v10-audio] mic decode failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   try {
     const rec = audioMixer.processMicOpusFrame(frame);
     const decoded = decodeMicOpusFrame(frame);
@@ -1789,8 +2241,50 @@ function tunnelRouteHash(tunnelId: string): number {
 }
 
 const audioStreamer = new AudioStreamer();
+/**
+ * Latest raw PCM handed to the legacy streamer (either silent test frames
+ * or real parec chunks), reframed into exact 20 ms units for the v10
+ * libopus encoder. When the v10 engine is active it owns outbound audio
+ * and the legacy synthetic packets are suppressed (no double audio).
+ */
+let v10PcmCarry = Buffer.alloc(0);
 audioStreamer.onFrame((frame) => {
   if (!session || !ws || ws.readyState !== WebSocket.OPEN) return;
+  if (v10AudioEngine) {
+    // Re-encode the payload's PCM-shaped bytes as one real Opus packet.
+    // Legacy synthetic frames carry an 8-byte shaping header + filler;
+    // strip it when present so the encoder sees pure PCM. Real parec
+    // chunks skip the header detection (whole buffer is PCM) — both are
+    // zero-padded/truncated to an exact 20 ms frame.
+    try {
+      const samplesPerFrame = Math.round((audioSampleRate * 20) / 1000);
+      const frameBytes = samplesPerFrame * audioChannels * 2;
+      const payloadBuf = Buffer.from(frame.payload);
+      const shaped =
+        payloadBuf.length >= 8 &&
+        // legacy header stores seq at [0..3]; heuristic: payloads produced
+        // by AudioStreamer.sendFrame are exactly 248 B (8 + 240). Real
+        // chunks are multiples of the test size without that framing in
+        // practice; treating 248 B as shaped keeps silence silent either way.
+        payloadBuf.length === 248
+          ? payloadBuf.subarray(8)
+          : payloadBuf;
+      v10PcmCarry = Buffer.concat([v10PcmCarry, Buffer.from(shaped)]);
+      while (v10PcmCarry.length >= frameBytes) {
+        const pcm = v10PcmCarry.subarray(0, frameBytes);
+        v10PcmCarry = Buffer.from(v10PcmCarry.subarray(frameBytes));
+        const out = v10AudioEngine.encodeOutboundPcm(pcm);
+        // sendBinary routes P2P-only when SCTP media is open, else WS —
+        // no second direct peer.sendMedia copy here.
+        sendBinary(out.wire);
+      }
+      return;
+    } catch (err) {
+      log(`[v10-audio] outbound encode failed: ${err instanceof Error ? err.message : String(err)}`);
+      v10StopAudioEngine();
+      // fall through to the legacy packet below for this frame
+    }
+  }
   sendBinary(
     encodeMediaFrame({
       type: FrameType.AUDIO_OPUS,
@@ -1866,11 +2360,56 @@ function send(msg: AgentMessage | Record<string, unknown>) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
+/** True when the werift peer's SCTP media channel is open for P2P offload.
+ *  RealWebRtcPeer has no isMediaOpen() method; prefer it if present, else
+ *  inspect the media DataChannel, else fall back to the combined isOpen. */
+function v10PeerMediaOpen(peer: RealWebRtcPeer): boolean {
+  const p = peer as unknown as {
+    isMediaOpen?: unknown;
+    mediaChannel?: { readyState?: string } | null;
+    isOpen?: boolean;
+  };
+  if (typeof p.isMediaOpen === "function") {
+    try {
+      return !!(p.isMediaOpen as () => unknown).call(peer);
+    } catch {
+      return false;
+    }
+  }
+  if (p.mediaChannel) return p.mediaChannel.readyState === "open";
+  return p.isOpen === true;
+}
+
 function sendBinary(buf: Buffer) {
   if (recorder && recorder.stats.recording) {
     recorder.recordFrame(buf);
   }
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(buf, { binary: true });
+  // True P2P offload: when the SCTP media channel is open the frame goes
+  // over P2P ONLY (no duplicate WS copy — the old mirror-everywhere path
+  // also recursed through the peer's WS fallback when P2P was closed).
+  // When P2P is not open (or sendMedia reports failure) the frame goes
+  // over the WS relay — the always-available standby — exactly once.
+  // The reentrancy guard covers RealWebRtcPeer.sendMedia's internal
+  // wsFallbackSend, which re-enters sendBinary: the inner call must be
+  // WS-only so a mid-send channel failure delivers one WS copy, not a loop.
+  const peer = v10Peer;
+  if (!v10SendBinaryInPeer && peer && session && v10PeerRoomId === session.id && v10PeerMediaOpen(peer)) {
+    v10SendBinaryInPeer = true;
+    try {
+      if (peer.sendMedia(buf) === true) return;
+    } catch {
+      /* fall through to the WS relay below */
+    } finally {
+      v10SendBinaryInPeer = false;
+    }
+  }
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(buf, { binary: true });
+    } catch {
+      /* control socket dying; the frame is lost, the session is not */
+    }
+  }
 }
 
 function connect() {
@@ -2379,8 +2918,26 @@ function handleMessage(msg: Record<string, unknown>) {
     // --- v2: WebRTC signaling fallback ---
     case "rtc.offer": {
       if (!session) break;
-      // Headless Node agent uses high-perf WS tile-diff relay; signal relay state cleanly.
-      send({ v: PROTOCOL_VERSION, type: "rtc.state", roomId: session.id, state: "connected", transport: "relay" });
+      const sdp = typeof msg.sdp === "string" ? msg.sdp : "";
+      if (!NO_WEBRTC && v10IsRealSdp(sdp)) {
+        void v10HandleRealOffer(session.id, sdp).then((handled) => {
+          if (!handled) {
+            // Real peer rejected it — keep the v9 engine answer path below.
+            handleV9RtcOffer(msg as unknown as RtcOfferMsg);
+          }
+        });
+      } else {
+        // Synchronous v9 stub / legacy relay state — handled by handleV9Message
+        // above in practice; this is the defensive no-session-order path.
+        send({ v: PROTOCOL_VERSION, type: "rtc.state", roomId: session.id, state: "connected", transport: "relay" });
+      }
+      break;
+    }
+    case "rtc.ice": {
+      // v10 alias: some controllers send rtc.ice instead of rtc.candidate.
+      // Same normalized routing (either candidate shape) as rtc.candidate.
+      const roomId = String(msg.roomId ?? session?.id ?? "");
+      if (roomId) v10HandleCandidateMsg(roomId, msg);
       break;
     }
 
@@ -2420,22 +2977,71 @@ function handleMessage(msg: Record<string, unknown>) {
     }
 
     // --- v3: codec.select (tile|rgba|h264) + customFps/customBitrateKbps ---
-    case "codec.select": {
+    // --- v10: media.codec.select / session.start may also pick h265|av1 ---
+    case "codec.select":
+    case "media.codec.select": {
       const roomId = String(msg.roomId ?? session?.id ?? "");
       if (!roomId) return;
-      const codec = String(msg.codec ?? "tile");
-      if (codec !== "tile" && codec !== "rgba" && codec !== "h264") return;
+      const codec = String(msg.codec ?? "tile").toLowerCase();
+      if (
+        codec !== "tile" &&
+        codec !== "rgba" &&
+        codec !== "h264" &&
+        codec !== "h265" &&
+        codec !== "av1"
+      ) {
+        return;
+      }
       const fps = msg.customFps != null ? Number(msg.customFps) : null;
       const bitrate = msg.customBitrateKbps != null ? Number(msg.customBitrateKbps) : null;
       if (fps != null && (fps < 1 || fps > 144)) return;
       if (session && session.id === roomId) {
         if (session.codec === "h264" && codec !== "h264") h264.stop();
-        session.codec = codec;
+        // Leaving the live-codec family stops the persistent encoder now
+        // (zero orphan ffmpeg); selecting one (re)creates it lazily on the
+        // next captured frame at the live scaled size.
+        if (!v10LiveCodecOf(codec)) void v10StopLiveEncoder();
+        session.codec = codec as ActiveSession["codec"];
         session.customFps = fps;
         session.customBitrateKbps = bitrate;
         encoder.forceKeyframe();
         restartCaptureTimer();
       }
+      return;
+    }
+    case "session.start": {
+      const roomId = String(msg.roomId ?? session?.id ?? "");
+      if (!roomId) return;
+      const codec = String(msg.codec ?? "").toLowerCase();
+      if (v10LiveCodecOf(codec) && session && session.id === roomId) {
+        if (session.codec === "h264" && codec !== "h264") h264.stop();
+        session.codec = codec as ActiveSession["codec"];
+        encoder.forceKeyframe();
+        restartCaptureTimer();
+      }
+      break;
+    }
+    case "audio.enable": {
+      const roomId = String(msg.roomId ?? session?.id ?? "");
+      if (!roomId) return;
+      const enabled =
+        typeof msg.enabled === "boolean" ? msg.enabled : msg.enable !== false;
+      if (typeof msg.sampleRateHz === "number") audioSampleRate = msg.sampleRateHz;
+      if (typeof msg.sampleRate === "number") audioSampleRate = msg.sampleRate;
+      if (typeof msg.channels === "number") audioChannels = msg.channels;
+      if (typeof msg.bitrateKbps === "number") audioBitrateKbps = msg.bitrateKbps;
+      if (session && session.id === roomId) session.audioEnabled = enabled;
+      audioEnabled = enabled;
+      audioStreamer.configure({
+        enabled,
+        sampleRateHz: audioSampleRate,
+        channels: audioChannels,
+        bitrateKbps: audioBitrateKbps,
+      });
+      // v10: spin the real libopus engine when audio turns on.
+      if (enabled) v10EnsureAudioEngine(roomId);
+      else v10StopAudioEngine();
+      send({ v: PROTOCOL_VERSION, type: "audio.config", roomId, enabled, sampleRateHz: audioSampleRate, channels: audioChannels, bitrateKbps: audioBitrateKbps });
       return;
     }
 
@@ -2454,6 +3060,10 @@ function handleMessage(msg: Record<string, unknown>) {
       audioChannels = channels;
       audioBitrateKbps = bitrateKbps;
       audioStreamer.configure({ enabled, sampleRateHz, channels, bitrateKbps });
+      // v10: create (or tear down) the real libopus engine alongside the
+      // legacy streamer; outbound PCM is re-encoded as real Opus packets.
+      if (enabled && session && session.id === roomId) v10EnsureAudioEngine(roomId);
+      if (!enabled) v10StopAudioEngine();
       send({ v: PROTOCOL_VERSION, type: "audio.config", roomId, enabled, sampleRateHz, channels, bitrateKbps });
       return;
     }
@@ -3187,6 +3797,9 @@ function stopSession(reason: string) {
   e2ee = null;
   h264.stop();
   audioStreamer.stop();
+  // v10: stop persistent live encoder + real Opus engine + real WebRTC
+  // peer for this room (zero orphan ffmpeg / leaked UDP sockets).
+  v10TeardownSessionEngines();
   // v8: drop room-scoped engine state (cursor cache, FEC grouping, mux
   // windows). Persistent v1 PTY sessions stay detached/alive as before;
   // v8 mux panes are session-scoped and closed with the room.
@@ -3268,6 +3881,66 @@ function captureAndSend() {
   const timestampMs = Date.now() % 0x100000000;
   const lowLatency = session.quality === "saver" || session.quality === "hd" || session.quality === "auto";
   const effectiveCodec = session.codec ?? CODEC;
+  // v10 live-codec fast path: h264/h265/av1 sessions push RGBA into the
+  // persistent LiveVideoStreamEncoder; encoded AUs arrive via onFrame
+  // (which stamps monotonic session.seq + storeFrameForRtxFec). The
+  // legacy tile/rgba/h264 paths below are untouched for other sessions.
+  const liveCodec = v10LiveCodecOf(effectiveCodec);
+  if (liveCodec && !e2ee) {
+    try {
+      const fps = session.customFps ?? eff.fps;
+      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${session.customBitrateKbps ?? ""}`;
+      if (!v10LiveEncoder || v10LiveEncoderKey !== key) {
+        void v10StopLiveEncoder();
+        const enc = new LiveVideoStreamEncoder({
+          codec: liveCodec,
+          width: w,
+          height: h,
+          fps,
+          bitrateKbps: session.customBitrateKbps ?? 2500,
+          roomId: session.id,
+        });
+        enc.onFrame((f: LiveEncodedFrame) => {
+          const liveSession = session;
+          if (!liveSession) return;
+          const s = liveSession.seq++;
+          // Re-stamp the encoder's AU onto the session sequence so RTX/FEC
+          // see one monotonic stream across tile↔live switches.
+          let buf = f.frame;
+          try {
+            const dec = decodeMediaFrame(f.frame);
+            if (dec) {
+              buf = encodeMediaFrame({
+                type: dec.type,
+                payload: dec.payload,
+                seq: s,
+                timestampMs: Date.now() % 0x100000000,
+                roomId: liveSession.id,
+                width: dec.width,
+                height: dec.height,
+                keyframe: f.keyframe,
+                lowLatency: true,
+              });
+            }
+          } catch {
+            /* keep encoder-stamped frame */
+          }
+          liveSession.framesSent++;
+          qos.feed({ bytesSent: buf.length });
+          storeFrameForRtxFec(s, buf, f.keyframe);
+          sendBinary(buf);
+        });
+        v10LiveEncoder = enc;
+        v10LiveEncoderKey = key;
+      }
+      v10LiveEncoder.pushRgbaFrame(rgba);
+      return;
+    } catch (err) {
+      log(`[v10-live] ${liveCodec} push failed (${err instanceof Error ? err.message : String(err)}); falling back to legacy path`);
+      void v10StopLiveEncoder();
+      // fall through to the legacy encoder for this frame
+    }
+  }
   let wireBuf: Buffer;
   let keyframe: boolean;
   let seq: number;
@@ -3362,22 +4035,9 @@ function captureAndSend() {
 }
 
 function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: number): Uint8Array {
-  const dst = new Uint8Array(dw * dh * 4);
-  const xRatio = sw / dw;
-  const yRatio = sh / dh;
-  for (let y = 0; y < dh; y++) {
-    const sy = Math.min(sh - 1, Math.floor(y * yRatio));
-    for (let x = 0; x < dw; x++) {
-      const sx = Math.min(sw - 1, Math.floor(x * xRatio));
-      const si = (sy * sw + sx) * 4;
-      const di = (y * dw + x) * 4;
-      dst[di] = src[si];
-      dst[di + 1] = src[si + 1];
-      dst[di + 2] = src[si + 2];
-      dst[di + 3] = src[si + 3];
-    }
-  }
-  return dst;
+  // v10: native SIMD downscale when the addon is loaded (byte-identical
+  // nearest-neighbour mapping), exact JS loop otherwise.
+  return downscaleRgbaFast(src, sw, sh, dw, dh);
 }
 
 // ---------------------------------------------------------------------------
@@ -3597,6 +4257,18 @@ function shutdownAgent(): void {
     v9NativeCapture.close();
   } catch {
     /* capture manager teardown is best-effort */
+  }
+  // v10: close realtime engines + X11 adapters cleanly on shutdown.
+  v10TeardownSessionEngines();
+  try {
+    input.close();
+  } catch {
+    /* input teardown is best-effort */
+  }
+  try {
+    capture.close();
+  } catch {
+    /* capture teardown is best-effort */
   }
   if (ws) ws.close();
 }

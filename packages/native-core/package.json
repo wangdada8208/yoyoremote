@@ -1,0 +1,16 @@
+{
+  "name": "@yoyoremote/native-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "YoYoRemote native C11 Node-API core: SIMD RGBA tile diff, RGBA downscale, and uint64-vectorized XOR FEC parity.",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}

@@ -495,3 +495,80 @@ v9 删除浏览器默认的第三方（Google）STUN 硬编码，改由服务端
 - **逐启动 CSPRNG token 鉴权**：每次启动生成 32 字节随机 hex token（或注入 ≥16 字符的外部 token），请求须携带 `x-yoyo-tray-token` 头（401 `{ "error": "unauthorized" }`），常量时间比对（`timingSafeEqual`）；HTML 外壳仅含页面自调用所需的 token，无其他密钥。请求体上限 64 KiB。
 - **动作面**：托盘菜单动作与 `host.tray.action` 的 8 种 `V9_TRAY_ACTIONS` 一一对应；`POST /api/tray/action` 未知动作回 `400 { "error": "unknown_action", actions: [...] }` 并在应用前拒绝；`quit` 在响应后异步停机。状态面 `GET /api/tray/status` 与 `GET /api/tray/assist-code` 同受 token 门控。
 - **响应头硬化**：HTML 响应带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'`；未知路径 404 `{ "error": "not_found", path }`。
+
+---
+
+## 8. YRP v10 扩展（真 UDP WebRTC DTLS-SCTP / 内嵌 RFC 5766 TURN / C11 N-API 原生核 / 持久 ffmpeg + WebGL2 渲染，加性扩展，v1–v9 字节不变）
+
+本节为追加规范：§1–§7 描述的 v1–v9 线协议、32 字节 `YRM1` 头、全部 `FrameType`（1..13）与控制消息**全部保持不变**（`PROTOCOL_VERSION` 恒为 `1`）。v10 不新增帧型、不新增控制 `type`、不改任何既有字节布局；它把 v9 的 WebRTC/媒体契约落为**真实可运行的传输与原生实现**，并新增一层 SCTP 分片重组 framing（`YC`，§8.2）。实现锚：[`packages/agent/src/v10-real-webrtc.ts`](../packages/agent/src/v10-real-webrtc.ts)、[`packages/server/src/v10-turn-server.ts`](../packages/server/src/v10-turn-server.ts)、[`packages/native-core/`](../packages/native-core/build.mjs)、[`packages/agent/src/v10-live-codec-stream.ts`](../packages/agent/src/v10-live-codec-stream.ts)。
+
+### 8.1 真 UDP WebRTC（`werift`）双 DataChannel 与 `<5ms` WS 热备
+
+`RealWebRtcPeer`（`v10-real-webrtc.ts`）以 `werift` `RTCPeerConnection` 跑真实 RFC 8445 ICE（host/srflx/relay 候选经配置的 STUN/TURN `iceServers`）+ DTLS 1.2 + SCTP，与浏览器原生 `RTCPeerConnection` 互通（标准 SDP、BUNDLE、trickle ICE；`rtc.offer`/`rtc.answer`/`rtc.candidate`/`rtc.state`/`rtc.failover` 均为 v9 信令形状）。双通道单 PC 并存：
+
+| 通道 | 参数 | 承载 |
+| --- | --- | --- |
+| `yoyo-media`（`V10_MEDIA_LABEL`） | `{ ordered: false, maxRetransmits: 0 }` | 二进制 YRP 媒体帧（视频/音频/光标），零队头阻塞；大于 16 KiB 者经 §8.2 `YC` 分片 |
+| `yoyo-ctrl`（`V10_CTRL_LABEL`） | `{ ordered: true }` | 有序可靠控制 JSON / 输入消息；大 JSON 复用同一 `YC` 分片 |
+
+**WS 热备（`<5ms` 切换）**：`sendMedia()`/`sendControl()` 在对应通道 `open` 时走 SCTP；否则（connecting/closed/failed）**同步**回退到注入的 `wsFallbackSend`，实测切换耗时记入 `rtc.failover{fromPath,toPath:"ws_relay",reason,switchoverMs,makeBeforeBreak:false}` 与 `getStats().lastSwitchoverMs`——切换间隙为亚毫秒至毫秒级（设计目标 `<5ms`，上报值为实测值而非宣称值）。
+
+### 8.2 `YC` 8 字节 SCTP 分片 / 重组 framing（>16 KiB 的 YRP 帧）
+
+常量（`v10-real-webrtc.ts`）：`V10_MEDIA_DIRECT_MAX = V10_CHUNK_WIRE_MAX = 16*1024 = 16384`，`V10_REASSEMBLY_HEADER_LEN = 8`，分片载荷上限 `CHUNK_PAYLOAD_MAX = 16384 − 8 = 16376`。帧长 `≤16384` 直接整帧发送（无头）；更长帧切成每片 wire ≤16384 字节的 SCTP 消息，每片带如下 **8 字节大端重组头** 后紧跟该片载荷：
+
+| 偏移 | 长度 | 类型 | 字段 | 说明 |
+| --- | --- | --- | --- | --- |
+| `0` | 1 B | `u8` | `magic[0]` | 固定 `0x59`（`'Y'`，`REASSEMBLY_MAGIC_0`） |
+| `1` | 1 B | `u8` | `magic[1]` | 固定 `0x43`（`'C'`，`REASSEMBLY_MAGIC_1`） |
+| `2` | 3 B | `u24BE` | `totalLen` | 原始帧总长（`wire[2]=(total>>16)&0xff`、`wire[3]=(total>>8)&0xff`、`wire[4]=total&0xff`） |
+| `5` | 2 B | `u16BE` | `chunkIdx` | 分片序号，自 0 递增（`wire[5]=(idx>>8)&0xff`、`wire[6]=idx&0xff`） |
+| `7` | 1 B | `u8` | `frameSeq` | 每通道单调计数器 `& 0xff`（media/ctrl 各一份），标识所属原始帧（`wire[7]=seq`） |
+| `8` | `≤16376` B | `bytes` | `chunkPayload` | 原始帧的第 `chunkIdx` 片（按 `CHUNK_PAYLOAD_MAX` 步进切分） |
+
+**重组契约**（`reassemble()`）：以 `magic` 两字节判别分片（`isChunk`）；解出 `total=(b[2]<<16)|(b[3]<<8)|b[4]`、`idx=(b[5]<<8)|b[6]`、`seq=b[7]`；`total ≤16384` 或 `total > MAX_ASSEMBLED_LEN（16 MiB）` 视为非法丢弃。分片按 `chunkIdx` 存入以 `` `${seq}:${total}` `` 为键的装配槽，允许**乱序到达**；期望片数 `expected = ceil(total / 16376)`，集齐后按序拼装为恰 `total` 字节的原始帧再交付（缺片则整装配作废）。装配 TTL `ASSEMBLY_TTL_MS = 5000`，每次入片时顺带清扫过期装配。非分片消息原样透传（media → `onMediaFrame`，ctrl → JSON 解析后 `onControlMsg`）。如此任一 SCTP 消息永不越过对端通告的 `a=max-message-size`。
+
+### 8.3 内嵌 RFC 5766 UDP4 TURN 中继服务器
+
+`EmbeddedTurnServer`（[`packages/server/src/v10-turn-server.ts`](../packages/server/src/v10-turn-server.ts)）是零依赖（仅 `node:dgram` + `node:crypto`）的真实 TURN 服务器，使对称 × 对称 NAT 亦可 100% 自托管 UDP 中继、无需外部 coturn。监听端口由 `EmbeddedTurnServerOptions.port` 给出（宿主进程通常由环境变量 **`YOYO_TURN_PORT`** 注入；`0` = OS 临时分配，绑定地址默认 `0.0.0.0`、`udp4`）；`realm` 默认 `"yoyoremote"`，`SOFTWARE` 默认 `"YoYoRemote/10 TURN"`。
+
+**鉴权（长期凭证）**：凭证由 `TurnCredentialBroker`（v9）签发短时对——`username = "<exp>:<userId>[:<roomHash>]"`、`credential = base64(HMAC-SHA256(brokerSecret, username))`。未认证 `Allocate` 先回 **`401` + `REALM(0x0014)` + `NONCE(0x0015)`** 挑战（nonce 有效期默认 3600s）；服务器以 `broker.verifyCredential()` 做过期 + 常量时间 HMAC 校验，再验 `MESSAGE-INTEGRITY(0x0008)`，其中长期密钥 `key = MD5(username ":" realm ":" credential)`、`MESSAGE-INTEGRITY = HMAC-SHA1(key, 消息)`（长度字段按 RFC 5389 调整）。校验失败一律回 401 并累加 `authFailures`。
+
+| 方法 | 类型 | 语义 |
+| --- | --- | --- |
+| `Allocate` | `0x0003 → 0x0103` | 成功回 `XOR-RELAYED-ADDRESS`/`XOR-MAPPED-ADDRESS`/`LIFETIME`；每分配建一个真实临时 UDP4 中继 socket |
+| `Refresh` | `0x0004 → 0x0104` | 续期分配；`lifetime=0` 删除分配（默认 lifetime 600s，上限 3600s） |
+| `CreatePermission` | `0x0008 → 0x0108` | 为对端 IP 安装 permission（同为长期凭证鉴权面） |
+| `ChannelBind` | `0x0009 → 0x0109` | 将信道号 `0x4000..0x7FFE` 绑到对端地址 |
+| `Send Indication` | `0x0016` | 客户 → 中继 socket → 对端 |
+| `Data Indication` | `0x0017` | 对端 → 中继 socket → 客户 |
+| `ChannelData` | `0x4000..0x7FFE`（4 字节头） | 双向快速路径（通道已绑定时优先 ChannelData） |
+
+同文件另含真实客户端 `TurnUdpClient`（自动 401-nonce 重试、走完 `Allocate → CreatePermission → ChannelBind → Send/ChannelData`），供 agent 集成与测试对环使用。
+
+### 8.4 编译 C11 N-API 原生核（`npm run build:native`）
+
+三个 addons 均输出到 `packages/native-core/build/`（已加入 `.gitignore`：`packages/native-core/build/`，二进制为平台相关生成物，仓库不收录）。统一入口 `npm run build:native` 依次调用下列各构建入口（幂等可重入）：
+
+| addon | 源码 | 构建入口 | 能力 |
+| --- | --- | --- | --- |
+| `yoyo_native.node` | `src/simd_core.c` + `src/addon.c`（`NAPI_MODULE(yoyo_native, …)`） | `node packages/native-core/build.mjs`（`gcc -O3 -fPIC -shared -std=c11 -Wall -Wextra -I<node-include>`，include 由 `process.execPath` 推导） | SIMD tile-diff 变更检测、RGBA downscale、`u64` 向量化 XOR-FEC parity |
+| `yoyo_opus.node` | `src/opus_bridge.c`（`NAPI_MODULE(NODE_GYP_MODULE_NAME, …)`，dlopen 系统 `libopus.so.0`，面向 libopus 1.5.2 桥接面） | `buildOpusAddon({force:true})`（[`opus.ts`](../packages/native-core/opus.ts)；`-DNAPI_VERSION=8 -DNODE_GYP_MODULE_NAME=yoyo_opus … -ldl`，源码新于产物时自动重建） | `NativeOpusEncoder`/`NativeOpusDecoder` 真编解码；默认 48 kHz、`OPUS_APPLICATION_RESTRICTED_LOWDELAY(2051)`、32 kbps；`decodeFrame(null, …)` = PLC 丢包掩盖；`getNativeOpusVersion()` 回报运行时 libopus 版本 |
+| `yoyo_x11_hid.node` | `src/x11_hid.c`（`NAPI_MODULE(yoyo_x11_hid, …)`，dlopen `libX11.so.6`/`libXext.so.6`/`libXtst.so.6`，无 X11 开发包依赖） | `buildX11HidAddon()`（[`x11-hid.ts`](../packages/native-core/x11-hid.ts)）给出规范产物路径，规范编译行：`gcc -O3 -fPIC -shared -std=c11 -I<node-include> src/x11_hid.c -o build/yoyo_x11_hid.node -ldl` | 截图：零拷贝 MIT-SHM `XShmGetImage` 优先、`XGetImage` 自动兜底；注入：XTest 假运动/按键/键码事件；`/dev/uinput` 以真实 `<linux/uinput.h>` 常量探测 |
+
+构建哲学与 `build.mjs` 一致：缺 gcc / 缺 Node 头时**警告并跳过（exit 0）**，绝不让 `npm install` 硬失败；TS 封装层随即服务字节级等价的 JS 兜底（`yoyo_native`）或诚实探测失败（opus 返回 `isNativeOpusAvailable() === false`）。
+
+### 8.5 持久直播流 + WebCodecs Opus + WebGL2 HDR + 120Hz 输入
+
+- **持久 `ffmpeg` 直播**（[`v10-live-codec-stream.ts`](../packages/agent/src/v10-live-codec-stream.ts)）：每编解码器世代仅 spawn **一个常驻** `ffmpeg` 子进程（`rawvideo/rgba pipe:0 → pipe:1`，zerolatency 预设），软编默认 `libx264`（H.264 Annex-B，SPS+PPS+IDR 捆绑为一关键帧 AU）/ `libx265`（H.265 Annex-B，VPS+SPS+PPS+IDR）/ `libsvtav1`（AV1 IVF，关键帧携带 Sequence Header OBU）；硬件厂商经 `opts.vendor`（nvenc/vaapi/qsv/vulkan/amf/videotoolbox）映射同名编码器。每 AU 包入 `YRM1` 的 `VIDEO_H264(4)`/`VIDEO_H265(9)`/`VIDEO_AV1(10)`，首 AU 自足、Chromium WebCodecs `VideoDecoder` 可直接配置解码，`yrp-dissector` 可见参数集。
+- **WebCodecs Opus**：控制器侧 [`apps/controller/v10-audio-opus.js`](../apps/controller/v10-audio-opus.js) 以 WebCodecs 解码 Opus（配合 agent 侧 `v10-real-audio.ts` 的原生 opus 编码面），与 §8.4 `yoyo_opus.node` 同一包格式（`AUDIO_OPUS=5`/`AUDIO_MIC_OPUS=13`）。
+- **WebGL2 HDR10/HLG + CAS 锐化**（[`apps/controller/v10-webgl2-renderer.js`](../apps/controller/v10-webgl2-renderer.js)）：GLSL 300 es 全屏四边形，`VideoFrame` 经 `texImage2D` 零拷贝上传；`u_hdrMode=1` ST.2084 PQ（HDR10）EOTF → 曝光 → ACES Filmic（Narkowicz）压至 SDR，`u_hdrMode=2` HLG 逆 OETF → 同一 ACES，`0` 为 SDR 直通；Contrast-Adaptive Sharpening 以 `sqrt(minNeighbor/maxNeighbor)` 逐通道自适应锐化（`u_sharpness 0..1`）；0/90/180/270 旋转仅改 UV；WebGL2 不可用时回退 Canvas2D。
+- **120Hz 手柄 / 触控 / 陀螺**（[`apps/controller/v10-mobile-gamepad.js`](../apps/controller/v10-mobile-gamepad.js)）：`GamepadBridgeV10` 默认 **120 Hz** `setInterval` 轮询（不用 rAF，避免刷新率封顶），≤4 槽径向死区 + delta 去重后发 `gamepad.state`，`gamepad.rumble` 走 `dual-rumble` 振子（无执行器时 `navigator.vibrate` 兜底）；`MobileTouchGestureV10` 输出 tap/长按右键/pinch/双指滚动等语义手势；`GyroAimControllerV10` 将 `DeviceOrientationEvent` 转相对鼠标位移供 FPS 瞄准。
+
+### 8.6 v10 验证命令
+
+```bash
+npm run build:native        # 构建 yoyo_native.node / yoyo_opus.node / yoyo_x11_hid.node 至 packages/native-core/build/
+npm run e2e:v10:chromium    # node scripts/v10-real-chromium-e2e.mjs —— werift Agent ↔ 真 Chromium RTCPeerConnection
+npm run bench:v10           # node scripts/v10-native-bench.ts —— 原生核（SIMD tile-diff/downscale/XOR-FEC + opus）微基准
+```

@@ -1,0 +1,850 @@
+/**
+ * YoYoRemote v10 — 100% REAL UDP WebRTC P2P engine (Node.js, `werift`).
+ *
+ * Real RFC 8445 ICE (host/srflx/relay via STUN/TURN `iceServers`) + real
+ * DTLS 1.2 + real SCTP dual DataChannels, inter-operable with a real
+ * Chromium `RTCPeerConnection` (standard WebRTC datachannel SDP, BUNDLE,
+ * trickle ICE):
+ *
+ *  - `yoyo-media`: `{ ordered: false, maxRetransmits: 0 }` — zero
+ *    head-of-line blocking for binary YRP video/audio/cursor frames.
+ *    Frames <= 16 KiB are sent directly. Larger frames are split into
+ *    <= 16 KiB SCTP messages carrying a tiny 8-byte reassembly header
+ *    (`"YC"` magic | totalLen u24BE | chunkIdx u16BE | frameSeq u8) so the
+ *    peer's advertised `a=max-message-size` is NEVER exceeded, and the
+ *    receiver reassembles out-of-order chunks byte-for-byte.
+ *  - `yoyo-ctrl`: `{ ordered: true }` — reliable ordered JSON control /
+ *    input channel (large JSON payloads reuse the same chunking).
+ *
+ * Roles: BOTH ends are supported by the same class.
+ *  - Offerer (Controller / test): `new RealWebRtcPeer({ role: "offerer" })`,
+ *    channels are created locally, then `await peer.start()` emits
+ *    `rtc.offer` (+ trickle `rtc.candidate`) via `onSignal`.
+ *  - Answerer (Agent): default role; `await peer.handleOffer(sdp)` (or
+ *    `handleSignal(rtcOfferMsg)`) emits `rtc.answer`.
+ *
+ * Signaling emitted through `onSignal` is protocol-valid v9 JSON:
+ * `rtc.offer` / `rtc.answer` / `rtc.candidate` / `rtc.state` /
+ * `rtc.failover` (see `packages/protocol/src/v9-types.ts`).
+ *
+ * Trickle ICE: inbound `rtc.candidate` messages arriving before
+ * `setRemoteDescription()` completes are queued and flushed in order
+ * afterwards. String candidates (`"candidate:..."`) and
+ * `{ candidate, sdpMid, sdpMLineIndex }` objects are both accepted.
+ *
+ * Zero-downtime WS standby: `sendMedia()` / `sendControl()` use the SCTP
+ * DataChannel when it is `open`; otherwise (connecting/closed/failed)
+ * they synchronously fall back to `wsFallbackSend` (< 5 ms switchover —
+ * measured and reported via `rtc.failover`).
+ *
+ * `close()` closes channels + the `RTCPeerConnection` (all UDP sockets)
+ * and is idempotent; after it resolves the process holds no handles for
+ * this peer.
+ */
+import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } from "werift";
+import type {
+  RtcOfferMsg,
+  RtcAnswerMsg,
+  RtcCandidateMsg,
+  RtcStateMsg,
+  RtcFailoverMsg,
+  V9ActivePath,
+  V9CandidateType,
+  V9FailoverReason,
+} from "../../protocol/src/v9-types.ts";
+
+export const V10_MEDIA_LABEL = "yoyo-media";
+export const V10_CTRL_LABEL = "yoyo-ctrl";
+
+/** YRP frames up to this size go over SCTP directly, larger ones chunk. */
+export const V10_MEDIA_DIRECT_MAX = 16 * 1024;
+/** Total SCTP message size (reassembly header + payload) for chunks. */
+export const V10_CHUNK_WIRE_MAX = 16 * 1024;
+export const V10_REASSEMBLY_HEADER_LEN = 8;
+const CHUNK_PAYLOAD_MAX = V10_CHUNK_WIRE_MAX - V10_REASSEMBLY_HEADER_LEN;
+const REASSEMBLY_MAGIC_0 = 0x59; // "Y"
+const REASSEMBLY_MAGIC_1 = 0x43; // "C"
+const MAX_ASSEMBLED_LEN = 16 * 1024 * 1024;
+const ASSEMBLY_TTL_MS = 5000;
+
+export type RtcSignalMsg =
+  | RtcOfferMsg
+  | RtcAnswerMsg
+  | RtcCandidateMsg
+  | RtcStateMsg
+  | RtcFailoverMsg;
+
+export interface IceServerLike {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+export interface RealWebRtcPeerOptions {
+  roomId: string;
+  /** `"offerer"` (Controller/test) creates channels + `start()` offers. */
+  role?: "offerer" | "answerer";
+  iceServers?: IceServerLike[];
+  iceTransportPolicy?: "all" | "relay";
+  /**
+   * Opt-in to werift's built-in public STUN server when no STUN URL is
+   * configured. Defaults to `false`: with no `iceServers` the peer gathers
+   * host candidates only (fast loop on loopback/LAN); with STUN/TURN given,
+   * exactly those servers are used.
+   */
+  useDefaultStunServer?: boolean;
+  onSignal?: (msg: RtcSignalMsg) => void;
+  onMediaFrame?: (buf: Uint8Array) => void;
+  onControlMsg?: (msg: Record<string, unknown>) => void;
+  onChannelOpen?: (label: string) => void;
+  onConnectionStateChange?: (state: string) => void;
+  /** WS standby sink used when P2P is not open. Receives raw bytes / msg. */
+  wsFallbackSend?: (data: Uint8Array | Record<string, unknown>) => void | Promise<void>;
+  onError?: (err: unknown) => void;
+}
+
+export interface RealWebRtcStats {
+  bytesSentViaSctp: number;
+  bytesSentViaWs: number;
+  mediaFramesSent: number;
+  controlMsgsSent: number;
+  mediaFramesReceived: number;
+  controlMsgsReceived: number;
+  candidatesQueued: number;
+  candidatesApplied: number;
+  candidatesDropped: number;
+  /** ms from start()/handleOffer() until connected + both channels open. */
+  handshakeMs: number | null;
+  failovers: number;
+  lastSwitchoverMs: number | null;
+}
+
+interface Assembly {
+  total: number;
+  parts: Map<number, Uint8Array>;
+  createdAt: number;
+}
+
+function candidateTypeOf(candidate: string): V9CandidateType | undefined {
+  const m = candidate.match(/\btyp\s+(host|srflx|prflx|relay)\b/);
+  return m ? (m[1] as V9CandidateType) : undefined;
+}
+
+function withCandidatePrefix(candidate: string): string {
+  if (candidate === "") return candidate;
+  return candidate.startsWith("candidate:") ? candidate : `candidate:${candidate}`;
+}
+
+function toWeriftDescription(type: "offer" | "answer", sdp: string): unknown {
+  try {
+    const d = new (RTCSessionDescription as never as new (init: unknown) => { sdp?: string; type?: string })({ type, sdp });
+    if (d && d.sdp === sdp && d.type === type) return d;
+  } catch { /* fall through */ }
+  try {
+    const d = new (RTCSessionDescription as never as new (sdp: string, type: string) => { sdp?: string; type?: string })(sdp, type);
+    if (d && d.sdp === sdp && d.type === type) return d;
+  } catch { /* fall through */ }
+  return { type, sdp };
+}
+
+function toWeriftCandidate(init: { candidate: string; sdpMid?: string; sdpMLineIndex?: number }): unknown {
+  try {
+    const c = new RTCIceCandidate(init) as unknown as { candidate?: string };
+    if (c && c.candidate === init.candidate) return c;
+  } catch { /* fall through */ }
+  return init;
+}
+
+/**
+ * Normalize any candidate-ish input into
+ * `{ candidate, sdpMid?, sdpMLineIndex? }`. Accepts a bare candidate
+ * string, an `RTCIceCandidateInit`, an `RTCIceCandidate` (via fields or
+ * `toJSON()`), or a full `rtc.candidate` protocol message. Returns null
+ * for anything without a string `candidate`. Exported for interop tests
+ * (e.g. mirroring a real Chromium `RTCPeerConnection`'s candidates).
+ */
+export function normalizeIceCandidateInput(
+  input: unknown,
+): { candidate: string; sdpMid?: string; sdpMLineIndex?: number } | null {
+  if (typeof input === "string") return { candidate: input };
+  if (!input || typeof input !== "object") return null;
+  const o = input as Record<string, unknown>;
+  let candidate: string | null = typeof o.candidate === "string" ? o.candidate : null;
+  let sdpMid = typeof o.sdpMid === "string" ? o.sdpMid : undefined;
+  let sdpMLineIndex = typeof o.sdpMLineIndex === "number" ? o.sdpMLineIndex : undefined;
+  if (candidate === null && typeof (o as { toJSON?: unknown }).toJSON === "function") {
+    try {
+      const j = ((o as { toJSON: () => unknown }).toJSON() ?? {}) as Record<string, unknown>;
+      if (typeof j.candidate === "string") candidate = j.candidate;
+      if (sdpMid === undefined && typeof j.sdpMid === "string") sdpMid = j.sdpMid;
+      if (sdpMLineIndex === undefined && typeof j.sdpMLineIndex === "number") sdpMLineIndex = j.sdpMLineIndex;
+    } catch { /* keep null */ }
+  }
+  if (candidate === null) return null;
+  return {
+    candidate,
+    ...(sdpMid !== undefined ? { sdpMid } : {}),
+    ...(sdpMLineIndex !== undefined ? { sdpMLineIndex } : {}),
+  };
+}
+
+function toBytes(data: unknown): Uint8Array | null {
+  if (typeof data === "string") return new TextEncoder().encode(data);
+  if (data instanceof Uint8Array) return new Uint8Array(data);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+  if (ArrayBuffer.isView(data)) {
+    const v = data as ArrayBufferView;
+    return new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength));
+  }
+  return null;
+}
+
+export class RealWebRtcPeer {
+  readonly roomId: string;
+  readonly role: "offerer" | "answerer";
+
+  private readonly opts: RealWebRtcPeerOptions;
+  private readonly pc: RTCPeerConnection;
+
+  private mediaDc: RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never | null = null;
+  private ctrlDc: typeof this.mediaDc = null;
+  private readonly attached = new Set<object>();
+
+  private remoteDescriptionSet = false;
+  private remoteCandidatesEnded = false;
+  private readonly pendingCandidates: Array<{ candidate: string; sdpMid?: string; sdpMLineIndex?: number }> = [];
+
+  private mediaOpen = false;
+  private ctrlOpen = false;
+  private closedByUser = false;
+  private closePromise: Promise<void> | null = null;
+  private startedAt: number | null = null;
+  private connectedAt: number | null = null;
+  private wasEverConnected = false;
+  private wsActivePath = false;
+  private outageNotified = false;
+  private sawSrflxCandidate = false;
+  private sawRelayCandidate = false;
+  private remoteCandidateType: V9CandidateType | undefined;
+  private localCandidateType: V9CandidateType | undefined;
+  private lastEmittedStateKey = "";
+
+  private mediaFrameSeq = 0;
+  private ctrlFrameSeq = 0;
+  private readonly mediaAssembly = new Map<string, Assembly>();
+  private readonly ctrlAssembly = new Map<string, Assembly>();
+
+  private readonly openWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
+
+  private readonly statsData: RealWebRtcStats = {
+    bytesSentViaSctp: 0,
+    bytesSentViaWs: 0,
+    mediaFramesSent: 0,
+    controlMsgsSent: 0,
+    mediaFramesReceived: 0,
+    controlMsgsReceived: 0,
+    candidatesQueued: 0,
+    candidatesApplied: 0,
+    candidatesDropped: 0,
+    handshakeMs: null,
+    failovers: 0,
+    lastSwitchoverMs: null,
+  };
+
+  constructor(opts: RealWebRtcPeerOptions) {
+    if (!opts || typeof opts.roomId !== "string" || opts.roomId.length === 0) {
+      throw new Error("RealWebRtcPeer: opts.roomId (non-empty string) is required");
+    }
+    this.opts = opts;
+    this.roomId = opts.roomId;
+    this.role = opts.role ?? "answerer";
+
+    const iceServers = (opts.iceServers ?? []).map((s) => ({
+      urls: Array.isArray(s.urls) ? [...s.urls] : [s.urls],
+      ...(s.username !== undefined ? { username: s.username } : {}),
+      ...(s.credential !== undefined ? { credential: s.credential } : {}),
+    }));
+    const hasStun = iceServers.some((s) => s.urls.some((u) => u.startsWith("stun:")));
+    void hasStun;
+    this.pc = new RTCPeerConnection({
+      iceServers,
+      iceTransportPolicy: opts.iceTransportPolicy ?? "all",
+      // Only the configured STUN/TURN servers (or none) — never silently
+      // add a public STUN server that would stall gathering for ~5 s.
+      iceUseDefaultStunServer: opts.useDefaultStunServer ?? false,
+    } as never);
+
+    this.pc.onicecandidate = (ev: { candidate?: { candidate: string; sdpMid?: string; sdpMLineIndex?: number } }) => {
+      const c = ev?.candidate;
+      if (!c || typeof c.candidate !== "string") {
+        // End-of-candidates (werift fires with an undefined candidate).
+        const msg: RtcCandidateMsg = {
+          v: 1, type: "rtc.candidate", roomId: this.roomId,
+          candidate: "", sdpMid: "0", sdpMLineIndex: 0,
+        };
+        this.emitSignal(msg);
+        return;
+      }
+      const type = candidateTypeOf(c.candidate);
+      if (type) {
+        this.localCandidateType = type;
+        if (type === "srflx" || type === "prflx") this.sawSrflxCandidate = true;
+        if (type === "relay") this.sawRelayCandidate = true;
+      }
+      const msg: RtcCandidateMsg = {
+        v: 1, type: "rtc.candidate", roomId: this.roomId,
+        candidate: withCandidatePrefix(c.candidate),
+        sdpMid: typeof c.sdpMid === "string" && c.sdpMid.length > 0 ? c.sdpMid : "0",
+        sdpMLineIndex: typeof c.sdpMLineIndex === "number" ? c.sdpMLineIndex : 0,
+        ...(type ? { candidateType: type } : {}),
+      };
+      this.emitSignal(msg);
+    };
+
+    this.pc.ondatachannel = (ev: { channel: NonNullable<typeof this.mediaDc> }) => {
+      this.attachChannel(ev.channel);
+    };
+
+    this.pc.onconnectionstatechange = () => {
+      const st = (this.pc as unknown as { connectionState?: string }).connectionState ?? "new";
+      this.noteConnectionState(st, true);
+    };
+    this.pc.oniceconnectionstatechange = () => {
+      const st = (this.pc as unknown as { iceConnectionState?: string }).iceConnectionState ?? "new";
+      this.noteConnectionState(st, false);
+    };
+
+    if (this.role === "offerer") this.ensureLocalChannels();
+  }
+
+  // ------------------------------------------------------------- getters
+
+  get peerConnection(): RTCPeerConnection { return this.pc; }
+  /** Alias for `peerConnection`. */
+  get pcRef(): RTCPeerConnection { return this.pc; }
+  get mediaChannel(): NonNullable<typeof this.mediaDc> | null { return this.mediaDc; }
+  get controlChannel(): NonNullable<typeof this.mediaDc> | null { return this.ctrlDc; }
+  get connectionState(): string {
+    return (this.pc as unknown as { connectionState?: string }).connectionState ?? "closed";
+  }
+  get isOpen(): boolean { return this.mediaOpen && this.ctrlOpen; }
+  get handshakeMs(): number | null { return this.statsData.handshakeMs; }
+  getStats(): RealWebRtcStats { return { ...this.statsData }; }
+
+  // ---------------------------------------------------------- negotiation
+
+  private ensureLocalChannels(): void {
+    if (!this.mediaDc) {
+      this.mediaDc = this.pc.createDataChannel(V10_MEDIA_LABEL, { ordered: false, maxRetransmits: 0 });
+      this.attachChannel(this.mediaDc);
+    }
+    if (!this.ctrlDc) {
+      this.ctrlDc = this.pc.createDataChannel(V10_CTRL_LABEL, { ordered: true });
+      this.attachChannel(this.ctrlDc);
+    }
+  }
+
+  private markStarted(): void {
+    if (this.startedAt === null) this.startedAt = performance.now();
+  }
+
+  /** Offerer flow: create offer, set local, emit `rtc.offer`. Returns SDP. */
+  async start(): Promise<string> {
+    this.ensureLocalChannels();
+    this.markStarted();
+    this.emitState("gathering", this.activePath());
+    const offer = await this.pc.createOffer();
+    await this.pc.setLocalDescription(offer);
+    const local = this.pc.localDescription as unknown as { sdp?: string } | null;
+    const sdp = local?.sdp ?? (offer as unknown as { sdp: string }).sdp;
+    const msg: RtcOfferMsg = {
+      v: 1, type: "rtc.offer", roomId: this.roomId, sdp,
+      transportPref: "webrtc_dc", mediaUnordered: true,
+    };
+    this.emitSignal(msg);
+    return sdp;
+  }
+
+  /** Answerer flow: apply remote offer, create+set answer, emit it. */
+  async handleOffer(sdp: string): Promise<string> {
+    if (typeof sdp !== "string" || sdp.length === 0) throw new Error("handleOffer: sdp string required");
+    this.markStarted();
+    this.emitState("gathering", this.activePath());
+    await this.pc.setRemoteDescription(toWeriftDescription("offer", sdp) as never);
+    this.remoteDescriptionSet = true;
+    await this.flushPendingCandidates();
+    const answer = await this.pc.createAnswer();
+    await this.pc.setLocalDescription(answer);
+    const local = this.pc.localDescription as unknown as { sdp?: string } | null;
+    const outSdp = local?.sdp ?? (answer as unknown as { sdp: string }).sdp;
+    const msg: RtcAnswerMsg = {
+      v: 1, type: "rtc.answer", roomId: this.roomId, sdp: outSdp,
+      acceptedTransport: "webrtc_dc",
+    };
+    this.emitSignal(msg);
+    return outSdp;
+  }
+
+  /** Offerer flow: apply remote answer. */
+  async handleAnswer(sdp: string): Promise<void> {
+    if (typeof sdp !== "string" || sdp.length === 0) throw new Error("handleAnswer: sdp string required");
+    this.markStarted();
+    await this.pc.setRemoteDescription(toWeriftDescription("answer", sdp) as never);
+    this.remoteDescriptionSet = true;
+    await this.flushPendingCandidates();
+  }
+
+  /**
+   * Generic signaling entry point. Accepts protocol messages
+   * (`rtc.offer` / `rtc.answer` / `rtc.candidate`), a bare candidate
+   * string, or a bare `{ candidate, sdpMid, sdpMLineIndex }` init.
+   * Returns true when the message was consumed.
+   */
+  async handleSignal(msg: unknown): Promise<boolean> {
+    try {
+      if (typeof msg === "string") return this.addRemoteCandidate(msg);
+      if (!msg || typeof msg !== "object") return false;
+      const m = msg as Record<string, unknown>;
+      if (m.type === "rtc.offer" && typeof m.sdp === "string") { await this.handleOffer(m.sdp); return true; }
+      if (m.type === "rtc.answer" && typeof m.sdp === "string") { await this.handleAnswer(m.sdp); return true; }
+      if (m.type === "rtc.candidate") return this.addRemoteCandidate(m);
+      if (typeof m.candidate === "string") return this.addRemoteCandidate(m);
+      return false;
+    } catch (err) {
+      this.reportError(err);
+      return false;
+    }
+  }
+
+  /**
+   * Queue/apply a remote ICE candidate. Accepts a candidate string, a
+   * `{ candidate, sdpMid, sdpMLineIndex }` init, an `RTCIceCandidate`
+   * (via `toJSON()`), or a full `rtc.candidate` protocol message.
+   * Candidates arriving before `setRemoteDescription()` are buffered.
+   */
+  async addRemoteCandidate(input: unknown): Promise<boolean> {
+    const init = RealWebRtcPeer.normalizeCandidate(input);
+    if (init === null) return false;
+    if (init.candidate === "") {
+      this.remoteCandidatesEnded = true;
+      if (this.remoteDescriptionSet && !this.closedByUser) {
+        try { await this.pc.addIceCandidate(null as never); } catch { /* end marker is best-effort */ }
+      }
+      return true;
+    }
+    const type = candidateTypeOf(init.candidate);
+    if (type) {
+      this.remoteCandidateType = type;
+      if (type === "srflx" || type === "prflx") this.sawSrflxCandidate = true;
+      if (type === "relay") this.sawRelayCandidate = true;
+    }
+    const normalized = {
+      candidate: withCandidatePrefix(init.candidate),
+      ...(init.sdpMid !== undefined ? { sdpMid: init.sdpMid } : {}),
+      ...(init.sdpMLineIndex !== undefined ? { sdpMLineIndex: init.sdpMLineIndex } : {}),
+    };
+    if (!this.remoteDescriptionSet || this.closedByUser) {
+      this.pendingCandidates.push(normalized);
+      this.statsData.candidatesQueued++;
+      return true;
+    }
+    try {
+      await this.pc.addIceCandidate(toWeriftCandidate(normalized) as never);
+      this.statsData.candidatesApplied++;
+    } catch (err) {
+      this.statsData.candidatesDropped++;
+      this.reportError(err);
+    }
+    return true;
+  }
+
+  private static normalizeCandidate(input: unknown): { candidate: string; sdpMid?: string; sdpMLineIndex?: number } | null {
+    return normalizeIceCandidateInput(input);
+  }
+
+  private async flushPendingCandidates(): Promise<void> {
+    while (this.pendingCandidates.length > 0 && !this.closedByUser) {
+      const init = this.pendingCandidates.shift()!;
+      try {
+        await this.pc.addIceCandidate(toWeriftCandidate(init) as never);
+        this.statsData.candidatesApplied++;
+      } catch (err) {
+        this.statsData.candidatesDropped++;
+        this.reportError(err);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------- channels
+
+  private attachChannel(dc: NonNullable<typeof this.mediaDc>): void {
+    if (!dc || this.attached.has(dc as object)) return;
+    this.attached.add(dc as object);
+    const label = (dc as unknown as { label: string }).label;
+
+    if (label === V10_MEDIA_LABEL && !this.mediaDc) this.mediaDc = dc;
+    if (label === V10_CTRL_LABEL && !this.ctrlDc) this.ctrlDc = dc;
+
+    const ch = dc as unknown as {
+      label: string;
+      readyState: string;
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (ev: { data: unknown }) => void;
+      onerror?: (ev: unknown) => void;
+    };
+    ch.onopen = () => {
+      if (label === V10_MEDIA_LABEL) this.mediaOpen = true;
+      if (label === V10_CTRL_LABEL) this.ctrlOpen = true;
+      try { this.opts.onChannelOpen?.(label); } catch (err) { this.reportError(err); }
+      if (this.mediaOpen && this.ctrlOpen) {
+        this.wsActivePath = false;
+        this.outageNotified = false;
+        this.noteFullyConnected();
+        this.resolveOpenWaiters();
+      }
+    };
+    ch.onclose = () => {
+      if (label === V10_MEDIA_LABEL) this.mediaOpen = false;
+      if (label === V10_CTRL_LABEL) this.ctrlOpen = false;
+    };
+    ch.onerror = (ev: unknown) => this.reportError(ev);
+    ch.onmessage = (ev: { data: unknown }) => {
+      try { this.handleChannelMessage(label, ev?.data); }
+      catch (err) { this.reportError(err); }
+    };
+    // Already-open race: channel may have opened before handlers attached.
+    if (ch.readyState === "open") {
+      if (label === V10_MEDIA_LABEL) this.mediaOpen = true;
+      if (label === V10_CTRL_LABEL) this.ctrlOpen = true;
+      if (this.mediaOpen && this.ctrlOpen) { this.noteFullyConnected(); this.resolveOpenWaiters(); }
+    }
+  }
+
+  private noteFullyConnected(): void {
+    if (this.connectedAt !== null) return;
+    this.connectedAt = performance.now();
+    if (this.startedAt !== null) {
+      this.statsData.handshakeMs = Math.round((this.connectedAt - this.startedAt) * 1000) / 1000;
+    }
+    this.wasEverConnected = true;
+  }
+
+  /** Resolves when BOTH datachannels are open (real DTLS+SCTP done). */
+  waitForOpen(timeoutMs = 15000): Promise<void> {
+    if (this.isOpen) return Promise.resolve();
+    if (this.closedByUser) return Promise.reject(new Error("RealWebRtcPeer is closed"));
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const ix = this.openWaiters.findIndex((w) => w.timer === timer);
+        if (ix >= 0) this.openWaiters.splice(ix, 1);
+        reject(new Error(`RealWebRtcPeer: channels not open within ${timeoutMs}ms (media=${this.mediaDc?.readyState ?? "none"} ctrl=${this.ctrlDc?.readyState ?? "none"} conn=${this.connectionState})`));
+      }, timeoutMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      this.openWaiters.push({ resolve, reject, timer });
+      // Poll as a belt-and-braces path if an `open` event was missed.
+      const poll = setInterval(() => {
+        if (this.mediaDc?.readyState === "open") this.mediaOpen = true;
+        if (this.ctrlDc?.readyState === "open") this.ctrlOpen = true;
+        if (this.isOpen) { clearInterval(poll); this.noteFullyConnected(); this.resolveOpenWaiters(); }
+        else if (this.closedByUser) clearInterval(poll);
+      }, 25);
+      (poll as unknown as { unref?: () => void }).unref?.();
+    });
+  }
+
+  private resolveOpenWaiters(): void {
+    const waiters = this.openWaiters.splice(0);
+    for (const w of waiters) { clearTimeout(w.timer); w.resolve(); }
+  }
+
+  // ---------------------------------------------------------------- sending
+
+  /**
+   * Send a binary YRP frame. Over SCTP `yoyo-media` when open (chunked
+   * above 16 KiB), otherwise synchronously via `wsFallbackSend`.
+   * Returns true when the frame was handed to either transport.
+   */
+  sendMedia(buf: Uint8Array): boolean {
+    const t0 = performance.now();
+    if (!buf || buf.length === 0) return false;
+    const dc = this.mediaDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
+    if (!this.closedByUser && dc && dc.readyState === "open" && typeof dc.send === "function") {
+      try {
+        this.sendChunked(dc as never, new Uint8Array(buf), () => this.mediaFrameSeq, (v) => { this.mediaFrameSeq = v; });
+        this.statsData.bytesSentViaSctp += buf.length;
+        this.statsData.mediaFramesSent++;
+        return true;
+      } catch (err) {
+        this.reportError(err);
+      }
+    }
+    return this.fallbackMedia(buf, t0);
+  }
+
+  /** Send a JSON control/input message (SCTP `yoyo-ctrl`, else WS). */
+  sendControl(msg: Record<string, unknown>): boolean {
+    const t0 = performance.now();
+    let text: string;
+    try { text = JSON.stringify(msg); } catch (err) { this.reportError(err); return false; }
+    const dc = this.ctrlDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
+    if (!this.closedByUser && dc && dc.readyState === "open" && typeof dc.send === "function") {
+      try {
+        const bytes = new TextEncoder().encode(text);
+        this.sendChunked(dc as never, bytes, () => this.ctrlFrameSeq, (v) => { this.ctrlFrameSeq = v; });
+        this.statsData.bytesSentViaSctp += bytes.length;
+        this.statsData.controlMsgsSent++;
+        return true;
+      } catch (err) {
+        this.reportError(err);
+      }
+    }
+    return this.fallbackControl(msg, text, t0);
+  }
+
+  private sendChunked(dc: { send: (d: never) => void }, payload: Uint8Array, getSeq: () => number, setSeq: (v: number) => void): void {
+    const send = dc.send.bind(dc) as (d: Uint8Array) => void;
+    if (payload.length <= V10_MEDIA_DIRECT_MAX) {
+      send(payload);
+      return;
+    }
+    const total = payload.length;
+    const seq = getSeq() & 0xff;
+    setSeq((seq + 1) & 0xff);
+    for (let off = 0, idx = 0; off < total; off += CHUNK_PAYLOAD_MAX, idx++) {
+      const slice = payload.subarray(off, Math.min(total, off + CHUNK_PAYLOAD_MAX));
+      const wire = new Uint8Array(V10_REASSEMBLY_HEADER_LEN + slice.length);
+      wire[0] = REASSEMBLY_MAGIC_0;
+      wire[1] = REASSEMBLY_MAGIC_1;
+      wire[2] = (total >> 16) & 0xff;
+      wire[3] = (total >> 8) & 0xff;
+      wire[4] = total & 0xff;
+      wire[5] = (idx >> 8) & 0xff;
+      wire[6] = idx & 0xff;
+      wire[7] = seq;
+      wire.set(slice, V10_REASSEMBLY_HEADER_LEN);
+      send(wire);
+    }
+  }
+
+  private fallbackMedia(buf: Uint8Array, t0: number): boolean {
+    const sink = this.opts.wsFallbackSend;
+    const switchoverMs = Math.round((performance.now() - t0) * 1000) / 1000;
+    if (typeof sink !== "function") return false;
+    try {
+      const r = sink(Buffer.from(buf)) as unknown;
+      if (r && typeof (r as { catch?: unknown }).catch === "function") {
+        (r as Promise<unknown>).catch((e) => this.reportError(e));
+      }
+      this.statsData.bytesSentViaWs += buf.length;
+      this.statsData.mediaFramesSent++;
+      this.noteWsFallback(switchoverMs);
+      return true;
+    } catch (err) {
+      this.reportError(err);
+      return false;
+    }
+  }
+
+  private fallbackControl(msg: Record<string, unknown>, text: string, t0: number): boolean {
+    const sink = this.opts.wsFallbackSend;
+    const switchoverMs = Math.round((performance.now() - t0) * 1000) / 1000;
+    if (typeof sink !== "function") return false;
+    try {
+      const r = sink(msg) as unknown;
+      if (r && typeof (r as { catch?: unknown }).catch === "function") {
+        (r as Promise<unknown>).catch((e) => this.reportError(e));
+      }
+      this.statsData.bytesSentViaWs += Buffer.byteLength(text);
+      this.statsData.controlMsgsSent++;
+      this.noteWsFallback(switchoverMs);
+      return true;
+    } catch (err) {
+      this.reportError(err);
+      return false;
+    }
+  }
+
+  private noteWsFallback(switchoverMs: number): void {
+    const wasWs = this.wsActivePath;
+    this.wsActivePath = true;
+    if (!wasWs) {
+      this.statsData.lastSwitchoverMs = switchoverMs;
+      this.emitFailover(this.wasEverConnected ? "ice_failed" : "manual", switchoverMs);
+      this.emitState(this.wasEverConnected ? "disconnected" : "gathering", "ws_relay");
+    }
+  }
+
+  private emitFailover(reason: V9FailoverReason, switchoverMs: number): void {
+    if (this.outageNotified) return;
+    this.outageNotified = true;
+    this.statsData.failovers++;
+    this.statsData.lastSwitchoverMs = switchoverMs;
+    const msg: RtcFailoverMsg = {
+      v: 1, type: "rtc.failover", roomId: this.roomId,
+      fromPath: this.activePath(), toPath: "ws_relay",
+      reason, switchoverMs, makeBeforeBreak: false,
+    };
+    this.emitSignal(msg);
+  }
+
+  // -------------------------------------------------------------- receiving
+
+  private handleChannelMessage(label: string, data: unknown): void {
+    const bytes = toBytes(data);
+    if (bytes === null) return;
+    if (label === V10_CTRL_LABEL) {
+      const assembled = this.reassemble(this.ctrlAssembly, bytes) ?? (isChunk(bytes) ? null : bytes);
+      if (assembled === null) return;
+      let parsed: Record<string, unknown>;
+      try {
+        const text = new TextDecoder().decode(assembled);
+        const value = JSON.parse(text) as unknown;
+        parsed = value && typeof value === "object" && !Array.isArray(value)
+          ? (value as Record<string, unknown>)
+          : { value };
+      } catch {
+        parsed = { _raw: new TextDecoder().decode(assembled) };
+      }
+      this.statsData.controlMsgsReceived++;
+      try { this.opts.onControlMsg?.(parsed); } catch (err) { this.reportError(err); }
+      return;
+    }
+    // Media (default for the media label and any unknown binary channel).
+    const assembled = this.reassemble(this.mediaAssembly, bytes) ?? (isChunk(bytes) ? null : bytes);
+    if (assembled === null) return;
+    this.statsData.mediaFramesReceived++;
+    try { this.opts.onMediaFrame?.(new Uint8Array(assembled)); } catch (err) { this.reportError(err); }
+  }
+
+  /**
+   * Returns the reassembled payload when `bytes` completes a chunked
+   * frame, `bytes` itself when it is not a chunk, or null when it is a
+   * chunk that is still incomplete (or invalid/expired).
+   */
+  private reassemble(store: Map<string, Assembly>, bytes: Uint8Array): Uint8Array | null {
+    if (!isChunk(bytes)) return bytes;
+    const total = (bytes[2] << 16) | (bytes[3] << 8) | bytes[4];
+    const idx = (bytes[5] << 8) | bytes[6];
+    const seq = bytes[7];
+    if (total <= V10_MEDIA_DIRECT_MAX || total > MAX_ASSEMBLED_LEN) return null;
+    const now = Date.now();
+    for (const [k, a] of store) if (now - a.createdAt > ASSEMBLY_TTL_MS) store.delete(k);
+    const key = `${seq}:${total}`;
+    let assembly = store.get(key);
+    if (!assembly) {
+      assembly = { total, parts: new Map(), createdAt: now };
+      store.set(key, assembly);
+    }
+    assembly.parts.set(idx, bytes.subarray(V10_REASSEMBLY_HEADER_LEN));
+    const expected = Math.ceil(total / CHUNK_PAYLOAD_MAX);
+    if (assembly.parts.size < expected) return null;
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (let i = 0; i < expected; i++) {
+      const part = assembly.parts.get(i);
+      if (!part) { store.delete(key); return null; }
+      out.set(part, off);
+      off += part.length;
+    }
+    store.delete(key);
+    return off === total ? out : null;
+  }
+
+  // ------------------------------------------------------------------ state
+
+  private activePath(): V9ActivePath {
+    if (this.wsActivePath) return "ws_relay";
+    if (this.sawRelayCandidate) return "turn_relay";
+    if (this.sawSrflxCandidate) return "p2p_stun";
+    return "p2p_direct";
+  }
+
+  private emitState(state: RtcStateMsg["state"], activePath: V9ActivePath): void {
+    const key = `${state}|${activePath}`;
+    if (key === this.lastEmittedStateKey) return;
+    this.lastEmittedStateKey = key;
+    const msg: RtcStateMsg = { v: 1, type: "rtc.state", roomId: this.roomId, state, activePath };
+    this.emitSignal(msg);
+  }
+
+  private noteConnectionState(raw: string, isConnectionEvent: boolean): void {
+    try { this.opts.onConnectionStateChange?.(raw); } catch (err) { this.reportError(err); }
+    let state: RtcStateMsg["state"];
+    switch (raw) {
+      case "connected": state = "connected"; break;
+      case "completed": state = "completed"; break;
+      case "checking": state = "checking"; break;
+      case "disconnected": state = "disconnected"; break;
+      case "failed": state = "failed"; break;
+      case "closed": state = "disconnected"; break;
+      case "connecting": state = "checking"; break;
+      case "new": state = this.startedAt === null ? "new" : "gathering"; break;
+      default: state = "disconnected"; break;
+    }
+    if (raw === "connected" || raw === "completed") {
+      this.wasEverConnected = true;
+      if (isConnectionEvent) this.noteFullyConnected();
+    }
+    if ((raw === "failed" || raw === "closed") && this.wasEverConnected && !this.closedByUser) {
+      this.emitFailover("ice_failed", 0);
+      this.wsActivePath = true;
+    }
+    this.emitState(state, this.activePath());
+  }
+
+  // ------------------------------------------------------------------- misc
+
+  private emitSignal(msg: RtcSignalMsg): void {
+    try { this.opts.onSignal?.(msg); } catch (err) { this.reportError(err); }
+  }
+
+  private reportError(err: unknown): void {
+    try { this.opts.onError?.(err); } catch { /* noop */ }
+  }
+
+  /**
+   * Close channels + peer connection (all UDP sockets). Idempotent.
+   * After the returned promise resolves, no handles remain for this peer.
+   */
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closedByUser = true;
+    this.closePromise = (async () => {
+      const waiters = this.openWaiters.splice(0);
+      for (const w of waiters) { clearTimeout(w.timer); w.reject(new Error("RealWebRtcPeer closed")); }
+      if (this.wasEverConnected) {
+        this.emitState("disconnected", "ws_relay");
+      }
+      for (const dc of [this.mediaDc, this.ctrlDc]) {
+        try { (dc as unknown as { close?: () => void } | null)?.close?.(); } catch { /* noop */ }
+      }
+      this.mediaDc = null;
+      this.ctrlDc = null;
+      this.mediaOpen = false;
+      this.ctrlOpen = false;
+      this.pendingCandidates.length = 0;
+      this.mediaAssembly.clear();
+      this.ctrlAssembly.clear();
+      try {
+        const r = (this.pc as unknown as { close: () => unknown }).close();
+        if (r && typeof (r as { then?: unknown }).then === "function") {
+          await Promise.race([
+            r as Promise<unknown>,
+            new Promise((res) => { const t = setTimeout(res, 2000); (t as unknown as { unref?: () => void }).unref?.(); }),
+          ]);
+        }
+      } catch { /* noop */ }
+    })();
+    return this.closePromise;
+  }
+
+  /** Alias for `close()`. */
+  destroy(): Promise<void> { return this.close(); }
+}
+
+function isChunk(bytes: Uint8Array): boolean {
+  return bytes.length >= V10_REASSEMBLY_HEADER_LEN
+    && bytes[0] === REASSEMBLY_MAGIC_0
+    && bytes[1] === REASSEMBLY_MAGIC_1;
+}

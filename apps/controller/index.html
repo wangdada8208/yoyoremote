@@ -725,6 +725,14 @@
   <script defer src="/v9-webcodecs.js"></script>
   <script defer src="/v9-webrtc-client.js"></script>
   <script defer src="/v9-media-p2p-ui.js"></script>
+  <!-- v10 UMD studios (classic scripts): window.YoYoAudioOpusV10 /
+       YoYoWebGl2V10 / YoYoMobileGamepadV10. Plain classic scripts (no
+       defer) so their globals land BEFORE app.js below; app.js still
+       binds them lazily/guarded so happy-dom (which never fetches them)
+       degrades silently. -->
+  <script src="/v10-audio-opus.js"></script>
+  <script src="/v10-webgl2-renderer.js"></script>
+  <script src="/v10-mobile-gamepad.js"></script>
   <script type="module" src="/v8-pro-controls.js"></script>
   <script src="/app.js"></script>
 </body>

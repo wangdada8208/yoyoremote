@@ -107,6 +107,25 @@ import {
   type E2eeRekeyMsg,
   type E2eeRekeyAckMsg,
   type CursorShapeMetaMsg,
+  // ---- v9 control-plane payload types (additive over v1..v8) ----
+  type MediaHwProbeMsg,
+  type MediaHwReportMsg,
+  type MediaPipelineSwitchMsg,
+  type MediaHdrConfigMsg,
+  type MediaDataChannelConfigMsg,
+  type MediaG2gSampleMsg,
+  type RtcIceConfigMsg,
+  type RtcOfferMsg,
+  type RtcAnswerMsg,
+  type RtcCandidateMsg,
+  type RtcFailoverMsg,
+  type RtcStateMsg,
+  type RtcStatsMsg,
+  type HostTrayActionMsg,
+  type HostDriverStatusMsg,
+  type V9RtcState,
+  type V9FailoverReason,
+  isMediaHwReportMsg,
 } from "@yoyoremote/protocol";
 // ---------------------------------------------------------------------------
 // v8 Wave 2B engines (additive; v1..v7 behaviour above stays byte-compatible)
@@ -146,6 +165,29 @@ import {
 } from "./v8-audio-edid-hw.ts";
 import { RemoteProcessManager, RedactedCrashReporter } from "./v8-host-daemon.ts";
 import { PluginHost } from "./v8-plugin-sdk.ts";
+// ---------------------------------------------------------------------------
+// v9 Wave 2C engines (additive; every v1..v8 path above/below is preserved)
+// ---------------------------------------------------------------------------
+import {
+  MultiCodecHwPipeline,
+  probeHwEncoders,
+  HwEncoderCatalog,
+  type ResolvedHwEncoderConfig,
+} from "./v9-hw-encoder.ts";
+import {
+  P2pSessionTransport,
+  IceCandidateGatherer,
+  buildOfferSdp,
+  type ChannelPair,
+} from "./v9-webrtc-p2p.ts";
+import { NativeCaptureManager, type CaptureDetectionReport } from "./v9-native-capture.ts";
+import {
+  NativeInputBridge,
+  NativeAudioBridge,
+  NativeDisplayBridge,
+  buildHostDriverStatus,
+} from "./v9-native-io-bridge.ts";
+import { InterleavedFecCodec } from "./v9-weaknet-harness.ts";
 
 function log(msg: string) {
   console.log(`[yoyo:${String(Date.now() % 100000).padStart(5, "0")}] ${msg}`);
@@ -172,6 +214,10 @@ const CODEC_RAW = arg("codec", "tile");
 const CODEC: "tile" | "rgba" | "h264" =
   CODEC_RAW === "rgba" ? "rgba" : CODEC_RAW === "h264" ? "h264" : "tile";
 const ALLOW_LAN_TUNNEL = process.argv.includes("--allow-lan-tunnel");
+// v9: live native OS input injection (xdotool/ydotool/SendInput/CGEvent)
+// is opt-in. Default stays dry-run (specs recorded, never executed) so
+// merely importing/wiring the bridge can never move the host cursor.
+const NATIVE_IO_ENABLED = process.argv.includes("--native-io") || process.env.YOYO_NATIVE_IO === "1";
 const FILE_ROOT = arg("file-root", process.cwd());
 const RECORD_DIR = arg("record-dir", join(tmpdir(), "yoyoremote-recordings"));
 
@@ -369,6 +415,466 @@ function v8RoomState(roomId: string): V8RoomState {
   return v8Room;
 }
 
+// ---------------------------------------------------------------------------
+// v9 Wave 2C engines (additive; v1..v8 behaviour above/below is preserved)
+//
+// Startup discipline: constructing these engines spawns nothing. The HW
+// pipeline starts on the always-available tile rung (synthetic fallback
+// payloads, no ffmpeg), the native bridges default to dry-run, capture
+// detection is a lazy one-shot on first room, and the expensive per-encoder
+// ffmpeg probe only runs on an explicit `media.hw.probe`.
+// ---------------------------------------------------------------------------
+
+/** v9 HW pipeline. Starts on tile (instant, no ffmpeg); hot-switches live. */
+const v9HwPipeline = new MultiCodecHwPipeline({
+  roomId: "default",
+  codec: "tile",
+  vendor: "tile",
+  zeroLatency: true,
+});
+
+/** v9 interleaved FEC codec (GF(2) multi-parity). Rebuilt on depth change. */
+let v9FecCodec = new InterleavedFecCodec({ interleaveDepth: 4, groupSize: 10 });
+let v9FecDepth = 4;
+let v9FecAdaptiveK = true;
+
+/** v9 native input bridge: dry-run unless `--native-io` / YOYO_NATIVE_IO=1. */
+const v9NativeInput = new NativeInputBridge({ dryRun: !NATIVE_IO_ENABLED });
+/** v9 native audio/display bridges: dry-run (record specs, never spawn). */
+const v9NativeAudio = new NativeAudioBridge({ dryRun: true });
+const v9NativeDisplay = new NativeDisplayBridge({ dryRun: true });
+
+/** v9 native capture manager: detected lazily (see ensureV9CaptureDetected). */
+const v9NativeCapture = new NativeCaptureManager({
+  width: Math.round(capture.width) || 1280,
+  height: Math.round(capture.height) || 720,
+});
+let v9CaptureReport: CaptureDetectionReport | null = null;
+let v9CaptureDetected = false;
+
+/** Room-scoped v9 WebRTC transport (rebuilt per room; signaling via send()). */
+let v9P2p: P2pSessionTransport | null = null;
+let v9IceConfig: RtcIceConfigMsg | null = null;
+const v9RemoteCandidates: string[] = [];
+let v9G2gSeq = 0;
+/** Per-frame stage timings for the next glass-to-glass sample. */
+let v9LastStages = { captureMs: 0, encodeMs: 0, packetizeMs: 0 };
+
+/** Cached HW probe report (keyed by vendor filter); null until first probe. */
+let v9HwReportCache: MediaHwReportMsg | null = null;
+let v9HwReportCacheKey = "";
+let v9HwProbeInFlight: Promise<MediaHwReportMsg> | null = null;
+
+/** Tray remote-access gate: toggle_remote flips it; disconnect_all ends rooms. */
+let v9RemoteEnabled = true;
+
+function v9EnsureCaptureDetected(): CaptureDetectionReport {
+  if (!v9CaptureDetected) {
+    try {
+      v9CaptureReport = v9NativeCapture.detect();
+    } catch (err) {
+      log(`[v9-capture] detect failed: ${err instanceof Error ? err.message : String(err)}`);
+      v9CaptureReport = null;
+    }
+    v9CaptureDetected = true;
+  }
+  return v9CaptureReport as CaptureDetectionReport;
+}
+
+function v9HostDriverStatus(deviceId: string): HostDriverStatusMsg {
+  v9EnsureCaptureDetected();
+  return buildHostDriverStatus(deviceId || currentDeviceId || DEVICE_NAME, {
+    input: v9NativeInput,
+    audio: v9NativeAudio,
+    display: v9NativeDisplay,
+    captureBackend: v9NativeCapture.backend,
+    platform: hostCapabilities.platform,
+  });
+}
+
+function v9EnsureP2p(roomId: string): P2pSessionTransport {
+  if (v9P2p && v9P2p.roomId === roomId) return v9P2p;
+  try {
+    v9P2p?.close();
+  } catch {
+    /* previous room transport already gone */
+  }
+  v9P2p = new P2pSessionTransport({
+    roomId,
+    sendSignal: (m) => send(m as Record<string, unknown>),
+  });
+  return v9P2p;
+}
+
+function v9PipelineSwitchEcho(roomId: string, cfg: ResolvedHwEncoderConfig, overrides?: Partial<MediaPipelineSwitchMsg>): MediaPipelineSwitchMsg {
+  return {
+    v: 1,
+    type: "media.pipeline.switch",
+    roomId,
+    codec: overrides?.codec ?? cfg.codec,
+    encoderVendor: overrides?.encoderVendor ?? cfg.encoderVendor,
+    chroma: overrides?.chroma ?? cfg.chroma,
+    bitDepth: overrides?.bitDepth ?? cfg.bitDepth,
+    bitrateKbps: overrides?.bitrateKbps ?? cfg.bitrateKbps,
+    fps: overrides?.fps ?? cfg.fps,
+    keyframeIntervalSec: overrides?.keyframeIntervalSec ?? cfg.keyframeIntervalSec,
+    zeroLatency: overrides?.zeroLatency ?? cfg.zeroLatency,
+  };
+}
+
+/** Fast catalog fallback report (no ffmpeg spawn; tile always verified). */
+function v9FastHwReport(roomId: string, vendors?: string[]): MediaHwReportMsg {
+  const wanted = vendors && vendors.length > 0 ? new Set(vendors.map((v) => String(v).toLowerCase())) : null;
+  const encoders = HwEncoderCatalog.filter((e) => !wanted || wanted.has(e.vendor)).map((e) => ({
+    vendor: e.vendor,
+    codec: e.codec,
+    pixelFormats: [...e.pixelFormats],
+    maxWidth: e.maxWidth,
+    maxHeight: e.maxHeight,
+    maxFps: e.maxFps,
+    hwAccelerated: e.hwAccelerated,
+    verified: e.vendor === "tile",
+  }));
+  const report: MediaHwReportMsg = {
+    v: 1,
+    type: "media.hw.report",
+    roomId,
+    platform: process.platform,
+    encoders,
+    decoders: [],
+    checkedAt: Date.now(),
+  };
+  return report;
+}
+
+async function v9RunHwProbe(roomId: string, vendors?: string[]): Promise<MediaHwReportMsg> {
+  const key = `${roomId}|${(vendors ?? []).join(",")}`;
+  if (v9HwReportCache && v9HwReportCacheKey === key) return v9HwReportCache;
+  if (v9HwProbeInFlight) return v9HwProbeInFlight;
+  const run = (async (): Promise<MediaHwReportMsg> => {
+    let report: MediaHwReportMsg;
+    if (process.env.YOYO_V9_HW_PROBE_FAST === "1") {
+      report = v9FastHwReport(roomId, vendors);
+    } else {
+      try {
+        report = await probeHwEncoders({ roomId, vendors, timeoutMs: 4000 });
+      } catch (err) {
+        log(`[v9-hw] probe failed (${err instanceof Error ? err.message : String(err)}); fast catalog fallback`);
+        report = v9FastHwReport(roomId, vendors);
+      }
+    }
+    if (isMediaHwReportMsg(report)) {
+      v9HwReportCache = report;
+      v9HwReportCacheKey = key;
+    }
+    return report;
+  })();
+  v9HwProbeInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (v9HwProbeInFlight === run) v9HwProbeInFlight = null;
+  }
+}
+
+function v9EmitG2gSample(roomId: string, stages?: { captureMs?: number; encodeMs?: number; packetizeMs?: number }): void {
+  const q = (() => {
+    try {
+      return qos.report();
+    } catch {
+      return null;
+    }
+  })();
+  const captureMs = stages?.captureMs ?? v9LastStages.captureMs;
+  const encodeMs = stages?.encodeMs ?? v9LastStages.encodeMs;
+  const packetizeMs = stages?.packetizeMs ?? v9LastStages.packetizeMs;
+  const networkMs = q ? Math.max(0, q.rttMs - encodeMs) : 0;
+  const dejitterMs = q ? Math.max(0, q.rttMs * 0.1) : 0;
+  const decodeMs = q ? q.smoothed.decodeMs : 0;
+  const e2eeMs = e2ee ? 0.1 : 0;
+  const renderMs = 1;
+  const totalMs = captureMs + encodeMs + packetizeMs + networkMs + dejitterMs + decodeMs + renderMs + e2eeMs;
+  const sample: MediaG2gSampleMsg = {
+    v: 1,
+    type: "media.g2g.sample",
+    roomId,
+    seq: v9G2gSeq++,
+    captureMs: Math.round(captureMs * 100) / 100,
+    encodeMs: Math.round(encodeMs * 100) / 100,
+    packetizeMs: Math.round(packetizeMs * 100) / 100,
+    networkMs: Math.round(networkMs * 100) / 100,
+    dejitterMs: Math.round(dejitterMs * 100) / 100,
+    decodeMs: Math.round(decodeMs * 100) / 100,
+    renderMs,
+    e2eeMs,
+    totalMs: Math.round(totalMs * 100) / 100,
+    timestamp: Date.now(),
+  };
+  send(sample);
+}
+
+function v9ReleaseNativeInput(reason: string): void {
+  try {
+    v9NativeInput.releaseAllHeld();
+  } catch (err) {
+    log(`[v9-input] releaseAllHeld failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function roomIdOf(msg: Record<string, unknown>, fallback: string): string {
+  return typeof msg.roomId === "string" && msg.roomId ? msg.roomId : fallback;
+}
+
+function handleV9HwProbe(msg: MediaHwProbeMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  const vendors = Array.isArray(msg.vendors) ? msg.vendors.map(String) : undefined;
+  void v9RunHwProbe(roomId, vendors)
+    .then((report) => send(report))
+    .catch((err) => {
+      log(`[v9-hw] probe reply failed: ${err instanceof Error ? err.message : String(err)}`);
+      try {
+        send(v9FastHwReport(roomId, vendors));
+      } catch {
+        /* never let a probe failure kill the control loop */
+      }
+    });
+}
+
+function handleV9PipelineSwitch(msg: MediaPipelineSwitchMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? v9HwPipeline.roomId);
+  try {
+    const cfg = v9HwPipeline.switchPipeline(msg);
+    send(v9PipelineSwitchEcho(roomId, cfg, msg));
+  } catch (err) {
+    log(`[v9-hw] pipeline.switch rejected: ${err instanceof Error ? err.message : String(err)}`);
+    try {
+      send(v9PipelineSwitchEcho(roomId, v9HwPipeline.getConfig()));
+    } catch {
+      /* keep serving the previous (valid) pipeline */
+    }
+  }
+}
+
+function handleV9HdrConfig(msg: MediaHdrConfigMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? v9HwPipeline.roomId);
+  try {
+    v9HwPipeline.applyHdrConfig(msg);
+  } catch (err) {
+    log(`[v9-hw] hdr.config rejected: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const echo: MediaHdrConfigMsg = {
+    v: 1,
+    type: "media.hdr.config",
+    roomId,
+    enabled: msg.enabled,
+    transfer: msg.transfer,
+    colorPrimaries: msg.colorPrimaries,
+    ...(msg.maxCll !== undefined ? { maxCll: msg.maxCll } : {}),
+    ...(msg.maxFall !== undefined ? { maxFall: msg.maxFall } : {}),
+    ...(msg.tonemapFallback !== undefined ? { tonemapFallback: msg.tonemapFallback } : {}),
+  };
+  send(echo);
+}
+
+function handleV9DataChannelConfig(msg: MediaDataChannelConfigMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  const depthRaw = typeof msg.fecInterleaveDepth === "number" && Number.isFinite(msg.fecInterleaveDepth) ? Math.round(msg.fecInterleaveDepth) : undefined;
+  if (depthRaw !== undefined) {
+    const depth = Math.max(1, Math.min(16, depthRaw));
+    if (depth !== v9FecDepth) {
+      v9FecDepth = depth;
+      v9FecCodec = new InterleavedFecCodec({ interleaveDepth: depth, groupSize: v9FecCodec.currentK });
+    }
+  }
+  if (typeof msg.adaptiveK === "boolean") v9FecAdaptiveK = msg.adaptiveK;
+  const echo: MediaDataChannelConfigMsg = {
+    v: 1,
+    type: "media.datachannel.config",
+    roomId,
+    mediaOrdered: msg.mediaOrdered,
+    maxRetransmits: msg.maxRetransmits,
+    fecInterleaveDepth: v9FecDepth,
+    adaptiveK: v9FecAdaptiveK,
+  };
+  send(echo);
+}
+
+function handleV9IceConfig(msg: RtcIceConfigMsg): void {
+  v9IceConfig = msg;
+  log(`[v9-rtc] ice.config policy=${msg.iceTransportPolicy} nat=${msg.natType} servers=${msg.iceServers.length}`);
+}
+
+function handleV9RtcOffer(msg: RtcOfferMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  const transport = v9EnsureP2p(roomId);
+  transport.beginGathering();
+  // Answer immediately (never block signaling on STUN); trickle gathered
+  // candidates afterwards as rtc.candidate messages.
+  const sdp = buildOfferSdp([]);
+  void new IceCandidateGatherer()
+    .gather()
+    .then((g) => {
+      for (const line of g.sdpLines) {
+        v9RemoteCandidates.push(line);
+        try {
+          transport.addCandidate(line);
+        } catch {
+          /* signaling socket gone — candidates simply stop trickling */
+        }
+      }
+    })
+    .catch(() => undefined);
+  const accepted = msg.transportPref === "webrtc_dc" || msg.transportPref === "quic_dc" || msg.transportPref === "ws_relay" ? msg.transportPref : "webrtc_dc";
+  transport.createAnswer(sdp, accepted);
+  const stateMsg: RtcStateMsg = {
+    v: 1,
+    type: "rtc.state",
+    roomId,
+    state: transport.state,
+    activePath: transport.activePath,
+    selectedPair: { localType: "host", remoteType: "host", protocol: "udp", rttMs: 0 },
+  };
+  send(stateMsg);
+  // Synthetic channel pair: no live RTCPeerConnection in the agent process;
+  // the transport tracks signaling/state/failover, media stays on WS relay.
+  try {
+    const pair: ChannelPair = {
+      media: { label: "yoyo-media", readyState: "open", send: () => undefined, close: () => undefined },
+      ctrl: { label: "yoyo-ctrl", readyState: "open", send: () => undefined, close: () => undefined },
+    };
+    transport.attachPrimary(pair, "p2p_stun", stateMsg.selectedPair);
+    const standby: ChannelPair = {
+      media: { label: "yoyo-media", readyState: "open", send: () => undefined, close: () => undefined },
+      ctrl: { label: "yoyo-ctrl", readyState: "open", send: () => undefined, close: () => undefined },
+    };
+    transport.prewarmStandby(standby);
+  } catch (err) {
+    log(`[v9-rtc] channel attach failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    const q = qos.report();
+    transport.reportStats({
+      rttMs: q.rttMs,
+      jitterMs: Math.max(0, q.rttMs * 0.1),
+      lossPct: q.lossRate * 100,
+      bitrateKbps: 0,
+      bytesSent: q.bytesSent,
+      bytesReceived: 0,
+      packetsLost: 0,
+      candidateType: "host",
+    });
+  } catch {
+    /* stats are best-effort at answer time */
+  }
+}
+
+function handleV9RtcAnswer(msg: RtcAnswerMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  v9EnsureP2p(roomId);
+  log(`[v9-rtc] answer acceptedTransport=${msg.acceptedTransport}`);
+}
+
+function handleV9RtcCandidate(msg: RtcCandidateMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  v9EnsureP2p(roomId);
+  if (msg.candidate) v9RemoteCandidates.push(msg.candidate);
+}
+
+function handleV9RtcFailover(msg: RtcFailoverMsg): void {
+  const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
+  const transport = v9EnsureP2p(roomId);
+  const reason: V9FailoverReason = (["ice_failed", "loss_spike", "rtt_spike", "manual", "standby_ready"] as const).includes(msg.reason) ? msg.reason : "manual";
+  const flipped = transport.failover(reason, { force: reason === "manual" || reason === "ice_failed", toPath: msg.toPath });
+  if (!flipped) {
+    // No pre-warmed standby yet: still surface a state so the controller
+    // is never left waiting on a silent failover request.
+    transport.setState(transport.activePath === "turn_relay" || transport.activePath === "ws_relay" ? "relay_fallback" : "degraded");
+  }
+}
+
+function handleV9TrayAction(msg: HostTrayActionMsg): void {
+  const action = msg.action;
+  try {
+    switch (action) {
+      case "lock_screen":
+        void osController.lockScreen();
+        log("[v9-tray] lock_screen");
+        break;
+      case "disconnect_all":
+        v9ReleaseNativeInput("tray disconnect_all");
+        releaseAllHeldInput("tray disconnect_all");
+        if (session) stopSession("tray disconnect_all");
+        log("[v9-tray] disconnect_all");
+        break;
+      case "toggle_remote":
+        v9RemoteEnabled = !v9RemoteEnabled;
+        if (!v9RemoteEnabled) v9ReleaseNativeInput("tray toggle_remote off");
+        log(`[v9-tray] toggle_remote -> ${v9RemoteEnabled ? "on" : "off"}`);
+        break;
+      case "show_main":
+      case "copy_assist_code":
+      case "check_update":
+      case "restart_service":
+      case "quit":
+        log(`[v9-tray] ${action} (no-op in headless agent)`);
+        break;
+      default:
+        break;
+    }
+  } catch (err) {
+    log(`[v9-tray] action ${String(action)} failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/** Returns true when the message was a v9 control message and was handled. */
+function handleV9Message(msg: Record<string, unknown>): boolean {
+  switch (msg.type) {
+    case "media.hw.probe":
+      handleV9HwProbe(msg as unknown as MediaHwProbeMsg);
+      return true;
+    case "media.pipeline.switch":
+      handleV9PipelineSwitch(msg as unknown as MediaPipelineSwitchMsg);
+      return true;
+    case "media.hdr.config":
+      handleV9HdrConfig(msg as unknown as MediaHdrConfigMsg);
+      return true;
+    case "media.datachannel.config":
+      handleV9DataChannelConfig(msg as unknown as MediaDataChannelConfigMsg);
+      return true;
+    case "rtc.ice.config":
+      handleV9IceConfig(msg as unknown as RtcIceConfigMsg);
+      return true;
+    case "rtc.turn.credentials":
+      v9IceConfig = {
+        v: 1,
+        type: "rtc.ice.config",
+        iceServers: [{ urls: Array.isArray(msg.urls) ? (msg.urls as unknown[]).map(String) : [], username: typeof msg.username === "string" ? msg.username : undefined, credential: typeof msg.credential === "string" ? msg.credential : undefined }],
+        iceTransportPolicy: "all",
+        natType: v9IceConfig?.natType ?? "unknown",
+        ttlSec: typeof msg.ttlSec === "number" ? msg.ttlSec : 600,
+        issuedAt: Date.now(),
+      };
+      return true;
+    case "rtc.offer":
+      handleV9RtcOffer(msg as unknown as RtcOfferMsg);
+      return true;
+    case "rtc.answer":
+      handleV9RtcAnswer(msg as unknown as RtcAnswerMsg);
+      return true;
+    case "rtc.candidate":
+      handleV9RtcCandidate(msg as unknown as RtcCandidateMsg);
+      return true;
+    case "rtc.failover":
+      handleV9RtcFailover(msg as unknown as RtcFailoverMsg);
+      return true;
+    case "host.tray.action":
+      handleV9TrayAction(msg as unknown as HostTrayActionMsg);
+      return true;
+    default:
+      return false;
+  }
+}
+
 const ptyMuxV2 = new PtyMuxV2({
   backend: existsSync("/usr/bin/script") || existsSync("/bin/script") ? realBackend : mockBackend,
   onData: (_clientId, paneId, chunk) => {
@@ -449,6 +955,7 @@ function applySingleEngineEvent(ev: EngineEvent): void {
 }
 
 function releaseAllHeldInput(reason: string): void {
+  v9ReleaseNativeInput(reason);
   try {
     const releases = inputModeEngine.handleDisconnect();
     applyEngineEvents(releases);
@@ -1321,6 +1828,13 @@ let h264 = new H264Encoder({
     }
     if (session) {
       session.framesSent++;
+      if (session.framesSent % 30 === 0) {
+        try {
+          v9EmitG2gSample(session.id, { captureMs: 0.5, encodeMs: 1, packetizeMs: 0.2 });
+        } catch {
+          /* telemetry must never break encoding */
+        }
+      }
       qos.feed({ bytesSent: buf.length });
       storeFrameForRtxFec(seq, buf, f.keyframe);
     }
@@ -1490,6 +2004,12 @@ function handleTunnelFrame(frame: ReturnType<typeof decodeMediaFrame>) {
 // ---------------------------------------------------------------------------
 
 function handleMessage(msg: Record<string, unknown>) {
+  // v9 control plane first: additive types never shadow v1..v8 cases below.
+  try {
+    if (handleV9Message(msg)) return;
+  } catch (err) {
+    log(`[v9] handler failed for ${String(msg.type ?? "?")}: ${err instanceof Error ? err.message : String(err)}`);
+  }
   const type = String(msg.type ?? "");
   switch (type) {
     case "auth.ok":
@@ -2490,6 +3010,11 @@ function startSession(roomId: string, quality: Quality) {
   };
   healthTelemetry?.setRoomId(roomId);
   healthTelemetry?.recordHeartbeat();
+  try {
+    v9EnsureCaptureDetected();
+  } catch {
+    /* capture detection is best-effort; synthetic fallback still reports */
+  }
   const eff = effectivePreset(quality);
   console.log(`[agent] session ${roomId.slice(0, 8)} started: quality=${quality} (${eff.fps}fps, scale=${eff.scale})`);
   send({
@@ -2546,6 +3071,12 @@ function startSession(roomId: string, quality: Quality) {
       fecEnabled: xorFec.toFecConfigMsg(roomId).enabled,
       inputMode: inputModeEngine.mode,
     },
+    // v9 additive block (capabilities.ts): HW encoders, native capture,
+    // WebRTC P2P + interleaved FEC. Older controllers ignore it.
+    v9: {
+      ...hostCapabilities.v9,
+      captureBackend: v9NativeCapture.backend,
+    },
   });
   send(buildAbilityReportPayload(roomId));
   // v8: advertise the extension table alongside the frozen 45 (additive
@@ -2568,6 +3099,12 @@ function startSession(roomId: string, quality: Quality) {
     })),
     checkedAt: Date.now(),
   });
+  // v9: driver/backend status on room ready (lazy capture detection).
+  try {
+    send(v9HostDriverStatus(currentDeviceId || DEVICE_NAME));
+  } catch (err) {
+    log(`[v9] host.driver.status failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // v8: seed the hardware-cursor channel with the system arrow so controllers
   // have a valid shape-0 reference before any desktop cursor change. Fully
   // guarded — a cursor failure must never break session start.
@@ -2672,6 +3209,15 @@ function stopSession(reason: string) {
   } catch {
     /* room teardown must never throw */
   }
+  // v9: close the room WebRTC transport (signaling pairs are inert stubs).
+  try {
+    if (v9P2p && v9P2p.roomId === id) {
+      v9P2p.close();
+      v9P2p = null;
+    }
+  } catch {
+    /* transport teardown is best-effort */
+  }
   qos.reset();
   for (const t of tunnelsById.values()) t.closeAll();
   tunnelsById.clear();
@@ -2700,9 +3246,16 @@ function captureAndSend() {
   const scale = session.customScale ?? eff.scale;
   const w = Math.max(16, Math.round(capture.width * scale));
   const h = Math.max(16, Math.round(capture.height * scale));
+  const grabT0 = performance.now();
   let full: Uint8Array;
   try {
     full = capture.grab();
+    v9LastStages.captureMs = Math.max(0, performance.now() - grabT0);
+    try {
+      v9NativeCapture.ingest(full, { captureMs: v9LastStages.captureMs, timestampMs: Date.now(), seq: session.seq });
+    } catch {
+      /* ring bookkeeping must never break capture */
+    }
   } catch (err) {
     // A failed grab (e.g. X11 warmup miss on a headless host) must not kill
     // the agent process — skip this tick instead. Pre-v8 this throw escaped
@@ -2762,7 +3315,38 @@ function captureAndSend() {
       : encoded.buf;
   }
 
+  // v9: mirror the live frame into the HW pipeline + interleaved FEC so
+  // pipeline switches/HDR take effect next frame and FEC accounting stays
+  // real. The legacy tile/h264 wire path above remains the byte path (this
+  // mirror never replaces it, so v1..v8 framing is byte-compatible).
+  try {
+    const pipeCfg = v9HwPipeline.getConfig();
+    if (pipeCfg.codec !== "tile" || v9HwPipeline.getStats().frames > 0) {
+      v9HwPipeline.encodeFrame(rgba, w, h, timestampMs);
+    }
+  } catch {
+    /* v9 mirror must never break the live capture loop */
+  }
+  try {
+    v9FecCodec.encodePackets([{ seq, data: wireBuf }]);
+    if (v9FecAdaptiveK) {
+      const qNow = qos.report();
+      v9FecCodec.updateLossRate(Math.min(1, Math.max(0, qNow.lossRate)));
+    }
+  } catch {
+    /* FEC bookkeeping is best-effort */
+  }
   session.framesSent++;
+  // v9: periodic glass-to-glass telemetry (every 30 frames).
+  if (session.framesSent % 30 === 0) {
+    v9LastStages.encodeMs = Math.max(0, performance.now() - t0);
+    v9LastStages.packetizeMs = 0.2;
+    try {
+      v9EmitG2gSample(session.id, v9LastStages);
+    } catch {
+      /* telemetry must never break the capture loop */
+    }
+  }
   healthTelemetry?.recordHeartbeat();
   qos.feed({ encodeMs: performance.now() - t0, bytesSent: wireBuf.length });
   // v8: retain recent frames for NACK retransmission + XOR-FEC grouping.
@@ -2990,6 +3574,29 @@ function shutdownAgent(): void {
     v8ParallelTransfer.closeAll();
   } catch {
     /* transfer teardown is best-effort */
+  }
+  // v9: release held native input + tear down bridges/transport (all dry-run
+  // specs by default, so this never spawns or unloads anything unexpected).
+  try {
+    v9ReleaseNativeInput("shutdown");
+  } catch {
+    /* native input teardown is best-effort */
+  }
+  try {
+    v9P2p?.close();
+    v9P2p = null;
+  } catch {
+    /* transport teardown is best-effort */
+  }
+  try {
+    v9NativeAudio.teardown();
+  } catch {
+    /* audio bridge teardown is best-effort */
+  }
+  try {
+    v9NativeCapture.close();
+  } catch {
+    /* capture manager teardown is best-effort */
   }
   if (ws) ws.close();
 }

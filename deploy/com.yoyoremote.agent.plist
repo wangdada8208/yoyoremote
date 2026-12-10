@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- YoYoRemote v9 macOS LaunchAgent (per-user, ~/Library/LaunchAgents).
+     Install: copy to ~/Library/LaunchAgents/com.yoyoremote.agent.plist, then
+       launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.yoyoremote.agent.plist
+     Uninstall: launchctl bootout gui/$(id -u)/com.yoyoremote.agent, rm the plist.
+     Templates use __NODE_BIN__ / __INSTALL_DIR__ placeholders substituted by
+     scripts/install-macos.sh; the shipped copy already points at the default
+     payload location so it is loadable as-is. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.yoyoremote.agent</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/node</string>
+		<string>/usr/local/lib/yoyoremote/packages/agent/src/index.ts</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>WorkingDirectory</key>
+	<string>/usr/local/lib/yoyoremote</string>
+	<key>StandardOutPath</key>
+	<string>/Users/Shared/YoYoRemote/logs/agent.out.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/Shared/YoYoRemote/logs/agent.err.log</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+</dict>
+</plist>

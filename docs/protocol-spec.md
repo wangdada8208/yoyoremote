@@ -406,3 +406,92 @@ Rekey 派生契约（`deriveEpochKey(prevKey, saltHex, hkdfInfo, len=32)`，`v8-
 ### 6.6 REA 证据锚与 [UNKNOWN] 边界（诚实声明）
 
 v8 全部设计为 clean-room 原创实现：复刻**契约形状**（动词、状态机、字段名语汇、端点路径形状），永不复刻代码、密钥、VID/PID 或私有线缆字节。UU 侧 **[UNKNOWN]** 处（CLI 数值退出码、协助线缆载荷、IOCTL 码、EDID 字节、QUIC 通道角色、protobuf 字段号等）一律 YoYo 自定语义并在源码注释标明，不冒充对标；UU 阴性面（无 Fleet Wall、无 USB/打印机驱动、无障碍面缺失）则以 🚀 原创超越项单列。逐项证据（84 个完整 REA `evidence_id` + 1 个截断存档 ID，横跨 29 个 UU 二进制/工件）与剩余未知清单见 [`re-deep-audit-v8.md`](re-deep-audit-v8.md) §0/§4。
+
+---
+
+## 7. YRP v9 扩展（真 WebRTC P2P / 硬编硬解 / 弱网交织 FEC / 原生托盘，加性扩展，v1–v8 字节不变）
+
+本节为追加规范：§1–§6 描述的 v1–v8 线协议、32 字节 `YRM1` 头与 **98 种 v1–v8 控制消息**全部保持不变（`PROTOCOL_VERSION` 恒为 `1`，v9 peer 忽略未知 `type` 即可无损降级到 v8）。v9（[`packages/protocol/src/v9-types.ts`](../packages/protocol/src/v9-types.ts)）只通过新增 **18 种扁平控制消息**（每条必含 `{ "v": 1, "type": "..." }`，运行时校验器分布在 `V9_VALIDATORS` 派发表中，`isV9ControlMessage` / `isV9MessageType` 为总入口）扩展能力，不新增 `FrameType`、不新增端口、不改任何既有字节布局。证据锚见 [`re-deep-audit-v9.md`](re-deep-audit-v9.md)（83 个完整 REA `evidence_id` + 1 个截断存档 ID，横跨 UU 4.50 Windows/Android 二进制；所有数值均为 v9 自研门控目标、非 UU 宣称）。
+
+### 7.1 v9 控制消息目录（18 种，`v9-types.ts`，加性）
+
+#### 7.1.1 `rtc.*` WebRTC P2P / ICE / STUN / TURN / 热故障转移（8 种）
+
+| `type` | 方向 | 关键字段与约束 |
+| --- | --- | --- |
+| `rtc.ice.config` | Server → 双端 | `iceServers[]`（`≤64` 项，每项 `urls` 必填 `1..16` 条、每条 `≤2048` 字符，`username`/`credential` 可选）、`iceTransportPolicy∈{all,relay}`（`V9_ICE_TRANSPORT_POLICIES`）、`natType∈{unknown,open,full_cone,restricted_cone,port_restricted,symmetric}`（`V9_NAT_TYPES`）、`ttlSec∈[1,604800]`、`issuedAt`（签发时刻 epoch ms，非负） |
+| `rtc.turn.credentials` | Server → 双端 | `username`、`credential`（非空字符串）、`urls`（`1..16` 条）、`ttlSec∈[1,604800]`、`expiresAt`（过期时刻 epoch ms）、`region`（签发区域）；凭证格式见 §7.2 |
+| `rtc.offer` | 双向 | `roomId`、`sdp`（非空、≤1 MiB）、`transportPref∈{webrtc_dc,quic_dc,ws_relay}`、`mediaUnordered`（媒体通道是否无序，见 §7.3） |
+| `rtc.answer` | 双向 | `roomId`、`sdp`（非空、≤1 MiB）、`acceptedTransport∈{webrtc_dc,quic_dc,ws_relay}` |
+| `rtc.candidate` | 双向 | `roomId`、`candidate`（空串 `""` 为 end-of-candidates 信号，非空 ≤4096 字符为 trickle ICE 候选）、`sdpMid`（≤256 字符）、`sdpMLineIndex∈[0,65535]`、可选 `candidateType∈{host,srflx,prflx,relay}` |
+| `rtc.state` | 双向 | `roomId`、`state∈{new,gathering,checking,connected,completed,degraded,relay_fallback,disconnected,failed}`、`activePath∈{p2p_direct,p2p_stun,turn_relay,ws_relay}`、可选 `selectedPair{localType,remoteType,protocol,rttMs}`（`protocol` ≤32 字符如 `udp`/`tcp`，`rttMs∈[0,1000000]`） |
+| `rtc.stats` | 双向 | `roomId`、`rttMs`/`jitterMs∈[0,1000000]`、`lossPct∈[0,100]`、`bitrateKbps∈[0,10000000]`、`bytesSent`/`bytesReceived`/`packetsLost`（安全整数）、`candidateType`、`activePath`、`timestamp`（采样时刻 epoch ms） |
+| `rtc.failover` | 双向 | `roomId`、`fromPath`/`toPath∈{p2p_direct,p2p_stun,turn_relay,ws_relay}`、`reason∈{ice_failed,loss_spike,rtt_spike,manual,standby_ready}`、`switchoverMs∈[0,600000]`（实测切换耗时）、`makeBeforeBreak`（新路径是否先于旧路径建立，见 §7.3） |
+
+活跃路径阶梯 `p2p_direct → p2p_stun → turn_relay → ws_relay` 逐级降级，`state=degraded`/`relay_fallback` 为切换中的中间态（不等待 ICE `failed` 即触发：20 ms 心跳漏检、RTT 尖刺、丢包率 ×2 采样越门，见 §7.3）。
+
+#### 7.1.2 `media.*` GPU 硬件编解码、HDR 与逐级流水线遥测（6 种）
+
+| `type` | 方向 | 关键字段与约束 |
+| --- | --- | --- |
+| `media.hw.probe` | C → A | `roomId`、可选 `vendors[]`（限定探测厂商，≤32 项非空字符串；缺省/空 = 全部）、可选 `includeDecoders` |
+| `media.hw.report` | A → C | `roomId`、`platform`、`encoders[]`/`decoders[]`（各 ≤256 项，每项 `MediaHwCodecEntry{vendor,codec,pixelFormats[]≤32,maxWidth/maxHeight∈[1,16384],maxFps∈[0,1000],hwAccelerated,verified}`）、`checkedAt`（探测时刻 epoch ms）；`verified=true` 表示探针已提交真实帧并排空成功（init+submit+drain），未验证条目永不进入协商 |
+| `media.pipeline.switch` | C → A | `roomId`、`codec∈{av1,h265,h264,tile}`、`encoderVendor∈{nvenc,vaapi,qsv,amf,videotoolbox,software,tile}`、`chroma∈{420,444}`、`bitDepth∈{8,10}`、`bitrateKbps∈[0,1000000]`、`fps∈[0,1000]`、可选 `keyframeIntervalSec∈[0.01,3600]`、`zeroLatency`；厂商顺序 `NVENC → QSV/oneVPL → AMF → VAAPI（Linux 新增）→ VideoToolbox（macOS 新增）→ MF → 软件（OpenH264/libx264）`，低延迟路径恒 `B=0`（`gop=fps`，clamp 30–120，IDR 响应 PLI，scene-cut 关闭） |
+| `media.hdr.config` | 双向 | `roomId`、`enabled`、`transfer∈{sdr,pq_hdr10,hlg}`、`colorPrimaries∈{bt709,bt2020}`、可选 `maxCll`/`maxFall∈[0,100000]`（nits）、`tonemapFallback`（HDR 路径不可用时回退色调映射 SDR，绝不把 PQ 直播给普通 `<video>` 冒充 HDR） |
+| `media.datachannel.config` | 双向 | `roomId`、`mediaOrdered`（媒体通道是否有序，v9 默认 `false` 无序，见 §7.3）、`maxRetransmits∈[0,255]`（`0` = 不可靠，媒体帧可丢）、可选 `fecInterleaveDepth∈[0,65535]`（GF(2) 交织 FEC 深度，见 §7.3）、`adaptiveK`（自适应 FEC 冗余 K） |
+| `media.g2g.sample` | 双向 | `roomId`、`seq∈[0,4294967295]`、`captureMs`/`encodeMs`/`packetizeMs`/`networkMs`/`dejitterMs`/`decodeMs`/`renderMs`/`e2eeMs`/`totalMs`（各 `∈[0,1000000]`，玻璃到玻璃逐级分段：采集→硬编→封包/FEC→网络→去抖→WebCodecs 硬解→渲染→E2EE）、`timestamp`（采样时刻 epoch ms）；SLA 门控见 §7.3（LAN 管线 p95 ≤16 ms、WAN ≤35 ms 为门控目标） |
+
+硬编/硬解契约：协商元组 `(codec × chroma × bitDepth × HDR)` = 主机硬编能力 × WebCodecs 解码自检（`isConfigSupported` 以实际 SPS/PPS/VPS 构造 codec string，永不伪造 H.264-444/10 配置串）× `codec-policy` 声明式规则；H.264 默认硬剪至 `(420,8)` 除非精确元组探针通过，AV1 硬编仅当探针提交真实帧成功（HEVC-HW 优先于 AV1-SW）；探针缺 `BATCH_DONE` 终结符整批丢弃；`tile_diff` 保留为降级末位。
+
+#### 7.1.3 `host.*` 原生托盘、后台服务与 OS 权限（4 种）
+
+| `type` | 方向 | 关键字段与约束 |
+| --- | --- | --- |
+| `host.service.status` | A → C | `deviceId`、`installed`、`running`、`serviceManager∈{systemd,launchd,windows_scm,standalone}`、`autoStart`、`version`、`uptimeSec`（安全整数） |
+| `host.tray.action` | C → A | `deviceId`、`action∈{show_main,toggle_remote,copy_assist_code,lock_screen,disconnect_all,check_update,restart_service,quit}`（`V9_TRAY_ACTIONS`） |
+| `host.driver.status` | A → C | `deviceId`、`platform`、`captureBackend`/`inputBackend`/`audioBackend`/`displayBackend`（后端名，如 `pipewire`/`xdotool`/`pulse`/`xrandr`）、`drivers[]`（≤256 项，每项 `HostDriverEntry{name,kind,available,version?,detail?}`） |
+| `host.permissions.report` | A → C | `deviceId`、`platform`、`screenRecording`/`accessibility`/`microphone`/`inputDevice` 各 `∈{granted,denied,unknown,not_required}`、可选 `remediation[]`（≤64 条被拒授权的修复指引，人类可读）；未知项阻断真实后端但不阻断 synthetic 兜底 |
+
+### 7.2 RFC 5389 内嵌 STUN 与 HMAC-SHA1 TURN 临时凭证格式
+
+v9 删除浏览器默认的第三方（Google）STUN 硬编码，改由服务端内嵌自管：
+
+- **内嵌 STUN（`packages/server/src/v9-stun.ts`）**：UDP+TCP `:3478`，仅 RFC 5389 Binding 请求/响应（`XOR-MAPPED-ADDRESS`/`MAPPED-ADDRESS`，`SOFTWARE="YoYoRemote"`，`FINGERPRINT`，cookie `0x2112A442`），逐 IP 令牌桶限流、响应尺寸封顶（防反射放大）、零依赖实现；同一套接字应答 RelayPool 探测。浏览器经 `GET /api/v1/ice-config`（鉴权、房间作用域、`Cache-Control: no-store`）拉取 `rtc.ice.config`，无默认回退（Google STUN 仅显式 dev 标志开启）。
+- **TURN 临时凭证（`packages/server/src/v9-turn.ts`，RFC 8656 长期凭证模型）**：
+
+  ```text
+  username  = "<exp>:<userId>:<roomHash>"
+  credential = base64( HMAC-SHA1(secret, username) )
+  ```
+
+  其中 `exp` 为过期时刻 epoch 秒，`userId` 为账号主体标识，`roomHash` 为房间作用域哈希（凭证不可跨房复用）；`secret` 为服务端轮换密钥（带宽限窗轮换，验签常量时间比较，stateless nonce 防重放 600 s，逐用户配额，5 元组权限表 600 s 空闲回收）。默认 TTL 3600 s（上限 86400 s），`rtc.turn.credentials{username,credential,urls,ttlSec,expiresAt,region}` 一次下发、到期前轮换。
+- **分配流**：`Allocate` / `Refresh` / `CreatePermission` / `ChannelBind` 全量实现，UDP 为底线，TCP/TLS（`turns:`）应对 UDP 被封网络（v9 的 TLS-relay 等价物，经热备 PC 到达而非 ICE 重启）；错误码按 RFC 8656（`401`/`403`/`486`/`508` → RelayPool 降级选路）。安全不变量：STUN 不可放大、TURN 凭证房间作用域 + 重放保护、DTLS-SRTP 浏览器原生、故障转移永不静默降级（`p2p→ws` 必打标 + 记账，TURN 路径保留 SRTP）。
+
+### 7.3 双 DataChannel 与 `<50ms` make-before-break 热故障转移契约
+
+**双 DataChannel（`yoyo-media` + `yoyo-ctrl`，单 `RTCPeerConnection`、trickle ICE）**：
+
+| 通道 | `ordered` | `maxRetransmits` | 承载 | 约束 |
+| --- | --- | --- | --- | --- |
+| `yoyo-media` | `false`（无序） | `0`（不可靠） | 二进制媒体帧（视频/音频/文件分片） | 尽力而为、latest-wins；跳过过期帧不阻塞后续帧，消除 v8 单有序通道的队头阻塞 |
+| `yoyo-ctrl` | `true`（有序可靠） | —（可靠） | 控制 JSON（输入/剪贴板/控制面消息） | 严格有序送达；靠幂等键/序号去重 |
+
+`media.datachannel.config{mediaOrdered,maxRetransmits,fecInterleaveDepth,adaptiveK}` 在会话开始协商；WebTransport 为同一接口后的未来可选传输（非 v9 要求）。弱网可靠性：GF(2)（异或）分组 FEC + 交织分组（`fecInterleaveDepth`）+ 自适应 K（丢包 >3% 时 K→5）+ NACK/RTX 重传环 + PLI/FIR 节流，门控目标见 §7.3 末弱网 5 档 SLA。
+
+**`<50ms` make-before-break 热切换契约**（v9 原创，UU 4.50 为 ICE-restart 两级切换、无热备）：
+
+1. **热备预连接**：会话建立时即预连备用 `RTCPeerConnection`（`iceTransportPolicy:'relay'`、仅 TURN，经 §7.2 短期凭证）；WebSocket 中继为末级热备。`possible`（轻度劣化）态下 agent 向主备双发媒体帧（dual-send），切换时无需再请求关键帧；切换不换 E2EE 密钥（备用 DTLS 在承载流量前已完成握手）。
+2. **预算（控制面间隙 p95 <50 ms）**：检测 ≤25 ms（20 ms 双通道心跳 + 采样；强制触发 = 漏 1 次心跳 + RTT 尖刺，或丢包 >15% ×2 采样，或 `disconnected`——永不等待 ICE `failed`）+ 判定 ≤5 ms + 翻转 ≤5 ms（指针交换；死传输在途消息丢弃，控制面靠幂等键/序号去重）+ 首个备用帧 ≤15 ms。
+3. **慢路径与防抖**：背景 `restartIce()`/重探测，稳定 10 s 后才切回主路径；防抖上限 3 次切换/60 s 后锁定并打标；每次切换发 `rtc.failover{fromPath,toPath,reason,switchoverMs,makeBeforeBreak:true}` 并累加 `attempted/success_*_switch*` 计数（形态对标 UU 遥测形状）。`switchoverMs` 为实测值而非宣称值。
+
+**弱网 5 档 SLA 门控目标**（`scripts/v9-weaknet-bench.ts`，p95，1080p 硬编硬解）：LAN 管线 ≤16 ms / WAN（都市光纤 RTT ≤26 ms）≤35 ms；10% Gilbert–Elliott 突发丢包档下交织 GF(2) FEC 包恢复率 **68.7%**（连续分组仅 2.8%——故交织为规范强制、自适应 K→5）+ FEC+RTX 残余 ≤2.0%；热故障转移全档位 **≤50 ms p95（20/20 次）**，冷路径（目标 ~33 ms 单档实测面）仅在预热双发失效时诚实报告。五档完整门控矩阵（渲染比、冻结时长、PLI 纪律、ABR 收敛、输入回显）见 [`re-deep-audit-v9.md`](re-deep-audit-v9.md) §4。
+
+### 7.4 `yoyo-tray` 回环鉴权与 Host 安全契约
+
+`yoyo-tray`（`packages/desktop/src/`，`npm run tray`）是跨平台原生托盘的回环控制守护进程，契约如下（`tray-daemon.ts`）：
+
+- **仅回环绑定**：构造器硬拒绝非 `127.0.0.1` 的 `host`（抛错 `TrayDaemon is loopback-only`），监听地址恒为 `http://127.0.0.1:<port>`（`--port 0` = OS 分配的临时端口）；`localhost` 名字一律拒绝（消除名字型重绑定面）。
+- **Host 白名单（DNS 重绑定防御）**：每个请求先于一切处理校验 `Host` 头——仅允许裸 `127.0.0.1` 或 `127.0.0.1:<本进程端口>`；其余（外部域名、`localhost`、端口不符、缺失 Host）回 `403 { "error": "forbidden_host" }`。任何页面嵌入的 token 仅对回环 Host 渲染。
+- **逐启动 CSPRNG token 鉴权**：每次启动生成 32 字节随机 hex token（或注入 ≥16 字符的外部 token），请求须携带 `x-yoyo-tray-token` 头（401 `{ "error": "unauthorized" }`），常量时间比对（`timingSafeEqual`）；HTML 外壳仅含页面自调用所需的 token，无其他密钥。请求体上限 64 KiB。
+- **动作面**：托盘菜单动作与 `host.tray.action` 的 8 种 `V9_TRAY_ACTIONS` 一一对应；`POST /api/tray/action` 未知动作回 `400 { "error": "unknown_action", actions: [...] }` 并在应用前拒绝；`quit` 在响应后异步停机。状态面 `GET /api/tray/status` 与 `GET /api/tray/assist-code` 同受 token 门控。
+- **响应头硬化**：HTML 响应带 `Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'`；未知路径 404 `{ "error": "not_found", path }`。

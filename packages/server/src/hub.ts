@@ -66,7 +66,13 @@ import {
   isE2eeRekeyMsg,
   isE2eeRekeyAckMsg,
   isSecurityWatermarkConfigMsg,
+  isV9MessageType,
+  V9_VALIDATORS,
+  type V9MessageType,
+  type V9NatType,
 } from "@yoyoremote/protocol";
+import { TurnCredentialBroker, IceTopologyRouter } from "./v9-ice-turn.ts";
+import { randomBytes } from "node:crypto";
 
 interface ControllerState {
   username: string;
@@ -131,6 +137,56 @@ export interface HubV8Options {
   guestAssist?: GuestAssistEngine;
   remoteApps?: RemoteAppRegistry;
   fleetWall?: FleetWallEngine;
+  /** v9 ICE/TURN engines + broker configuration (all optional). */
+  v9?: HubV9Options;
+}
+
+/** v9 ICE/TURN engines accepted by the hub (all default-constructed). */
+export interface HubV9Options {
+  turnBroker?: TurnCredentialBroker;
+  iceRouter?: IceTopologyRouter;
+  turnSecret?: string;
+  turnPreviousSecret?: string;
+  turnUrls?: string[];
+  stunUrls?: string[];
+  turnTtlSec?: number;
+  turnRegion?: string;
+  /** Extra STUN URLs merged into every issued rtc.ice.config (e.g. embedded STUN). */
+  extraStunUrls?: string[];
+}
+
+/** v9 candidate types that mutate host media state (active controller only). */
+const V9_CONTROLLER_MUTATING = new Set<string>([
+  "media.pipeline.switch",
+  "media.hdr.config",
+  "media.datachannel.config",
+  "host.tray.action",
+]);
+
+function isV9NatType(v: unknown): v is V9NatType {
+  return (
+    v === "unknown" ||
+    v === "open" ||
+    v === "full_cone" ||
+    v === "restricted_cone" ||
+    v === "port_restricted" ||
+    v === "symmetric"
+  );
+}
+
+function envList(name: string): string[] | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+function defaultTurnSecret(): string {
+  const fromEnv = process.env.YOYO_TURN_SECRET?.trim();
+  if (fromEnv) return fromEnv;
+  // Ephemeral per-process secret: credentials only verify while this server
+  // lives, which is exactly the coturn static-auth-secret lifetime contract.
+  return randomBytes(32).toString("hex");
 }
 
 /**
@@ -197,6 +253,16 @@ export class RelayHub {
   readonly remoteApps: RemoteAppRegistry;
   /** v8 multi-device fleet wall + broadcast + batch jobs. */
   readonly fleetWall: FleetWallEngine;
+  /** v9 TURN credential broker (HMAC ephemeral coturn-style credentials). */
+  readonly turnBroker: TurnCredentialBroker;
+  /** v9 ICE topology router (NAT policy + probe feed + rtc.* relay). */
+  readonly iceRouter: IceTopologyRouter;
+  /** Alias matching the brief name for the ICE/TURN pair. */
+  readonly iceTurn: { broker: TurnCredentialBroker; router: IceTopologyRouter };
+  /** v9 latest host.* telemetry per deviceId (agent-originated). */
+  private hostServiceStatus = new Map<string, Record<string, unknown>>();
+  private hostDriverStatus = new Map<string, Record<string, unknown>>();
+  private hostPermissionsReport = new Map<string, Record<string, unknown>>();
   /** v8 assist.join ticketId parked per guest socket (zero-account guests). */
   private assistGuestTickets = new Map<RoleSocket, string>();
   /** v8 pending assist.join sockets keyed by requestId (awaiting host confirm). */
@@ -254,6 +320,42 @@ export class RelayHub {
         isOnline: (id) => this.agents.has(id),
         onAudit: (kind, actor, detail) => this.zeroTrust.auditEvent(kind, actor, { detail }),
       });
+    // v9: TURN broker + ICE router default-constructed, wired to relayPool so
+    // rtc.stats probes feed RelayPool.recordProbe (closing the v8 dead-code hole).
+    const v9Opts: HubV9Options = (v8Opts as HubV8Options & { v9?: HubV9Options }).v9 ?? (v8Opts as unknown as HubV9Options);
+    const extraStun = [...(v9Opts.extraStunUrls ?? []), ...(envList("YOYO_STUN_URLS") ?? [])];
+    const brokerStunUrls = [...(v9Opts.stunUrls ?? envList("YOYO_STUN_URLS") ?? [])];
+    for (const u of extraStun) if (!brokerStunUrls.includes(u)) brokerStunUrls.push(u);
+    this.turnBroker =
+      v9Opts.turnBroker ??
+      new TurnCredentialBroker({
+        secret: v9Opts.turnSecret ?? defaultTurnSecret(),
+        previousSecret: v9Opts.turnPreviousSecret ?? process.env.YOYO_TURN_PREVIOUS_SECRET?.trim() ?? undefined,
+        ttlSec: v9Opts.turnTtlSec,
+        turnUrls: v9Opts.turnUrls ?? envList("YOYO_TURN_URLS"),
+        stunUrls: brokerStunUrls.length > 0 ? brokerStunUrls : undefined,
+        region: v9Opts.turnRegion ?? process.env.YOYO_REGION ?? process.env.YOYO_TURN_REGION ?? "local",
+      });
+    const defaultProbeNodeId = relayPool?.listNodes()[0]?.id ?? "self-hosted-primary";
+    this.iceRouter =
+      v9Opts.iceRouter ??
+      new IceTopologyRouter({
+        relayPool,
+        probeNodeId: defaultProbeNodeId,
+      });
+    this.iceTurn = { broker: this.turnBroker, router: this.iceRouter };
+    // Relay callbacks fan rtc.* out by room membership (sender role resolved
+    // at dispatch time; see onV9Message). Callbacks alone are insufficient
+    // without sender context, so dispatch routes directly and also uses
+    // these for any server-originated relay calls.
+    this.iceRouter.onCallbacks({
+      offer: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "agent"),
+      answer: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "controller"),
+      candidate: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
+      state: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
+      failover: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
+      stats: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "controller"),
+    });
     this.wss = new WebSocketServer({ noServer: true });
 
     server.on("upgrade", (req, socket, head) => {
@@ -383,7 +485,9 @@ export class RelayHub {
       }
       default: {
         const msgType = (msg as { type?: unknown }).type;
-        if (isV8MessageType(msgType) || msgType === "proc.kill.res" || msgType === "ability.v8.report") {
+        if (isV9MessageType(msgType)) {
+          this.onAgentV9Message(ws, msg as unknown as Record<string, unknown>);
+        } else if (isV8MessageType(msgType) || msgType === "proc.kill.res" || msgType === "ability.v8.report") {
           this.onAgentV8Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isAgentV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);
@@ -531,7 +635,9 @@ export class RelayHub {
         break;
       }
       default: {
-        if (isV8MessageType((msg as { type?: unknown }).type)) {
+        if (isV9MessageType((msg as { type?: unknown }).type)) {
+          this.onControllerV9Message(ws, msg as unknown as Record<string, unknown>);
+        } else if (isV8MessageType((msg as { type?: unknown }).type)) {
           this.onV8Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isControllerV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onV2Message(ws, msg as unknown as Record<string, unknown>);
@@ -1273,6 +1379,348 @@ export class RelayHub {
 
   private v8Error(ws: RoleSocket, code: string, message: string, extra: Record<string, unknown> = {}) {
     this.send(ws, { v: 1, type: "error", code, message, ...extra });
+  }
+
+  // --- v9 routing ----------------------------------------------------------
+  // All 18 v9 types are validated via V9_VALIDATORS before any relay.
+  // rtc.* room-scoped types go through IceTopologyRouter (which tracks
+  // state and feeds rtc.stats probes into RelayPool.recordProbe) and are
+  // fanned out excluding the sender. media.* mutating commands require the
+  // active controller; agent replies go to all room members. host.* types
+  // are device-scoped: agent replies fan out to the device's room (or its
+  // owner/shared controllers), host.tray.action requires access + room.
+
+  private v9Error(ws: RoleSocket, code: string, message: string) {
+    this.v8Error(ws, code, message);
+  }
+
+  /** Room for a v9 message: explicit roomId (validated against the room), else caller fallbacks. */
+  private v9RoomFor(msg: Record<string, unknown>, opts: { agentWs?: RoleSocket; state?: ControllerState | null }): Room | null {
+    const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : opts.state?.roomId ?? "";
+    let room: Room | null = roomId ? this.rooms.get(roomId) : null;
+    if (!room && opts.agentWs) room = this.rooms.byAgent(opts.agentWs);
+    if (!room && opts.state?.username) {
+      // Device-scoped host.* may carry no roomId: use the device's live room.
+      const deviceId = typeof msg.deviceId === "string" ? msg.deviceId : "";
+      if (deviceId) room = this.rooms.getByDevice(deviceId);
+    }
+    if (room && typeof msg.roomId === "string" && msg.roomId && room.id !== msg.roomId) return null;
+    return room;
+  }
+
+  private v9Validate(ws: RoleSocket, msg: Record<string, unknown>): V9MessageType | null {
+    const type = String(msg.type ?? "");
+    if (!isV9MessageType(type)) return null;
+    if (!V9_VALIDATORS[type](msg)) {
+      this.v9Error(ws, ErrorCodes.BAD_REQUEST, `invalid ${type}`);
+      return null;
+    }
+    return type;
+  }
+
+  /** Fan a validated rtc.* message out to peers (never echo to sender). */
+  private v9FanoutRtc(msg: Record<string, unknown>, target: "agent" | "controller" | "both", exclude?: RoleSocket) {
+    const roomId = typeof msg.roomId === "string" ? msg.roomId : "";
+    const room = roomId ? this.rooms.get(roomId) : null;
+    if (!room) return;
+    if (target === "agent" || target === "both") {
+      if (room.agent && this.isOpen(room.agent) && room.agent !== exclude) this.send(room.agent as RoleSocket, msg);
+    }
+    if (target === "controller" || target === "both") {
+      for (const m of room.members.values()) {
+        const sock = m.ws as RoleSocket;
+        if (sock === exclude) continue;
+        if (this.isOpen(sock)) this.send(sock, msg);
+      }
+    }
+  }
+
+  /** Sender-aware fanout used by the router callbacks during dispatch. */
+  private v9DispatchFanout(msg: Record<string, unknown>, from: RoleSocket) {
+    const type = String(msg.type ?? "");
+    const target: "agent" | "controller" | "both" =
+      type === "rtc.offer"
+        ? "agent"
+        : type === "rtc.answer" || type === "rtc.stats"
+          ? "controller"
+          : "both";
+    this.v9FanoutRtc(msg, target, from);
+  }
+
+  /** Relay one validated rtc.* message through the IceTopologyRouter. */
+  private v9RelayRtc(ws: RoleSocket, msg: Record<string, unknown>, type: V9MessageType): boolean {
+    // Route via router callbacks so state tracking + probe feed stay in one
+    // place. Temporarily point callbacks at this sender for exclusion.
+    const prev = (this.iceRouter as unknown as { callbacks?: unknown }).callbacks;
+    this.iceRouter.onCallbacks({
+      offer: (m) => this.v9DispatchFanout(m as Record<string, unknown>, ws),
+      answer: (m) => this.v9DispatchFanout(m as Record<string, unknown>, ws),
+      candidate: (m) => this.v9DispatchFanout(m as Record<string, unknown>, ws),
+      state: (m) => this.v9DispatchFanout(m as Record<string, unknown>, ws),
+      failover: (m) => this.v9DispatchFanout(m as Record<string, unknown>, ws),
+      stats: (m) => this.v9DispatchFanout(m as Record<string, unknown>, ws),
+    });
+    try {
+      switch (type) {
+        case "rtc.offer":
+          return this.iceRouter.relayOffer(msg) !== null;
+        case "rtc.answer":
+          return this.iceRouter.relayAnswer(msg) !== null;
+        case "rtc.candidate":
+          return this.iceRouter.relayCandidate(msg) !== null;
+        case "rtc.state":
+          return this.iceRouter.relayState(msg) !== null;
+        case "rtc.failover":
+          return this.iceRouter.relayFailover(msg) !== null;
+        case "rtc.stats":
+          return this.iceRouter.relayStats(msg) !== null;
+        default:
+          return false;
+      }
+    } finally {
+      if (prev) this.iceRouter.onCallbacks(prev as never);
+      else
+        this.iceRouter.onCallbacks({
+          offer: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "agent"),
+          answer: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "controller"),
+          candidate: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
+          state: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
+          failover: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
+          stats: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "controller"),
+        });
+    }
+  }
+
+  private v9RegisterPeer(room: Room, ws: RoleSocket, msg: Record<string, unknown>) {
+    const nat =
+      (msg as { natType?: unknown }).natType && isV9NatType((msg as { natType?: unknown }).natType)
+        ? ((msg as { natType?: unknown }).natType as V9NatType)
+        : "unknown";
+    const peerId =
+      ws.__role === "agent"
+        ? `agent:${room.deviceId}`
+        : `controller:${ws.__socketId ?? this.controllers.get(ws)?.socketId ?? "unknown"}`;
+    try {
+      this.iceRouter.registerPeer(room.id, { peerId, natType: nat });
+    } catch {}
+  }
+
+  /** Controller-originated v9 messages. */
+  private onControllerV9Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = this.v9Validate(ws, msg);
+    if (!type) return;
+    const state = this.controllers.get(ws) ?? null;
+    if (!state) return this.v9Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
+
+    // Server-issued config/credentials: controllers and agents may request
+    // fresh ones peer-to-peer through the hub; answer from the broker.
+    if (type === "rtc.ice.config" || type === "rtc.turn.credentials") {
+      const room = this.v9RoomFor(msg, { state });
+      const userId = state.username;
+      if (type === "rtc.turn.credentials") {
+        const out = this.turnBroker.toTurnCredentialsMsg(userId, room ? { roomId: room.id } : {});
+        return this.send(ws, out);
+      }
+      const natRaw = (msg as { natType?: unknown }).natType;
+      const natType: V9NatType = isV9NatType(natRaw) ? natRaw : "unknown";
+      const policy = room ? this.iceRouter.policyFor(room.id) : { iceTransportPolicy: "all" as const };
+      const out = this.buildIceConfigMsg({ userId, roomId: room?.id, natType, iceTransportPolicy: policy.iceTransportPolicy as "all" | "relay" });
+      return this.send(ws, out);
+    }
+
+    if (type.startsWith("rtc.")) {
+      const room = this.v9RoomFor(msg, { state });
+      if (!room) return this.v9Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在");
+      if (!this.rooms.memberOf(room, ws)) {
+        return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
+      }
+      this.v9RegisterPeer(room, ws, msg);
+      this.v9RelayRtc(ws, { ...msg, v: 1, roomId: room.id }, type);
+      return;
+    }
+
+    if (type.startsWith("media.")) {
+      const room = this.v9RoomFor(msg, { state });
+      if (!room) return this.v9Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在");
+      if (!this.rooms.memberOf(room, ws)) {
+        return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
+      }
+      if (V9_CONTROLLER_MUTATING.has(type) || type === "media.hw.probe") {
+        if (!this.rooms.isController(room, ws)) {
+          return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权执行此操作");
+        }
+      }
+      if (room.agent && this.isOpen(room.agent)) {
+        this.send(room.agent as RoleSocket, { ...msg, v: 1, roomId: room.id });
+      }
+      return;
+    }
+
+    if (type.startsWith("host.")) {
+      // host.tray.action is the only controller-originated host.* type.
+      if (type !== "host.tray.action") return; // agent replies from controllers: drop
+      const deviceId = String(msg.deviceId ?? "");
+      const room = deviceId ? this.rooms.getByDevice(deviceId) : this.v9RoomFor(msg, { state });
+      if (!room || room.deviceId !== deviceId) {
+        return this.v9Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在");
+      }
+      if (!this.rooms.memberOf(room, ws)) {
+        return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
+      }
+      if (!this.requireV9DeviceAccess(ws, state, deviceId)) return;
+      if (room.agent && this.isOpen(room.agent)) {
+        this.send(room.agent as RoleSocket, { ...msg, v: 1, deviceId });
+      }
+      return;
+    }
+  }
+
+  private requireV9DeviceAccess(ws: RoleSocket, state: ControllerState | null, deviceId: string): boolean {
+    if (!state) {
+      this.v9Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
+      return false;
+    }
+    const dev = this.store.getDeviceById(deviceId);
+    if (!dev) {
+      this.v9Error(ws, ErrorCodes.DEVICE_NOT_FOUND, "设备不存在");
+      return false;
+    }
+    if (dev.ownerId !== state.username && !this.shares.getEffectiveAccess(deviceId, state.username, dev.ownerId).allowed) {
+      this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "无权访问该设备");
+      return false;
+    }
+    return true;
+  }
+
+  /** Agent-originated v9 messages. */
+  private onAgentV9Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = this.v9Validate(ws, msg);
+    if (!type) return;
+    const deviceId = ws.__device?.id ?? (typeof msg.deviceId === "string" ? String(msg.deviceId) : "");
+
+    if (type === "rtc.ice.config" || type === "rtc.turn.credentials") {
+      // Agent self-requesting fresh config: answer from the broker.
+      const room = this.v9RoomFor(msg, { agentWs: ws });
+      const userId = deviceId || ws.__device?.name || "agent";
+      if (type === "rtc.turn.credentials") {
+        return this.send(ws, this.turnBroker.toTurnCredentialsMsg(userId, room ? { roomId: room.id } : {}));
+      }
+      const policy = room ? this.iceRouter.policyFor(room.id) : { iceTransportPolicy: "all" as const };
+      return this.send(ws, this.buildIceConfigMsg({ userId, roomId: room?.id, natType: "unknown", iceTransportPolicy: policy.iceTransportPolicy as "all" | "relay" }));
+    }
+
+    if (type.startsWith("rtc.")) {
+      const room = this.v9RoomFor(msg, { agentWs: ws });
+      if (!room || room.agent !== ws) return;
+      this.v9RegisterPeer(room, ws, msg);
+      this.v9RelayRtc(ws, { ...msg, v: 1, roomId: room.id }, type);
+      return;
+    }
+
+    if (type.startsWith("media.")) {
+      const room = this.v9RoomFor(msg, { agentWs: ws });
+      if (!room || room.agent !== ws) return;
+      // Agent replies (hw.report, pipeline/HDR/datachannel echoes, g2g
+      // samples) go to every room member.
+      this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+      return;
+    }
+
+    if (type.startsWith("host.")) {
+      if (type === "host.tray.action") {
+        // Tray actions are controller->agent only; drop agent-originated copies.
+        return;
+      }
+      const hostMsg = { ...msg, v: 1, deviceId: deviceId || String(msg.deviceId ?? "") };
+      this.cacheHostTelemetry(type, hostMsg);
+      const room = this.rooms.byAgent(ws) ?? (deviceId ? this.rooms.getByDevice(deviceId) : null);
+      if (room) {
+        this.sendToMembers(room, hostMsg);
+        return;
+      }
+      if (deviceId) {
+        const dev = this.store.getDeviceById(deviceId);
+        if (dev) {
+          for (const [cws, cstate] of this.controllers) {
+            if ((cstate.username === dev.ownerId || this.shares.getEffectiveAccess(deviceId, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
+              this.send(cws, hostMsg);
+            }
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  private cacheHostTelemetry(type: string, msg: Record<string, unknown>) {
+    const deviceId = typeof msg.deviceId === "string" ? msg.deviceId : "";
+    if (!deviceId) return;
+    if (type === "host.service.status") this.hostServiceStatus.set(deviceId, msg);
+    else if (type === "host.driver.status") this.hostDriverStatus.set(deviceId, msg);
+    else if (type === "host.permissions.report") this.hostPermissionsReport.set(deviceId, msg);
+  }
+
+  /** Build a protocol-valid rtc.ice.config via the broker (embedded STUN already in broker URLs). */
+  buildIceConfigMsg(opts: {
+    userId: string;
+    roomId?: string;
+    natType: V9NatType;
+    iceTransportPolicy: "all" | "relay";
+    ttlSec?: number;
+  }) {
+    return this.turnBroker.toIceConfigMsg({
+      userId: opts.userId,
+      natType: opts.natType,
+      iceTransportPolicy: opts.iceTransportPolicy,
+      roomId: opts.roomId,
+      ttlSec: opts.ttlSec,
+    });
+  }
+
+  /** Issue fresh protocol-valid rtc.turn.credentials via the broker. */
+  buildTurnCredentialsMsg(opts: { userId: string; roomId?: string; ttlSec?: number }) {
+    return this.turnBroker.toTurnCredentialsMsg(opts.userId, { roomId: opts.roomId, ttlSec: opts.ttlSec });
+  }
+
+  /** Latest cached host telemetry for REST/topology consumers. */
+  getHostServiceStatus(deviceId: string): Record<string, unknown> | null {
+    return this.hostServiceStatus.get(deviceId) ?? null;
+  }
+
+  getHostDriverStatus(deviceId: string): Record<string, unknown> | null {
+    return this.hostDriverStatus.get(deviceId) ?? null;
+  }
+
+  getHostPermissionsReport(deviceId: string): Record<string, unknown> | null {
+    return this.hostPermissionsReport.get(deviceId) ?? null;
+  }
+
+  /** Topology snapshot for GET /api/v1/rtc/topology. */
+  getIceTopology() {
+    return {
+      rooms: this.iceRouter.roomCount(),
+      switchCounters: { ...this.iceRouter.switchCounters },
+      turnUrls: this.turnBroker.turnUrlList,
+      stunUrls: this.turnBroker.stunUrlList,
+    };
+  }
+
+  /** Live ICE room state lookup (REST topology). */
+  getIceRoom(roomId: string) {
+    return this.iceRouter.getRoom(roomId) ?? null;
+  }
+
+  /** Tracked ICE room ids derived from the router's own bookkeeping. */
+  listIceRooms(): string[] {
+    const rooms = (this.iceRouter as unknown as { rooms?: Map<string, unknown> }).rooms;
+    return rooms instanceof Map ? [...rooms.keys()] : [];
+  }
+
+  /** Snapshot of every tracked ICE room (topology endpoint). */
+  listIceRoomStates() {
+    return this.listIceRooms()
+      .map((id) => this.iceRouter.getRoom(id))
+      .filter((r): r is NonNullable<typeof r> => r !== undefined);
   }
 
   private v8RoomFor(msg: Record<string, unknown>, state?: ControllerState | null): Room | null {

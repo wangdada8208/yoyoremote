@@ -134,6 +134,10 @@ const state = {
   // v8 studios (window.YoYo*V8) — bound lazily by bindV8Features(); every
   // consumer must null-check so absent modules degrade silently (happy-dom).
   v8: null,
+  // v9 media/P2P (WebCodecs HW decode + WebRTC P2P + telemetry HUD) —
+  // bound lazily by bindV9Features(); every consumer must null-check so
+  // absent modules degrade silently (happy-dom).
+  v9: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -696,6 +700,30 @@ function handleControl(msg) {
     case "e2ee.rekey.ack":
       routeV8Message(msg);
       break;
+    // --- v9 routing: WebRTC P2P signaling (rtc.*) + HW media reports +
+    //     glass-to-glass samples + native host telemetry (host.*). Falls
+    //     back to the legacy YoYoRtc transport when v9 is unbound. ---
+    case "rtc.ice.config":
+    case "rtc.turn.credentials":
+    case "rtc.offer":
+    case "rtc.answer":
+    case "rtc.candidate":
+    case "rtc.state":
+    case "rtc.stats":
+    case "rtc.failover":
+    case "media.hw.report":
+    case "media.pipeline.switch":
+    case "media.hdr.config":
+    case "media.g2g.sample":
+    case "host.service.status":
+    case "host.driver.status":
+    case "host.permissions.report":
+      if (!routeV9Message(msg) && state.rtc && typeof state.rtc.handleSignal === "function") {
+        try {
+          state.rtc.handleSignal(msg);
+        } catch {}
+      }
+      break;
     default:
       if (state.rtc && state.rtc.handleSignal(msg)) break;
       break;
@@ -968,6 +996,18 @@ function endSessionLocal(reason) {
     state.feedbackTimer = null;
   }
   if (state.rtc) state.rtc.close();
+  if (state.v9) {
+    try {
+      if (state.v9.webrtc && typeof state.v9.webrtc.close === "function") state.v9.webrtc.close();
+    } catch {}
+    try {
+      if (state.v9.webcodecs && typeof state.v9.webcodecs.destroy === "function") state.v9.webcodecs.destroy();
+    } catch {}
+    state.v9.webcodecs = null;
+    state.v9._webrtcStartedRoom = null;
+    state.v9._webcodecsCodec = null;
+    updateV9Pill(null);
+  }
   if (state.drawers) state.drawers.closeAll();
   if (els.badgeE2ee) els.badgeE2ee.hidden = true;
   if (els.badgeMembers) els.badgeMembers.hidden = true;
@@ -1145,6 +1185,11 @@ function initV2SessionTools(roomId) {
         }
       },
       onVideoCodecFrame: (info) => {
+        // v9: hand H.264/H.265/AV1 access units (FrameTypes 4/9/10) to
+        // the WebCodecs HW pipeline when bound (see routeVideoCodecFrameToV9).
+        try {
+          routeVideoCodecFrameToV9(info);
+        } catch {}
         if (info && info.codec) {
           state.v8LastCodec = info.codec;
           if (state.hud && typeof state.hud.update === "function") {
@@ -1193,6 +1238,10 @@ function initV2SessionTools(roomId) {
   // v8: keep studio roomIds in sync (file/mux/keymap/pro read roomId from
   // their constructor opts or a roomId field that send() re-stamps anyway).
   sendV8RoomId();
+  // v9: keep WebRTC/HUD roomIds in sync and (re)start P2P negotiation.
+  bindV9Features();
+  sendV9RoomId();
+  startV9WebRtc();
 
   if (state.feedbackTimer) clearInterval(state.feedbackTimer);
   state.feedbackTimer = setInterval(() => {
@@ -3020,6 +3069,367 @@ function bindV8Features() {
     state.v8._pollTimer = setTimeout(poll, 250);
   }
 }
+// ---------------------------------------------------------------------------
+// v9 WebCodecs HW decode + WebRTC P2P + Media/P2P HUD wiring (Wave 2C)
+// ---------------------------------------------------------------------------
+//
+// Loading contract (see index.html): v9-webcodecs.js / v9-webrtc-client.js /
+// v9-media-p2p-ui.js are classic UMD scripts loaded with `defer`, so their
+// globals (window.YoYoWebCodecsV9 / YoYoWebRtcV9 / YoYoMediaP2pV9) land
+// AFTER this classic app.js has executed. bindV9Features() therefore runs
+// immediately (captures whatever is already present), again on
+// DOMContentLoaded, and on a short bounded poll until every global has
+// appeared. Each piece constructs at most once per session; absent
+// globals/DOM degrade silently so the WS-relay + decoder.js paths (v1-v8)
+// keep working untouched.
+
+/** Outbound bridge for v9 pieces: stamp v/roomId when absent, then WS. */
+function sendV9(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.v == null) msg.v = 1;
+  if (state.roomId && msg.roomId == null) msg.roomId = state.roomId;
+  send(msg);
+}
+
+/** Binary/string relay sender for the WebRTC client's hot-failover standby. */
+function sendV9Relay(data) {
+  try {
+    if (!state.ws) return false;
+    const OPEN = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+    if (state.ws.readyState !== OPEN) return false;
+    if (typeof data === "string") state.ws.send(data);
+    else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) state.ws.send(data);
+    else state.ws.send(JSON.stringify(data));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureV9State() {
+  if (!state.v9) {
+    state.v9 = {
+      webcodecs: null,
+      webrtc: null,
+      hud: null,
+      pipeline: null,
+      lastWebCodecsStats: null,
+      _pollTimer: null,
+      _webrtcStartedRoom: null,
+      _webcodecsCodec: null,
+    };
+  }
+  return state.v9;
+}
+
+/** Keep WebRTC client + HUD roomIds aligned with the active session room. */
+function sendV9RoomId() {
+  const v9 = state.v9;
+  if (!v9 || !state.roomId) return;
+  try {
+    if (v9.webrtc) {
+      if (typeof v9.webrtc.setRoomId === "function") v9.webrtc.setRoomId(state.roomId);
+      else v9.webrtc.roomId = state.roomId;
+    }
+  } catch {}
+  try {
+    if (state.v9.hud) state.v9.hud.roomId = state.roomId;
+  } catch {}
+}
+
+/** Compact P2P path badge (#v9-p2p-pill) in the session HUD bar. */
+function updateV9Pill(msg) {
+  try {
+    const pill = document.getElementById("v9-p2p-pill");
+    if (!pill) return;
+    const v9 = state.v9 || {};
+    let path =
+      (msg && (msg.activePath || msg.toPath)) ||
+      (v9.webrtc && v9.webrtc.activePath) ||
+      (v9.hud && v9.hud.activePath) ||
+      "ws_relay";
+    if (msg && msg.transport === "p2p" && !msg.activePath) path = "p2p_direct";
+    else if (msg && msg.transport === "relay" && !msg.activePath) path = "ws_relay";
+    const api = window.YoYoMediaP2pV9;
+    const label =
+      api && typeof api.pathLabelFor === "function" ? api.pathLabelFor(path) : String(path);
+    const tone =
+      api && typeof api.pathToneFor === "function"
+        ? api.pathToneFor(path)
+        : path === "ws_relay"
+          ? "warn"
+          : "ok";
+    pill.textContent = label;
+    pill.setAttribute("data-active-path", path);
+    pill.setAttribute("data-path-tone", tone);
+    pill.className = `v9-pill is-${tone}`;
+    if (msg && typeof msg.rttMs === "number") {
+      pill.title = `${label} · RTT ${Math.round(msg.rttMs)} ms`;
+    }
+  } catch {}
+}
+
+/**
+ * WebCodecs hardware decode pipeline on the session canvas. PLI requests
+ * (onNeedKeyframe: seq-gap / awaiting-keyframe / decode-error) go back to
+ * the agent as `media.pli` over the control socket.
+ */
+function bindV9WebCodecs() {
+  const v9 = state.v9;
+  if (!v9 || v9.webcodecs) return;
+  const api = window.YoYoWebCodecsV9;
+  const Ctor = api && api.WebCodecsPipeline;
+  if (typeof Ctor !== "function") return;
+  try {
+    const pipeline = new Ctor({
+      canvas: els.canvas || document.getElementById("remote-canvas"),
+      onNeedKeyframe: (reason, info) => {
+        sendV9({
+          type: "media.pli",
+          reason: typeof reason === "string" && reason ? reason : "need-keyframe",
+          seq: info && typeof info.seq === "number" ? info.seq : undefined,
+          codec: info && typeof info.codec === "string" ? info.codec : undefined,
+        });
+      },
+      onFrame: (stats) => {
+        try {
+          v9.lastWebCodecsStats = stats;
+        } catch {}
+      },
+      onError: (err, stage) => {
+        console.warn(`[v9] WebCodecs ${stage || "decode"} failed:`, err);
+      },
+      onStatus: () => {},
+    });
+    // Brief-facing alias: the pipeline's feed method is decode(frame).
+    if (pipeline && typeof pipeline.decodeFrame !== "function" && typeof pipeline.decode === "function") {
+      pipeline.decodeFrame = (frame) => pipeline.decode(frame);
+    }
+    v9.webcodecs = pipeline;
+  } catch (err) {
+    console.warn("[v9] WebCodecsPipeline unavailable:", err);
+  }
+}
+
+/** Codec family ("h264" | "h265" | "av1") for a decoder.js codec frame. */
+function v9CodecNameFromInfo(info) {
+  if (!info) return null;
+  if (info.type === 4) return "h264";
+  if (info.type === 9) return "h265";
+  if (info.type === 10) return "av1";
+  const raw = String(info.codec || "").toLowerCase();
+  if (raw.includes("av1")) return "av1";
+  if (raw.includes("265") || raw.includes("hvc") || raw.includes("hev")) return "h265";
+  if (raw.includes("264") || raw.includes("avc")) return "h264";
+  return null;
+}
+
+/**
+ * Feed one decoder.js onVideoCodecFrame access unit (FrameTypes 4/9/10)
+ * into the WebCodecs HW pipeline. Reconfigures the decoder when a keyframe
+ * of a new codec family arrives; silently no-ops until bound.
+ */
+function routeVideoCodecFrameToV9(info) {
+  try {
+    if (!state.v9 || !state.v9.webcodecs || !info) return;
+    const webcodecs = state.v9.webcodecs;
+    const name = v9CodecNameFromInfo(info);
+    const type =
+      info.type === 4 || info.type === 9 || info.type === 10
+        ? info.type
+        : name === "h264"
+          ? 4
+          : name === "h265"
+            ? 9
+            : name === "av1"
+              ? 10
+              : undefined;
+    const frame = {
+      type,
+      codec: name || undefined,
+      width: info.width || 0,
+      height: info.height || 0,
+      keyframe: info.keyframe === true,
+      payload: info.payload,
+    };
+    if (frame.keyframe && name && typeof webcodecs.configure === "function" && state.v9._webcodecsCodec !== name) {
+      try {
+        webcodecs.configure({ codec: name, width: frame.width, height: frame.height });
+      } catch {}
+      state.v9._webcodecsCodec = name;
+    }
+    if (typeof webcodecs.decodeFrame === "function") webcodecs.decodeFrame(frame);
+    else if (typeof webcodecs.decode === "function") webcodecs.decode(frame);
+  } catch {}
+}
+
+/**
+ * Dual-DataChannel WebRTC P2P client. Signaling (rtc.offer/answer/
+ * candidate/state/stats/failover) rides the WS control socket through
+ * sendV9; when P2P dies the client hot-fails-over to the always-warm WS
+ * relay standby (make-before-break, wsRelaySend below). Media-plane
+ * frames arriving over the P2P data channel reuse the normal frame path.
+ */
+function bindV9WebRtc() {
+  const v9 = state.v9;
+  if (!v9 || v9.webrtc) return;
+  const api = window.YoYoWebRtcV9;
+  const Ctor = api && api.WebRtcP2pClient;
+  if (typeof Ctor !== "function") return;
+  try {
+    v9.webrtc = new Ctor({
+      getSocket: () => state.ws,
+      getRoomId: () => state.roomId || "",
+      roomId: state.roomId || "",
+      sendSignal: (msg) => {
+        sendV9(msg);
+        return true;
+      },
+      wsRelaySend: (data) => sendV9Relay(data),
+      onBadge: (badge) => updateV9Pill(badge),
+      onState: (msg) => updateV9Pill(msg),
+      onStats: (msg) => updateV9Pill(msg),
+      onFailover: (msg) => {
+        updateV9Pill(msg);
+        // Hot-failover fallback: when the client reports a failover onto
+        // the WS relay, keep the warm standby pinned there; when it
+        // reports recovery onto P2P, mirror the new active path.
+        try {
+          const client = state.v9 && state.v9.webrtc;
+          const to = msg && (msg.toPath || msg.activePath);
+          if (client && to === "ws_relay" && typeof client.failoverToWsRelay === "function") {
+            client.failoverToWsRelay((msg && msg.reason) || "hot-failover");
+          }
+        } catch {}
+      },
+      onMedia: (data) => {
+        try {
+          handleFrame(data);
+        } catch {}
+      },
+      onControl: (data) => {
+        try {
+          const msg = typeof data === "string" ? JSON.parse(data) : data;
+          if (msg && typeof msg.type === "string") handleControl(msg);
+        } catch {}
+      },
+      onMessage: () => {},
+    });
+    startV9WebRtc();
+  } catch (err) {
+    console.warn("[v9] WebRtcP2pClient unavailable:", err);
+  }
+}
+
+/** Start (once per room) the P2P offerer for the active session. */
+function startV9WebRtc() {
+  const v9 = state.v9;
+  if (!v9 || !v9.webrtc || !state.roomId) return;
+  if (v9._webrtcStartedRoom === state.roomId) return;
+  try {
+    if (typeof v9.webrtc.start === "function") v9.webrtc.start(state.roomId);
+    v9._webrtcStartedRoom = state.roomId;
+  } catch (err) {
+    console.warn("[v9] WebRtcP2pClient start failed:", err);
+  }
+}
+
+/** Pro telemetry HUD (P2P path / HW encoders / G2G waterfall / host health). */
+function bindV9Hud() {
+  const v9 = state.v9;
+  if (!v9 || v9.hud) return;
+  const api = window.YoYoMediaP2pV9;
+  const Ctor = api && api.MediaP2pHudV9;
+  const rootEl = document.getElementById("v9-media-p2p-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v9.hud = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      roomId: state.roomId || "",
+      send: sendV9,
+    });
+    updateV9Pill(null);
+  } catch (err) {
+    console.warn("[v9] MediaP2pHudV9 unavailable:", err);
+  }
+}
+
+/**
+ * Dispatch one inbound v9 control message: rtc.* signaling into the
+ * WebRTC client, telemetry into the HUD (plus HDR/pipeline side-effects
+ * on the WebCodecs pipeline), and every path into the HUD pill badge.
+ * Returns true when either consumer handled the message.
+ */
+function routeV9Message(msg) {
+  if (!msg || typeof msg.type !== "string") return false;
+  const v9 = state.v9;
+  if (!v9 || (!v9.webrtc && !v9.hud)) return false;
+  let handled = false;
+  try {
+    if (v9.webrtc && typeof v9.webrtc.handleSignal === "function" && msg.type.startsWith("rtc.")) {
+      handled = v9.webrtc.handleSignal(msg) || handled;
+    }
+  } catch (err) {
+    console.warn("[v9] WebRTC signaling failed:", err);
+  }
+  try {
+    if (v9.hud && typeof v9.hud.handleMessage === "function") {
+      handled = v9.hud.handleMessage(msg) || handled;
+    }
+  } catch (err) {
+    console.warn("[v9] HUD update failed:", err);
+  }
+  try {
+    if (msg.type === "media.pipeline.switch") {
+      v9.pipeline = msg;
+      // Force a WebCodecs reconfigure on the next keyframe of the new codec.
+      v9._webcodecsCodec = null;
+    }
+    if (msg.type === "media.hdr.config" && v9.webcodecs) {
+      const wc = v9.webcodecs;
+      if (typeof wc.applyHdrConfig === "function") wc.applyHdrConfig(msg);
+      else if (typeof wc.setHdrConfig === "function") wc.setHdrConfig(msg);
+    }
+  } catch {}
+  updateV9Pill(msg);
+  return handled;
+}
+
+function v9AllBound() {
+  const v9 = state.v9;
+  return Boolean(v9 && v9.webcodecs && v9.webrtc && v9.hud);
+}
+
+/**
+ * Idempotent v9 binder. Safe to call repeatedly: each piece constructs at
+ * most once, and absent globals (deferred scripts still loading, or
+ * happy-dom where deferred scripts never execute) are skipped silently.
+ */
+function bindV9Features() {
+  ensureV9State();
+  bindV9WebCodecs();
+  bindV9WebRtc();
+  bindV9Hud();
+  sendV9RoomId();
+  startV9WebRtc();
+  updateV9Pill(null);
+  // Bounded catch-up poll for deferred globals that land after app.js.
+  if (!v9AllBound() && !state.v9._pollTimer) {
+    let attempts = 0;
+    const poll = () => {
+      attempts += 1;
+      bindV9Features();
+      if (v9AllBound() || attempts >= 20) {
+        state.v9._pollTimer = null;
+        return;
+      }
+      state.v9._pollTimer = setTimeout(poll, 250);
+    };
+    state.v9._pollTimer = setTimeout(poll, 250);
+  }
+}
+
 
 // ---------------------------------------------------------------------------
 // boot
@@ -3030,8 +3440,10 @@ bindV3Features();
 bindV6Features();
 bindV7Features();
 bindV8Features();
+bindV9Features();
 if (typeof document !== "undefined" && document.addEventListener) {
   document.addEventListener("DOMContentLoaded", () => bindV8Features());
+  document.addEventListener("DOMContentLoaded", () => bindV9Features());
 }
 renderDeviceGroups();
 

@@ -19,6 +19,8 @@ import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } fro
 import { RegistryError, FleetError, type WallLayout } from "./v8-remoteapp-fleet.ts";
 import type { GuestControlMode } from "./v8-guest-assist.ts";
 import { ZeroTrustEngine } from "./v8-zero-trust.ts";
+import { EmbeddedStunServer } from "./v9-ice-turn.ts";
+import { isRtcIceConfigMsg, isRtcTurnCredentialsMsg, type V9NatType } from "@yoyoremote/protocol";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = join(__dirname, "..", "..", "..", "apps", "controller");
@@ -45,6 +47,45 @@ const TRUSTED_PROXIES: string[] = (process.env.YOYO_TRUSTED_PROXIES ?? "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
+
+// ---------------------------------------------------------------------------
+// v9 embedded STUN (RFC 5389) + TURN credential broker setup.
+// Enabled when YOYO_STUN_PORT is set (0 = ephemeral) or YOYO_STUN_ENABLE=1.
+// ---------------------------------------------------------------------------
+function parseStunPort(): { enabled: boolean; port: number } {
+  const raw = process.env.YOYO_STUN_PORT;
+  if (raw !== undefined && raw.trim() !== "") {
+    const n = Number(raw);
+    if (Number.isInteger(n) && n >= 0 && n <= 65535) return { enabled: true, port: n };
+  }
+  if (process.env.YOYO_STUN_ENABLE === "1") {
+    return { enabled: true, port: 3478 };
+  }
+  return { enabled: false, port: 0 };
+}
+
+function envUrlList(name: string): string[] | undefined {
+  const raw = process.env[name];
+  if (!raw) return undefined;
+  const list = raw.split(",").map((s) => s.trim()).filter(Boolean);
+  return list.length > 0 ? list : undefined;
+}
+
+function isV9Nat(v: unknown): v is V9NatType {
+  return v === "unknown" || v === "open" || v === "full_cone" || v === "restricted_cone" || v === "port_restricted" || v === "symmetric";
+}
+
+const stunCfg = parseStunPort();
+let stunServer: EmbeddedStunServer | null = null;
+let stunStartError: string | null = null;
+
+const turnSecretForBroker =
+  process.env.YOYO_TURN_SECRET?.trim() ||
+  // Deterministic dev fallback is avoided: when unset the hub mints an
+  // ephemeral per-process secret. Here we only construct a broker for the
+  // REST layer if the hub has not already been given one (it has, below);
+  // the REST handlers delegate to hub.turnBroker so secrets stay singular.
+  "";
 
 const V8_CAPABILITIES = [
   "assist.join",
@@ -114,7 +155,84 @@ const server = http.createServer((req, res) => {
 
 const hub = new Hub(server, store, auth, rooms, relayPool, {
   zeroTrust: new ZeroTrustEngine({ trustedProxies: TRUSTED_PROXIES }),
+  v9: {
+    // Share the same broker/router the REST layer uses via hub.iceTurn.
+    turnSecret: turnSecretForBroker || undefined,
+    turnPreviousSecret: process.env.YOYO_TURN_PREVIOUS_SECRET?.trim() || undefined,
+    turnUrls: envUrlList("YOYO_TURN_URLS"),
+    stunUrls: envUrlList("YOYO_STUN_URLS"),
+    turnTtlSec: process.env.YOYO_TURN_TTL_SEC ? Number(process.env.YOYO_TURN_TTL_SEC) : undefined,
+    turnRegion: process.env.YOYO_TURN_REGION || process.env.YOYO_REGION || undefined,
+  },
 });
+
+// Start the embedded STUN server when configured. Failure to bind must not
+// take down the HTTP/WS server (log + health reports stunPort=null).
+if (stunCfg.enabled) {
+  stunServer = new EmbeddedStunServer({
+    port: stunCfg.port,
+    address: process.env.YOYO_STUN_BIND || "0.0.0.0",
+    software: process.env.YOYO_STUN_SOFTWARE || undefined,
+  });
+  stunServer.listen().then(
+    (port) => {
+      console.log(`[yoyoremote] embedded STUN listening on udp://${process.env.YOYO_STUN_BIND || "0.0.0.0"}:${port}`);
+      // Advertise the live embedded STUN URL in future ICE configs by
+      // folding it into the hub broker's STUN list is not possible after
+      // construction (immutable), so REST handlers prepend it dynamically.
+    },
+    (err) => {
+      stunStartError = err instanceof Error ? err.message : String(err);
+      console.error(`[yoyoremote] embedded STUN failed to start: ${stunStartError}`);
+      stunServer = null;
+    },
+  );
+}
+
+function embeddedStunUrl(): string | null {
+  if (!stunServer || !stunServer.isListening) return null;
+  const host = process.env.YOYO_STUN_HOST?.trim() || HOST;
+  return `stun:${host}:${stunServer.port}`;
+}
+
+/** Build a protocol-valid rtc.ice.config including the live embedded STUN URL. */
+function buildRestIceConfig(opts: {
+  userId: string;
+  roomId?: string;
+  natType?: V9NatType;
+  iceTransportPolicy?: "all" | "relay";
+  ttlSec?: number;
+}) {
+  const natType = isV9Nat(opts.natType) ? opts.natType : "unknown";
+  let policy: "all" | "relay" = opts.iceTransportPolicy === "relay" ? "relay" : "all";
+  if (opts.roomId) {
+    policy = hub.iceRouter.policyFor(opts.roomId).iceTransportPolicy;
+  }
+  const msg = hub.buildIceConfigMsg({
+    userId: opts.userId,
+    roomId: opts.roomId,
+    natType,
+    iceTransportPolicy: policy,
+    ttlSec: opts.ttlSec,
+  });
+  const live = embeddedStunUrl();
+  if (live && msg.iceServers.length > 0) {
+    if (!msg.iceServers[0].urls.includes(live)) msg.iceServers[0].urls.unshift(live);
+  } else if (live) {
+    msg.iceServers.unshift({ urls: [live] });
+  }
+  if (!isRtcIceConfigMsg(msg)) throw new Error("invalid rtc.ice.config generated");
+  return msg;
+}
+
+async function closeStun(): Promise<void> {
+  if (stunServer) {
+    try {
+      await stunServer.close();
+    } catch {}
+    stunServer = null;
+  }
+}
 
 async function handleApi(
   req: http.IncomingMessage,
@@ -128,9 +246,96 @@ async function handleApi(
       service: "yoyoremote",
       version: "0.6.0",
       v8: true,
+      v9: true,
       capabilities: V8_CAPABILITIES,
       persistent: store.persistent,
       uptimeMs: Date.now() - STARTED_AT,
+      stunPort: stunServer?.isListening ? stunServer.port : null,
+    });
+  }
+
+  // ------------------------- v9 WebRTC ICE / TURN REST -------------------------
+  if (pathname === "/api/v1/rtc/ice-config" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const roomId = searchParams.get("roomId") ?? undefined;
+    const natRaw = searchParams.get("natType") ?? undefined;
+    const natType: V9NatType | undefined = isV9Nat(natRaw) ? natRaw : undefined;
+    const policyRaw = searchParams.get("iceTransportPolicy");
+    const ttlParam = searchParams.get("ttlSec");
+    const ttlSec = ttlParam ? Number(ttlParam) : undefined;
+    try {
+      const config = buildRestIceConfig({
+        userId: username,
+        roomId,
+        natType,
+        iceTransportPolicy: policyRaw === "relay" ? "relay" : policyRaw === "all" ? "all" : undefined,
+        ttlSec: Number.isFinite(ttlSec) ? ttlSec : undefined,
+      });
+      store.audit("rtc.ice.config.issue", username, { detail: roomId ? `room=${roomId}` : "" });
+      return json(res, 200, { ok: true, config });
+    } catch (err) {
+      return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (pathname === "/api/v1/rtc/turn-credentials" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const userId = typeof body.userId === "string" && body.userId ? body.userId : username;
+    // A caller may only mint credentials for themselves (no impersonation).
+    if (userId !== username) return json(res, 403, { ok: false, error: "无权为其他用户签发 TURN 凭据" });
+    const roomId = typeof body.roomId === "string" && body.roomId ? body.roomId : undefined;
+    const ttlSec = typeof body.ttlSec === "number" ? body.ttlSec : undefined;
+    try {
+      const credentials = hub.buildTurnCredentialsMsg({ userId, roomId, ttlSec });
+      if (!isRtcTurnCredentialsMsg(credentials)) {
+        return json(res, 500, { ok: false, error: "invalid rtc.turn.credentials generated" });
+      }
+      store.audit("rtc.turn.credentials.issue", username, { detail: roomId ? `room=${roomId}` : "" });
+      return json(res, 200, { ok: true, credentials });
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  if (pathname === "/api/v1/rtc/topology" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const roomId = searchParams.get("roomId") ?? undefined;
+    const stun = stunServer
+      ? {
+          listening: stunServer.isListening,
+          port: stunServer.isListening ? stunServer.port : null,
+          url: embeddedStunUrl(),
+          error: stunStartError,
+          metrics: stunServer.getMetrics(),
+        }
+      : { listening: false, port: null, url: null, error: stunStartError, metrics: null };
+    const topo = hub.getIceTopology();
+    const roomsList = roomId
+      ? (() => {
+          const r = hub.getIceRoom(roomId);
+          return r ? [r] : [];
+        })()
+      : hub.listIceRoomStates();
+    let natPolicy: { iceTransportPolicy: string; reason: string; mustRelay: boolean } | null = null;
+    if (roomId) {
+      const p = hub.iceRouter.policyFor(roomId);
+      natPolicy = { iceTransportPolicy: p.iceTransportPolicy, reason: p.reason, mustRelay: p.mustRelay };
+    }
+    return json(res, 200, {
+      ok: true,
+      stun,
+      turnUrls: topo.turnUrls,
+      stunUrls: topo.stunUrls,
+      embeddedStunUrl: embeddedStunUrl(),
+      iceRooms: roomsList,
+      iceRoomCount: topo.rooms,
+      switchCounters: topo.switchCounters,
+      natPolicy,
+      relayNodes: relayPool.listNodes(),
     });
   }
 
@@ -1341,11 +1546,15 @@ server.listen(Number(PORT), HOST, () => {
 process.on("SIGINT", () => {
   console.log("\n[yoyoremote] shutting down…");
   store.saveNow();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1000).unref();
+  void closeStun().finally(() => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1000).unref();
+  });
 });
 process.on("SIGTERM", () => {
   store.saveNow();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 1000).unref();
+  void closeStun().finally(() => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1000).unref();
+  });
 });

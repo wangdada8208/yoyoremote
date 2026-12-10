@@ -11,7 +11,7 @@
 
 "use strict";
 
-const VERSION = "yoyoremote-v8";
+const VERSION = "yoyoremote-v9";
 const STATIC_CACHE = `yoyo-static-${VERSION}`;
 const RUNTIME_CACHE = `yoyo-runtime-${VERSION}`;
 
@@ -40,6 +40,10 @@ const SHELL_ASSETS = [
   "/v8-watermark.js",
   "/v8-keymap-studio.js",
   "/v8-pro-controls.js",
+  "/v9-styles.css",
+  "/v9-webcodecs.js",
+  "/v9-webrtc-client.js",
+  "/v9-media-p2p-ui.js",
   "/app.js",
   "/manifest.json",
 ];

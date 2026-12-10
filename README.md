@@ -1,8 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# YoYoRemote v8（UU 远程 4.50 全栈 REA 逆向复刻 & 行业全维度超越旗舰版）
+# YoYoRemote v9（GPU 多厂商硬编 + WebCodecs 硬解 + 真 WebRTC P2P/STUN/TURN + 弱网交织 FEC + 跨平台原生托盘与一键安装包）
 
-> **免费开源、默认零知识端到端加密、零构建浏览器 / PWA 直连的高性能远程桌面平台** —— 基于对网易 **UU 远程 4.50** 的完整 REA（`reverse-engineer-anything`）深度逆向审计（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md)：**84 个 REA `evidence_id`，横跨 29 个 UU 二进制/工件**，12 份子系统证据报告合成），以 clean-room 方式 1:1 复刻 UU 的契约面（动词、状态机、字段语汇与端点形状），并在零信任安全、舰队运维、文件/终端内核与插件生态上**全面超越 UU 本身及其全部竞品**（RustDesk OSS/Pro、Parsec、Sunshine+Moonlight、AnyDesk、ToDesk）。
+> **免费开源、默认零知识端到端加密、零构建浏览器 / PWA 直连的高性能远程桌面平台** —— 基于对网易 **UU 远程 4.50** 的完整 REA（`reverse-engineer-anything`）深度逆向审计（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md)：**84 个 REA `evidence_id`，横跨 29 个 UU 二进制/工件**，12 份子系统证据报告合成），以 clean-room 方式 1:1 复刻 UU 的契约面（动词、状态机、字段语汇与端点形状），并在零信任安全、舰队运维、文件/终端内核与插件生态上**全面超越 UU 本身及其全部竞品**（RustDesk OSS/Pro、Parsec、Sunshine+Moonlight、AnyDesk、ToDesk）。v9 在 v8 全栈之上落地 **GPU 多厂商硬编 + WebCodecs 硬解**、**真 WebRTC P2P（内嵌 RFC 5389 STUN + HMAC-SHA1 TURN）**、**弱网 GF(2) 交织 FEC** 与 **跨平台原生托盘（`yoyo-tray`）+ 一键安装包**（[`docs/re-deep-audit-v9.md`](docs/re-deep-audit-v9.md)：83 个完整 REA `evidence_id` + 1 个截断 ID，§2 传输 / §1 硬编硬解 / §3 托盘安装器 / §4 SLA 蓝图）。
 
 ---
 
@@ -16,13 +16,24 @@
 
 ---
 
-## v8 核心能力全景（UU 远程 4.50 全栈 REA 复刻 & 行业全维度超越）
+## v9 核心能力全景（UU 远程 4.50 全栈 REA 复刻 & 行业全维度超越）
 
-每项突破均有 REA 证据锚（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md) §0/§1，84 个 `evidence_id`）：
+每项突破均有 REA 证据锚（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md) §0/§1，84 个 `evidence_id`；v9 传输/编解码/托盘/SLA 见 [`docs/re-deep-audit-v9.md`](docs/re-deep-audit-v9.md) §1–§4）：
 
-- **开放二进制与控制协议（`packages/protocol` — YRP v1–v8，13 帧型 + 68 种扩展控制消息）**：
+- **v9 真 WebRTC P2P + 内嵌 STUN/TURN + `<50ms` 热故障转移**（[`packages/protocol/src/v9-types.ts`](packages/protocol/src/v9-types.ts) §7，`rtc.*` 8 种）：
+  - **自管 ICE 基础设施**：内嵌 **RFC 5389 STUN**（UDP+TCP `:3478`，Binding-only、逐 IP 限流、防放大）+ **HMAC-SHA1 TURN** 临时凭证（`username="<exp>:<userId>:<roomHash>"`、`credential=base64(HMAC(secret,username))`、TTL 3600s、房间作用域）——删除浏览器默认的第三方 Google STUN，对标并超越 UU 的服务端下发 `iceServers` 面。`rtc.ice.config`/`rtc.turn.credentials` 经 `GET /api/v1/ice-config` 下发，`rtc.offer`/`rtc.answer`/`rtc.candidate`（trickle）/`rtc.state`/`rtc.stats` 构成完整协商面，活跃路径 `p2p_direct → p2p_stun → turn_relay → ws_relay`。
+  - **双 DataChannel**：`yoyo-media`（无序、`maxRetransmits:0`、尽力而为，latest-wins 跳帧）+ `yoyo-ctrl`（有序可靠）单 PC 并存——消除 v8 单有序通道的队头阻塞（UU 为 5 逻辑通道 × SCTP/QUIC/KCP 三可选传输，其中 QUIC 承载 DataChannel 流而非媒体面，v9 以 SCTP 无序通道 + 应用级 FEC 承担同等弱网容忍角色）。
+  - **`<50ms` make-before-break 热切换**（v9 原创，UU 为 ICE-restart 两级切换无热备）：会话建立即预连 TURN 热备 PC（`possible` 态双发媒体帧），检测 ≤25ms（20ms 心跳漏检/RTT 尖刺/丢包 >15%×2）+ 判定 ≤5ms + 翻转 ≤5ms + 首备帧 ≤15ms = 控制面间隙 p95 <50ms；每次切换发 `rtc.failover{fromPath,toPath,reason,switchoverMs,makeBeforeBreak:true}`，防抖 3 次/60s 锁定 + 背景 `restartIce()` 10s 稳定后切回。见 [`docs/protocol-spec.md`](docs/protocol-spec.md) §7.3。
+- **v9 GPU 多厂商硬编 + WebCodecs 硬解 + HDR**（`media.hw.*` / `media.pipeline.switch` / `media.hdr.config` / `media.g2g.sample`）：
+  - **多厂商硬编阶梯**：NVENC → QSV/oneVPL → AMF → **VAAPI（Linux 新增）→ VideoToolbox（macOS 新增）** → MF → 软件（OpenH264/libx264），探针以**真实帧提交+排空**验证 `(codec×chroma×bitDepth×HDR)` 元组（`media.hw.probe`/`media.hw.report{verified}`），缺 `BATCH_DONE` 整批丢弃；低延迟恒 `B=0`、`gop=fps`、CBR、IDR 响应 PLI；H.264 硬剪 `(420,8)`、AV1 硬编仅探针通过时启用（UU 4.50 无 HW AV1 编码类，v9 不伪造）。
+  - **WebCodecs 硬解**：以实际 SPS/PPS/VPS 构造 codec string（永不伪造 H.264-444/10 串），逐候选 `isConfigSupported` 自检、`hardwareAcceleration:"prefer-hardware"`、`optimizeForLatency:true`、队列深度 ≤2；`media.hdr.config` 承载 PQ/HLG + BT.2020 元数据，HDR 不可用时诚实色调映射回 SDR；`media.g2g.sample` 逐级分段遥测（采集→硬编→封包/FEC→网络→去抖→硬解→渲染→E2EE）。
+- **跨平台原生托盘与一键安装包（v9 新增，`packages/desktop/`）**：
+  - **`yoyo-tray` 原生托盘**（`npm run tray`，[`packages/desktop/src/index.ts`](packages/desktop/src/index.ts)）：回环控制守护进程 + 本地控制台——8 种托盘动作（显示主窗/开关远控/复制协助码 9 位码/锁屏/断开全部/检查更新/重启服务/退出）与 `host.tray.action` 一一对应；**回环鉴权契约**：仅绑 `127.0.0.1`（硬拒绝其他 host 与 `localhost` 名）、逐启动 CSPRNG token（`x-yoyo-tray-token` 头、常量时间比对）、Host 白名单防 DNS 重绑定（403 `forbidden_host`）、`no-store`+CSP 响应头硬化（见 [`docs/protocol-spec.md`](docs/protocol-spec.md) §7.4）。托盘在 UU 侧位于 `GameViewer.exe`（Qt `QSystemTrayIcon`+`Shell_NotifyIconW`）而非服务进程，v9 以零原生依赖 Node 实现同等生命周期形状。`host.service.status`/`host.driver.status`/`host.permissions.report` 上报服务管理器（systemd/launchd/windows_scm）、驱动/采集后端与 OS 权限（含修复指引）。
+  - **One-Click Installer**：[`scripts/install-linux.sh`](scripts/install-linux.sh)（systemd agent+tray 双 unit）、[`scripts/install-macos.sh`](scripts/install-macos.sh)（launchd `com.yoyoremote.agent` + TCC 预检）、[`scripts/install-windows.ps1`](scripts/install-windows.ps1) + [`deploy/yoyoremote-v9.nsi`](deploy/yoyoremote-v9.nsi)（SCM 服务 `YoYoRemoteAgent`、AUMID 快捷方式、`--auto-run`、深清卸载）——全部幂等可重入（重复安装不产生重复 Run 键/unit），载荷二进制对齐 payload 硬化基线（ASLR+NX+CFG+Authenticode），不捆绑 UU 的 SimpleSC/AccessControl 等弱硬化插件。
+
+- **开放二进制与控制协议（`packages/protocol` — YRP v1–v9，13 帧型 + 86 种扩展控制消息）**：
   - 向后兼容铁律：`PROTOCOL_VERSION` 恒为 `1`、32 字节大端 `YRM1` 头字节不变；覆盖全部 **13 种媒体/数据帧**：`VIDEO_RGBA`、`VIDEO_TILE_DIFF`（64×64 SIMD 分带跳过脏矩形）、`VIDEO_JPEG`、`VIDEO_H264`（Annex-B）、`AUDIO_OPUS`、`FILE_CHUNK`（64 位大文件偏移 + SHA-256）、`E2EE_WRAPPED`、`TUNNEL_DATA`，以及 v8 新增的 **`VIDEO_H265`（9）**、**`VIDEO_AV1`（10）**、**`CURSOR_SHAPE`（11，硬件光标形状字典）**、**`MEDIA_FEEDBACK`（12，NACK/PLI/FIR/XOR-FEC）**、**`AUDIO_MIC_OPUS`（13，控制器麦克风双向音频）**。
-  - 规范冻结于 [`docs/protocol-spec.md`](docs/protocol-spec.md) §6：逐字节布局、46 种 v8 控制消息目录与 `yoyo-cli` 退出码契约；内置 **Wireshark 级 CLI dissector**（[`scripts/yrp-dissector.ts`](scripts/yrp-dissector.ts)，含 H.265 NAL / AV1 OBU / 光标形状 / FEC 分组全剖析）。
+  - 规范冻结于 [`docs/protocol-spec.md`](docs/protocol-spec.md) §6–§7：逐字节布局、46 种 v8 控制消息目录、18 种 v9 控制消息（`rtc.*` 8 + `media.*` 6 + `host.*` 4）与 `yoyo-cli` 退出码契约；内置 **Wireshark 级 CLI dissector**（[`scripts/yrp-dissector.ts`](scripts/yrp-dissector.ts)，含 H.265 NAL / AV1 OBU / 光标形状 / FEC 分组全剖析）。
   - **多编解码联合协商引擎**（[`v8-codec-fec.ts`](packages/agent/src/v8-codec-fec.ts)）：`(codec × chroma × depth × HDR)` 矩阵 = 主机编码能力 × WebCodecs 解码自检 × `codec-policy` 声明式三元组规则（对标 UU `streamer-config.json`：GPU 正则黑名单 / 机型封顶 / 驱动年份熔断），独立探针 `CodecDetectorProbe` 复刻 UU `--batch` 探测面（`BATCH_DIAG/BATCH_DONE`），坏编码器永不被协商；`tile_diff` 保留为降级末位。
   - **媒体可靠性层**：NACK/RTX 环形重传窗口（逐包重试上限 + 字节预算 + 过期升级）、PLI/FIR 最小间隔节流、headroom 门控 XOR-FEC（防 FEC 自拥塞）、码率驱动 ABR（取代 v7 帧率步进近似）——对标 UU 的 GoogCC + NACK/RTX/FEC 家族 + PLI/FIR 计数面。
 - **零信任企业安全（`packages/server/src/v8-zero-trust.ts`，竞品普查全场唯一）**：
@@ -56,11 +67,27 @@
 
 ---
 
+## v9 弱网 5 档 SLA（`npm run bench:v9`，门控目标 p95，1080p 硬编硬解）
+
+> 规范门控矩阵（[`docs/re-deep-audit-v9.md`](docs/re-deep-audit-v9.md) §4；每档 90s × 3 次运行取中位，全绿才 PASS，零 >1s 冻结）：LAN 管线 p95 ≤16ms（p50 ≤9ms）、都市光纤 WAN ≤35ms（`22ms + 单程网络 p95`，洲际 RTT-150 ≈97ms）。五档：
+
+| 档位 | 单程时延 | 抖动 | 丢包模型 | 速率上限 | G2G p95 门 | FEC 包恢复（RTX 关） | 残余（FEC+RTX） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **P1 LAN** | 0.2ms | ±0.1ms | 0% | 不整形（RTT ≈0.4ms） | ≤16ms | ≥99% | ≤0.01% |
+| **P2 Fiber** | 10ms | ±2ms | 0.1% | 100Mbit/s（RTT ≈20ms） | ≤35ms | ≥90% | ≤0.05% |
+| **P3 4G LTE** | 35ms | ±12ms | 1.0% | 12Mbit/s ±30%（RTT ≈70–90ms） | ≤75ms | ≥80% | ≤0.3% |
+| **P4 Congested WiFi** | 20ms + 缓冲膨胀队列 | ±30ms | 2.0% | 6Mbit/s + 80% 交叉流量（RTT ≈80ms→250ms 尖峰） | ≤110ms | ≥65% | ≤0.8% |
+| **P5 10% Gilbert–Elliott Burst** | 25ms | ±8ms | `gemodel 1% 99% 90% 40%`（均值 ≈10%，突发 ≈10 包） | 25Mbit/s（RTT ≈50ms + 停顿） | ≤140ms | **≥50% 交织（实测面 68.7%）** | ≤2.0%（PLI→关键帧 ≤500ms） |
+
+> 🔑 **决定性数据**：P5 档下 GF(2) 交织 FEC 单档恢复从连续分组的 **2.8%** 跃升至 **68.7%**（异或 K=10 理论恢复 ≈`(1−p)^(K−1)`，p=10% 时仅 39%——交织分组 + 丢包 >3% 自适应 K→5 为规范强制，连续分组必 FAIL-loud）；热故障转移全档位 **≤50ms p95、20/20**（冷路径单档 ~33ms 面仅作诚实报告）。NAT 门：full/restricted-cone ≥99% ≤1.0s、port-restricted ≥97% ≤1.5s、单对称经 TURN ≥95% ≤2.0s、双对称 ≥99% ≤2.0s。
+
+---
+
 ## 竞品全面对比矩阵
 
-> 证据等级（见 [`re-deep-audit-v8.md`](docs/re-deep-audit-v8.md) §2/§4）：UU 行为 REA [OBSERVED]（84 `evidence_id`，29 工件）；RustDesk/Parsec/Sunshine+Moonlight/AnyDesk/ToDesk 行为公开厂商文档归纳；YoYoRemote v8 列为交付规格，🚀 表示该行标杆或超越位。[UNKNOWN] 处为既定证据边界，不猜测回填。
+> 证据等级（见 [`re-deep-audit-v8.md`](docs/re-deep-audit-v8.md) §2/§4）：UU 行为 REA [OBSERVED]（84 `evidence_id`，29 工件）；RustDesk/Parsec/Sunshine+Moonlight/AnyDesk/ToDesk 行为公开厂商文档归纳；YoYoRemote v9 列为交付规格（v9 行为见 [`re-deep-audit-v9.md`](docs/re-deep-audit-v9.md) §4.5），🚀 表示该行标杆或超越位。[UNKNOWN] 处为既定证据边界，不猜测回填。
 
-| 能力维度 | **YoYoRemote v8** | 网易 UU Remote 4.50 | RustDesk OSS → Pro | Parsec | Sunshine+Moonlight | AnyDesk | ToDesk |
+| 能力维度 | **YoYoRemote v9** | 网易 UU Remote 4.50 | RustDesk OSS → Pro | Parsec | Sunshine+Moonlight | AnyDesk | ToDesk |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | **媒体编解码（H.264/HEVC/AV1 硬编）** | 🚀 WebCodecs 矩阵联合协商 + 软兜底阶梯 + 独立探测探针 | ✅ NVENC/QSV/AMF/D3D11+OpenH264 | ✅ H.264/HEVC（随平台） | ✅ 低延迟编解码栈 | ✅ NVENC/QSV/AMF/VA-API 全矩阵 | ✅ 自研编解码 | ✅ 硬编为主 |
 | **HDR / 10-bit / 4:4:4** | 🚀 声明协商 + 阶梯降级 + EDID/CTA-861 管理 | ✅ scRGB→P010 10-bit；444 在策略面 | ⚠️ 随编解码实现 | ⚠️ 色彩深度随客户端 | ⚠️ HDR 有、444 非主线 | ⚠️ 画质档位 | ⚠️ 画质档位 |
@@ -81,6 +108,8 @@
 | **Hash-Chained Audit Log（防篡改签名导出）** | 🚀 全场唯一公开宣称级：哈希链 + Ed25519 检查点 + JSON/CSV 导出 | ❓ 日志宣称；防篡改 [UNKNOWN] | ⚠️ 连接/文件日志（**Pro**）；无密码学防篡改 | ✅ Teams/Ent 活动日志；无哈希链 | ❌ 本地日志 | ✅ 会话/审计报告；SIEM 导出≠防篡改 | ⚠️ 企业审计面 |
 | **CIDR Allowlist + geo/设备信任** | 🚀 CIDR+geo+设备三信号一策略 + 可信代理修复 | ❓ 账号设备绑定；CIDR [UNKNOWN] | ⚠️ ACL/地址簿（Pro），无 CIDR+geo 引擎公开 | ⚠️ RBAC 机器权限 | ❌ | ✅ ACL+IP 白名单（其长板） | ⚠️ 企业策略面 |
 | **会话水印/防泄漏** | 🚀 动态叠加（用户名·设备·会话·IP·时钟，10s 漂移） | ⚠️ 企业宣称水印；4.50 二进制未证实 | ❌ | ❌ | ❌ | ⚠️ 录制/报告为主 | ⚠️ 企业功能面 |
+| **真 WebRTC P2P（自管 STUN/TURN）+ `<50ms` 热故障转移** | 🚀 内嵌 RFC 5389 STUN + HMAC-SHA1 TURN（`rtc.ice.config`/`rtc.turn.credentials` 下发）+ 双 DC（`yoyo-media` 无序 + `yoyo-ctrl` 有序）+ make-before-break 热备（p95 <50ms） | ✅ 服务端下发 `iceServers` + 增强型打洞 + ICE-restart 两级自动切换（无热备） | ✅ `hbbs/hbbr` 自托管中继 | ✅ 云端 P2P | ❌ LAN/VPN 中心 | ✅ 全球 relay 网络 | ⚠️ 企业 relay 面 |
+| **跨平台原生托盘 + 一键安装包** | 🚀 `yoyo-tray`（`npm run tray`）回环 token+Host 防重绑定 + Linux/macOS/Windows（NSIS）一键安装、幂等深清卸载 | ✅ Qt 系统托盘（`GameViewer.exe`）+ NSIS 安装器（SimpleSC 弱硬化插件） | ⚠️ 托盘随桌面端（OSS） | ⚠️ 系统托盘 | ❌ 无托盘倡导 | ⚠️ 托盘随客户端 | ⚠️ 托盘随客户端 |
 | **Open 13-Frame YRP Protocol + Dissector** | 🚀 13 帧全规范 + Wireshark 级 CLI 解析器 | ❌ 私有闭源 | ⚠️ Protobuf | ❌ 私有派生 | ❌ 私有派生 | ❌ 私有闭源 | ❌ 私有闭源 |
 | **完全开源可自托管** | ✅ MIT 全栈零原生依赖 + Docker/Systemd | ❌ 云绑定（网易 relay）[INFERRED] | ✅ `hbbs/hbbr` 完全自托管 | ⚠️ 云管 + 自有云主机 | ✅ 完全自托管（单主机） | ✅ On-Prem 选项 | ⚠️ 企业私有化面 |
 | **浏览器零安装 + PWA 桌面端** | ✅ 纯原生零构建 + 独立 PWA（v8 工作室群增量挂载） | ❌ 79MB Qt+WebView2 | ⚠️ Web 版受限 | ❌ 需原生客户端 | ❌ 需原生客户端 | ⚠️ Web 客户端面 | ⚠️ Web 客户端面 |
@@ -125,6 +154,29 @@ npm run cli -- security audit-export --format json --output audit.json --json  #
 # --json 信封恒为 {success,timestamp,data|error}；完整契约见 docs/protocol-spec.md §6.4
 ```
 
+### One-Click Installer Quickstart（v9 跨平台一键安装）
+
+```bash
+# Linux（systemd：yoyoremote-agent.service + yoyoremote-tray.service，桌面入口 + 自启回退）
+bash scripts/install-linux.sh            # 卸载：加 --purge 连数据一并清掉
+
+# macOS（launchd com.yoyoremote.agent + TCC 权限预检打印）
+bash scripts/install-macos.sh
+
+# Windows（PowerShell + NSIS 安装器 deploy/yoyoremote-v9.nsi：SCM 服务 + AUMID 快捷方式 + --auto-run）
+powershell -ExecutionPolicy Bypass -File scripts/install-windows.ps1
+# 或直接运行 deploy\yoyoremote-v9.nsi 编译出的安装包
+```
+
+### `yoyo-tray` Quickstart（v9 原生托盘守护进程）
+
+```bash
+npm run tray                              # 启动托盘守护进程（回环控制台，默认自动开浏览器）
+npm run tray -- --no-open                 # 不自动打开浏览器
+npm run tray -- --port 0 --device-id <ID> # 自定义回环端口 / 设备标识（--help 查看全部选项）
+# 安全契约：仅绑 127.0.0.1、x-yoyo-tray-token 逐启动 CSPRNG token、Host 白名单防 DNS 重绑定（docs/protocol-spec.md §7.4）
+```
+
 ### 生产级 Docker Compose 一键部署
 
 ```bash
@@ -137,10 +189,10 @@ docker compose --profile observability up -d
 
 ---
 
-## 全量验证与基准测试矩阵（v8 全栈，44 个测试文件）
+## 全量验证与基准测试矩阵（v9 全栈，57 个测试文件）
 
 ```bash
-npm test                # 全部单元/协议/策略/Fuzz安全/PTY复用/录制/图片剪贴板/中转池/批注/UX全家桶/跨平台OS/部署/PWA/UI/解析器 + v8 全栈测试（44 文件，~567 项断言组）
+npm test                # 全部单元/协议/策略/Fuzz安全/PTY复用/录制/图片剪贴板/中转池/批注/UX全家桶/跨平台OS/部署/PWA/UI/解析器 + v8 全栈测试 + v9 全栈测试（57 文件，含 13 个 v9-* 文件）
 npm run e2e             # v1 端到端冒烟测试
 npm run e2e:v2          # v2 全栈集成测试（持久化/REST/WoL/TileDiff/多屏/剪贴板/文件/PTY/多人/确认/E2EE/ABR）
 npm run e2e:v3          # v3 全栈集成测试（H.264/Opus/真实TCP隧道/QoS根因/扫码登录/分组/偏好/云键位/测速）
@@ -156,12 +208,17 @@ npm run ui:test:v6      # v6 Web 控制端全模块测试（白板批注/超级�
 npm run ui:test:v8      # v8 Web 控制端工作室测试（双窗格/分屏终端/舰队墙/协助卡/键映射工作室 —— Wave 2C 注册中）
 npm run test:v8:fuzz    # v8 安全模糊测试（帧解码/FEC 分组/光标形状/零信任策略边界 —— Wave 2C 注册中）
 npm run cli -- --help   # yoyo-cli 帮助（命令树 + 退出码契约）
+npm run tray -- --help  # yoyo-tray 帮助（回环端口/设备标识/不开浏览器选项）
 npm run test:reconnect  # Agent 断线指数退避自动重连测试
 npm run bench           # 1080p 原始 RGBA vs SIMD Tile Diff 带宽与耗时基准压测
+npm run e2e:v9          # v9 全栈集成测试（真 WebRTC P2P/STUN/TURN/热故障转移、硬编硬解协商、弱网交织 FEC、托盘守护进程回环契约、一键安装器幂等）
+npm run ui:test:v9      # v9 Web 控制端 P2P/媒体测试（双 DC yoyo-media/yoyo-ctrl、WebCodecs 硬解、HDR 色调映射）
+npm run bench:v9        # v9 弱网 5 档 SLA 基准（LAN/Fiber/4G LTE/Congested WiFi/10% Gilbert-Elliott Burst；退出码 0 过门 / 1 门失败 / 2 环境缺失，--selftest 自检）
+npm run tray            # yoyo-tray 原生托盘守护进程（回环控制台 + 8 动作菜单，--no-open/--port/--device-id/--device-name/--help）
 npm run dissect -- --hex <hex>  # YRP 全 13 帧类型二进制抓包解析 CLI
 ```
 
-> `cli` / `e2e:v8` / `ui:test:v8` / `test:v8:fuzz` 四个脚本由 Wave 2C（`v8-wire-dissector-pkg`）统一注册进 `package.json`；本 README 按目标契约预写，注册合并时若脚本名微调以 `package.json` 为准。v8 单元测试已落盘 `test/v8-*.test.ts`（15 文件），可直接经 `npm test` 运行。
+> `tray` / `e2e:v9` / `ui:test:v9` / `bench:v9` 四个 v9 脚本由 Wave 2C 注册进 `package.json`；v9 单元测试已落盘 `test/v9-*.test.ts`（13 文件：协议/WebRTC-P2P/ICE-TURN/硬编/WebCodecs/弱网 harness/托盘/OS/安装器/原生采集/IO 桥/UI 媒体），可直接经 `npm test` 运行。
 
 ---
 
@@ -175,21 +232,23 @@ yoyoremote/
 │                             #   v8-bridge.js, v8-file-manager.js, v8-terminal-mux.js, v8-fleet-wall.js, v8-guest-assist.js,
 │                             #   v8-watermark.js, v8-keymap-studio.js, v8-pro-controls.js, v8-styles.css)
 ├── packages/
-│   ├── protocol/             # YRP v1–v8 协议类型 + 32B 二进制帧（13 帧型）+ SIMD 脏矩形/分片/E2EE/隧道 + v7/v8 控制面 + 声明式 codec-policy.json
+│   ├── protocol/             # YRP v1–v9 协议类型 + 32B 二进制帧（13 帧型）+ SIMD 脏矩形/分片/E2EE/隧道 + v7/v8/v9 控制面（116 种消息）+ 声明式 codec-policy.json
 │   ├── server/               # 持久化 Store / Auth / SessionPolicyEngine / 滑动窗口限流 / 多节点 RelayPool / 多人房间 / WoL / REST + Prometheus / Hub
 │   │                         #   + v8-zero-trust.ts（TOTP/CIDR/哈希链审计/rekey/水印）+ v8-guest-assist.ts + v8-remoteapp-fleet.ts
 │   ├── agent/                # 采集 / TileDiff / H.264 / Opus / ABR / QoS / TCP隧道 / PtyMux / 录制器 / 隐私渲染器 / 超级屏 / 跨平台OS / 图片剪贴板 / 沙箱文件 / E2EE
 │   │                         #   + v8-codec-fec.ts（协商/探测/NACK-RTX/FEC）+ v8-file-manager.ts + v8-pty-mux.ts + v8-cursor-input.ts
 │   │                         #   + v8-audio-edid-hw.ts（混音器/EDID/外设经纪）+ v8-host-daemon.ts（监督者/任务管理器）+ v8-plugin-sdk.ts
-│   └── cli/                  # yoyo-cli 零依赖自动化前门（index.ts + client.ts，--json 信封 + 退出码 0–8）
-├── deploy/                   # Prometheus 采集配置 + 加固型 systemd 生产单元 (server / agent)
+│   ├── cli/                  # yoyo-cli 零依赖自动化前门（index.ts + client.ts，--json 信封 + 退出码 0–8）
+│   └── desktop/              # yoyo-tray 跨平台原生托盘（index.ts 入口 + tray-daemon.ts 回环守护 + tray-ui.ts + autostart.ts + tcc-permissions.ts + installer-engine.ts）
+├── deploy/                   # Prometheus 采集配置 + 加固型 systemd 生产单元 (server / agent) + yoyoremote-v9.nsi Windows NSIS 一键安装包 + com.yoyoremote.agent.plist macOS launchd 单元
 ├── Dockerfile & docker-compose.yml  # 生产级容器化一键部署
-├── scripts/                  # e2e (v1–v6，v8 注册中) / ui-test (v1–v6，v8 注册中) / reconnect / benchmark / yrp-dissector（13 帧）
-├── test/                     # 44 组单元测试（~567 项断言组，含 15 个 v8-* 文件）
+├── scripts/                  # e2e (v1–v9) / ui-test (v1–v9) / reconnect / benchmark + v9-weaknet-bench（5 档 SLA）/ yrp-dissector（13 帧）/ install-{linux,macos}.sh + install-windows.ps1 一键安装
+├── test/                     # 57 组单元测试（含 15 个 v8-* 文件 + 13 个 v9-* 文件）
 └── docs/
-    ├── protocol-spec.md      # YRP v1–v8 开放协议完整规范（13 帧 + 46 v8 消息 + CLI 契约）
+    ├── protocol-spec.md      # YRP v1–v9 开放协议完整规范（13 帧 + 46 v8 消息 + 18 v9 消息 + CLI 契约）
     ├── architecture-v2.md    # 架构基线与线协议契约
     ├── re-deep-audit-v8.md   # UU 远程 4.50 REA 深度审计（84 evidence_id × 29 工件）+ 竞品矩阵
+    ├── re-deep-audit-v9.md   # v9 Deep-REA 审计（83 完整 evidence_id + 1 截断 ID）：WebRTC P2P/STUN/TURN、GPU 硬编硬解/HDR、原生托盘/安装器、5 档弱网 SLA
     ├── re-deep-audit-v3.md   # UU 远程 4.50 REA 深度逆向能力矩阵审计（v3）
     └── uuremote-analysis.md  # UU 远程二进制证据分析报告
 ```

@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/v6-uu.css" />
   <link rel="stylesheet" href="/v8-styles.css" />
+  <link rel="stylesheet" href="/v9-styles.css" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 </head>
 <body>
@@ -162,6 +163,7 @@
           <span class="net-bars"><i></i><i></i><i></i></span>
           <span id="net-quality-text">--</span>
         </span>
+        <span id="v9-p2p-pill" class="v9-pill is-warn" title="P2P 路径">WS Relay</span>
         <span class="stats" id="session-duration" title="本次会话时长">00:00</span>
       </div>
       <div class="session-tools">
@@ -316,6 +318,7 @@
         <button type="button" class="drawer-tab-btn" data-drawer="assist-v8" title="访客快速协助 (v8)">🛟</button>
         <button type="button" class="drawer-tab-btn" data-drawer="keymap-v8" title="键位工作室 v2 (v8)">⌘</button>
         <button type="button" class="drawer-tab-btn" data-drawer="pro-v8" title="Pro 控制 / 任务管理 / 麦克风 / 零信任 (v8)">⚙</button>
+        <button type="button" class="drawer-tab-btn" data-drawer="p2p-v9" title="P2P / GPU 硬解 / 端到端延迟">🔗</button>
       </div>
       <div class="drawer-panel" id="drawer-monitor" hidden>
         <div class="drawer-title">多显示器切换</div>
@@ -406,6 +409,7 @@
         <div class="drawer-title">Pro 控制 · 任务管理 · 麦克风 · 零信任 (v8)</div>
         <div id="v8-pro-controls-root"></div>
       </div>
+      <div class="drawer-panel" id="drawer-p2p-v9" hidden><div id="v9-media-p2p-root"></div></div>
     </div>
 
     <!-- 底部浮动工具栏（对齐 UU 远程会话工具条 + v2 专业扩展） -->
@@ -715,6 +719,12 @@
   <script type="module" src="/v8-guest-assist.js"></script>
   <script type="module" src="/v8-watermark.js"></script>
   <script type="module" src="/v8-keymap-studio.js"></script>
+  <!-- v9 UMD studios (classic scripts, defer): window.YoYoWebCodecsV9 /
+       YoYoWebRtcV9 / YoYoMediaP2pV9. Deferred scripts execute after the
+       classic app.js below, so app.js binds them lazily (bindV9Features). -->
+  <script defer src="/v9-webcodecs.js"></script>
+  <script defer src="/v9-webrtc-client.js"></script>
+  <script defer src="/v9-media-p2p-ui.js"></script>
   <script type="module" src="/v8-pro-controls.js"></script>
   <script src="/app.js"></script>
 </body>

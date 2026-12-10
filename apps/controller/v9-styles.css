@@ -1,0 +1,595 @@
+/* ==========================================================================
+   YoYoRemote v9 — Pro Media, WebRTC P2P/ICE & Glass-to-Glass Telemetry HUD
+   + Native Host Health Panel (glassmorphic, Zero-Build).
+
+   Loaded after v8-styles.css. Covers: the v9-media-p2p-hud root stacking the
+   four HUD cards (Live Path & NAT / GPU HW Codec & HDR / G2G Waterfall /
+   Native Service & Permissions), the P2P path badge, HW codec cards,
+   the glass-to-glass waterfall bar, and host service/permission pills.
+   Responsive: desktop panels collapse to a PWA bottom-sheet layout.
+   ========================================================================== */
+
+:root {
+  --v9-cyan: #00c8ff;
+  --v9-cyan-deep: #0070f3;
+  --v9-glass: rgba(16, 22, 38, 0.62);
+  --v9-glass-strong: rgba(11, 15, 25, 0.86);
+  --v9-glass-soft: rgba(255, 255, 255, 0.045);
+  --v9-glass-border: rgba(0, 200, 255, 0.22);
+  --v9-glass-highlight: rgba(255, 255, 255, 0.07);
+  --v9-text: #e8f1fb;
+  --v9-text-dim: #7e8ba3;
+  --v9-ok: #2fd67a;
+  --v9-warn: #ffb020;
+  --v9-danger: #ff4d5e;
+  --v9-violet: #8b7bff;
+  --v9-blur: 18px;
+  --v9-radius: 14px;
+  --v9-radius-sm: 10px;
+  --v9-pill: 999px;
+  --v9-shadow: 0 12px 40px rgba(0, 0, 0, 0.55), 0 2px 8px rgba(0, 0, 0, 0.4);
+  --v9-glow: 0 0 0 1px var(--v9-glass-border), 0 0 24px rgba(0, 200, 255, 0.18);
+  --v9-touch: 44px;
+  /* Waterfall segment palette (pipeline order). */
+  --v9-g2g-capture: #00c8ff;
+  --v9-g2g-encode: #8b7bff;
+  --v9-g2g-packetize: #2fd67a;
+  --v9-g2g-network: #ffb020;
+  --v9-g2g-dejitter: #ff8a5c;
+  --v9-g2g-decode: #ff4d8d;
+  --v9-g2g-render: #4dc3ff;
+  --v9-g2g-e2ee: #b8c7de;
+}
+
+/* HUD root + shared glass surface ---------------------------------------- */
+
+.v9-media-p2p-hud {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  background: var(--v9-glass);
+  border: 1px solid var(--v9-glass-border);
+  border-radius: var(--v9-radius);
+  box-shadow: var(--v9-shadow), inset 0 1px 0 var(--v9-glass-highlight);
+  -webkit-backdrop-filter: blur(var(--v9-blur)) saturate(1.35);
+  backdrop-filter: blur(var(--v9-blur)) saturate(1.35);
+  color: var(--v9-text);
+}
+
+.v9-hud-section {
+  padding: 14px;
+  border-radius: var(--v9-radius);
+  background: var(--v9-glass-soft);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 1px 0 var(--v9-glass-highlight);
+}
+
+.v9-hud-section--p2p,
+.v9-hud-section--codec,
+.v9-hud-section--g2g,
+.v9-hud-section--host {
+  /* Per-card accents hook (shared card chrome lives in .v9-hud-section). */
+}
+
+.v9-hud-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--v9-text-dim);
+}
+
+.v9-hud-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v9-hud-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.v9-btn {
+  min-height: 40px;
+  padding: 7px 16px;
+  border-radius: var(--v9-pill);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--v9-text);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.v9-btn:hover {
+  background: rgba(0, 200, 255, 0.16);
+  border-color: var(--v9-glass-border);
+}
+
+.v9-btn--relay,
+.v9-btn--retry {
+  /* Failover actions share the base .v9-btn chrome. */
+}
+
+.v9-btn:focus-visible {
+  outline: 2px solid var(--v9-cyan);
+  outline-offset: 2px;
+}
+
+.v9-btn.is-active,
+.v9-btn[aria-pressed="true"] {
+  background: linear-gradient(135deg, var(--v9-cyan-deep), var(--v9-cyan));
+  border-color: transparent;
+  color: #04121f;
+  font-weight: 700;
+  box-shadow: 0 0 14px rgba(0, 200, 255, 0.4);
+}
+
+.v9-muted {
+  color: var(--v9-text-dim);
+  font-size: 12.5px;
+}
+
+.v9-p2p-stat {
+  color: var(--v9-text-dim);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   1. Live Path & NAT badge
+   ========================================================================== */
+
+.v9-path-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  border-radius: var(--v9-pill);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--v9-text);
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.v9-path-badge::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--v9-text-dim);
+  box-shadow: 0 0 8px currentColor;
+}
+
+.v9-path-badge.is-ok {
+  border-color: rgba(47, 214, 122, 0.55);
+  color: var(--v9-ok);
+  background: rgba(47, 214, 122, 0.12);
+}
+
+.v9-path-badge.is-ok::before { background: var(--v9-ok); }
+
+.v9-path-badge.is-warn {
+  border-color: rgba(255, 176, 32, 0.55);
+  color: var(--v9-warn);
+  background: rgba(255, 176, 32, 0.12);
+}
+
+.v9-path-badge.is-warn::before { background: var(--v9-warn); }
+
+.v9-path-badge.is-neutral {
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--v9-text-dim);
+}
+
+.v9-path-badge[data-path-tone="ok"] { color: var(--v9-ok); }
+.v9-path-badge[data-path-tone="warn"] { color: var(--v9-warn); }
+.v9-path-badge[data-active-path="p2p_direct"],
+.v9-path-badge[data-active-path="p2p_stun"] { border-color: rgba(47, 214, 122, 0.55); }
+.v9-path-badge[data-active-path="turn_relay"] { border-color: rgba(255, 176, 32, 0.55); }
+
+/* ==========================================================================
+   2. GPU HW codec cards + HDR hot-switcher
+   ========================================================================== */
+
+.v9-pipeline-summary {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--v9-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.v9-hw-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.v9-hw-list--encoders,
+.v9-hw-list--decoders {
+  /* Encoder/decoder probe lists share the base .v9-hw-list layout. */
+}
+
+.v9-hw-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 148px;
+  max-width: 240px;
+  padding: 10px 12px;
+  border-radius: var(--v9-radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(0, 0, 0, 0.32);
+  cursor: pointer;
+}
+
+.v9-hw-card:hover {
+  border-color: var(--v9-glass-border);
+  box-shadow: var(--v9-glow);
+}
+
+.v9-hw-card.is-hw {
+  border-color: rgba(47, 214, 122, 0.35);
+}
+
+.v9-hw-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--v9-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v9-hw-card-detail {
+  font-size: 11.5px;
+  color: var(--v9-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v9-hw-badges {
+  display: inline-flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.v9-hw-badge {
+  padding: 2px 9px;
+  border-radius: var(--v9-pill);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.v9-hw-badge.is-hw {
+  background: rgba(47, 214, 122, 0.16);
+  border: 1px solid rgba(47, 214, 122, 0.5);
+  color: var(--v9-ok);
+}
+
+.v9-hw-badge.is-verified {
+  background: rgba(0, 200, 255, 0.14);
+  border: 1px solid rgba(0, 200, 255, 0.45);
+  color: var(--v9-cyan);
+}
+
+.v9-codec-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--v9-pill);
+  background: rgba(0, 0, 0, 0.38);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  align-self: flex-start;
+}
+
+.v9-chroma-row {
+  /* Chroma picker shares the base .v9-codec-row layout. */
+}
+
+.v9-codec-btn,
+.v9-chroma-btn {
+  /* Codec/chroma pickers share the base .v9-btn chrome. */
+}
+
+.v9-hdr-toggle {
+  align-self: flex-start;
+}
+
+/* ==========================================================================
+   3. Glass-to-Glass latency waterfall bar
+   ========================================================================== */
+
+.v9-g2g-total {
+  font-size: 22px;
+  font-weight: 800;
+  color: var(--v9-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.v9-g2g-sla {
+  align-self: flex-start;
+  padding: 4px 12px;
+  border-radius: var(--v9-pill);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--v9-text-dim);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.v9-g2g-sla.is-ok {
+  border-color: rgba(47, 214, 122, 0.55);
+  color: var(--v9-ok);
+  background: rgba(47, 214, 122, 0.12);
+}
+
+.v9-g2g-sla.is-warn {
+  border-color: rgba(255, 176, 32, 0.55);
+  color: var(--v9-warn);
+  background: rgba(255, 176, 32, 0.12);
+}
+
+.v9-g2g-sla.is-error {
+  border-color: rgba(255, 77, 94, 0.55);
+  color: var(--v9-danger);
+  background: rgba(255, 77, 94, 0.12);
+}
+
+.v9-g2g-waterfall {
+  display: flex;
+  width: 100%;
+  height: 26px;
+  border-radius: var(--v9-pill);
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.v9-g2g-waterfall[data-tier="lan"] { box-shadow: 0 0 0 1px rgba(47, 214, 122, 0.35); }
+.v9-g2g-waterfall[data-tier="wan"] { box-shadow: 0 0 0 1px rgba(255, 176, 32, 0.35); }
+.v9-g2g-waterfall[data-tier="over"] { box-shadow: 0 0 0 1px rgba(255, 77, 94, 0.45); }
+.v9-g2g-waterfall.is-lan { box-shadow: 0 0 0 1px rgba(47, 214, 122, 0.35); }
+.v9-g2g-waterfall.is-wan { box-shadow: 0 0 0 1px rgba(255, 176, 32, 0.35); }
+.v9-g2g-waterfall.is-over { box-shadow: 0 0 0 1px rgba(255, 77, 94, 0.45); }
+
+.v9-g2g-segment {
+  height: 100%;
+  min-width: 0;
+  transition: width 0.25s ease;
+}
+
+.v9-g2g-segment--capture { background: var(--v9-g2g-capture); }
+.v9-g2g-segment--encode { background: var(--v9-g2g-encode); }
+.v9-g2g-segment--packetize { background: var(--v9-g2g-packetize); }
+.v9-g2g-segment--network { background: var(--v9-g2g-network); }
+.v9-g2g-segment--dejitter { background: var(--v9-g2g-dejitter); }
+.v9-g2g-segment--decode { background: var(--v9-g2g-decode); }
+.v9-g2g-segment--render { background: var(--v9-g2g-render); }
+.v9-g2g-segment--e2ee { background: var(--v9-g2g-e2ee); }
+
+.v9-g2g-scale {
+  color: var(--v9-text-dim);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.v9-g2g-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.v9-g2g-legend-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--v9-text-dim);
+}
+
+.v9-g2g-legend-row::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  background: var(--v9-text-dim);
+}
+
+.v9-g2g-legend-row[data-stage="capture"]::before { background: var(--v9-g2g-capture); }
+.v9-g2g-legend-row[data-stage="encode"]::before { background: var(--v9-g2g-encode); }
+.v9-g2g-legend-row[data-stage="packetize"]::before { background: var(--v9-g2g-packetize); }
+.v9-g2g-legend-row[data-stage="network"]::before { background: var(--v9-g2g-network); }
+.v9-g2g-legend-row[data-stage="dejitter"]::before { background: var(--v9-g2g-dejitter); }
+.v9-g2g-legend-row[data-stage="decode"]::before { background: var(--v9-g2g-decode); }
+.v9-g2g-legend-row[data-stage="render"]::before { background: var(--v9-g2g-render); }
+.v9-g2g-legend-row[data-stage="e2ee"]::before { background: var(--v9-g2g-e2ee); }
+
+.v9-g2g-legend-label {
+  color: var(--v9-text-dim);
+}
+
+.v9-g2g-legend-value {
+  color: var(--v9-text);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   4. Native host health — status pills + remediation
+   ========================================================================== */
+
+.v9-service-card,
+.v9-driver-card,
+.v9-permissions-card {
+  /* Host sub-cards share the base .v9-host-card chrome. */
+}
+
+.v9-host-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px;
+  border-radius: var(--v9-radius-sm);
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.v9-host-row,
+.v9-driver-row,
+.v9-permission-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+  font-size: 12.5px;
+}
+
+.v9-host-row-label,
+.v9-permission-label {
+  color: var(--v9-text-dim);
+  min-width: 118px;
+}
+
+.v9-host-row-value,
+.v9-driver-name {
+  color: var(--v9-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.v9-driver-row .v9-driver-name { flex: 1; min-width: 0; }
+
+.v9-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 11px;
+  border-radius: var(--v9-pill);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.v9-pill.is-ok {
+  border-color: rgba(47, 214, 122, 0.55);
+  color: var(--v9-ok);
+  background: rgba(47, 214, 122, 0.12);
+}
+
+.v9-pill.is-warn {
+  border-color: rgba(255, 176, 32, 0.55);
+  color: var(--v9-warn);
+  background: rgba(255, 176, 32, 0.12);
+}
+
+.v9-pill.is-error {
+  border-color: rgba(255, 77, 94, 0.55);
+  color: var(--v9-danger);
+  background: rgba(255, 77, 94, 0.12);
+}
+
+.v9-pill.is-neutral {
+  border-color: rgba(255, 255, 255, 0.14);
+  color: var(--v9-text-dim);
+}
+
+.v9-pill[data-tone="ok"] { color: var(--v9-ok); }
+.v9-pill[data-tone="warn"] { color: var(--v9-warn); }
+.v9-pill[data-tone="error"] { color: var(--v9-danger); }
+.v9-pill[data-tone="neutral"] { color: var(--v9-text-dim); }
+
+.v9-remediation {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--v9-warn);
+  font-size: 12.5px;
+}
+
+.v9-remediation-tip {
+  color: var(--v9-text);
+}
+
+/* ==========================================================================
+   Responsive — PWA bottom-sheet on small screens
+   ========================================================================== */
+
+@media (max-width: 640px) {
+  .v9-media-p2p-hud {
+    padding: 10px;
+    gap: 10px;
+    border-radius: var(--v9-radius);
+  }
+
+  .v9-hud-section { padding: 10px; }
+
+  .v9-btn {
+    min-height: var(--v9-touch);
+    flex: 1 1 auto;
+  }
+
+  .v9-codec-row {
+    align-self: stretch;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+  }
+
+  .v9-codec-row::-webkit-scrollbar { display: none; }
+  .v9-codec-row .v9-btn { flex: 1 0 auto; }
+
+  .v9-hw-list--encoders,
+.v9-hw-list--decoders {
+  /* Encoder/decoder probe lists share the base .v9-hw-list layout. */
+}
+
+.v9-hw-card {
+    min-width: 0;
+    flex: 1 1 calc(50% - 8px);
+    max-width: none;
+  }
+
+  .v9-g2g-waterfall { height: 30px; }
+
+  .v9-host-row-label,
+  .v9-permission-label { min-width: 96px; }
+
+  .v9-g2g-total { font-size: 19px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .v9-g2g-segment,
+  .v9-btn,
+  .v9-path-badge { transition: none; }
+}
+
+@media (prefers-contrast: more) {
+  .v9-media-p2p-hud,
+  .v9-hud-section,
+  .v9-host-card,
+  .v9-hw-list--encoders,
+.v9-hw-list--decoders {
+  /* Encoder/decoder probe lists share the base .v9-hw-list layout. */
+}
+
+.v9-hw-card {
+    border-color: rgba(255, 255, 255, 0.35);
+  }
+}

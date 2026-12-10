@@ -49,6 +49,35 @@ export interface HostCapabilities {
   v8Signals: V8HostRuntimeSignals;
   /** v8 engine availability flags (flat boolean view of `v8Signals`). */
   v8Abilities: Record<string, boolean>;
+  /**
+   * v9 (Wave 2C) additive capability block. Every v1-v8 field above keeps
+   * its shape; v9-only controllers read this block, older controllers
+   * ignore it. Values are build-time facts (bundled pure-TS engines) plus
+   * honestly-probed encoder presence — a full ffmpeg probe is deferred to
+   * `media.hw.probe` so agent startup stays fast.
+   */
+  v9: V9Capabilities;
+}
+
+export interface V9HwEncoderCapability {
+  vendor: string;
+  codec: string;
+  hwAccelerated: boolean;
+  /** ffmpeg encoder name, or null for the always-available tile rung. */
+  ffmpegEncoder: string | null;
+  pixelFormats: string[];
+  maxWidth: number;
+  maxHeight: number;
+  maxFps: number;
+}
+
+export interface V9Capabilities {
+  /** Catalogued HW/software encoders (probed encoders from ffmpeg -encoders + tile). */
+  hwEncoders: V9HwEncoderCapability[];
+  /** Selected native capture backend kind (e.g. synthetic|x11grab|pipewire). */
+  captureBackend: string;
+  webrtcP2p: true;
+  interleavedFec: true;
 }
 
 function probe(cmd: string, args: string[], timeoutMs = 1500): ToolProbe {
@@ -218,6 +247,43 @@ export function detectCapabilities(): HostCapabilities {
     plugin_sdk: Boolean(v8Signals.hasPluginSdk),
   };
 
+  // --- v9 (Wave 2C) additive capabilities ----------------------------------
+  // Pure-TS engines (P2P signaling transport, interleaved FEC) ship with the
+  // agent, so they are always advertised. Encoder presence reuses the
+  // already-probed v1-v8 ffmpeg -encoders scan (libx264/nvenc/vaapi) plus
+  // the always-available tile rung; the expensive per-encoder 1-frame
+  // verification is deferred to media.hw.probe (probeHwEncoders), never run
+  // at boot. captureBackend is the cheap env/tool-based default selection;
+  // the full NativeCaptureManager detection runs lazily in index.ts.
+  const v9HwEncoders: V9HwEncoderCapability[] = [];
+  if (enc.list.h264_nvenc) {
+    v9HwEncoders.push({ vendor: "nvenc", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_nvenc", pixelFormats: ["nv12"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+    v9HwEncoders.push({ vendor: "nvenc", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_nvenc", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.list.h264_vaapi) {
+    v9HwEncoders.push({ vendor: "vaapi", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_vaapi", pixelFormats: ["nv12"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+    v9HwEncoders.push({ vendor: "vaapi", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_vaapi", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.list.libx264) {
+    v9HwEncoders.push({ vendor: "software", codec: "h264", hwAccelerated: false, ffmpegEncoder: "libx264", pixelFormats: ["yuv420p", "yuv444p", "nv12"], maxWidth: 7680, maxHeight: 4320, maxFps: 240 });
+  }
+  v9HwEncoders.push({ vendor: "tile", codec: "tile", hwAccelerated: false, ffmpegEncoder: null, pixelFormats: ["rgba"], maxWidth: 7680, maxHeight: 4320, maxFps: 60 });
+
+  // Cheap boot-time default; index.ts refines this from the lazy
+  // NativeCaptureManager detection before capabilities.report is sent.
+  const v9CaptureBackend = (() => {
+    const forced = (process.env.YOYO_CAPTURE ?? "").trim().toLowerCase();
+    if (forced && forced !== "auto") return forced;
+    return "synthetic";
+  })();
+
+  const v9: V9Capabilities = {
+    hwEncoders: v9HwEncoders,
+    captureBackend: v9CaptureBackend,
+    webrtcP2p: true,
+    interleavedFec: true,
+  };
+
   return {
     ffmpeg: { available: ffmpeg.available, version: ffmpeg.version },
     encoders: {
@@ -240,6 +306,7 @@ export function detectCapabilities(): HostCapabilities {
     },
     v8Signals,
     v8Abilities,
+    v9,
   };
 }
 

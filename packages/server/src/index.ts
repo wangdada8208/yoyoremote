@@ -321,6 +321,39 @@ async function handleApi(
       stunPort: stunServer?.isListening ? stunServer.port : null,
       v10: true,
       turnPort: turnServer?.isListening ? turnServer.port : null,
+      v11: true,
+    });
+  }
+
+  // ------------------------- v11 capabilities -------------------------
+  if (pathname === "/api/v1/v11/capabilities" && req.method === "GET") {
+    return json(res, 200, {
+      v11: true,
+      features: {
+        chroma444: true,
+        hdr10: true,
+        gpuQuirks: true,
+        gccRateControl: true,
+        fiveStageQos: true,
+        privacyCurtain: true,
+        healthdPrivacyRecovery: true,
+        virtualDisplay: true,
+        wakeOnLan: true,
+        fpsMouseLock: true,
+        antiStuckKeys: true,
+        stylusPen: true,
+        macros: true,
+        richClipboard: true,
+        parallelTransfer: true,
+        audioDsp: true,
+        perAppMixer: true,
+        flagshipCapsule: true,
+        perfHudPro: true,
+        multiMonPopout: true,
+        pip: true,
+        webmRecording: true,
+        touchGamepadStudio: true,
+      },
     });
   }
 
@@ -561,6 +594,38 @@ async function handleApi(
     store.recordWol(device.id);
     store.audit("device.wol", username, { deviceId: device.id, detail: mac });
     return json(res, 200, { ok: true, mac, port, host });
+  }
+
+  // /api/v1/devices/:id/wol (POST) — v11 Wake-on-LAN (authenticated).
+  // Validates the MAC, then triggers a real magic packet (queued semantics:
+  // a local UDP failure never fails the request). Falls back to the device's
+  // stored MAC when the body carries none.
+  const wolV11Match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/wol$/);
+  if (wolV11Match && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const device = store.getDeviceById(wolV11Match[1]);
+    if (device && device.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在" });
+    }
+    const body = (await readJson(req)) ?? {};
+    const mac = typeof body.mac === "string" && body.mac ? body.mac : device?.mac ?? "";
+    if (!mac || !isValidMac(mac)) {
+      return json(res, 400, { ok: false, error: "缺少有效 MAC 地址" });
+    }
+    const port =
+      typeof body.port === "number" && Number.isInteger(body.port) && body.port >= 1 && body.port <= 65535 ? body.port : 9;
+    const broadcast = typeof body.broadcast === "string" && body.broadcast ? body.broadcast : "255.255.255.255";
+    try {
+      await sendMagicPacket(mac, port, broadcast);
+    } catch {
+      // Queued: local UDP errors must not fail the request.
+    }
+    if (device) {
+      store.recordWol(device.id);
+      store.audit("device.wol", username, { deviceId: device.id, detail: mac });
+    }
+    return json(res, 200, { ok: true, queued: true, mac });
   }
 
   // /api/devices/:id/policy (GET / PATCH) — v6 UU SessionPolicyEngine

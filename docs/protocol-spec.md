@@ -136,6 +136,8 @@ YoYoRemote 采用 `控制端 (Controller) ⇄ 中转/信令服务器 (Hub) ⇄ �
 | `GET /api/v1/audit/export?format=json\|csv` | Bearer（`auditor` 只读角色可达） | v8 哈希链审计导出：`json` 为含链校验元数据的条目数组，`csv` 为扁平列导出；导出仍受 CIDR/geo/设备信任策略门控（见 §6.6） |
 
 > v8 的其余新增面（`assist.*` 访客协助、`fs.*` 文件、`pty.window/pane/layout` 终端复用、`app.*`/`fleet.*` RemoteApp 与舰队、`proc.*` 进程管理、`media.codec/nack/pli/fec` 协商）全部走 §3 的扁平控制平面与上行 REST，**不新增端口、不新增线协议版本**；完整消息目录见 §6.2–§6.5。
+>
+> **v11 新增 REST 面**（§9.8）：`GET /api/health` 增 `v11: true`（v1–v10 字段全保留）；`GET /api/v1/v11/capabilities` 公开 23 项天花板能力矩阵；`POST /api/v1/devices/:id/wol`（复数路由，与既有单数 `POST /api/v1/device/:id/wol` 并存）校验 MAC 后排队真实魔术包。
 
 ---
 
@@ -571,4 +573,84 @@ v9 删除浏览器默认的第三方（Google）STUN 硬编码，改由服务端
 npm run build:native        # 构建 yoyo_native.node / yoyo_opus.node / yoyo_x11_hid.node 至 packages/native-core/build/
 npm run e2e:v10:chromium    # node scripts/v10-real-chromium-e2e.mjs —— werift Agent ↔ 真 Chromium RTCPeerConnection
 npm run bench:v10           # node scripts/v10-native-bench.ts —— 原生核（SIMD tile-diff/downscale/XOR-FEC + opus）微基准
+```
+
+---
+
+## 9. YRP v11 扩展（真 4:4:4/HDR 色彩协商 / 五级 QoS / 隐私幕布与 Healthd / Wacom 笔压 / 富剪贴板并行传输 / 旗舰胶囊与性能 HUD-Pro，加性扩展，v1–v10 字节不变）
+
+本节为追加规范：§1–§8 描述的 v1–v10 线协议、32 字节 `YRM1` 头、全部 `FrameType`（1..13）与既有控制消息**全部保持不变**（`PROTOCOL_VERSION` 恒为 `1`，新增消息皆为扁平 `v: 1` JSON）。v11 新增 **35 种控制平面消息、六大消息族**（媒体颜色/GCC、显示/隐私/WoL、输入/笔/宏、剪贴板/并行文件、音频 DSP/路由、会话窗口捕获），由 [`packages/protocol/src/v11-types.ts`](../packages/protocol/src/v11-types.ts) 严格类型化并逐条运行时校验（`isV11ControlMessage` + `V11_VALIDATORS` 分发 + 各族守卫 `isV11MediaMessage`/`isV11DisplayMessage`/`isV11InputMessage`/`isV11ClipboardMessage`/`isV11AudioMessage`/`isV11SessionMessage`，未知字段容忍、已知字段须精确类型与范围）。本节依据 clean-room REA 深审 [`docs/re-deep-audit-v11.md`](re-deep-audit-v11.md)（八支柱证据 `.re/evidence/v11/01..08.md` 合成，与 UU Remote 4.50 的逐项 Parity/Surpass 矩阵见其 §8）。
+
+### 9.1 全览：35 种消息 × 六大族
+
+| 族 | 数量 | 消息 `type` | 守卫 |
+| --- | --- | --- | --- |
+| 媒体（色彩/GCC/QoS） | 4 | `media.color.config` · `media.bitrate.set` · `media.quirks.report` · `media.qos.stats` | `isV11MediaMessage` |
+| 显示/隐私/WoL | 8 | `display.topology.apply` · `display.virtual.create` · `display.virtual.remove` · `privacy.curtain.set` · `privacy.curtain.state` · `host.power.action` · `host.wol.send` · `healthd.status` | `isV11DisplayMessage` |
+| 输入/笔/宏/键位 | 7 | `input.fps_lock.set` · `input.hotkeys.config` · `input.kbd.heartbeat` · `input.pen` · `input.macro.run` · `input.multitouch` · `keymap.vkplan.sync` | `isV11InputMessage` |
+| 剪贴板/并行文件 | 10 | `clip.format_list` · `clip.ask` · `clip.confirm` · `clip.block` · `clip.text_change` · `file.ole_drop` · `file.parallel.init` · `file.parallel.chunk` · `file.parallel.ack` · `file.parallel.resume` | `isV11ClipboardMessage` |
+| 音频 DSP/路由 | 3 | `audio.privacy_mute.set` · `audio.dsp.config` · `audio.route.set` | `isV11AudioMessage` |
+| 会话窗口 | 3 | `session.window.list` · `session.window.list.res` · `session.window.capture` | `isV11SessionMessage` |
+
+服务器中继契约（`packages/server/src/hub.ts`）：校验通过的 v11 消息按房间作用域转发——控制器→Agent（色彩/码率/拓扑/隐私/电源/WoL/FPS 锁/热键/心跳/笔/宏/多点触控/VKPlan/音频/窗口列表与捕获/OLE 丢放）、Agent→控制器（`media.quirks.report`、`media.qos.stats`、`privacy.curtain.state`、`healthd.status`、`session.window.list.res`）、双向（`clip.*`、`file.parallel.*`，永不回送发送方）；**校验失败的 v11 消息直接丢弃**，绝不落入未校验的 V2 兜底中继。
+
+### 9.2 媒体：色彩协商元组 / GCC 码率窗 / GPU 怪癖 / 五级 QoS
+
+- **`media.color.config`** 携带与 UU 一致的协商元组 `(codec, chromaSampling: "420"|"444", bitDepthMinus8: 0|2, hdr, colorEncoding: "bt601"|"bt709"|"bt2020", fullRange, pixelFormat: "NV12"|"P010"|"Y410"|"AYUV"|"I444"|"BGRA"|"RGBA", hdrMeta?)`；深度恒以 **bit_depth−8** 传输（8→0、10→2），任一轴变化即重启编码器世代。`hdrMeta` 为显式结构体 `{red,green,blue,whitePoint:{x,y}, luminanceMin, luminanceMax, maxFullFrameLuminance?, maxContentLightLevel?, bitsPerColor?}`（UU 侧为 H.273 不透明 u8 id 映射，v11 用具名编码消除歧义）。静默色度降采样是**丢帧**而非兜底（与 UU `stream chroma is 4:4:4 but the decoded buffer has no i444 plane; dropping pixel frame` 一致）。
+- **`media.bitrate.set`** `{minBps, startBps, maxBps, maxProbeBps, tier: "low"|"balanced"|"high"|"ultra"|"custom"}`，强制 `min ≤ start ≤ max ≤ probe`；Agent 侧 GCC 控制器（延迟梯度 Trendline + 链路压力检测 + 丢包 EWMA + 统一 AIMD + Pacer 前准入）消费该窗口，PLI/IDR 恢复有 600ms 下限节流。
+- **`media.quirks.report`** `{encoder, quirkId, action: "none"|"disable_codec"|"force_420"|"force_8bit"|"force_software"|"skip_probe", codec?, vendor?, gpuFingerprint?, adapterId?, quirks?[]}`：GPU 怪癖引擎的归一化结论（对标 UU `streamer-config.json` 的 ConfigUtils 匹配器；软件探针结果永不写入指纹缓存，以免污染硬件缓存）。
+- **`media.qos.stats`**（Agent 每 1000ms 会话期推送、HUD 以 250ms 节拍消费）`{stages:{capture,encode,pacer,network,decode,render: {avgMs,p50Ms,p90Ms,p99Ms}}, total?, fps:{capture,encode,recv,render}, fec:{recovered,lost,recoveredPct?,lostPct?}, transport: "p2p_direct"|"p2p_stun"|"turn_relay"|"ws_relay"|"webrtc_dc"|"quic_dc", bitrateBps?, lossPct?, jitterMs?, rttMs?, timestamp?}`——字段级校验摄入（对标 UU `OnQosStats` 的 `qos_stats_parse result=failed reason=invalid_*` 契约形状）。
+
+### 9.3 显示 / 隐私 / 电源 / WoL / Healthd
+
+- **`display.topology.apply`** `{mode: "single"|"multi"|"super_screen"|"popout", chooseType?, activeScreenId?, windowCaptureId?, screens?[]}` 与 **`display.virtual.create/remove`** `{width,height,refreshRate?,virtualId?,screenId?,edidPreset?}` / `{screenId,virtualId?}`：服务器权威拓扑模型（超级屏拼缝、异构 DPI 指针映射、虚拟显示生命周期），与既有 v6 超级屏/v8 虚拟显示面互补而非替代。
+- **`privacy.curtain.set`** `{mode: "off"|"normal"|"enhanced"}` → Agent 必回 **`privacy.curtain.state`** `{mode, active, restored?, reason?}`：*normal* = 捕获排除的覆盖窗 + 本地输入阻断；*enhanced* = 物理关屏 + 虚拟独占（不可用时自动回退 normal，永不向控制器暴露失败态）。
+- **`host.power.action`** `{action: "REBOOT"|"LOCK"|"SHUTDOWN"|"SLEEP"|"AUTO_UNLOCK"|"CAD_SAS", confirm?}` 六动作集与 UU 一致；破坏性动作默认 dry-run，仅 `YOYO_ALLOW_LIVE_POWER=1` 时真实执行。
+- **`host.wol.send`** `{mac, broadcast?, port?}`：真实 102 字节 UDP 魔术包（`6×0xFF + 16×MAC`），MAC 支持冒号/横线/点分/裸四种格式，拒绝全零与多播地址。
+- **`healthd.status`** `{status: "healthy"|"degraded"|"restarting"|"crashed"|"unknown", supervised?, restarts?, uptimeSec?, lastCrashReason?, privacyRestored?}`：**Healthd 拥有隐私幕布的崩溃恢复**——宿主 Agent 崩溃后守护进程确定性重放/回滚幕布与拓扑并以 `privacyRestored` 上报（UU 为尽力恢复，本项为 v11 超越项，见深审矩阵 #9）。
+
+### 9.4 输入：FPS 锁 / 热键透传 / 心跳 / Wacom 笔 / 宏 / 多点触控 / VKPlan
+
+- **`input.fps_lock.set`** `{enabled, sensitivity, curve: "linear"|"exponential"|"sqrt"|"smoothstep", aggregation}`：相对鼠标锁定（s16 ±32767 增量、灵敏度钳位、聚合与分数残差累积，慢速微瞄不丢亚像素；UU 的缩放/合并数学不可见，v11 明示 prescribed 曲线模型）。
+- **`input.hotkeys.config`** `{sendSystemShortcuts, localExceptions[], unlockCombo}` + **`input.kbd.heartbeat`** `{seq?, keysDown?, timestamp?}`：系统快捷键透传 + 防卡键三联（失焦全释放、Heartbeat 看门狗自动中性化、断开全释放）。
+- **`input.pen`** `{pressure: 0..1, pressure8192?, tiltX?, tiltY?, twist?, buttons: {tip,barrel,eraser}|number, hover?, x, y}`：全保真 Wacom 笔（8192 级压力、倾斜、扭转、笔杆/橡皮、悬停）。**UU 4.50 在每一层（HID 描述符/字符串/Wintab/Windows Ink）均无笔路径**——本项为 v11 原创超越（深审矩阵 #13）。
+- **`input.macro.run`** `{id, steps:[{action?,key?,vk?,text?,delayMs?,x?,y?,button?}], name?}`、`input.multitouch` `{points:[{id,x,y,pressure?,radius?,phase?,tiltX?,tiltY?}]}`、`keymap.vkplan.sync` `{vkPlan|plan, planId?, revision?, action?}`：宏序列、多点触控与 VKPlan 键位方案同步（触控工作室导出的 `config_info + virtual_keys` 信封即该负载形状）。
+
+### 9.5 富剪贴板（SHA-256 去重）与 N 路并行分块传输
+
+- **富剪贴板协商**：`clip.format_list` `{formats, transferId?, seq?}` → `clip.ask` `{transferId, mime?, sizeBytes?, reason?}` → `clip.confirm` `{transferId, accepted}` → `clip.block` `{transferId, index, totalIndexes?, mime, dataB64, sha256?}` 分块交付；小文本走快速路径 **`clip.text_change`** `{text, sha256?, seq?}`。每项负载携带 **SHA-256 内容哈希**做回声抑制——重编码后仍成立（UU 为序/标志型易碎抑制，本项为 v11 超越，深审矩阵 #16）。
+- **`file.ole_drop`** `{transferId, files:[{name,size,mime?,sha256?}], x, y, screenId?}`：拖放到画面的归一化坐标契约。
+- **并行分块传输**：`file.parallel.init` `{transferId, fileName, sizeBytes, chunkSize, parallelism?, chunkCount?, mime?, sha256?}` → `file.parallel.chunk` `{transferId, index, offset, dataB64, sha256?, isLast?}` → `file.parallel.ack` `{transferId, index, receivedBytes?, ok?}` → `file.parallel.resume` `{transferId, receivedIndexes?, receivedBytes?, nextIndex?}`：默认 **N=4 并发、256 KiB 分片**、逐片 SHA-256 + 位图续传（UU 为串行 FTP 单流，本项为 v11 超越，深审矩阵 #17）。
+
+### 9.6 音频：隐私静音 / DSP 配置 / 路由场景
+
+- **`audio.privacy_mute.set`** `{muteHostSpeakers}`：显式宿主扬声器静音开关（UU 只有虚拟端点替换、无此开关，实证阴性——v11 超越项）。
+- **`audio.dsp.config`** `{hpf: boolean|number, ans, agc2, aec, vad, dtx, fec, profile: "voice"|"music"|"gaming"|"low_latency"|"off"}`：显式标志 + 场景档（UU 的 DSP 常量不可见，v11 明示 prescribed 值）。
+- **`audio.route.set`** `{playbackDeviceId?, captureDeviceId?, scene?: "default"|"privacy"|"meeting"|"gaming", muteHostSpeakers?}`：端点路由 + 场景（含逐应用混音 UI 层）。
+
+### 9.7 会话窗口与控制器旗舰面（胶囊 / HUD-Pro / 多屏弹出 / PiP / 触控工作室）
+
+- **`session.window.list`** `{requestId?}` → Agent 回 **`session.window.list.res`** `{windows:[{id,title,appName?,pid?,bounds?,screenId?,minimized?}], requestId?}` → **`session.window.capture`** `{windowId, mode?: "window"|"screen", activeScreenId?}`（RemoteApp 单窗模式以服务器为事实源；`windowId:null` 回桌面）。
+- **控制器旗舰面**（[`apps/controller/`](../apps/controller/) 经典脚本 UMD，零构建）：
+  - `v11-flagship-capsule.js` `FlagshipSessionCapsuleV11`：可停靠（top/left/right）的悬浮胶囊工具栏（空闲自动收起为拉环、展开时弹出五组动作）；动作注册表直接发出上表 v11 消息（`quality.chroma444`→`media.color.config`、隐私幕布→`privacy.curtain.set`、本机 **PNG 截图**与 **WebM 本地录制**——GameViewer.exe 实证无录制/截图，v11 超越项）；硬性只读门（`viewOnly` 时禁用一切变更动作）。
+  - `v11-perf-hud-pro.js` `PerfHudProV11`：紧凑遥测丸 + 可拖拽展开面板（`Ctrl+Shift+O`），120 样本环形缓冲（p50/p95/p99）、五级瀑布图 + 双火花线（时延/FPS·码率）以 60fps 活渲染、瓶颈裁决 `excellent|good|degraded|critical`——UU 仅数字对话框，本项为 v11 超越（深审矩阵 #6）。`handleMessage` 同时接受 `media.qos.stats` 与 `media.color.config`。
+  - `v11-multimon-pip.js`：`MultiMonitorPopoutManagerV11`（独立弹出窗 + BroadcastChannel 同步）、`PictureInPictureControllerV11`（真 PiP 优先、迷你窗回退并还原几何）、`CanvasDropAndRichPasteV11`（画布拖放/OLE + 富粘贴，`sendTextPaste`→`clip.text_change`）。
+  - `v11-touch-gamepad-studio.js`：`TouchGamepadStudioV11`（五预设 `xbox/ps5/fps_touch/moba_touch/rpg_touch`、`exportPlan()` VKPlan 信封、`syncToCloud()`→`keymap.vkplan.sync`）与 `StylusPenInputBridgeV11`（监听 `pointerType==="pen"`，其余忽略；`simulatePen()` 为无硬件测试路径）。
+  - `apps/controller/app.js` 的 `bindV11Features()` 在会话开始时挂载上述组件并转发消息，对外暴露 `window.__yoyoV11 = {capsule, perfHud, multiMon, pip, dropPaste, touchStudio, penBridge, lastQos, privacyMode, chromaSampling}` 供实时检视与 E2E 验证；会话结束统一 teardown（零句柄泄漏）。样式见 `v11-styles.css`，SW 缓存版本 `yoyoremote-v11`（v8–v10 版本保留在旧版清理名单中）。
+
+### 9.8 v11 REST 面
+
+| 方法与路径 | 鉴权 | 说明 |
+| --- | --- | --- |
+| `GET /api/health` | 无 | 增 `v11: true`（v8/v9/v10、STUN/TURN 端口等既有字段全保留） |
+| `GET /api/v1/v11/capabilities` | 无 | `{v11:true, features:{…23 项…}}`：`chroma444, hdr10, gpuQuirks, gccRateControl, fiveStageQos, privacyCurtain, healthdPrivacyRecovery, virtualDisplay, wakeOnLan, fpsMouseLock, antiStuckKeys, stylusPen, macros, richClipboard, parallelTransfer, audioDsp, perAppMixer, flagshipCapsule, perfHudPro, multiMonPopout, pip, webmRecording, touchGamepadStudio`（恒 `true`） |
+| `POST /api/v1/devices/:id/wol` | Bearer | v11 WoL：体 `{mac, broadcast?, port?}`，MAC 校验失败回 `400`；通过后尝试真实魔术包发送（本地 UDP 失败不使请求失败），成功回 `{ok:true, queued:true, mac}`；设备存在时记录 `device.wol` 审计（复数路由与既有单数路由并存） |
+
+### 9.9 Agent 引擎映射与验证命令
+
+Agent（[`packages/agent/src/index.ts`](../packages/agent/src/index.ts)）按会话惰性实例化（空闲零开销）：`ColorPipelineNegotiator`/`GpuQuirkEngine`/`GccRateController`/`FiveStageQosTracker`（[`v11-chroma444-abr.ts`](../packages/agent/src/v11-chroma444-abr.ts)）处理色彩/码率并每秒发 `media.qos.stats`（会话启动先发 `media.quirks.report`）；`DisplayTopologyManager`/`PrivacyCurtainController`/`HealthdWatchdog`/`WakeOnLanSender`/`PowerActionController`（[`v11-display-privacy-wol.ts`](../packages/agent/src/v11-display-privacy-wol.ts)）处理拓扑/幕布/电源/WoL/窗口列表，teardown 保证幕布与拓扑确定性还原；`FpsRelativeMouseEngine`/`SystemHotkeyRouter`/`AntiStuckKeyGuard`/`StylusPenBridge`/`MacroComboEngine`/`MultiTouchDispatcher`（[`v11-input-pen-macro.ts`](../packages/agent/src/v11-input-pen-macro.ts)）处理输入全家桶；`RichClipboardEngine`/`ParallelChunkedTransferEngine`（[`v11-rich-clipboard-transfer.ts`](../packages/agent/src/v11-rich-clipboard-transfer.ts)，严格限制在既有文件根内）；`AudioDspPipeline`/`AudioRoutingManager`（[`v11-audio-dsp-routing.ts`](../packages/agent/src/v11-audio-dsp-routing.ts)，断开必解除静音）。持久编码器在 `chromaSampling: "444"` 或 10-bit/HDR 时切换至 `yuv444p/high444`、`yuv420p10le + bt2020 + smpte2084` 参数串（默认值与 v10 完全一致）。未知数寄存器（HID 缩放数学、GCC 常量、QoS 推送节拍等）以 prescribed 值明示、永不冒充 UU 原值，见深审 §9。
+
+```bash
+node --test test/v11-protocol.test.ts          # 35 消息模式/族守卫/畸形拒绝
+npm run e2e:v11:chromium                        # 真 Xvfb+MIT-SHM Agent + 真 Chromium：WOL 校验/胶囊/幕布回执/4:4:4/截图/HUD 活 QoS/笔迹/剪贴板/VKPlan
 ```

@@ -141,6 +141,11 @@ const state = {
   // v10 (Opus audio/mic + WebGL2 renderer + mobile gamepad/touch/gyro) —
   // bound lazily by bindV10Features(); see the v10 section below.
   v10: null,
+  // v11 flagship (session capsule + Perf HUD Pro + multi-monitor/PiP +
+  // drop/paste + touch gamepad studio/pen) — bound lazily by
+  // bindV11Features(); see the v11 section below. Also exposed live as
+  // window.__yoyoV11 for inspection/E2E.
+  v11: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -394,6 +399,7 @@ function handleControl(msg) {
       if (state.v3Qos && typeof state.v3Qos.setAbilities === "function") {
         try {
           state.v3Qos.setAbilities(msg.abilities || msg);
+          try { routeV11Message(msg); } catch {}
         } catch (err) {
           console.warn("[v3] capabilities update failed:", err);
         }
@@ -430,6 +436,7 @@ function handleControl(msg) {
       break;
     case "display.info":
       if (state.drawers) state.drawers.setDisplays(msg.displays || [], msg.current ?? 0);
+      try { routeV11Message(msg); } catch {}
       break;
     case "clipboard.sync":
       if (state.drawers) state.drawers.setRemoteClipboard(msg.text || "");
@@ -748,6 +755,11 @@ function handleControl(msg) {
       }
       break;
     default:
+      // v11 flagship routing: media.qos.stats / media.color.config /
+      // media.quirks.report / privacy.curtain.state / healthd.status /
+      // session.window.list.res / clip.* -> Perf HUD Pro, capsule,
+      // multi-monitor and drop/paste widgets (see routeV11Message).
+      if (routeV11Message(msg)) break;
       if (state.rtc && state.rtc.handleSignal(msg)) break;
       break;
   }
@@ -984,6 +996,8 @@ function onSessionStarted(session) {
   // UDP WebRTC P2P offer (ICE config fetched with the bearer token).
   try { bindV10Features(); } catch (err) { console.warn("[v10] bind failed:", err); }
   try { startV10AutoP2p(); } catch (err) { console.warn("[v10] auto P2P failed:", err); }
+  // v11: (re)bind flagship capsule/HUD/multi-mon/touch widgets for this room.
+  try { bindV11Features(); } catch (err) { console.warn("[v11] bind failed:", err); }
   if (!sessionTimer) sessionTimer = setTimeout(tickSession, 1000);
   updateStatsPanel();
 }
@@ -1026,6 +1040,7 @@ function endSessionLocal(reason) {
   }
   if (state.rtc) state.rtc.close();
   teardownV10Session();
+  try { teardownV11Session(); } catch {}
   if (state.v9) {
     try {
       if (state.v9.webrtc && typeof state.v9.webrtc.close === "function") state.v9.webrtc.close();
@@ -1062,6 +1077,9 @@ function recordFrameMetrics(wireBytes, decodeMs, codecLabel) {
   state.lastCodec = codecLabel || state.lastCodec;
   // v10 telemetry: count decoded video frames + last codec/size live.
   try { noteV10Frame(state._v10FrameSource || "ws", state.lastCodec); } catch {}
+  // v11 telemetry: feed local decode/FPS/RTT stats into Perf HUD Pro +
+  // the capsule telemetry pill (throttled inside noteV11LocalSample).
+  try { noteV11LocalSample(false); } catch {}
   els.statsFps.textContent = `${state.fpsWindow.length} fps`;
   updateStatsPanel();
   if (state.hud) {
@@ -4243,6 +4261,688 @@ function bindV10Features() {
 // boot
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// v11 flagship session capsule + Perf HUD Pro + multi-monitor/PiP +
+// canvas drop/rich-paste + touch gamepad studio/stylus pen
+// (window.__yoyoV11 live state for inspection/E2E)
+// ---------------------------------------------------------------------------
+//
+// Loading contract (see index.html): v11-flagship-capsule.js /
+// v11-perf-hud-pro.js / v11-multimon-pip.js / v11-touch-gamepad-studio.js
+// are classic UMD scripts loaded BEFORE app.js, so their globals
+// (window.YoYoFlagshipCapsuleV11 / YoYoPerfHudProV11 / YoYoMultiMonPipV11 /
+// YoYoTouchGamepadStudioV11) are normally present already;
+// bindV11Features() still runs lazily + on DOMContentLoaded + bounded
+// poll so happy-dom (which never fetches scripts) degrades silently.
+// Every widget is constructed at most once per session and every DOM /
+// browser-API touchpoint is guarded, so the v1-v10 paths stay untouched
+// when a v11 global or API (MediaRecorder, picture-in-picture,
+// BroadcastChannel, PointerEvent pen, ...) is unavailable.
+
+function ensureV11State() {
+  if (!state.v11) {
+    state.v11 = {
+      capsule: null,
+      perfHud: null,
+      multiMon: null,
+      pip: null,
+      dropPaste: null,
+      touchStudio: null,
+      penBridge: null,
+      lastQos: null,
+      privacyMode: "off",
+      chromaSampling: null,
+      lastQuirks: null,
+      lastHealth: null,
+      lastWindowList: null,
+      touchStudioOpen: false,
+      _touchRoot: null,
+      _pollTimer: null,
+      _lastLocalSampleMs: 0,
+      _boundRoomId: null,
+    };
+  }
+  return state.v11;
+}
+
+/** Expose the live v11 state object as window.__yoyoV11 (same reference). */
+function exposeV11State() {
+  try {
+    const w = typeof window !== "undefined" ? window : globalThis;
+    if (w) w.__yoyoV11 = ensureV11State();
+  } catch {}
+}
+
+/** Outbound bridge for every v11 widget: stamp v/roomId when absent, then send(). */
+function sendV11(msg) {
+  if (!msg || typeof msg !== "object") return;
+  if (msg.v == null) msg.v = 1;
+  if (state.roomId && msg.roomId == null) msg.roomId = state.roomId;
+  send(msg);
+}
+
+/** Keep widget-internal roomIds aligned with the active session room. */
+function sendV11RoomId() {
+  const v11 = state.v11;
+  if (!v11) return;
+  if (state.roomId) {
+    v11._boundRoomId = state.roomId;
+    for (const key of ["capsule", "multiMon", "pip", "dropPaste", "touchStudio", "penBridge"]) {
+      try {
+        const w = v11[key];
+        if (w) w.roomId = state.roomId;
+      } catch {}
+    }
+  }
+  exposeV11State();
+}
+
+function v11SessionEl() {
+  try {
+    return (
+      (typeof document !== "undefined" && document.getElementById("view-session")) ||
+      els.viewSession ||
+      (typeof document !== "undefined" ? document.body : null)
+    );
+  } catch {
+    return null;
+  }
+}
+
+function v11CanvasEl() {
+  try {
+    return els.canvas || (typeof document !== "undefined" ? document.getElementById("remote-canvas") : null);
+  } catch {
+    return null;
+  }
+}
+
+function v11FirstNum() {
+  for (let i = 0; i < arguments.length; i++) {
+    const v = arguments[i];
+    if (typeof v === "number" && isFinite(v)) return v;
+  }
+  return null;
+}
+
+/** Forward a telemetry patch to the capsule pill (no-op when unmounted). */
+function updateV11CapsuleTelemetry(patch) {
+  try {
+    const v11 = state.v11;
+    if (!v11 || !v11.capsule || typeof v11.capsule.updateTelemetry !== "function") return;
+    if (!patch || typeof patch !== "object") return;
+    v11.capsule.updateTelemetry(patch);
+  } catch {}
+}
+
+/** Capsule PiP toggle -> PictureInPictureControllerV11 (real PiP or mini). */
+function toggleV11Pip(next) {
+  try {
+    const pip = state.v11 && state.v11.pip;
+    if (!pip) return false;
+    const active = typeof next === "boolean" ? next : !(pip.state && pip.state !== "inline");
+    let p = null;
+    if (active) {
+      if (typeof pip.toggle === "function") p = pip.toggle();
+      else if (typeof pip.togglePictureInPicture === "function") p = pip.togglePictureInPicture();
+      else if (typeof pip.enter === "function") p = pip.enter();
+    } else if (typeof pip.exitPictureInPicture === "function") {
+      p = pip.exitPictureInPicture();
+    } else if (typeof pip.exitMiniWindow === "function") {
+      p = pip.exitMiniWindow();
+    }
+    if (p && typeof p.catch === "function") p.catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+/**
+ * Flagship session capsule mounted into #view-session. Its protocol
+ * emissions (media.color.config, media.bitrate.set, privacy.curtain.set,
+ * audio.privacy_mute.set, input.fps_lock.set, input.hotkeys.config,
+ * host.power.action, display.topology.apply, ...) flow through sendV11;
+ * screenshot/WebM recording resolve #remote-canvas via canvas/getCanvas;
+ * popout/PiP/gamepad-studio/perf-HUD toggles wire to the widgets below.
+ */
+function bindV11Capsule() {
+  const v11 = state.v11;
+  if (!v11 || v11.capsule) return;
+  const api = typeof window !== "undefined" ? window.YoYoFlagshipCapsuleV11 : null;
+  const Ctor = api && api.FlagshipSessionCapsuleV11;
+  if (typeof Ctor !== "function") return;
+  try {
+    v11.capsule = new Ctor({
+      document: typeof document !== "undefined" ? document : null,
+      window: typeof window !== "undefined" ? window : null,
+      canvas: v11CanvasEl(),
+      getCanvas: () => v11CanvasEl(),
+      send: (msg) => sendV11(msg),
+      viewOnly: !!state.viewOnly,
+      onPopout: (screenId) => {
+        try {
+          const mm = state.v11 && state.v11.multiMon;
+          if (!mm) return;
+          if (typeof mm.popoutMonitor === "function") return mm.popoutMonitor(screenId);
+          if (typeof mm.popout === "function") return mm.popout(screenId);
+        } catch {}
+      },
+      onTogglePiP: (next) => { toggleV11Pip(next); },
+      onToggleGamepadStudio: (next) => { toggleV11TouchStudio(next); },
+      onTogglePerfHud: (next) => {
+        try {
+          const hud = state.v11 && state.v11.perfHud;
+          if (!hud) return;
+          if (typeof hud.setExpanded === "function") hud.setExpanded(next);
+          else if (typeof hud.toggleExpanded === "function") hud.toggleExpanded(next);
+        } catch {}
+      },
+      onToggleClipboard: (next) => {
+        try {
+          if (next !== false && typeof document !== "undefined") {
+            document.querySelector('[data-drawer="clipboard"]')?.click();
+          }
+        } catch {}
+      },
+      onOpenFileTransfer: () => {
+        try {
+          if (typeof document !== "undefined") {
+            document.querySelector('[data-drawer="files"]')?.click();
+          }
+        } catch {}
+      },
+      onDisconnect: () => {
+        try { endSession(); } catch {}
+      },
+      onScreenshot: () => {},
+      onRecordingChange: () => {},
+      onStateChange: (s) => {
+        try {
+          const v = ensureV11State();
+          if (s && typeof s === "object") {
+            if (typeof s.privacyCurtain === "string") v.privacyMode = s.privacyCurtain;
+            if (typeof s.chroma444 === "boolean") v.chromaSampling = s.chroma444 ? "4:4:4" : "4:2:0";
+          }
+          exposeV11State();
+        } catch {}
+      },
+    });
+    const host = v11SessionEl();
+    if (host && typeof v11.capsule.mount === "function") {
+      try { v11.capsule.mount(host); } catch {}
+    }
+    try {
+      if (typeof v11.capsule.setViewOnly === "function") v11.capsule.setViewOnly(!!state.viewOnly);
+    } catch {}
+  } catch (err) {
+    console.warn("[v11] FlagshipSessionCapsuleV11 unavailable:", err);
+    v11.capsule = null;
+  }
+}
+
+/** Perf HUD Pro: pill + waterfall panel fed by routeV11Message/local samples. */
+function bindV11PerfHud() {
+  const v11 = state.v11;
+  if (!v11 || v11.perfHud) return;
+  const api = typeof window !== "undefined" ? window.YoYoPerfHudProV11 : null;
+  const Ctor = api && api.PerfHudProV11;
+  if (typeof Ctor !== "function") return;
+  try {
+    const host = v11SessionEl();
+    v11.perfHud = new Ctor({
+      doc: typeof document !== "undefined" ? document : null,
+      document: typeof document !== "undefined" ? document : null,
+      window: typeof window !== "undefined" ? window : null,
+      containerEl: host,
+      container: host,
+      onSample: (s) => {
+        try {
+          if (s && typeof s === "object") {
+            updateV11CapsuleTelemetry({
+              rttMs: v11FirstNum(s.networkMs, s.totalMs),
+              fps: v11FirstNum(s.renderFps, s.recvFps),
+              transport: s.transport,
+              lossPct: s.lossPct,
+              codec: s.codec,
+            });
+          }
+        } catch {}
+      },
+    });
+  } catch (err) {
+    console.warn("[v11] PerfHudProV11 unavailable:", err);
+    v11.perfHud = null;
+  }
+}
+
+/**
+ * Multi-monitor popouts + PiP controller + canvas drag-drop/rich-paste.
+ * All three emit protocol messages via their `send` option (sendV11);
+ * drop/paste attaches to #remote-canvas.
+ */
+function bindV11MultiMonPip() {
+  const v11 = state.v11;
+  if (!v11) return;
+  const api = typeof window !== "undefined" ? window.YoYoMultiMonPipV11 : null;
+  if (!api) return;
+  const roomId = state.roomId || "";
+  if (typeof api.MultiMonitorPopoutManagerV11 === "function" && !v11.multiMon) {
+    try {
+      v11.multiMon = new api.MultiMonitorPopoutManagerV11({
+        roomId,
+        send: (msg) => sendV11(msg),
+        onSend: (msg) => sendV11(msg),
+        onEvent: () => {},
+      });
+    } catch (err) {
+      console.warn("[v11] MultiMonitorPopoutManagerV11 unavailable:", err);
+      v11.multiMon = null;
+    }
+  }
+  if (typeof api.PictureInPictureControllerV11 === "function" && !v11.pip) {
+    try {
+      v11.pip = new api.PictureInPictureControllerV11({
+        canvas: v11CanvasEl(),
+        container: els.canvasWrap || v11SessionEl(),
+        documentObj: typeof document !== "undefined" ? document : null,
+        document: typeof document !== "undefined" ? document : null,
+        roomId,
+        send: (msg) => sendV11(msg),
+        onSend: (msg) => sendV11(msg),
+        onEvent: () => {},
+      });
+    } catch (err) {
+      console.warn("[v11] PictureInPictureControllerV11 unavailable:", err);
+      v11.pip = null;
+    }
+  }
+  if (typeof api.CanvasDropAndRichPasteV11 === "function" && !v11.dropPaste) {
+    try {
+      v11.dropPaste = new api.CanvasDropAndRichPasteV11({
+        target: v11CanvasEl(),
+        container: els.canvasWrap || v11SessionEl(),
+        roomId,
+        send: (msg) => sendV11(msg),
+        onSend: (msg) => sendV11(msg),
+        onEvent: () => {},
+      });
+      const canvas = v11CanvasEl();
+      if (canvas && typeof v11.dropPaste.attach === "function") {
+        try { v11.dropPaste.attach(canvas); } catch {}
+      }
+    } catch (err) {
+      console.warn("[v11] CanvasDropAndRichPasteV11 unavailable:", err);
+      v11.dropPaste = null;
+    }
+  }
+}
+/** Touch-studio outbound: gamepad.state / input.* / keymap.vkplan.sync. */
+function routeV11TouchEvent(msg) {
+  try {
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+    if (!state.roomId || state.viewOnly) return;
+    sendV11(msg);
+  } catch {}
+}
+
+/** Pen-bridge outbound: input.pen (mirrors the legacy pen gate above). */
+function routeV11PenEvent(msg) {
+  try {
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+    if (!state.roomId || state.viewOnly) return;
+    sendV11(msg);
+  } catch {}
+}
+
+/** Show/hide the touch gamepad studio overlay (hidden by default). */
+function toggleV11TouchStudio(next) {
+  try {
+    const v11 = ensureV11State();
+    const open = typeof next === "boolean" ? next : !v11.touchStudioOpen;
+    v11.touchStudioOpen = open;
+    if (v11._touchRoot) v11._touchRoot.style.display = open ? "" : "none";
+    exposeV11State();
+    return open;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Touch gamepad studio (mounted into a hidden overlay inside
+ * #canvas-wrap; toggled via the capsule button so the desktop view
+ * stays clean) + stylus/pen bridge on #remote-canvas.
+ */
+function bindV11TouchStudio() {
+  const v11 = state.v11;
+  if (!v11) return;
+  const api = typeof window !== "undefined" ? window.YoYoTouchGamepadStudioV11 : null;
+  if (!api) return;
+  const roomId = state.roomId || "";
+  if (typeof api.TouchGamepadStudioV11 === "function" && !v11.touchStudio) {
+    try {
+      v11.touchStudio = new api.TouchGamepadStudioV11({
+        roomId,
+        onEvent: (msg) => routeV11TouchEvent(msg),
+      });
+      try {
+        const host = els.canvasWrap || v11SessionEl();
+        if (host && typeof document !== "undefined") {
+          let wrap = document.getElementById("v11-touch-studio-root");
+          if (!wrap) {
+            wrap = document.createElement("div");
+            wrap.id = "v11-touch-studio-root";
+            wrap.style.display = "none";
+            wrap.style.position = "absolute";
+            wrap.style.inset = "0";
+            wrap.style.pointerEvents = "none";
+            host.appendChild(wrap);
+          }
+          v11._touchRoot = wrap;
+          if (typeof v11.touchStudio.mount === "function") v11.touchStudio.mount(wrap);
+        }
+      } catch {}
+    } catch (err) {
+      console.warn("[v11] TouchGamepadStudioV11 unavailable:", err);
+      v11.touchStudio = null;
+    }
+  }
+  if (typeof api.StylusPenInputBridgeV11 === "function" && !v11.penBridge) {
+    try {
+      // NOTE: the bridge fires both onPen and onEvent for one message;
+      // wire only onEvent so each input.pen is forwarded exactly once.
+      v11.penBridge = new api.StylusPenInputBridgeV11({
+        roomId,
+        onEvent: (msg) => routeV11PenEvent(msg),
+      });
+      const canvas = v11CanvasEl();
+      if (canvas && typeof v11.penBridge.attach === "function") {
+        try { v11.penBridge.attach(canvas); } catch {}
+      }
+    } catch (err) {
+      console.warn("[v11] StylusPenInputBridgeV11 unavailable:", err);
+      v11.penBridge = null;
+    }
+  }
+}
+/**
+ * Local stats sample (decode/FPS/RTT/bitrate from the WS frame path)
+ * into Perf HUD Pro + the capsule pill. Throttled to 4 Hz unless
+ * forced; called from recordFrameMetrics on every decoded frame.
+ */
+function noteV11LocalSample(force) {
+  try {
+    const v11 = state.v11;
+    if (!v11 || (!v11.perfHud && !v11.capsule)) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - (v11._lastLocalSampleMs || 0) < 250) return;
+    v11._lastLocalSampleMs = nowMs;
+    let bytes = 0;
+    try {
+      for (const b of state.byteWindow || []) bytes += b.bytes || 0;
+    } catch {}
+    const fps = state.fpsWindow ? state.fpsWindow.length : 0;
+    const rtt = typeof state.lastRtt === "number" && state.lastRtt >= 0 ? state.lastRtt : null;
+    let transport = "ws_relay";
+    try {
+      transport =
+        (state.v10 && state.v10.webrtc && state.v10.webrtc.activePath) ||
+        (state.v9 && state.v9.webrtc && state.v9.webrtc.activePath) ||
+        transport;
+    } catch {}
+    const sample = {
+      type: "media.qos.stats",
+      renderFps: fps,
+      recvFps: fps,
+      captureFps: fps,
+      encodeFps: fps,
+      decodeMs: state.lastDecodeMs || 0,
+      bitrateMbps: bytes ? (bytes * 8) / 1000000 : 0,
+      codec: state.lastCodec || undefined,
+      transport,
+    };
+    if (rtt !== null) {
+      sample.rttMs = rtt;
+      sample.networkMs = rtt;
+    }
+    v11.lastQos = sample;
+    try {
+      if (v11.perfHud && typeof v11.perfHud.pushSample === "function") {
+        v11.perfHud.pushSample(sample);
+      }
+    } catch {}
+    updateV11CapsuleTelemetry({
+      rttMs: rtt,
+      fps,
+      transport,
+      codec: state.lastCodec,
+    });
+    exposeV11State();
+  } catch {}
+}
+
+/**
+ * Dispatch one inbound v11 control message to the bound widgets.
+ * Returns true when a v11 consumer handled the message. Called from
+ * handleControl's default branch (plus display.info /
+ * capabilities.report) so unknown types still fall through to the
+ * legacy rtc.handleSignal path untouched.
+ */
+function routeV11Message(msg) {
+  try {
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return false;
+    const v11 = state.v11;
+    if (!v11) return false;
+    const t = msg.type;
+    let handled = false;
+    if (t === "media.qos.stats") {
+      v11.lastQos = msg;
+      handled = true;
+      try {
+        if (v11.perfHud && typeof v11.perfHud.handleMessage === "function") {
+          handled = v11.perfHud.handleMessage(msg) || handled;
+        } else if (v11.perfHud && typeof v11.perfHud.pushSample === "function") {
+          v11.perfHud.pushSample(msg);
+        }
+      } catch {}
+      updateV11CapsuleTelemetry({
+        rttMs: v11FirstNum(msg.rttMs, msg.networkMs, msg.latencyMs),
+        fps: v11FirstNum(msg.renderFps, msg.fps, msg.recvFps),
+        transport: msg.transport,
+        lossPct: v11FirstNum(msg.lossPct),
+        codec: msg.codecName || msg.codec,
+      });
+    } else if (t === "media.color.config") {
+      handled = true;
+      v11.chromaSampling = msg.chromaSampling || msg.chroma || v11.chromaSampling;
+      try {
+        if (v11.perfHud && typeof v11.perfHud.handleMessage === "function") {
+          v11.perfHud.handleMessage(msg);
+        }
+      } catch {}
+      updateV11CapsuleTelemetry({
+        codec: msg.codecName || msg.codec,
+        transport: msg.transport,
+      });
+    } else if (t === "media.quirks.report") {
+      v11.lastQuirks = msg;
+      handled = true;
+    } else if (t === "privacy.curtain.state") {
+      v11.privacyMode = msg.mode || msg.state || msg.privacyMode || v11.privacyMode;
+      handled = true;
+    } else if (t === "healthd.status") {
+      v11.lastHealth = msg;
+      handled = true;
+    } else if (t === "session.window.list.res" || t === "session.window.list_received") {
+      handled = true;
+      v11.lastWindowList = msg.windows || msg;
+      try {
+        if (v11.multiMon && typeof v11.multiMon.handleWindowList === "function") {
+          v11.multiMon.handleWindowList(msg);
+        }
+      } catch {}
+    } else if (t === "capabilities.report") {
+      handled = true;
+      try {
+        if (v11.capsule && typeof v11.capsule.setAbilities === "function") {
+          v11.capsule.setAbilities(msg.abilities || msg);
+        }
+      } catch {}
+    } else if (t === "display.info") {
+      handled = true;
+      try {
+        if (v11.multiMon && typeof v11.multiMon.setScreens === "function") {
+          v11.multiMon.setScreens(msg.displays || msg.screens || msg);
+        }
+      } catch {}
+    } else if (t === "rtc.stats") {
+      handled = true;
+      try {
+        if (v11.perfHud && typeof v11.perfHud.pushSample === "function") {
+          v11.perfHud.pushSample(msg);
+        }
+      } catch {}
+      updateV11CapsuleTelemetry({
+        rttMs: v11FirstNum(msg.rttMs),
+        fps: v11FirstNum(msg.fps, msg.renderFps),
+        transport: msg.transport || msg.activePath,
+        lossPct: v11FirstNum(msg.lossPct),
+        codec: msg.codec,
+      });
+    } else if (t.startsWith("clip.")) {
+      handled = true;
+      try {
+        if (v11.dropPaste && typeof v11.dropPaste.noteRemoteContent === "function") {
+          v11.dropPaste.noteRemoteContent(msg);
+        }
+      } catch {}
+    }
+    if (handled) exposeV11State();
+    return handled;
+  } catch {
+    return false;
+  }
+}
+
+/** Tear down every v11 widget + overlay; safe to call repeatedly. */
+function teardownV11Session() {
+  try {
+    const v11 = state.v11;
+    if (!v11) return;
+    try {
+      if (v11._pollTimer) {
+        clearTimeout(v11._pollTimer);
+        v11._pollTimer = null;
+      }
+    } catch {}
+    try {
+      if (v11.penBridge && typeof v11.penBridge.detach === "function") v11.penBridge.detach();
+    } catch {}
+    try {
+      if (v11.dropPaste && typeof v11.dropPaste.detach === "function") v11.dropPaste.detach();
+      else if (v11.dropPaste && typeof v11.dropPaste.destroy === "function") v11.dropPaste.destroy();
+    } catch {}
+    try {
+      if (v11.touchStudio && typeof v11.touchStudio.destroy === "function") v11.touchStudio.destroy();
+    } catch {}
+    try {
+      if (v11._touchRoot && v11._touchRoot.parentNode) {
+        v11._touchRoot.parentNode.removeChild(v11._touchRoot);
+      }
+    } catch {}
+    try {
+      if (v11.pip) {
+        let p = null;
+        if (typeof v11.pip.exitPictureInPicture === "function") p = v11.pip.exitPictureInPicture();
+        else if (typeof v11.pip.exitMiniWindow === "function") p = v11.pip.exitMiniWindow();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      }
+    } catch {}
+    try {
+      if (v11.multiMon) {
+        if (typeof v11.multiMon.teardown === "function") v11.multiMon.teardown();
+        else if (typeof v11.multiMon.destroy === "function") v11.multiMon.destroy();
+      }
+    } catch {}
+    try {
+      if (v11.perfHud && typeof v11.perfHud.destroy === "function") v11.perfHud.destroy();
+    } catch {}
+    try {
+      if (v11.capsule) {
+        if (typeof v11.capsule.destroy === "function") v11.capsule.destroy();
+        else if (v11.capsule && typeof v11.capsule.unmount === "function") v11.capsule.unmount();
+      }
+    } catch {}
+    v11.capsule = null;
+    v11.perfHud = null;
+    v11.multiMon = null;
+    v11.pip = null;
+    v11.dropPaste = null;
+    v11.touchStudio = null;
+    v11.penBridge = null;
+    v11._touchRoot = null;
+    v11.touchStudioOpen = false;
+    v11._boundRoomId = null;
+    v11._lastLocalSampleMs = 0;
+    exposeV11State();
+  } catch {}
+}
+
+function v11AllBound() {
+  const v11 = state.v11;
+  return Boolean(
+    v11 &&
+      v11.capsule &&
+      v11.perfHud &&
+      v11.multiMon &&
+      v11.pip &&
+      v11.dropPaste &&
+      v11.touchStudio &&
+      v11.penBridge
+  );
+}
+
+/**
+ * Idempotent v11 binder. Safe to call repeatedly: each widget
+ * constructs at most once per session, absent globals (happy-dom)
+ * are skipped silently, and roomIds/telemetry stay in sync.
+ */
+function bindV11Features() {
+  ensureV11State();
+  exposeV11State();
+  bindV11Capsule();
+  bindV11PerfHud();
+  bindV11MultiMonPip();
+  bindV11TouchStudio();
+  sendV11RoomId();
+  // Replay the last known QoS sample into a freshly bound Perf HUD.
+  try {
+    const v11 = state.v11;
+    if (v11.lastQos && v11.perfHud && typeof v11.perfHud.pushSample === "function") {
+      v11.perfHud.pushSample(v11.lastQos);
+    }
+  } catch {}
+  // Keep the capsule view-only gate in sync with the session toolbar.
+  try {
+    const cap = state.v11 && state.v11.capsule;
+    if (cap && typeof cap.setViewOnly === "function") cap.setViewOnly(!!state.viewOnly);
+  } catch {}
+  exposeV11State();
+  if (!v11AllBound() && !state.v11._pollTimer) {
+    let attempts = 0;
+    const poll = () => {
+      attempts += 1;
+      bindV11Features();
+      if (v11AllBound() || attempts >= 20) {
+        state.v11._pollTimer = null;
+        return;
+      }
+      state.v11._pollTimer = setTimeout(poll, 250);
+    };
+    state.v11._pollTimer = setTimeout(poll, 250);
+  }
+}
+
 initDeviceGroupsBar();
 bindV3Features();
 bindV6Features();
@@ -4254,9 +4954,11 @@ if (typeof document !== "undefined" && document.addEventListener) {
   document.addEventListener("DOMContentLoaded", () => bindV8Features());
   document.addEventListener("DOMContentLoaded", () => bindV9Features());
   document.addEventListener("DOMContentLoaded", () => bindV10Features());
+  document.addEventListener("DOMContentLoaded", () => bindV11Features());
 }
 renderDeviceGroups();
 
+bindV11Features();
 if (state.token) {
   enterApp();
 } else {

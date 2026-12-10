@@ -39,6 +39,9 @@ import {
 } from "@yoyoremote/protocol";
 
 export type LiveCodec = "h264" | "h265" | "av1";
+/** v11 colour pipeline axes (additive; defaults preserve v10 behaviour). */
+export type LiveChromaSampling = "420" | "444";
+export type LiveBitDepthMinus8 = 0 | 2;
 export type LiveVendor =
   | "software"
   | "nvenc"
@@ -73,7 +76,29 @@ export interface LiveVideoStreamOptions {
   ffmpegPath?: string;
   /** GOP / keyframe interval in frames. Defaults to fps (1s). */
   gop?: number;
+  /**
+   * v11: chroma sampling. Default `"420"` (v10 behaviour). `"444"` on the
+   * software H.264/H.265 encoders selects the 4:4:4 tuple
+   * (`-pix_fmt yuv444p`, `-profile:v high444` for libx264 /
+   * `main444-8` for libx265; see buildLiveFfmpegArgs).
+   */
+  chromaSampling?: LiveChromaSampling;
+  /**
+   * v11: bit depth minus 8 (`0` = 8-bit default, `2` = 10-bit). 10-bit
+   * selects `yuv420p10le` (or `yuv444p10le` combined with 4:4:4) with the
+   * matching high10/main10/main444-10 profile on software encoders.
+   */
+  bitDepthMinus8?: LiveBitDepthMinus8;
+  /**
+   * v11: HDR10 signalling. When true the encoder also emits the exact
+   * `-color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc`
+   * tags and implies a 10-bit pixel format. Default false.
+   */
+  hdr?: boolean;
 }
+
+/** Alias matching the v11 task naming (same options object). */
+export type LiveVideoStreamEncoderOptions = LiveVideoStreamOptions;
 
 export type LiveFrameCallback = (f: LiveEncodedFrame) => void;
 
@@ -111,6 +136,23 @@ export function ffmpegEncoderForLive(codec: LiveCodec, vendor: LiveVendor): stri
 /**
  * Exact ffmpeg argv for the persistent live encode of one codec generation.
  * Raw RGBA in on pipe:0, muxed elementary stream out on pipe:1.
+ *
+ * v11 colour axes (all optional; omitting them yields the exact v10 argv):
+ *   - `chromaSampling: "444"` (software H.264/H.265): `-pix_fmt yuv444p`
+ *     (`yuv444p10le` when also 10-bit) and `-profile:v high444` (libx264)
+ *     / `main444-8|main444-10` (libx265) — mirroring
+ *     `buildChromaHdrFfmpegArgs` in v11-chroma444-abr.ts.
+ *   - `bitDepthMinus8: 2` (or `hdr: true`, which implies 10-bit):
+ *     `-pix_fmt yuv420p10le` with `-profile:v high10` (libx264) /
+ *     `main10` (libx265) on software encoders.
+ *   - `hdr: true`: the exact HDR10 tags `-color_primaries bt2020
+ *     -color_trc smpte2084 -colorspace bt2020nc`.
+ * Colour axes are scoped to the software encoders (libx264/libx265/
+ * libsvtav1, incl. explicit overrides of those names); the HW vendor
+ * branches keep their v10 argv (HW surfaces derive format/profile from
+ * the driver, and HW H.264 4:4:4 is pruned at negotiation time).
+ * Software AV1 (SVT) has no 4:4:4 encode, so 444 is ignored there while
+ * 10-bit/HDR (`yuv420p10le` + tags) still applies.
  */
 export function buildLiveFfmpegArgs(opts: {
   codec: LiveCodec;
@@ -121,9 +163,17 @@ export function buildLiveFfmpegArgs(opts: {
   fps: number;
   bitrateKbps: number;
   gop: number;
+  chromaSampling?: LiveChromaSampling;
+  bitDepthMinus8?: LiveBitDepthMinus8;
+  hdr?: boolean;
 }): string[] {
   const { codec, vendor, width, height, fps, bitrateKbps, gop } = opts;
   const enc = opts.encoder ?? ffmpegEncoderForLive(codec, vendor);
+  const is444 = opts.chromaSampling === "444";
+  const is10 = opts.bitDepthMinus8 === 2 || opts.hdr === true;
+  const hdrTags: string[] = opts.hdr === true
+    ? ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
+    : [];
   const args: string[] = [
     "-hide_banner", "-loglevel", "error",
     "-f", "rawvideo", "-pix_fmt", "rgba",
@@ -133,23 +183,36 @@ export function buildLiveFfmpegArgs(opts: {
   ];
 
   if (enc === "libx264") {
+    const profile = is444 ? "high444" : is10 ? "high10" : "baseline";
+    const pixFmt = is444
+      ? is10 ? "yuv444p10le" : "yuv444p"
+      : is10 ? "yuv420p10le" : "yuv420p";
     args.push(
       "-preset", "ultrafast", "-tune", "zerolatency",
-      "-profile:v", "baseline",
+      "-profile:v", profile,
       "-g", String(gop), "-bf", "0",
       // repeat-headers: SPS/PPS precede every IDR AU (WebCodecs-ready).
       // slices=1: single slice NAL per picture -> unambiguous AU split.
       "-x264-params", "repeat-headers=1:scenecut=0:slices=1:open-gop=0",
-      "-b:v", `${bitrateKbps}k`, "-pix_fmt", "yuv420p",
+      "-b:v", `${bitrateKbps}k`, "-pix_fmt", pixFmt,
+      ...hdrTags,
       "-f", "h264", "pipe:1",
     );
   } else if (enc === "libx265") {
+    const profile = is444
+      ? is10 ? "main444-10" : "main444-8"
+      : is10 ? "main10" : null;
+    const pixFmt = is444
+      ? is10 ? "yuv444p10le" : "yuv444p"
+      : is10 ? "yuv420p10le" : "yuv420p";
     args.push(
       "-preset", "ultrafast", "-tune", "zerolatency",
       "-forced-idr", "1",
+      ...(profile ? ["-profile:v", profile] : []),
       "-x265-params",
       `keyint=${gop}:min-keyint=${gop}:bframes=0:repeat-headers=1:scenecut=0`,
-      "-b:v", `${bitrateKbps}k`, "-pix_fmt", "yuv420p",
+      "-b:v", `${bitrateKbps}k`, "-pix_fmt", pixFmt,
+      ...hdrTags,
       "-f", "hevc", "pipe:1",
     );
   } else if (enc === "libsvtav1") {
@@ -157,7 +220,8 @@ export function buildLiveFfmpegArgs(opts: {
       "-preset", "12", "-crf", "40",
       "-g", String(gop),
       "-svtav1-params", `intra-period=${gop}:hierarchical-levels=0:lookahead=0:pred-struct=1`,
-      "-pix_fmt", "yuv420p",
+      "-pix_fmt", is10 ? "yuv420p10le" : "yuv420p",
+      ...hdrTags,
       "-f", "ivf", "pipe:1",
     );
   } else if (vendor === "nvenc") {
@@ -272,8 +336,13 @@ export class LiveVideoStreamEncoder {
   readonly width: number;
   readonly height: number;
   readonly fps: number;
-  readonly bitrateKbps: number;
+  /** Mutable via switchCodec()/reconfigure() (respawns ffmpeg). */
+  bitrateKbps: number;
   readonly roomId: string;
+  /** v11 colour tuple actually in effect (defaults: 420 / 8-bit / no HDR). */
+  chromaSampling: LiveChromaSampling;
+  bitDepthMinus8: LiveBitDepthMinus8;
+  hdr: boolean;
 
   private codec: LiveCodec;
   private vendor: LiveVendor;
@@ -303,6 +372,9 @@ export class LiveVideoStreamEncoder {
     this.roomId = opts.roomId ?? "v10-live-codec-room";
     this.gop = opts.gop ?? this.fps;
     this.ffmpegPath = opts.ffmpegPath ?? "ffmpeg";
+    this.chromaSampling = opts.chromaSampling === "444" ? "444" : "420";
+    this.bitDepthMinus8 = opts.bitDepthMinus8 === 2 ? 2 : 0;
+    this.hdr = opts.hdr === true;
   }
 
   get currentCodec(): LiveCodec { return this.codec; }
@@ -315,6 +387,10 @@ export class LiveVideoStreamEncoder {
       vendor: this.vendor,
       encoder: this.encoderOverride ?? ffmpegEncoderForLive(this.codec, this.vendor),
       width: this.width, height: this.height, fps: this.fps,
+      bitrateKbps: this.bitrateKbps,
+      chromaSampling: this.chromaSampling,
+      bitDepthMinus8: this.bitDepthMinus8,
+      hdr: this.hdr,
       framesPushed: this.framesPushed,
       framesEmitted: this.framesEmitted,
       keyframesEmitted: this.keyframesEmitted,
@@ -343,6 +419,9 @@ export class LiveVideoStreamEncoder {
       codec: this.codec, vendor: this.vendor, encoder: this.encoderOverride,
       width: this.width, height: this.height, fps: this.fps,
       bitrateKbps: this.bitrateKbps, gop: this.gop,
+      chromaSampling: this.chromaSampling,
+      bitDepthMinus8: this.bitDepthMinus8,
+      hdr: this.hdr,
     });
     try {
       this.proc = spawn(this.ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"] });
@@ -418,18 +497,38 @@ export class LiveVideoStreamEncoder {
    */
   async switchCodec(
     codec: LiveCodec | string,
-    opts: { vendor?: LiveVendor | string; encoder?: string } = {},
+    opts: {
+      vendor?: LiveVendor | string;
+      encoder?: string;
+      /** v11 colour axes; omitted axes keep the current values. */
+      chromaSampling?: LiveChromaSampling;
+      bitDepthMinus8?: LiveBitDepthMinus8;
+      hdr?: boolean;
+      bitrateKbps?: number;
+    } = {},
   ): Promise<void> {
     const next = normCodec(codec);
     const nextVendor = opts.vendor ? normVendor(String(opts.vendor)) : this.vendor;
     const nextEncoder = opts.encoder;
-    if (next === this.codec && nextVendor === this.vendor && nextEncoder === this.encoderOverride && this.proc) {
+    const nextChroma = opts.chromaSampling ?? this.chromaSampling;
+    const nextDepth = opts.bitDepthMinus8 ?? this.bitDepthMinus8;
+    const nextHdr = opts.hdr ?? this.hdr;
+    const nextBitrate = opts.bitrateKbps ?? this.bitrateKbps;
+    if (next === this.codec && nextVendor === this.vendor && nextEncoder === this.encoderOverride &&
+        nextChroma === this.chromaSampling && nextDepth === this.bitDepthMinus8 &&
+        nextHdr === this.hdr && nextBitrate === this.bitrateKbps && this.proc) {
       return;
     }
     // Capture the old generation's splitter so its tail AU still emits
     // under the OLD codec, not the new one.
     const oldCodec = this.codec;
     const oldSplitter = this.splitter;
+    // Publish the new tuple BEFORE draining: a frame pushed mid-drain
+    // respawns via ensureProc() and must already see the new settings.
+    this.chromaSampling = nextChroma;
+    this.bitDepthMinus8 = nextDepth;
+    this.hdr = nextHdr;
+    this.bitrateKbps = nextBitrate;
     await this.drainAndStopChild();
     this.codec = next;
     this.vendor = nextVendor;
@@ -457,6 +556,32 @@ export class LiveVideoStreamEncoder {
       }
     }
     this.ensureProc();
+  }
+
+  /**
+   * v11: reconfigure the live tuple (codec/vendor/encoder and/or the
+   * 4:4:4 / 10-bit / HDR colour axes / bitrate) in place. No-op when the
+   * requested tuple already matches a running generation; otherwise the
+   * old generation drains and a fresh keyframe-first generation starts.
+   * Omitted fields keep their current values.
+   */
+  async reconfigure(opts: {
+    codec?: LiveCodec | string;
+    vendor?: LiveVendor | string;
+    encoder?: string;
+    chromaSampling?: LiveChromaSampling;
+    bitDepthMinus8?: LiveBitDepthMinus8;
+    hdr?: boolean;
+    bitrateKbps?: number;
+  } = {}): Promise<void> {
+    await this.switchCodec(opts.codec ?? this.codec, {
+      vendor: opts.vendor,
+      encoder: opts.encoder,
+      chromaSampling: opts.chromaSampling,
+      bitDepthMinus8: opts.bitDepthMinus8,
+      hdr: opts.hdr,
+      bitrateKbps: opts.bitrateKbps,
+    });
   }
 
   /** Flush remaining buffered access unit, if any (call before stop). */

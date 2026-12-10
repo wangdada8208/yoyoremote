@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/v6-uu.css" />
   <link rel="stylesheet" href="/v8-styles.css" />
   <link rel="stylesheet" href="/v9-styles.css" />
+  <link rel="stylesheet" href="/v11-styles.css" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 </head>
 <body>
@@ -734,6 +735,15 @@
   <script src="/v10-webgl2-renderer.js"></script>
   <script src="/v10-mobile-gamepad.js"></script>
   <script type="module" src="/v8-pro-controls.js"></script>
+  <!-- v11 UMD studios (classic scripts): window.YoYoFlagshipCapsuleV11 /
+       YoYoPerfHudProV11 / YoYoMultiMonPipV11 / YoYoTouchGamepadStudioV11.
+       Plain classic scripts (no defer) so their globals land BEFORE
+       app.js below; app.js still binds them lazily/guarded so happy-dom
+       (which never fetches them) degrades silently. -->
+  <script src="/v11-flagship-capsule.js"></script>
+  <script src="/v11-perf-hud-pro.js"></script>
+  <script src="/v11-multimon-pip.js"></script>
+  <script src="/v11-touch-gamepad-studio.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

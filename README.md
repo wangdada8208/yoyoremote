@@ -1,8 +1,8 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# YoYoRemote v10（真 UDP WebRTC DTLS-SCTP + 内嵌 RFC 5766 TURN + C11 N-API 原生核 + 持久 ffmpeg/WebCodecs/WebGL2 HDR 全栈直播）
+# YoYoRemote v11 Ceiling Edition（真 4:4:4/HDR 色彩协商 + 五级 glass-to-glass QoS + Healthd 隐私恢复 + Wacom 笔压 + SHA-256 富剪贴板/N=4 并行传输 + 旗舰胶囊/HUD-Pro/触控工作室，叠加 v10 真 UDP WebRTC DTLS-SCTP 全栈）
 
-> **免费开源、默认零知识端到端加密、零构建浏览器 / PWA 直连的高性能远程桌面平台** —— 基于对网易 **UU 远程 4.50** 的完整 REA（`reverse-engineer-anything`）深度逆向审计（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md)：**84 个 REA `evidence_id`，横跨 29 个 UU 二进制/工件**，12 份子系统证据报告合成），以 clean-room 方式 1:1 复刻 UU 的契约面（动词、状态机、字段语汇与端点形状），并在零信任安全、舰队运维、文件/终端内核与插件生态上**全面超越 UU 本身及其全部竞品**（RustDesk OSS/Pro、Parsec、Sunshine+Moonlight、AnyDesk、ToDesk）。v10 在 v9 全栈之上落地 **真 UDP WebRTC（`werift` Agent ↔ 浏览器 `RTCPeerConnection`）**、**内嵌 RFC 5766 UDP TURN 中继服务器**、**编译 C11 N-API 原生核三件套**与 **持久 `ffmpeg` H.264/H.265/AV1 直播 + WebGL2 HDR10/HLG ACES 渲染**（协议规范见 [`docs/protocol-spec.md`](docs/protocol-spec.md) §8）。
+> **免费开源、默认零知识端到端加密、零构建浏览器 / PWA 直连的高性能远程桌面平台** —— 基于对网易 **UU 远程 4.50** 的完整 REA（`reverse-engineer-anything`）深度逆向审计（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md)：**84 个 REA `evidence_id`，横跨 29 个 UU 二进制/工件**，12 份子系统证据报告合成），以 clean-room 方式 1:1 复刻 UU 的契约面（动词、状态机、字段语汇与端点形状），并在零信任安全、舰队运维、文件/终端内核与插件生态上**全面超越 UU 本身及其全部竞品**（RustDesk OSS/Pro、Parsec、Sunshine+Moonlight、AnyDesk、ToDesk）。v10 在 v9 全栈之上落地 **真 UDP WebRTC（`werift` Agent ↔ 浏览器 `RTCPeerConnection`）**、**内嵌 RFC 5766 UDP TURN 中继服务器**、**编译 C11 N-API 原生核三件套**与 **持久 `ffmpeg` H.264/H.265/AV1 直播 + WebGL2 HDR10/HLG ACES 渲染**（协议规范见 [`docs/protocol-spec.md`](docs/protocol-spec.md) §8）。v11 Ceiling Edition 在此之上新增 **35 种控制面消息（六大族）**、**真 4:4:4/10-bit HDR 色彩协商**、**五级 QoS 活遥测 + 60fps 火花线 HUD-Pro**、**Healthd 拥有的隐私幕布崩溃恢复**、**全保真 Wacom 笔压**、**SHA-256 富剪贴板 + N=4 并行分块传输**与**旗舰会话胶囊**（深审与 Parity/Surpass 矩阵见 [`docs/re-deep-audit-v11.md`](docs/re-deep-audit-v11.md)，协议规范 §9）。
 
 ---
 
@@ -20,6 +20,14 @@
 
 每项突破均有 REA 证据锚（[`docs/re-deep-audit-v8.md`](docs/re-deep-audit-v8.md) §0/§1，84 个 `evidence_id`；v9 传输/编解码/托盘/SLA 见 [`docs/re-deep-audit-v9.md`](docs/re-deep-audit-v9.md) §1–§4）：
 
+- **v11 Ceiling Edition 天花板能力（[`docs/re-deep-audit-v11.md`](docs/re-deep-audit-v11.md) 八支柱深审；35 消息六族规范 [`docs/protocol-spec.md`](docs/protocol-spec.md) §9，运行时守卫见 [`packages/protocol/src/v11-types.ts`](packages/protocol/src/v11-types.ts)）：
+  - **真 4:4:4 + 10-bit HDR 协商**：UU 同款元组 `(codec, chromaSampling, bitDepthMinus8, hdr, colorEncoding, pixelFormat)` + 显式 `hdrMeta` 结构（深度以 bit_depth−8 传输、轴变重启编码器、静默降采样即丢帧）；`media.color.config` / `media.bitrate.set`（`min≤start≤max≤probe` 窗 + GCC 梯度/压力/AIMD 控制器）/ `media.quirks.report`（ConfigUtils 正则匹配 + 指纹缓存，软件探针永不污染硬件缓存）。
+  - **🚀 五级 QoS + 60fps 火花线 Perf HUD-Pro**（UU 仅数字对话框）：Agent 每秒推送 `media.qos.stats`（capture/encode/pacer/network/decode/render 六段位 × avg/p50/p90/p99 + 四路 FPS + FEC 回收/丢失）；[`v11-perf-hud-pro.js`](apps/controller/v11-perf-hud-pro.js) 以 120 样本环形缓冲做瀑布图 + 双火花线 + 瓶颈裁决（excellent/good/degraded/critical）。
+  - **🚀 旗舰会话胶囊 + 本地截图/录制**（UU 无 WebM 录制/截图）：可停靠悬浮胶囊（显示/画质/隐私音频/专业输入/捕获工具五组动作、只读硬门）；画布一键 **PNG 截图** + `canvas.captureStream` **WebM 本地录制**；HTTP 面 `GET /api/health` 增 `v11:true`、`GET /api/v1/v11/capabilities` 公开 23 项能力矩阵、`POST /api/v1/devices/:id/wol` 校验并排队真实魔术包。
+  - **隐私幕布 + Healthd 守护恢复（🚀 超越 UU 尽力恢复）**：`privacy.curtain.set/state`（off/normal 捕获排除覆盖/enhanced 物理关屏回退）由 **HealthdWatchdog 拥有崩溃还原**——宿主崩溃后确定性重放/回滚并以 `healthd.status.privacyRestored` 上报；拓扑应用/虚拟显示创建删除、电源六动作、真实 102B WoL 魔术包齐备。
+  - **🚀 全保真 Wacom 笔压（UU 4.50 每一层均无笔路径）**：`input.pen`（pressure 0..1 + 8192 级、tiltX/Y ±90、twist、笔杆/橡皮、悬停）经 [`StylusPenInputBridgeV11`](apps/controller/v11-touch-gamepad-studio.js) 由真 `pointerType==="pen"` 事件或 `simulatePen()` 驱动；另有 FPS 相对锁（s16 ±32767 + 灵敏度/曲线/聚合）、热键透传 + 防卡键三联、宏、多点触控与 VKPlan 同步。
+  - **🚀 SHA-256 富剪贴板 + N=4 并行分块传输（超越 UU 标志抑制/串行 FTP）**：多格式 `format_list/ask/confirm/block` + 文本快速路径 `clip.text_change`，每负载 SHA-256 内容哈希回声去重（重编码后仍成立）；画布 OLE 拖放 `file.ole_drop`；`file.parallel.*` 默认 4 并发 × 256 KiB、逐片校验 + 位图续传。音频侧显式 `audio.privacy_mute.set`（UU 无此开关）+ DSP 配置 + 路由场景（含逐应用混音）；会话侧 `session.window.list[.res]/capture` 单窗 RemoteApp。
+  - **触控游戏工作室 + 多屏弹出/PiP**：[`v11-touch-gamepad-studio.js`](apps/controller/v11-touch-gamepad-studio.js) 五预设（`xbox/ps5/fps_touch/moba_touch/rpg_touch`）+ 编辑器 + VKPlan 导出/云同步；[`v11-multimon-pip.js`](apps/controller/v11-multimon-pip.js) 独立多屏弹出窗、真 PiP/迷你窗回退与几何还原。深审总分：**13 项平价、3 项平价+、8 项超越、0 缺口**（[`docs/re-deep-audit-v11.md`](docs/re-deep-audit-v11.md) §8）。
 - **v10 真 UDP WebRTC + 内嵌 TURN + `<5ms` WS 热备**（[`v10-real-webrtc.ts`](packages/agent/src/v10-real-webrtc.ts) / [`v10-turn-server.ts`](packages/server/src/v10-turn-server.ts)，规范 [`docs/protocol-spec.md`](docs/protocol-spec.md) §8.1–§8.3）：
   - **真实 DTLS-SCTP 数据面**：`werift` Agent ↔ 浏览器 `RTCPeerConnection` 走真实 UDP ICE/DTLS 1.2/SCTP（标准 SDP + BUNDLE + trickle ICE，与 Chromium 互通），双通道单 PC：`yoyo-media`（无序、`maxRetransmits:0`，二进制媒体帧）+ `yoyo-ctrl`（有序可靠控制 JSON）。`>16 KiB` 帧经 8 字节 **`YC`** 重组头分片（`u24BE totalLen` + `u16BE chunkIdx` + `u8 frameSeq`，每片 wire ≤16 KiB、载荷 ≤16376 B），接收端乱序重组、16 MiB 上限、5s 装配 TTL——任一 SCTP 消息永不越过对端 `a=max-message-size`。通道未开时同步回退 WS 热备，切换实测记入 `rtc.failover.switchoverMs`（设计目标 `<5ms`）。
   - **内嵌 RFC 5766 UDP4 TURN**（零依赖 `node:dgram`/`node:crypto`，端口经 `YOYO_TURN_PORT` / `EmbeddedTurnServerOptions.port`）：`401` + `REALM`/`NONCE` 挑战 → `HMAC-SHA1` 长期凭证（`MD5(user:realm:credential)`）验签 → `Allocate`/`Refresh`/`CreatePermission`/`ChannelBind`/`Send`/`Data`/`ChannelData` 全面，对称×对称 NAT 亦可自托管中继、零 coturn 依赖；附真实 `TurnUdpClient` 对环。
@@ -195,6 +203,14 @@ npm run e2e:v10:chromium    # werift Agent ↔ 真 Chromium RTCPeerConnection �
 npm run bench:v10           # 原生核微基准（SIMD tile-diff / downscale / XOR-FEC + libopus 编解码）
 ```
 
+### YoYoRemote v11 Quickstart（Ceiling：35 消息/色彩协商/QoS·笔·剪贴板）
+
+```bash
+npm run e2e:v11:chromium    # 真 Xvfb+MIT-SHM Agent ↔ 真 Chromium：v11 capabilities/WoL 校验 + 胶囊/隐私幕布回执/4:4:4/截图 + HUD 活 QoS/笔迹/剪贴板/VKPlan 导出（全程零未捕获异常）
+node --test test/v11-protocol.test.ts   # YRP v11 35 消息模式与六族守卫
+curl -s localhost:8787/api/v1/v11/capabilities   # 23 项天花板能力矩阵
+```
+
 ### 生产级 Docker Compose 一键部署
 
 ```bash
@@ -235,6 +251,8 @@ npm run bench:v9        # v9 弱网 5 档 SLA 基准（LAN/Fiber/4G LTE/Congeste
 npm run build:native        # v10 原生核构建（yoyo_native.node / yoyo_opus.node / yoyo_x11_hid.node → packages/native-core/build/，幂等；缺 gcc/头时警告跳过）
 npm run e2e:v10:chromium    # v10 真 Chromium 端到端（node scripts/v10-real-chromium-e2e.mjs：werift ↔ Chromium RTCPeerConnection、YC 分片重组、双 DC、<5ms WS 热备）
 npm run bench:v10           # v10 原生核基准（node scripts/v10-native-bench.ts：SIMD tile-diff/downscale/XOR-FEC + libopus）
+npm run e2e:v11:chromium    # v11 真 Chromium 端到端（node scripts/v11-real-chromium-e2e.mjs：v11 REST 能力/WoL + 旗舰胶囊/隐私幕布回执/4:4:4/截图 + HUD 活 QoS/笔迹/富剪贴板/VKPlan，叠加全部 v10 真传输检查）
+node --test test/v11-protocol.test.ts   # v11 协议模式测试（35 消息/六族守卫/畸形拒绝）
 npm run tray            # yoyo-tray 原生托盘守护进程（回环控制台 + 8 动作菜单，--no-open/--port/--device-id/--device-name/--help）
 npm run dissect -- --hex <hex>  # YRP 全 13 帧类型二进制抓包解析 CLI
 ```
@@ -252,6 +270,8 @@ yoyoremote/
 │                             #   v7-collab.js, v7-qos-relay.js, v7-replay-ui.js,
 │                             #   v8-bridge.js, v8-file-manager.js, v8-terminal-mux.js, v8-fleet-wall.js, v8-guest-assist.js,
 │                             #   v8-watermark.js, v8-keymap-studio.js, v8-pro-controls.js, v8-styles.css)
+│                             #   + v11 旗舰面：v11-flagship-capsule.js, v11-perf-hud-pro.js, v11-multimon-pip.js,
+│                             #   v11-touch-gamepad-studio.js, v11-styles.css（app.js bindV11Features → window.__yoyoV11）
 ├── packages/
 │   ├── protocol/             # YRP v1–v9 协议类型 + 32B 二进制帧（13 帧型）+ SIMD 脏矩形/分片/E2EE/隧道 + v7/v8/v9 控制面（116 种消息）+ 声明式 codec-policy.json
 │   ├── server/               # 持久化 Store / Auth / SessionPolicyEngine / 滑动窗口限流 / 多节点 RelayPool / 多人房间 / WoL / REST + Prometheus / Hub
@@ -267,10 +287,11 @@ yoyoremote/
 ├── scripts/                  # e2e (v1–v9) / ui-test (v1–v9) / reconnect / benchmark + v9-weaknet-bench（5 档 SLA）/ yrp-dissector（13 帧）/ install-{linux,macos}.sh + install-windows.ps1 一键安装
 ├── test/                     # 57 组单元测试（含 15 个 v8-* 文件 + 13 个 v9-* 文件）
 └── docs/
-    ├── protocol-spec.md      # YRP v1–v9 开放协议完整规范（13 帧 + 46 v8 消息 + 18 v9 消息 + CLI 契约）
+    ├── protocol-spec.md      # YRP v1–v11 开放协议完整规范（13 帧 + 46 v8 消息 + 18 v9 消息 + 35 v11 消息六族（§9） + CLI 契约）
     ├── architecture-v2.md    # 架构基线与线协议契约
     ├── re-deep-audit-v8.md   # UU 远程 4.50 REA 深度审计（84 evidence_id × 29 工件）+ 竞品矩阵
     ├── re-deep-audit-v9.md   # v9 Deep-REA 审计（83 完整 evidence_id + 1 截断 ID）：WebRTC P2P/STUN/TURN、GPU 硬编硬解/HDR、原生托盘/安装器、5 档弱网 SLA
+    ├── re-deep-audit-v11.md  # v11 RE 深审：444/HDR/怪癖/GCC、显示/隐私/WoL/healthd、笔/宏/触控、音频 DSP、富剪贴板/并行传输、多屏/PiP/录制、HUD/胶囊/移动 UI —— 13 平价/3 平价+/8 超越/0 缺口矩阵
     ├── re-deep-audit-v3.md   # UU 远程 4.50 REA 深度逆向能力矩阵审计（v3）
     └── uuremote-analysis.md  # UU 远程二进制证据分析报告
 ```

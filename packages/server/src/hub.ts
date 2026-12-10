@@ -68,6 +68,8 @@ import {
   isSecurityWatermarkConfigMsg,
   isV9MessageType,
   V9_VALIDATORS,
+  isV11ControlMessage,
+  isV11MessageType,
   isGamepadRumbleMsg,
   type GamepadRumbleMsg,
   type V9MessageType,
@@ -163,6 +165,53 @@ const V9_CONTROLLER_MUTATING = new Set<string>([
   "media.hdr.config",
   "media.datachannel.config",
   "host.tray.action",
+]);
+
+/** v11 types the controller originates for the agent (config / command plane). */
+const V11_CONTROLLER_TO_AGENT_TYPES = new Set<string>([
+  "media.color.config",
+  "media.bitrate.set",
+  "display.topology.apply",
+  "display.virtual.create",
+  "display.virtual.remove",
+  "privacy.curtain.set",
+  "host.power.action",
+  "host.wol.send",
+  "input.fps_lock.set",
+  "input.hotkeys.config",
+  "input.kbd.heartbeat",
+  "input.pen",
+  "input.macro.run",
+  "input.multitouch",
+  "keymap.vkplan.sync",
+  "audio.privacy_mute.set",
+  "audio.dsp.config",
+  "audio.route.set",
+  "session.window.list",
+  "session.window.capture",
+  "file.ole_drop",
+]);
+
+/** v11 types the agent originates for the room controller(s) (report plane). */
+const V11_AGENT_TO_CONTROLLER_TYPES = new Set<string>([
+  "media.quirks.report",
+  "media.qos.stats",
+  "privacy.curtain.state",
+  "healthd.status",
+  "session.window.list.res",
+]);
+
+/** v11 types either peer may originate; relayed to the opposite side only. */
+const V11_BIDIRECTIONAL_TYPES = new Set<string>([
+  "clip.format_list",
+  "clip.ask",
+  "clip.confirm",
+  "clip.block",
+  "clip.text_change",
+  "file.parallel.init",
+  "file.parallel.chunk",
+  "file.parallel.ack",
+  "file.parallel.resume",
 ]);
 
 function isV9NatType(v: unknown): v is V9NatType {
@@ -493,6 +542,8 @@ export class RelayHub {
           // Validated agent->controller haptics; invalid copies are dropped
           // here so they never fall through to the unvalidated V2 relay.
           this.relayGamepadRumbleAgent(ws, msg as unknown as Record<string, unknown>);
+        } else if (isV11MessageType(msgType)) {
+          this.onAgentV11Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV9MessageType(msgType)) {
           this.onAgentV9Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV8MessageType(msgType) || msgType === "proc.kill.res" || msgType === "ability.v8.report") {
@@ -649,6 +700,8 @@ export class RelayHub {
           // Validated controller->agent haptics; invalid copies are dropped
           // here so they never fall through to the unvalidated V2 relay.
           this.relayGamepadRumbleController(ws, msg as unknown as Record<string, unknown>);
+        } else if (isV11MessageType((msg as { type?: unknown }).type)) {
+          this.onControllerV11Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV9MessageType((msg as { type?: unknown }).type)) {
           this.onControllerV9Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV8MessageType((msg as { type?: unknown }).type)) {
@@ -1728,6 +1781,50 @@ export class RelayHub {
       }
       return;
     }
+  }
+
+  // --- v11 routing ----------------------------------------------------------
+  // All 35 v11 types are validated via isV11ControlMessage before any relay.
+  // Dispatch intercepts isV11MessageType ahead of the v9/v8/V2 fallbacks, so
+  // a malformed v11 packet is dropped cleanly and never reaches the
+  // unvalidated V2 relay. Direction is enforced per type set:
+  // controller-only -> agent, agent-only -> room members, bidirectional ->
+  // the peer side(s) only (never echoed back to the sender). Sender
+  // membership in the resolved room is required in both directions.
+
+  private onControllerV11Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = String(msg.type ?? "");
+    if (!isV11ControlMessage(msg)) {
+      this.v8Error(ws, ErrorCodes.BAD_REQUEST, `invalid ${type}`);
+      return;
+    }
+    if (!V11_CONTROLLER_TO_AGENT_TYPES.has(type) && !V11_BIDIRECTIONAL_TYPES.has(type)) return; // agent-only report from a controller: drop
+    const state = this.controllers.get(ws) ?? null;
+    if (!state) {
+      this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
+      return;
+    }
+    const room = this.v9RoomFor(msg, { state });
+    if (!room) {
+      this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在");
+      return;
+    }
+    if (!this.rooms.memberOf(room, ws)) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
+      return;
+    }
+    if (room.agent && room.agent !== ws && this.isOpen(room.agent)) {
+      this.send(room.agent as RoleSocket, { ...msg, v: 1, roomId: room.id });
+    }
+  }
+
+  private onAgentV11Message(ws: RoleSocket, msg: Record<string, unknown>) {
+    const type = String(msg.type ?? "");
+    if (!isV11ControlMessage(msg)) return; // drop malformed cleanly (never fall through to V2)
+    if (!V11_AGENT_TO_CONTROLLER_TYPES.has(type) && !V11_BIDIRECTIONAL_TYPES.has(type)) return; // controller-only command from the agent: drop
+    const room = this.v9RoomFor(msg, { agentWs: ws });
+    if (!room || room.agent !== ws) return;
+    this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
   }
 
   private cacheHostTelemetry(type: string, msg: Record<string, unknown>) {

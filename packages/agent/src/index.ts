@@ -212,6 +212,7 @@ import { InterleavedFecCodec } from "./v9-weaknet-harness.ts";
 // ---------------------------------------------------------------------------
 import {
   LiveVideoStreamEncoder,
+  ffmpegEncoderForLive,
   type LiveCodec,
   type LiveEncodedFrame,
 } from "./v10-live-codec-stream.ts";
@@ -221,6 +222,59 @@ import {
   type RtcSignalMsg,
   type IceServerLike,
 } from "./v10-real-webrtc.ts";
+// ---------------------------------------------------------------------------
+// v11 engines (additive; constructed lazily per session so importing this
+// module — and idling with no session — never spawns processes, timers,
+// sockets, or OS display/audio side effects)
+// ---------------------------------------------------------------------------
+import {
+  ColorPipelineNegotiator,
+  GpuQuirkEngine,
+  GccRateController,
+  FiveStageQosTracker,
+  DEFAULT_HDR_META,
+  type NegotiatedColorPipeline,
+  type DeviceFacts,
+} from "./v11-chroma444-abr.ts";
+import {
+  DisplayTopologyManager,
+  PrivacyCurtainController,
+  HealthdWatchdog,
+  WakeOnLanSender,
+  PowerActionController,
+  LinuxXrandrBackend,
+  type PrivacyType,
+} from "./v11-display-privacy-wol.ts";
+import {
+  FpsRelativeMouseEngine,
+  SystemHotkeyRouter,
+  AntiStuckKeyGuard,
+  StylusPenBridge,
+  MacroComboEngine,
+  MultiTouchDispatcher,
+  normalizeVkPlan,
+  type MacroEventV11,
+  type PenEventInputV11,
+} from "./v11-input-pen-macro.ts";
+import {
+  RichClipboardEngine,
+  ParallelChunkedTransferEngine,
+} from "./v11-rich-clipboard-transfer.ts";
+import {
+  AudioDspPipeline,
+  AudioRoutingManager,
+} from "./v11-audio-dsp-routing.ts";
+import {
+  PROTOCOL_VERSION as V11_PROTOCOL_VERSION,
+  isV11MessageType,
+  type V11MediaColorConfigMsg,
+  type V11MediaBitrateSetMsg,
+  type V11MediaQuirksReportMsg,
+  type V11MediaQosStatsMsg,
+  type V11PrivacyCurtainStateMsg,
+  type V11SessionWindowListResMsg,
+  type V11WindowInfo,
+} from "@yoyoremote/protocol";
 
 function log(msg: string) {
   console.log(`[yoyo:${String(Date.now() % 100000).padStart(5, "0")}] ${msg}`);
@@ -544,6 +598,311 @@ let v10IceServers: IceServerLike[] = [];
 let v10IcePolicy: "all" | "relay" = "all";
 /** Guard: v10 audio failure must never break the legacy audio path. */
 let v10AudioFailed = false;
+
+// ---------------------------------------------------------------------------
+// v11 session engines (lazy; null until a session starts — see
+// v11EnsureSessionEngines). Every engine here is dry-run / in-memory by
+// default: no xrandr command runs, no power action executes, no WOL packet
+// leaves the host (unless YOYO_ALLOW_LIVE_POWER=1), and the QoS timer only
+// exists while a session is active. stopSession()/shutdownAgent() tear the
+// whole bundle down (privacy exit, topology restore, key release, audio
+// unmute, timer clear) so no handle can leak across sessions.
+// ---------------------------------------------------------------------------
+
+interface V11SessionEngines {
+  roomId: string;
+  negotiator: ColorPipelineNegotiator;
+  quirkEngine: GpuQuirkEngine;
+  gcc: GccRateController;
+  qosTracker: FiveStageQosTracker;
+  topology: DisplayTopologyManager;
+  privacy: PrivacyCurtainController;
+  healthd: HealthdWatchdog;
+  wol: WakeOnLanSender;
+  power: PowerActionController;
+  fpsMouse: FpsRelativeMouseEngine;
+  hotkeys: SystemHotkeyRouter;
+  keyGuard: AntiStuckKeyGuard;
+  pen: StylusPenBridge;
+  macro: MacroComboEngine;
+  touch: MultiTouchDispatcher;
+  richClip: RichClipboardEngine;
+  parallelXfer: ParallelChunkedTransferEngine;
+  audioDsp: AudioDspPipeline;
+  audioRouting: AudioRoutingManager;
+  /** Negotiated colour tuple, or null until media.color.config arrives. */
+  negotiated: NegotiatedColorPipeline | null;
+  /** clamp(width)x` style last VKPlan + revision (keymap.vkplan.sync). */
+  vkPlan: unknown;
+  vkPlanRevision: number;
+  /** Periodic media.qos.stats emitter (1000 ms while active). */
+  qosTimer: NodeJS.Timeout | null;
+  /** Last frame's capture/encode stage durations for the QoS sample. */
+  lastStages: { captureMs: number; encodeMs: number };
+  /** Wall-clock ms of the last QoS sample (for GCC feedback spacing). */
+  lastQosAtMs: number;
+  /** Live-encoder frame seq last reported to the QoS tracker. */
+  lastLiveSeq: number;
+}
+
+let v11: V11SessionEngines | null = null;
+/** Live-power gate: power actions stay dry-run unless explicitly enabled. */
+const V11_ALLOW_LIVE_POWER = process.env.YOYO_ALLOW_LIVE_POWER === "1";
+
+function v11RoomIdOf(msg: Record<string, unknown>): string {
+  return roomIdOf(msg, session?.id ?? v11?.roomId ?? "default");
+}
+
+function v11DeviceFacts(): DeviceFacts {
+  const enc = hostCapabilities.encoders as unknown as Record<string, unknown>;
+  const adapters = Object.entries(enc)
+    .filter(([k, v]) => k !== "preferred" && v === true)
+    .map(([k]) => k);
+  return {
+    role: "controlled",
+    platform: hostCapabilities.platform,
+    systemVersion: process.version,
+    streamerVersion: AGENT_VERSION,
+    adapters,
+    // caps.ts does not probe GPU model strings; an empty facts set simply
+    // matches no quirk rule (honest "no quirks" report, never a guess).
+    graphicCard: "",
+  };
+}
+
+/** Create the per-session v11 bundle on first use (idempotent per room). */
+function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
+  if (v11 && v11.roomId === roomId) return v11;
+  if (v11) v11TeardownSessionEngines("replaced");
+  try {
+    const displays = listDisplays();
+    const topology = new DisplayTopologyManager({
+      screens: displays.map((d, i) => ({
+        id: String(d.name ?? `screen-${i}`),
+        width: d.width,
+        height: d.height,
+        x: d.x,
+        y: d.y,
+        primary: d.primary,
+        type: "physical" as const,
+      })),
+      // Dry-run xrandr backend: commands are recorded, never spawned.
+      backend: new LinuxXrandrBackend({ dryRun: true }),
+    });
+    topology.savePreConnectSnapshot();
+    const privacy = new PrivacyCurtainController({ topology });
+    const healthd = new HealthdWatchdog({
+      privacyController: privacy,
+      topologyManager: topology,
+      onTeardown: () => {
+        log("[v11-healthd] watchdog teardown: restoring privacy/display state");
+      },
+    });
+    const macro = new MacroComboEngine({
+      onEvent: (ev) => v11ApplyMacroEvent(ev),
+    });
+    const richClip = new RichClipboardEngine({
+      onRemoteApplied: (formatName, data) => {
+        // Keep the legacy clipboard (system tools + memory fallback) in
+        // sync with remotely applied rich content, best-effort.
+        try {
+          if (formatName === "text/plain") clipboard.write(data.toString("utf8"));
+          else if (formatName.startsWith("image/")) {
+            const mime: "image/png" | "image/jpeg" | "image/webp" =
+              formatName === "image/jpeg" ? "image/jpeg" : formatName === "image/webp" ? "image/webp" : "image/png";
+            clipboard.writeImage(mime, data);
+          }
+        } catch {
+          /* legacy clipboard mirror is best-effort */
+        }
+      },
+    });
+    v11 = {
+      roomId,
+      negotiator: new ColorPipelineNegotiator({ mode: "software", vendor: "software" }),
+      quirkEngine: new GpuQuirkEngine(),
+      gcc: new GccRateController({ targetFps: 30 }),
+      qosTracker: new FiveStageQosTracker(),
+      topology,
+      privacy,
+      healthd,
+      wol: new WakeOnLanSender({ dryRun: !V11_ALLOW_LIVE_POWER }),
+      power: new PowerActionController({ dryRun: !V11_ALLOW_LIVE_POWER }),
+      fpsMouse: new FpsRelativeMouseEngine(),
+      hotkeys: new SystemHotkeyRouter(),
+      keyGuard: new AntiStuckKeyGuard(),
+      pen: new StylusPenBridge(),
+      macro,
+      touch: new MultiTouchDispatcher({ maxContacts: 16 }),
+      richClip,
+      parallelXfer: new ParallelChunkedTransferEngine({ root: FILE_ROOT }),
+      audioDsp: new AudioDspPipeline({ sampleRateHz: audioSampleRate, channels: audioChannels }),
+      audioRouting: new AudioRoutingManager(),
+      negotiated: null,
+      vkPlan: null,
+      vkPlanRevision: 0,
+      qosTimer: null,
+      lastStages: { captureMs: 0, encodeMs: 0 },
+      lastLiveSeq: -1,
+      lastQosAtMs: 0,
+    };
+    // Seed the rich clipboard from the legacy system clipboard so a
+    // remote Ask can be answered without a local watcher.
+    try {
+      const localText = clipboard.read();
+      if (localText) richClip.setLocalContent("text/plain", localText);
+    } catch {
+      /* clipboard read is best-effort */
+    }
+    log(`[v11] session engines created for room ${roomId.slice(0, 8)} (privacy=${privacy.getState().effectiveType}, livePower=${V11_ALLOW_LIVE_POWER ? "on" : "dry-run"})`);
+    return v11;
+  } catch (err) {
+    log(`[v11] engine creation failed (${err instanceof Error ? err.message : String(err)}); v1..v10 paths unaffected`);
+    v11 = null;
+    return null;
+  }
+}
+
+/** Emit one media.quirks.report for the current session. */
+function v11SendQuirksReport(eng: V11SessionEngines): void {
+  try {
+    const facts = v11DeviceFacts();
+    const snap = eng.quirkEngine.evaluate(facts);
+    const encoder = v10LiveEncoder?.stats.encoder ?? ffmpegEncoderForLive((session?.codec as LiveCodec) ?? "h264", "software");
+    const matched = snap.matched.length > 0;
+    const msg = {
+      v: 1,
+      type: "media.quirks.report" as const,
+      roomId: eng.roomId,
+      encoder,
+      quirkId: matched ? snap.matched.join(",") : "none",
+      action: matched ? "disable_codec" : "none",
+      codec: session?.codec ?? CODEC,
+      vendor: "software",
+      details: matched
+        ? `quirks matched: ${snap.matched.join(", ")}`
+        : "no quirk rules matched this host",
+      matched,
+      gpuFingerprint: snap.gpuFingerprint,
+      adapterId: 0,
+      quirks: snap.matched.map((id) => ({
+        id,
+        action: (id === "disable_h265_codec" || id === "disable_nvenc_encoder" || id === "disable_amf_encoder" || id === "disable_qsv_encoder"
+          ? "disable_codec"
+          : id === "force_software_encoder" || id === "force_software_decoder"
+            ? "force_software"
+            : "none") as "disable_codec" | "force_software" | "none",
+      })),
+    };
+    send(msg);
+  } catch {
+    /* quirk report is telemetry only */
+  }
+}
+
+/** Emit one media.qos.stats sample (FiveStage snapshot -> v11 wire shape). */
+function v11SendQosStats(eng: V11SessionEngines): void {
+  if (!session || session.id !== eng.roomId) return;
+  try {
+    const rep = qos.report() as unknown as Record<string, number>;
+    const gcc = eng.gcc.getBitRate();
+    const json = eng.qosTracker.toQosStatsJson({
+      timestampMs: Date.now(),
+      codec: session.codec ?? CODEC,
+      transport: v10Peer && v10PeerRoomId === eng.roomId ? "webrtc_dc" : "ws_relay",
+      bitrateBps: gcc.start_bps,
+      jitterMs: typeof rep.jitterMs === "number" ? rep.jitterMs : undefined,
+      rttMs: typeof rep.rttMs === "number" ? rep.rttMs : undefined,
+    });
+    const msg = {
+      ...(json as unknown as V11MediaQosStatsMsg),
+      v: 1,
+      type: "media.qos.stats" as const,
+      roomId: eng.roomId,
+    };
+    send(msg);
+    // Feed the GCC controller a hardware-free feedback sample: the legacy
+    // QoS counters are the only measurements this host actually has.
+    eng.gcc.onFeedback({
+      atMs: Date.now(),
+      sentBps: gcc.start_bps,
+      lostPackets: typeof rep.packetsLost === "number" ? rep.packetsLost : 0,
+      totalPackets: typeof rep.packetsReceived === "number" ? rep.packetsReceived : 0,
+      rttMs: typeof rep.rttMs === "number" ? rep.rttMs : null,
+    });
+    eng.healthd.heartbeat("streamer", session.framesSent, session.seq);
+    eng.lastQosAtMs = Date.now();
+  } catch {
+    /* QoS telemetry must never break the session */
+  }
+}
+
+/** Start the 1000 ms media.qos.stats emitter (idempotent). */
+function v11StartQosTimer(eng: V11SessionEngines): void {
+  if (eng.qosTimer) return;
+  eng.qosTimer = setInterval(() => {
+    if (v11 === eng) v11SendQosStats(eng);
+  }, 1000);
+  eng.qosTimer.unref?.();
+}
+
+/** Stop the QoS timer (session teardown / shutdown). */
+function v11StopQosTimer(eng: V11SessionEngines | null): void {
+  if (eng?.qosTimer) {
+    clearInterval(eng.qosTimer);
+    eng.qosTimer = null;
+  }
+}
+
+/**
+ * Tear down the v11 bundle: stop timers, release every held key/touch,
+ * exit the privacy curtain, restore display topology, unmute host audio,
+ * and close parallel transfers — so zero handles/state leak into the next
+ * session. All steps are best-effort and never throw.
+ */
+function v11TeardownSessionEngines(reason: string): void {
+  const eng = v11;
+  if (!eng) return;
+  v11 = null;
+  v11StopQosTimer(eng);
+  try {
+    eng.macro.abort(`session-end:${reason}`);
+  } catch {
+    /* macro abort is best-effort */
+  }
+  try {
+    eng.keyGuard.releaseAll("disconnect");
+  } catch {
+    /* key release is best-effort */
+  }
+  try {
+    eng.touch.releaseAll();
+  } catch {
+    /* touch release is best-effort */
+  }
+  void (async () => {
+    try {
+      await eng.privacy.exit();
+    } catch {
+      /* privacy exit is best-effort */
+    }
+    try {
+      await eng.topology.restoreOnDisconnect();
+    } catch {
+      /* topology restore is best-effort */
+    }
+  })();
+  try {
+    eng.audioRouting.handleDisconnect();
+  } catch {
+    /* audio unmute is best-effort (guaranteed attempt inside) */
+  }
+  try {
+    eng.parallelXfer.closeAll();
+  } catch {
+    /* transfer close is best-effort */
+  }
+}
 
 function v10LiveCodecOf(codec: string | null | undefined): LiveCodec | null {
   if (codec === "h264" || codec === "h265" || codec === "av1") return codec;
@@ -1243,6 +1602,1024 @@ function handleV9TrayAction(msg: HostTrayActionMsg): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v11 message handlers (additive; handleV11Message is tried before the
+// v1..v10 switch and returns false for anything that is not a v11 type, so
+// legacy behaviour is byte-identical). Every handler is room-scoped to the
+// active session, validates cheaply, and swallows its own errors into a log
+// line — a bad v11 payload can never break the control loop.
+// ---------------------------------------------------------------------------
+
+function v11ModifiersOf(eng: V11SessionEngines): { ctrl: boolean; shift: boolean; alt: boolean; meta: boolean } {
+  const snap = eng.keyGuard.snapshot();
+  const has = (k: string) => snap.modifiers.some((m) => m.toLowerCase() === k);
+  return { ctrl: has("control"), shift: has("shift"), alt: has("alt"), meta: has("meta") };
+}
+
+/** Apply one MacroComboEngine event to the host input adapter. */
+function v11ApplyMacroEvent(ev: MacroEventV11): void {
+  const eng = v11;
+  if (!eng || !session || session.viewOnly) return;
+  const mods = () => v11ModifiersOf(eng);
+  try {
+    switch (ev.action) {
+      case "key_down":
+        if (ev.key) input.apply({ kind: "key.down", code: ev.key, key: ev.key, modifiers: mods() });
+        break;
+      case "key_up":
+        if (ev.key) input.apply({ kind: "key.up", code: ev.key, key: ev.key, modifiers: mods() });
+        break;
+      case "key_tap":
+        if (ev.key) {
+          input.apply({ kind: "key.down", code: ev.key, key: ev.key, modifiers: mods() });
+          input.apply({ kind: "key.up", code: ev.key, key: ev.key, modifiers: mods() });
+        }
+        break;
+      case "combo_press":
+        for (const k of ev.keys ?? []) input.apply({ kind: "key.down", code: k, key: k, modifiers: mods() });
+        break;
+      case "combo_release":
+        for (const k of ev.keys ?? []) input.apply({ kind: "key.up", code: k, key: k, modifiers: mods() });
+        break;
+      case "mouse_down":
+      case "mouse_click": {
+        const st = (input as unknown as { state?: () => Record<string, unknown> }).state?.() as
+          | { mouseX?: number; mouseY?: number }
+          | undefined;
+        const button = ev.button === "right" ? 2 : ev.button === "middle" ? 1 : 0;
+        const x = Math.round(typeof st?.mouseX === "number" ? st.mouseX : capture.width / 2);
+        const y = Math.round(typeof st?.mouseY === "number" ? st.mouseY : capture.height / 2);
+        input.apply({ kind: "mouse.down", button: button as 0 | 1 | 2, x, y });
+        if (ev.action === "mouse_click") input.apply({ kind: "mouse.up", button: button as 0 | 1 | 2, x, y });
+        break;
+      }
+      case "mouse_up": {
+        const st = (input as unknown as { state?: () => Record<string, unknown> }).state?.() as
+          | { mouseX?: number; mouseY?: number }
+          | undefined;
+        const button = ev.button === "right" ? 2 : ev.button === "middle" ? 1 : 0;
+        const x = Math.round(typeof st?.mouseX === "number" ? st.mouseX : capture.width / 2);
+        const y = Math.round(typeof st?.mouseY === "number" ? st.mouseY : capture.height / 2);
+        input.apply({ kind: "mouse.up", button: button as 0 | 1 | 2, x, y });
+        break;
+      }
+      case "wheel": {
+        const st = (input as unknown as { state?: () => Record<string, unknown> }).state?.() as
+          | { mouseX?: number; mouseY?: number }
+          | undefined;
+        const x = Math.round(typeof st?.mouseX === "number" ? st.mouseX : capture.width / 2);
+        const y = Math.round(typeof st?.mouseY === "number" ? st.mouseY : capture.height / 2);
+        input.apply({ kind: "mouse.wheel", deltaX: 0, deltaY: Math.round(ev.deltaY ?? 0), x, y });
+        break;
+      }
+      default:
+        break;
+    }
+  } catch {
+    /* macro event application must never break the control loop */
+  }
+}
+
+/** Apply a negotiated colour tuple + GCC bitrate to the live encoder. */
+function v11ApplyColorToEncoder(eng: V11SessionEngines): void {
+  const neg = eng.negotiated;
+  if (!neg || !v10LiveEncoder) return;
+  void v10LiveEncoder
+    .reconfigure({
+      chromaSampling: neg.chromaSampling,
+      bitDepthMinus8: neg.bitDepthMinus8,
+      hdr: neg.hdr,
+      bitrateKbps: Math.max(200, Math.round(eng.gcc.getBitRate().start_bps / 1000)),
+    })
+    .catch(() => {
+      /* encoder reconfigure is best-effort; capture loop rebuilds anyway */
+    });
+}
+
+function v11HandleColorConfig(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const cfg = msg as unknown as V11MediaColorConfigMsg;
+  const hdrMetaWire = cfg.hdrMeta as unknown as Record<string, unknown> | undefined;
+  const toPair = (p: unknown): [number, number] | undefined => {
+    if (Array.isArray(p) && p.length === 2) return [Number(p[0]), Number(p[1])];
+    if (p && typeof p === "object") {
+      const o = p as Record<string, unknown>;
+      return [Number(o.x ?? 0), Number(o.y ?? 0)];
+    }
+    return undefined;
+  };
+  const hdrMeta = hdrMetaWire
+    ? {
+        red: toPair(hdrMetaWire.red) ?? DEFAULT_HDR_META.red,
+        green: toPair(hdrMetaWire.green) ?? DEFAULT_HDR_META.green,
+        blue: toPair(hdrMetaWire.blue) ?? DEFAULT_HDR_META.blue,
+        whitePoint: toPair(hdrMetaWire.whitePoint) ?? DEFAULT_HDR_META.whitePoint,
+        luminanceMin: Number(hdrMetaWire.luminanceMin ?? DEFAULT_HDR_META.luminanceMin),
+        luminanceMax: Number(hdrMetaWire.luminanceMax ?? DEFAULT_HDR_META.luminanceMax),
+        maxFullFrameLuminance: Number(
+          hdrMetaWire.maxFullFrameLuminance ?? hdrMetaWire.maxContentLightLevel ?? DEFAULT_HDR_META.maxFullFrameLuminance,
+        ),
+        bitsPerColor: (cfg.bitDepthMinus8 === 2 ? 10 : 8) as 8 | 10,
+      }
+    : undefined;
+  const result = eng.negotiator.negotiate({
+    codec: typeof cfg.codec === "string" ? cfg.codec : v10LiveCodecOf(session?.codec) ?? "h264",
+    chromaSampling: cfg.chromaSampling,
+    bitDepthMinus8: cfg.bitDepthMinus8,
+    hdr: cfg.hdr === true,
+    colorEncoding: cfg.colorEncoding,
+    fullRange: cfg.fullRange === true,
+    pixelFormat: cfg.pixelFormat,
+    hdrMeta,
+  });
+  if (!result.ok) {
+    log(`[v11-color] negotiate rejected: ${result.reason}`);
+    return;
+  }
+  eng.negotiated = result.negotiated;
+  for (const w of result.warnings) log(`[v11-color] ${w}`);
+  // Recreate the GCC controller so its byte-factor matches the tuple.
+  eng.gcc = new GccRateController({
+    chromaSampling: result.negotiated.chromaSampling,
+    bitDepthMinus8: result.negotiated.bitDepthMinus8,
+    targetFps: session?.customFps ?? effectivePreset(session?.quality ?? "hd").fps,
+  });
+  v11ApplyColorToEncoder(eng);
+  log(
+    `[v11-color] ${result.negotiated.chromaSampling}/10bit-${result.negotiated.bitDepth}-${result.negotiated.hdr ? "hdr" : "sdr"} ` +
+      `pix=${result.negotiated.ffmpegPixFmt} enc=${result.negotiated.ffmpegEncoder}`,
+  );
+}
+
+function v11HandleBitrateSet(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const cfg = msg as unknown as V11MediaBitrateSetMsg;
+  const num = (v: unknown, fb: number) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fb);
+  eng.gcc.setBitRate({
+    min_bps: Math.round(num(cfg.minBps, eng.gcc.getBitRate().min_bps)),
+    start_bps: Math.round(num(cfg.startBps, eng.gcc.getBitRate().start_bps)),
+    max_bps: Math.round(num(cfg.maxBps, eng.gcc.getBitRate().max_bps)),
+    max_probe_bps: Math.round(num(cfg.maxProbeBps, eng.gcc.getBitRate().max_probe_bps)),
+  });
+  if (session) {
+    session.customBitrateKbps = Math.max(200, Math.round(eng.gcc.getBitRate().start_bps / 1000));
+  }
+  v11ApplyColorToEncoder(eng);
+  log(
+    `[v11-abr] GCC window min=${cfg.minBps} start=${cfg.startBps} max=${cfg.maxBps} ` +
+      `probe=${cfg.maxProbeBps} tier=${cfg.tier ?? "custom"}`,
+  );
+}
+
+function v11HandleFpsLockSet(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const curveWire = String(msg.curve ?? "linear");
+  const curve = curveWire === "exponential" || curveWire === "expo" ? "expo" : curveWire === "custom" ? "custom" : "linear";
+  eng.fpsMouse.setSensitivity(typeof msg.sensitivity === "number" ? msg.sensitivity : 1);
+  if (curve !== "custom") eng.fpsMouse.setCurve(curve);
+  // No public aggregation setter: rebuild the engine with the new flag.
+  eng.fpsMouse = new FpsRelativeMouseEngine({
+    sensitivity: eng.fpsMouse.sensitivity,
+    curve: eng.fpsMouse.curve,
+    aggregation: msg.aggregation === true,
+  });
+  if (msg.enabled === true) eng.fpsMouse.engagePointerLock();
+  else eng.fpsMouse.releasePointerLock();
+  log(`[v11-input] fps_lock enabled=${msg.enabled === true} sens=${eng.fpsMouse.sensitivity} curve=${eng.fpsMouse.curve} agg=${eng.fpsMouse.aggregationEnabled}`);
+}
+
+function v11HandleHotkeysConfig(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  eng.hotkeys.setSendSystemShortcuts(msg.sendSystemShortcuts === true);
+  if (Array.isArray(msg.localExceptions)) {
+    eng.hotkeys.setLocalExceptions((msg.localExceptions as unknown[]).map(String));
+  }
+  const router = new SystemHotkeyRouter({
+    sendSystemShortcuts: msg.sendSystemShortcuts === true,
+    localExceptions: Array.isArray(msg.localExceptions) ? (msg.localExceptions as unknown[]).map(String) : [],
+    unlockChord: typeof msg.unlockCombo === "string" && msg.unlockCombo ? msg.unlockCombo : undefined,
+  });
+  eng.hotkeys = router;
+  log(`[v11-input] hotkeys passthrough=${router.sendSystemShortcutsEnabled} unlock=${router.unlockChord} exceptions=${router.localExceptionChords.length}`);
+}
+
+function v11HandleKbdHeartbeat(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const atMs = typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now();
+  eng.keyGuard.heartbeat(atMs);
+  if (Array.isArray(msg.keysDown)) {
+    for (const k of msg.keysDown as unknown[]) eng.keyGuard.press(String(k), atMs);
+  }
+  const tick = eng.keyGuard.tick(atMs);
+  if (tick) {
+    for (const rel of tick.releases) {
+      input.apply({ kind: "key.up", code: rel.key, key: rel.key, modifiers: v11ModifiersOf(eng) });
+    }
+  }
+}
+
+function v11PenButtonsOf(msg: Record<string, unknown>): { tip: boolean; barrel: boolean; eraser: boolean } {
+  const b = msg.buttons;
+  if (typeof b === "number") {
+    return { tip: (b & 1) !== 0, barrel: (b & 2) !== 0, eraser: (b & 4) !== 0 };
+  }
+  if (b && typeof b === "object") {
+    const o = b as Record<string, unknown>;
+    return { tip: o.tip === true, barrel: o.barrel === true, eraser: o.eraser === true };
+  }
+  return { tip: false, barrel: false, eraser: false };
+}
+
+function v11HandlePen(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng || !session || session.viewOnly) return;
+  const raw: PenEventInputV11 = {
+    x: Number(msg.x),
+    y: Number(msg.y),
+    pressure: typeof msg.pressure === "number" ? msg.pressure : undefined,
+    pressure8192: typeof msg.pressure8192 === "number" ? msg.pressure8192 : undefined,
+    tiltX: typeof msg.tiltX === "number" ? msg.tiltX : undefined,
+    tiltY: typeof msg.tiltY === "number" ? msg.tiltY : undefined,
+    twist: typeof msg.twist === "number" ? msg.twist : undefined,
+    buttons: v11PenButtonsOf(msg),
+    hover: msg.hover === true,
+    contact: typeof msg.pressure === "number" && msg.pressure > 0,
+  };
+  let res;
+  try {
+    res = eng.pen.handle(raw);
+  } catch (err) {
+    log(`[v11-pen] rejected: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  const ev = res.event;
+  const rx = Math.round(ev.xNorm * capture.width);
+  const ry = Math.round(ev.yNorm * capture.height);
+  const button = ev.buttons.barrel ? 2 : 0;
+  if (ev.buttons.tip || ev.phase === "down" || ev.phase === "contact") {
+    input.apply({ kind: "mouse.move", x: rx, y: ry });
+  }
+  if (ev.phase === "down" || (ev.buttons.tip && res.transition.includes("contact"))) {
+    input.apply({ kind: "mouse.down", button: button as 0 | 1 | 2, x: rx, y: ry });
+  } else if (ev.phase === "up" || !ev.buttons.tip) {
+    input.apply({ kind: "mouse.up", button: button as 0 | 1 | 2, x: rx, y: ry });
+  } else {
+    input.apply({ kind: "mouse.move", x: rx, y: ry });
+  }
+  inputCount++;
+}
+
+function v11HandleMacroRun(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng || !session || session.viewOnly) return;
+  const id = String(msg.id ?? "macro");
+  const steps = Array.isArray(msg.steps) ? msg.steps : [];
+  void (async () => {
+    try {
+      await eng.macro.run({ steps }, { triggerKey: typeof msg.triggerKey === "string" ? msg.triggerKey : undefined });
+    } catch (err) {
+      log(`[v11-macro] run ${id} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  })();
+}
+
+function v11HandleMultitouch(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng || !session || session.viewOnly) return;
+  const points = Array.isArray(msg.points) ? msg.points : [];
+  const phaseOf = (p: Record<string, unknown>): string => {
+    const ph = String(p.phase ?? p.action ?? "down");
+    return ph === "down" ? "start" : ph === "up" ? "end" : ph;
+  };
+  let result;
+  try {
+    result = eng.touch.dispatch({
+      kind: "touch_event",
+      points: points.map((p) => {
+        const o = p as Record<string, unknown>;
+        return { ...o, x: Number(o.x), y: Number(o.y), phase: phaseOf(o) };
+      }),
+    });
+  } catch (err) {
+    log(`[v11-touch] rejected: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  for (const c of result.activeContacts) {
+    const rx = Math.round(c.nx * capture.width);
+    const ry = Math.round(c.ny * capture.height);
+    if (c.phase === "start") {
+      input.apply({ kind: "mouse.move", x: rx, y: ry });
+      input.apply({ kind: "mouse.down", button: 0, x: rx, y: ry });
+    } else if (c.phase === "move") {
+      input.apply({ kind: "mouse.move", x: rx, y: ry });
+    } else {
+      input.apply({ kind: "mouse.up", button: 0, x: rx, y: ry });
+    }
+  }
+  inputCount++;
+}
+
+function v11HandleVkplanSync(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const planRaw = (msg.vkPlan ?? msg.plan) as unknown;
+  if (planRaw === undefined || planRaw === null) {
+    log("[v11-keymap] keymap.vkplan.sync without plan payload; ignored");
+    return;
+  }
+  try {
+    const plan = normalizeVkPlan(planRaw);
+    eng.vkPlan = plan;
+    eng.vkPlanRevision = typeof msg.revision === "number" ? msg.revision : eng.vkPlanRevision + 1;
+    log(`[v11-keymap] VKPlan "${plan.name}" (${plan.virtualKeys.length} keys) rev=${eng.vkPlanRevision} planId=${String(msg.planId ?? "")}`);
+  } catch (err) {
+    log(`[v11-keymap] VKPlan rejected: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function v11ClipMimeOf(fmt: unknown): string {
+  if (typeof fmt === "string") return fmt.length > 0 ? fmt : "text/plain";
+  if (fmt && typeof fmt === "object") {
+    const m = (fmt as Record<string, unknown>).mime;
+    if (typeof m === "string" && m.length > 0) return m;
+  }
+  return "text/plain";
+}
+
+function v11SendClipAsk(roomId: string, transferId: string, mime: string): void {
+  send({ v: V11_PROTOCOL_VERSION, type: "clip.ask", roomId, transferId, mime });
+}
+
+function v11HandleClipFormatList(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const formats = Array.isArray(msg.formats) ? msg.formats : [];
+  const mimes = formats.map(v11ClipMimeOf);
+  const transferId = typeof msg.transferId === "string" && msg.transferId ? msg.transferId : `v11-clip-${eng.richClip.stats.blocksReceived + 1}`;
+  eng.richClip.handleFormatList(
+    { kind: "FormatList", formats: mimes },
+    mimes.includes("text/plain") ? "text/plain" : mimes[0],
+  );
+  if (mimes.length > 0) {
+    v11SendClipAsk(roomId, transferId, mimes[0]!);
+  }
+}
+
+function v11HandleClipAsk(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const transferId = String(msg.transferId ?? "");
+  const mime = typeof msg.mime === "string" && msg.mime ? msg.mime : "text/plain";
+  const confirm = eng.richClip.handleAsk({ kind: "Ask", formatName: mime, blockKey: transferId });
+  send({
+    v: V11_PROTOCOL_VERSION,
+    type: "clip.confirm",
+    roomId,
+    transferId,
+    accepted: confirm.err === undefined,
+    blockCount: confirm.blockCount,
+    totalBytes: confirm.totalBytes,
+    sha256: confirm.sha256 || undefined,
+  });
+  if (confirm.err === undefined && confirm.blockCount > 0) {
+    for (const block of eng.richClip.getAllBlocks(transferId)) {
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "clip.block",
+        roomId,
+        transferId,
+        index: block.blockId,
+        mime,
+        dataB64: block.data.toString("base64"),
+        sha256: createHash("sha256").update(block.data).digest("hex"),
+      });
+    }
+  }
+}
+
+function v11HandleClipConfirm(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const transferId = String(msg.transferId ?? "");
+  const accepted = msg.accepted === true;
+  const blockCount = typeof msg.blockCount === "number" ? msg.blockCount : 0;
+  const totalBytes = typeof msg.totalBytes === "number" ? msg.totalBytes : 0;
+  const sha256 = typeof msg.sha256 === "string" ? msg.sha256 : "";
+  const res = eng.richClip.handleConfirm({
+    kind: "Confirm",
+    blockKey: transferId,
+    blockCount,
+    totalBytes,
+    sha256,
+    ...(accepted ? {} : { err: "CB_FAILED" as const }),
+  });
+  if (!res.ok) {
+    log(`[v11-clip] confirm ${transferId} rejected: ${res.error ?? "unknown"}`);
+  }
+}
+
+function v11HandleClipTextChange(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const text = typeof msg.text === "string" ? msg.text : "";
+  const res = eng.richClip.receiveTextChange({ kind: "TextChangeRequest", formatId: 13, text });
+  if (res.applied) {
+    try {
+      clipboard.write(text);
+    } catch {
+      /* legacy mirror is best-effort */
+    }
+    log(`[v11-clip] text_change applied (${text.length} chars)`);
+  }
+}
+
+function v11HandleOleDrop(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const transferId = String(msg.transferId ?? "v11-ole-drop");
+  const filesIn = Array.isArray(msg.files) ? msg.files : [];
+  const names = filesIn.map((f) => {
+    const o = f as Record<string, unknown>;
+    return typeof o.name === "string" ? o.name : "";
+  }).filter((n) => n.length > 0);
+  if (names.length === 0) return;
+  const x = typeof msg.x === "number" ? Math.round(msg.x) : Math.round(capture.width / 2);
+  const y = typeof msg.y === "number" ? Math.round(msg.y) : Math.round(capture.height / 2);
+  eng.richClip.handleFormatList(
+    {
+      kind: "FormatList",
+      formats: names,
+      hasAction: true,
+      oleDrop: {
+        targetX: x,
+        targetY: y,
+        screenId: typeof msg.screenId === "string" ? Number(msg.screenId) || 0 : 0,
+      },
+    },
+    names[0],
+  );
+  v11SendClipAsk(roomId, transferId, names[0]!);
+  log(`[v11-clip] ole_drop ${transferId}: ${names.length} file(s) at ${x},${y}`);
+}
+
+function v11HandleParallelInit(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const transferId = String(msg.transferId ?? "");
+  const fileName = String(msg.fileName ?? "");
+  const sizeBytes = typeof msg.sizeBytes === "number" ? msg.sizeBytes : 0;
+  const chunkSize = typeof msg.chunkSize === "number" && msg.chunkSize > 0 ? Math.round(msg.chunkSize) : undefined;
+  const parallelism = typeof msg.parallelism === "number" ? Math.round(msg.parallelism) : undefined;
+  try {
+    const begun = eng.parallelXfer.beginTransfer(
+      {
+        destPath: fileName,
+        size: sizeBytes,
+        sha256: typeof msg.sha256 === "string" ? msg.sha256 : undefined,
+      },
+      { transferId, chunkSize, concurrency: parallelism },
+    );
+    send({
+      v: V11_PROTOCOL_VERSION,
+      type: "file.parallel.ack",
+      roomId,
+      transferId: begun.transferId,
+      index: -1,
+      receivedBytes: begun.resumeOffset,
+      ok: true,
+      missingChunks: begun.missingChunks,
+      resumed: begun.resumed,
+      totalChunks: begun.totalChunks,
+      chunkSize: begun.chunkSize,
+    });
+  } catch (err) {
+    log(`[v11-file] parallel.init ${transferId} failed: ${err instanceof Error ? err.message : String(err)}`);
+    send({
+      v: V11_PROTOCOL_VERSION,
+      type: "file.parallel.ack",
+      roomId,
+      transferId,
+      index: -1,
+      receivedBytes: 0,
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function v11HandleParallelChunk(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const transferId = String(msg.transferId ?? "");
+  const index = typeof msg.index === "number" ? Math.round(msg.index) : 0;
+  const dataB64 = typeof msg.dataB64 === "string" ? msg.dataB64 : "";
+  const data = Buffer.from(dataB64, "base64");
+  const res = eng.parallelXfer.receiveChunk(
+    transferId,
+    index,
+    data,
+    typeof msg.sha256 === "string" ? msg.sha256 : undefined,
+  );
+  send({
+    v: V11_PROTOCOL_VERSION,
+    type: "file.parallel.ack",
+    roomId,
+    transferId,
+    index,
+    receivedBytes: res.ok ? res.offset + res.length : 0,
+    ok: res.ok,
+    ...(res.ok ? {} : { error: res.error ?? "chunk rejected" }),
+  });
+  if (res.ok && res.complete) {
+    const done = eng.parallelXfer.completeTransfer(transferId);
+    send({
+      v: V11_PROTOCOL_VERSION,
+      type: "file.parallel.ack",
+      roomId,
+      transferId,
+      index: -1,
+      receivedBytes: done.size ?? 0,
+      ok: done.ok,
+      complete: true,
+      sha256: done.sha256,
+      destPath: done.destPath,
+      ...(done.ok ? {} : { error: done.error ?? "complete failed" }),
+    });
+    log(`[v11-file] parallel transfer ${transferId} complete=${done.ok} dest=${done.destPath ?? ""}`);
+  }
+}
+
+function v11HandleParallelResume(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const transferId = String(msg.transferId ?? "");
+  const state = eng.parallelXfer.getTransferState(transferId);
+  send({
+    v: V11_PROTOCOL_VERSION,
+    type: "file.parallel.resume",
+    roomId,
+    transferId,
+    receivedIndexes: state ? Array.from(state.bitmap).flatMap((b, i) => (b ? [i] : [])) : [],
+    receivedBytes: typeof msg.receivedBytes === "number" ? msg.receivedBytes : 0,
+    nextIndex: state ? (state.missingChunks[0] ?? state.totalChunks) : 0,
+    missingChunks: state?.missingChunks ?? [],
+    totalChunks: state?.totalChunks ?? 0,
+  });
+}
+
+function v11HandleWindowList(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const requestId = typeof msg.requestId === "string" ? msg.requestId : undefined;
+  void (async () => {
+    let windows: V11WindowInfo[] = [];
+    try {
+      const wins = await eng.topology.listWindows();
+      windows = wins.map((w) => ({
+        id: String(w.id),
+        title: w.title ?? "",
+        appName: (w as unknown as Record<string, unknown>).appName as string | undefined,
+        pid: (w as unknown as Record<string, unknown>).pid as number | undefined,
+      }));
+    } catch {
+      windows = [];
+    }
+    if (windows.length === 0) {
+      // No window backend on this host: report the displays as windows so
+      // RemoteApp clients still get a usable target list.
+      windows = eng.topology.getScreens().map((s) => ({
+        id: s.id,
+        title: s.displayName,
+        bounds: { x: s.rect.x, y: s.rect.y, width: s.rect.w, height: s.rect.h },
+      }));
+    }
+    const res = {
+      v: 1,
+      type: "session.window.list.res" as const,
+      roomId,
+      windows,
+      ...(requestId ? { requestId } : {}),
+    };
+    send(res as unknown as Record<string, unknown>);
+  })();
+}
+
+function v11HandleWindowCapture(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const windowId = String(msg.windowId ?? "");
+  const mode = msg.mode === "screen" ? "screen" : "window";
+  void (async () => {
+    try {
+      if (mode === "screen") {
+        eng.topology.clearWindowCapture();
+        log(`[v11-window] capture -> screen (activeScreen=${String(msg.activeScreenId ?? "")})`);
+        return;
+      }
+      const res = await eng.topology.setWindowCapture(windowId);
+      log(
+        `[v11-window] capture ${windowId}: mode=${res.mode} fallback=${res.fallback}` +
+          (eng.topology.captureFallbackReason ? ` reason=${eng.topology.captureFallbackReason}` : ""),
+      );
+    } catch (err) {
+      log(`[v11-window] capture failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    void roomId;
+  })();
+}
+
+function v11SendPrivacyState(eng: V11SessionEngines, restored = false): void {
+  const st = eng.privacy.getState();
+  const msg = {
+    v: 1,
+    type: "privacy.curtain.state" as const,
+    roomId: eng.roomId,
+    mode: st.effectiveType,
+    active: st.active,
+    ...(restored ? { restored: true } : {}),
+  };
+  send(msg as unknown as Record<string, unknown>);
+}
+
+function v11HandlePrivacyCurtainSet(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const modeRaw = String(msg.mode ?? "off");
+  const mode: PrivacyType = modeRaw === "normal" || modeRaw === "enhanced" ? modeRaw : "off";
+  void (async () => {
+    try {
+      await eng.privacy.enter(mode);
+    } catch (err) {
+      log(`[v11-privacy] enter(${mode}) failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    v11SendPrivacyState(eng);
+  })();
+}
+
+function v11HandleTopologyApply(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const modeWire = String(msg.mode ?? "single");
+  const screensIn = Array.isArray(msg.screens) ? msg.screens : undefined;
+  try {
+    if (screensIn && screensIn.length > 0) {
+      eng.topology.setScreens(
+        screensIn.map((s, i) => {
+          const o = s as Record<string, unknown>;
+          return {
+            id: String(o.id ?? `screen-${i}`),
+            width: typeof o.width === "number" ? o.width : 1920,
+            height: typeof o.height === "number" ? o.height : 1080,
+            x: typeof o.x === "number" ? o.x : undefined,
+            y: typeof o.y === "number" ? o.y : undefined,
+            primary: o.primary === true,
+            type: "physical" as const,
+          };
+        }),
+      );
+    }
+    if (modeWire === "super_screen") {
+      eng.topology.enterSuperScreen();
+    } else if (modeWire === "multi") {
+      eng.topology.setMode("multi");
+    } else {
+      eng.topology.setMode("single");
+    }
+    if (typeof msg.windowCaptureId === "string" && msg.windowCaptureId) {
+      void eng.topology.setWindowCapture(msg.windowCaptureId);
+    } else if (msg.windowCaptureId === null) {
+      eng.topology.clearWindowCapture();
+    }
+    send({
+      v: V11_PROTOCOL_VERSION,
+      type: "display.topology.state",
+      roomId,
+      mode: eng.topology.getMode(),
+      screens: eng.topology.getScreens().map((s) => ({
+        id: s.id,
+        width: s.width ?? s.rect.w,
+        height: s.height ?? s.rect.h,
+        x: s.rect.x,
+        y: s.rect.y,
+        primary: s.isPrimary,
+        scaleFactor: s.dpiScale,
+      })),
+    });
+    eng.healthd.heartbeat("main_loop");
+  } catch (err) {
+    log(`[v11-display] topology.apply failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function v11HandleVirtualCreate(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  void (async () => {
+    try {
+      const screen = await eng.topology.createVirtualDisplay({
+        width: typeof msg.width === "number" ? msg.width : 1920,
+        height: typeof msg.height === "number" ? msg.height : 1080,
+        refreshHz: typeof msg.refreshRate === "number" ? msg.refreshRate : undefined,
+        ...(typeof msg.virtualId === "string" ? { id: msg.virtualId } : {}),
+        ...(typeof msg.screenId === "string" ? { id: msg.screenId } : {}),
+        ...(typeof msg.edidPreset === "string" ? { displayName: msg.edidPreset } : {}),
+      });
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "display.virtual.created",
+        roomId,
+        screenId: screen.id,
+        virtualId: screen.id,
+        width: screen.width ?? screen.rect.w,
+        height: screen.height ?? screen.rect.h,
+      });
+    } catch (err) {
+      log(`[v11-display] virtual.create failed: ${err instanceof Error ? err.message : String(err)}`);
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "display.virtual.created",
+        roomId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+}
+
+function v11HandleVirtualRemove(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const target = String(msg.virtualId ?? msg.screenId ?? "");
+  void (async () => {
+    try {
+      await eng.topology.removeVirtualDisplay(target);
+      send({ v: V11_PROTOCOL_VERSION, type: "display.virtual.removed", roomId, screenId: target, virtualId: target, ok: true });
+    } catch (err) {
+      log(`[v11-display] virtual.remove ${target} failed: ${err instanceof Error ? err.message : String(err)}`);
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "display.virtual.removed",
+        roomId,
+        screenId: target,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+}
+
+function v11HandlePowerAction(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const actionRaw = String(msg.action ?? "");
+  const confirmed = msg.confirm === true;
+  void (async () => {
+    try {
+      const result = await eng.power.execute(actionRaw as never, { confirmed, dryRun: !V11_ALLOW_LIVE_POWER });
+      log(`[v11-power] ${result.action} status=${result.status} dryRun=${result.dryRun}${result.error ? ` error=${result.error}` : ""}`);
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "host.power.result",
+        roomId,
+        action: result.action,
+        status: result.status,
+        dryRun: result.dryRun,
+        ...(result.error ? { error: result.error } : {}),
+      });
+    } catch (err) {
+      log(`[v11-power] action ${actionRaw} failed: ${err instanceof Error ? err.message : String(err)}`);
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "host.power.result",
+        roomId,
+        action: actionRaw,
+        status: "error",
+        dryRun: !V11_ALLOW_LIVE_POWER,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+}
+
+function v11HandleWolSend(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const roomId = eng.roomId;
+  const mac = String(msg.mac ?? "");
+  void (async () => {
+    try {
+      const result = await eng.wol.send(mac, {
+        broadcast: typeof msg.broadcast === "string" ? msg.broadcast : undefined,
+        port: typeof msg.port === "number" ? msg.port : undefined,
+      });
+      log(`[v11-wol] magic packet -> ${result.normalizedMac} via ${result.broadcast}:${result.port} (${result.bytesSent}B, dryRun=${result.dryRun})`);
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "host.wol.result",
+        roomId,
+        mac: result.normalizedMac,
+        ok: true,
+        dryRun: result.dryRun,
+        bytesSent: result.bytesSent,
+      });
+    } catch (err) {
+      log(`[v11-wol] send to ${mac} failed: ${err instanceof Error ? err.message : String(err)}`);
+      send({
+        v: V11_PROTOCOL_VERSION,
+        type: "host.wol.result",
+        roomId,
+        mac,
+        ok: false,
+        dryRun: !V11_ALLOW_LIVE_POWER,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  })();
+}
+
+function v11HandleAudioPrivacyMute(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const mute = msg.muteHostSpeakers === true;
+  try {
+    if (mute) eng.audioRouting.enableHostMute("privacy_mute.set");
+    else eng.audioRouting.disableHostMute("privacy_mute.set");
+    log(`[v11-audio] privacy mute -> ${mute} (state=${eng.audioRouting.getHostMuteState()})`);
+  } catch (err) {
+    log(`[v11-audio] privacy mute ${mute} failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function v11HandleAudioDspConfig(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const boolOf = (v: unknown, fb: boolean): boolean => (typeof v === "boolean" ? v : fb);
+  const hpf = msg.hpf;
+  eng.audioDsp.setStageEnabled("hpf", typeof hpf === "number" ? hpf !== 0 : boolOf(hpf, true));
+  eng.audioDsp.setStageEnabled("ans", boolOf(msg.ans, true));
+  eng.audioDsp.setStageEnabled("agc", boolOf(msg.agc2, true));
+  eng.audioDsp.setStageEnabled("aec", boolOf(msg.aec, true));
+  eng.audioDsp.setVadEnabled(boolOf(msg.vad, true));
+  eng.audioDsp.setDtxEnabled(boolOf(msg.dtx, true));
+  // FEC is negotiated at the transport layer (v9 FEC codec); record the
+  // intent on the routing manager's Opus profile instead of touching it.
+  eng.audioRouting.setOpusProfile(msg.profile === "music" ? "desktop_music" : "voice_chat");
+  log(`[v11-audio] dsp config applied (profile=${String(msg.profile ?? "")})`);
+}
+
+function v11HandleAudioRouteSet(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  const partial: Record<string, unknown> = {};
+  if (typeof msg.playbackDeviceId === "string") partial.playoutDeviceId = msg.playbackDeviceId;
+  if (typeof msg.captureDeviceId === "string") partial.micCaptureDeviceId = msg.captureDeviceId;
+  if (msg.scene === "privacy") partial.playoutToVirtualMic = true;
+  if (Object.keys(partial).length > 0) {
+    eng.audioRouting.setRouting(partial as never);
+  }
+  if (typeof msg.muteHostSpeakers === "boolean") {
+    try {
+      if (msg.muteHostSpeakers) eng.audioRouting.enableHostMute("audio.route.set");
+      else eng.audioRouting.disableHostMute("audio.route.set");
+    } catch (err) {
+      log(`[v11-audio] route mute failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  log(`[v11-audio] route set scene=${String(msg.scene ?? "default")}`);
+}
+
+/** Returns true when the message was a v11 control message and was handled. */
+function handleV11Message(msg: Record<string, unknown>): boolean {
+  const type = String(msg.type ?? "");
+  if (!isV11MessageType(type)) return false;
+  // Agent receives only the inbound subset; outbound-only types
+  // (media.qos.stats, media.quirks.report, privacy.curtain.state,
+  // session.window.list.res, file.parallel.ack) are produced, not consumed.
+  if (
+    type === "media.qos.stats" ||
+    type === "media.quirks.report" ||
+    type === "privacy.curtain.state" ||
+    type === "session.window.list.res" ||
+    type === "file.parallel.ack" ||
+    type === "healthd.status"
+  ) {
+    return true;
+  }
+  try {
+    switch (type) {
+      case "media.color.config":
+        v11HandleColorConfig(msg);
+        break;
+      case "media.bitrate.set":
+        v11HandleBitrateSet(msg);
+        break;
+      case "display.topology.apply":
+        v11HandleTopologyApply(msg);
+        break;
+      case "display.virtual.create":
+        v11HandleVirtualCreate(msg);
+        break;
+      case "display.virtual.remove":
+        v11HandleVirtualRemove(msg);
+        break;
+      case "privacy.curtain.set":
+        v11HandlePrivacyCurtainSet(msg);
+        break;
+      case "host.power.action":
+        v11HandlePowerAction(msg);
+        break;
+      case "host.wol.send":
+        v11HandleWolSend(msg);
+        break;
+      case "session.window.list":
+        v11HandleWindowList(msg);
+        break;
+      case "session.window.capture":
+        v11HandleWindowCapture(msg);
+        break;
+      case "input.fps_lock.set":
+        v11HandleFpsLockSet(msg);
+        break;
+      case "input.hotkeys.config":
+        v11HandleHotkeysConfig(msg);
+        break;
+      case "input.kbd.heartbeat":
+        v11HandleKbdHeartbeat(msg);
+        break;
+      case "input.pen":
+        v11HandlePen(msg);
+        break;
+      case "input.macro.run":
+        v11HandleMacroRun(msg);
+        break;
+      case "input.multitouch":
+        v11HandleMultitouch(msg);
+        break;
+      case "keymap.vkplan.sync":
+        v11HandleVkplanSync(msg);
+        break;
+      case "clip.format_list":
+        v11HandleClipFormatList(msg);
+        break;
+      case "clip.ask":
+        v11HandleClipAsk(msg);
+        break;
+      case "clip.confirm":
+        v11HandleClipConfirm(msg);
+        break;
+      case "clip.block":
+        break;
+      case "clip.text_change":
+        v11HandleClipTextChange(msg);
+        break;
+      case "file.ole_drop":
+        v11HandleOleDrop(msg);
+        break;
+      case "file.parallel.init":
+        v11HandleParallelInit(msg);
+        break;
+      case "file.parallel.chunk":
+        v11HandleParallelChunk(msg);
+        break;
+      case "file.parallel.resume":
+        v11HandleParallelResume(msg);
+        break;
+      case "audio.privacy_mute.set":
+        v11HandleAudioPrivacyMute(msg);
+        break;
+      case "audio.dsp.config":
+        v11HandleAudioDspConfig(msg);
+        break;
+      case "audio.route.set":
+        v11HandleAudioRouteSet(msg);
+        break;
+      default:
+        break;
+    }
+  } catch (err) {
+    log(`[v11] handler failed for ${type}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return true;
+}
+
 /** Returns true when the message was a v9 control message and was handled. */
 function handleV9Message(msg: Record<string, unknown>): boolean {
   switch (msg.type) {
@@ -1389,6 +2766,25 @@ function applySingleEngineEvent(ev: EngineEvent): void {
 
 function releaseAllHeldInput(reason: string): void {
   v9ReleaseNativeInput(reason);
+  // v11: release macro-held + heartbeat-tracked keys and any active touch
+  // contacts so a disconnect can never strand host input state.
+  try {
+    if (v11) {
+      v11.macro.abort(`release:${reason}`);
+      const guardReleases = v11.keyGuard.releaseAll();
+      for (const rel of guardReleases) {
+        if (rel.kind === "key_up" || rel.kind === "modifier_up") {
+          input.apply({ kind: "key.up", code: rel.key, key: rel.key, modifiers: v11ModifiersOf(v11) });
+        }
+      }
+      const touchCancels = v11.touch.releaseAll();
+      for (const c of touchCancels) {
+        input.apply({ kind: "mouse.up", button: 0, x: Math.round(c.nx * capture.width), y: Math.round(c.ny * capture.height) });
+      }
+    }
+  } catch (err) {
+    log(`[v11-input] release failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
   try {
     const releases = inputModeEngine.handleDisconnect();
     applyEngineEvents(releases);
@@ -2446,6 +3842,9 @@ function connect() {
     } catch {
       /* already releasing in stopSession */
     }
+    // v11: a dropped socket is a session end for the v11 bundle too
+    // (privacy exit, topology restore, audio unmute, timer stop).
+    v11TeardownSessionEngines("disconnected");
     stopSession("disconnected");
     if (shuttingDown) return;
     if (code === 4001) {
@@ -2543,7 +3942,13 @@ function handleTunnelFrame(frame: ReturnType<typeof decodeMediaFrame>) {
 // ---------------------------------------------------------------------------
 
 function handleMessage(msg: Record<string, unknown>) {
-  // v9 control plane first: additive types never shadow v1..v8 cases below.
+  // v11 control plane first: additive types never shadow v1..v10 cases below.
+  try {
+    if (handleV11Message(msg)) return;
+  } catch (err) {
+    log(`[v11] handler failed for ${String(msg.type ?? "?")}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // v9 control plane next: additive types never shadow v1..v8 cases below.
   try {
     if (handleV9Message(msg)) return;
   } catch (err) {
@@ -3746,6 +5151,18 @@ function startSession(roomId: string, quality: Quality) {
       }
     })();
   }
+  // v11: create the per-session engine bundle + start periodic QoS and
+  // emit the quirk report. Fully guarded: a v11 failure must never break
+  // session start (v1..v10 behaviour above/below is untouched).
+  try {
+    const eng11 = v11EnsureSessionEngines(roomId);
+    if (eng11) {
+      v11SendQuirksReport(eng11);
+      v11StartQosTimer(eng11);
+    }
+  } catch (err) {
+    log(`[v11] session start wiring failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
   restartCaptureTimer();
 }
 
@@ -3800,6 +5217,10 @@ function stopSession(reason: string) {
   // v10: stop persistent live encoder + real Opus engine + real WebRTC
   // peer for this room (zero orphan ffmpeg / leaked UDP sockets).
   v10TeardownSessionEngines();
+  // v11: stop QoS timer, release held keys/touch, exit privacy curtain,
+  // restore display topology, unmute host audio, close parallel transfers
+  // (zero leaked timers/handles/state into the next session).
+  v11TeardownSessionEngines(reason);
   // v8: drop room-scoped engine state (cursor cache, FEC grouping, mux
   // windows). Persistent v1 PTY sessions stay detached/alive as before;
   // v8 mux panes are session-scoped and closed with the room.
@@ -3855,6 +5276,7 @@ function restartCaptureTimer() {
 
 function captureAndSend() {
   if (!session || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const capT0 = performance.now();
   const eff = effectivePreset(session.quality);
   const scale = session.customScale ?? eff.scale;
   const w = Math.max(16, Math.round(capture.width * scale));
@@ -3864,6 +5286,8 @@ function captureAndSend() {
   try {
     full = capture.grab();
     v9LastStages.captureMs = Math.max(0, performance.now() - grabT0);
+    // v11: remember real capture timing for the FiveStage QoS sample.
+    if (v11) v11.lastStages.captureMs = v9LastStages.captureMs;
     try {
       v9NativeCapture.ingest(full, { captureMs: v9LastStages.captureMs, timestampMs: Date.now(), seq: session.seq });
     } catch {
@@ -3889,7 +5313,13 @@ function captureAndSend() {
   if (liveCodec && !e2ee) {
     try {
       const fps = session.customFps ?? eff.fps;
-      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${session.customBitrateKbps ?? ""}`;
+      // v11: include the negotiated colour tuple + GCC bitrate in the
+      // rebuild key so a colour/bitrate change respawns the encoder with
+      // the new ffmpeg flags (defaults keep the exact v10 key).
+      const colorKey = v11?.negotiated
+        ? `|${v11.negotiated.chromaSampling}-${v11.negotiated.bitDepthMinus8}-${v11.negotiated.hdr ? 1 : 0}`
+        : "";
+      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${session.customBitrateKbps ?? ""}${colorKey}`;
       if (!v10LiveEncoder || v10LiveEncoderKey !== key) {
         void v10StopLiveEncoder();
         const enc = new LiveVideoStreamEncoder({
@@ -3899,11 +5329,28 @@ function captureAndSend() {
           fps,
           bitrateKbps: session.customBitrateKbps ?? 2500,
           roomId: session.id,
+          chromaSampling: v11?.negotiated?.chromaSampling,
+          bitDepthMinus8: v11?.negotiated?.bitDepthMinus8,
+          hdr: v11?.negotiated?.hdr,
         });
         enc.onFrame((f: LiveEncodedFrame) => {
           const liveSession = session;
           if (!liveSession) return;
           const s = liveSession.seq++;
+          // v11: record real encode timing (capture stamp -> AU arrival)
+          // plus the encode event for the 4-way FPS split.
+          if (v11 && f.seq !== v11.lastLiveSeq) {
+            v11.lastLiveSeq = f.seq;
+            const nowMs = performance.now();
+            v11.qosTracker.record({
+              seq: s,
+              captureMs: v11.lastStages.captureMs,
+              encodeMs: Math.max(0, nowMs - capT0),
+              captureAtMs: capT0,
+              encodeAtMs: nowMs,
+              recvAtMs: nowMs,
+            });
+          }
           // Re-stamp the encoder's AU onto the session sequence so RTX/FEC
           // see one monotonic stream across tile↔live switches.
           let buf = f.frame;
@@ -4022,6 +5469,18 @@ function captureAndSend() {
   }
   healthTelemetry?.recordHeartbeat();
   qos.feed({ encodeMs: performance.now() - t0, bytesSent: wireBuf.length });
+  // v11: record the real capture+encode durations for media.qos.stats.
+  if (v11) {
+    const nowMs = performance.now();
+    v11.qosTracker.record({
+      seq,
+      captureMs: v11.lastStages.captureMs,
+      encodeMs: Math.max(0, performance.now() - t0),
+      captureAtMs: capT0,
+      encodeAtMs: nowMs,
+      recvAtMs: nowMs,
+    });
+  }
   // v8: retain recent frames for NACK retransmission + XOR-FEC grouping.
   // Store the cleartext inner frame (RTX resends must be sendable as-is);
   // when E2EE is active wireBuf is the wrapped frame — still storable and
@@ -4224,6 +5683,8 @@ function shutdownAgent(): void {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   releaseAllHeldInput("shutdown");
   stopSession("shutdown");
+  // v11: stop the QoS timer even if no session was active (idempotent).
+  v11TeardownSessionEngines("shutdown");
   ptyMux.closeAll();
   try {
     ptyMuxV2.closeAll();

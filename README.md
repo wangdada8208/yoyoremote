@@ -6,6 +6,30 @@
 
 ---
 
+## YoYoRemote v12 Highlights（在 v11 Ceiling Edition 之上）
+
+- **Tri-Platform Compiled Native Core Win32/macOS/Linux-X11**：编译型原生核三平台齐备——Win32（[`build-win32.mjs`](packages/native-core/build-win32.mjs) → `yoyo_win32.node`：DXGI Desktop Duplication 捕获 + GDI BitBlt/GetDIBits 回退、SendInput/SendSAS 注入、WASAPI 主机静音、单窗 PrintWindow 捕获）、macOS（[`build-macos.mjs`](packages/native-core/build-macos.mjs) → `yoyo_macos.node`：CoreGraphics/AppKit 捕获与 HID、CoreAudio）、Linux-X11（`yoyo_x11_hid.node`：MIT-SHM 截图 + XTest 注入）。`npm run build:native` 现串联三者：原 Linux 构建之后追加 `node packages/native-core/build-win32.mjs && node packages/native-core/build-macos.mjs`，两者在非匹配 OS 上均打印 skip notice 并以 exit 0 干净退出，跨平台 CI 不硬失败；单平台构建：`npm run build:native:win32` / `npm run build:native:macos`。
+- **Standalone Electron Desktop App Shell + CI Release Workflow**：[`apps/desktop-shell/`](apps/desktop-shell)（Electron main/preload + `electron-builder.yml`）提供独立桌面 App Shell（零浏览器依赖的原生窗口、托盘与权限面），[`.github/workflows/release-desktop.yml`](.github/workflows/release-desktop.yml) 负责桌面发布 CI。
+- **Mobile PWA + Android Capacitor APK**：移动端双形态——浏览器 PWA 零安装直达（既有控制器）+ [`apps/mobile-android/`](apps/mobile-android) Capacitor Android 壳（`capacitor.config.json` + `build-apk.sh`）；`npm run build:mobile:dry-run`（`bash apps/mobile-android/build-apk.sh --dry-run`）可无设备干跑验证 APK 打包链。
+- **Live Multi-Device Thumbnail Wall**：实时多设备缩略图墙——多台 Agent 的活预览同屏并置（布局档位 1/4/9/16/flex），点选瓷砖即提升焦点进入远控，承接 v8 Fleet Wall 的广播输入与批量作业账本。
+- **Quick-Assist 9-Digit Modal**：9 位设备码 + 临时 PIN 的零账号 quick-assist 以模态框（Modal）形态落地邀请面——扫码/深链直达、确认倒计时与只读/可控模式切换全程可视。
+- **Live Audio Capture**：实时音频捕获链（系统音频 + 麦克风双向，承接 AUDIO_OPUS/AUDIO_MIC_OPUS 与原生 Opus 编解码），与画面同帧率档位协商、弱网下独立降级不拖视频。
+- **Signed Ed25519 Updater & `yoyo-cli doctor --bundle`**：[`v12-updater-doctor.ts`](packages/agent/src/v12-updater-doctor.ts) 的 `SignedDeltaUpdater` 以真实 Ed25519 签名（canonical manifest bytes）+ 每工件 SHA-256 + 版本单调性三重校验后原子暂存/回滚，弃 MD5 全量升级；`DoctorBundleExporter` 输出经 secret scrub 的诊断 bundle。CLI 双动词（零依赖、honours `--json` 信封与退出码契约）：
+
+```bash
+npm run build:native               # Linux-X11 原生核 + Win32/macOS 构建器（非匹配 OS 干净跳过）
+npm run build:native:win32         # 仅 Win32 构建器（其他 OS: skip notice, exit 0）
+npm run build:native:macos         # 仅 macOS 构建器（其他 OS: skip notice, exit 0）
+npm run build:mobile:dry-run       # Android Capacitor APK 干跑
+
+npm run cli -- doctor --bundle             # yoyo-cli doctor --bundle: 打印 sanitized JSON 诊断 bundle
+npm run cli -- doctor --bundle doctor.json # 或写入 [out.json]
+npm run cli -- update verify manifest.json --pubkey pubkey.pem --sig <base64>  # Ed25519 签名校验
+npm run cli -- update verify manifest.json --pubkey <pem> --sig <base64> --json
+```
+
+---
+
 ## 实测性能基准（1920×1080，60 帧实测 `npm run bench`）
 
 | 1080p 场景 | 原始 RGBA | YRP 脏矩形 + Deflate | 带宽节省率 | 中位编码 | 中位解码 | 端到端编解码 |

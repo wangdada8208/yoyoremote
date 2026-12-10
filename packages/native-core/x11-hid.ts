@@ -7,6 +7,12 @@
  * zero-copy MIT-SHM (`XShmGetImage`) when the server allows it, with an
  * automatic `XGetImage` fallback; injection uses XTest; `/dev/uinput` is
  * probed against the real `<linux/uinput.h>` constants.
+ *
+ * v12 adds true single-window (RemoteApp) capture and real cursor shape:
+ * `listWindows()` enumerates top-level windows (title/geometry/mapState),
+ * `grabWindowRgba(windowId)` captures one window by XID via `XGetImage`,
+ * and `getCursorShape()` returns the real RGBA cursor + hotspot via a lazy
+ * `dlopen("libXfixes.so.3")` (null when libXfixes/XFIXES is unavailable).
  */
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
@@ -33,6 +39,45 @@ export interface NativePointer {
   winY: number;
   rootWindow: number;
   childWindow: number;
+}
+
+/** One top-level X11 window from `listWindows` (XQueryTree on the root). */
+export interface NativeWindowInfo {
+  /** X11 Window XID (pass to `grabWindowRgba`). */
+  windowId: number;
+  /** WM_NAME via XFetchName ("" when the window has no name). */
+  title: string;
+  x: number;
+  y: number;
+  /** Interior size in pixels (excludes border), via XGetWindowAttributes. */
+  width: number;
+  height: number;
+  /** X11 map state: 0=unmapped, 1=unviewable, 2=viewable (visible). */
+  mapState: number;
+}
+
+/** Single-window capture result from `grabWindowRgba` (XGetImage on the XID). */
+export interface NativeWindowFrameRgba {
+  width: number;
+  height: number;
+  /** Tight RGBA8888 pixels, row-major, length === width * height * 4. */
+  data: Buffer;
+  windowId: number;
+  x: number;
+  y: number;
+}
+
+/** Real cursor shape from libXfixes `XFixesGetCursorImage` (YRP CURSOR_SHAPE). */
+export interface NativeCursorShape {
+  /** XFixes cursor serial (changes whenever the cursor image changes). */
+  serial: number;
+  width: number;
+  height: number;
+  /** Hotspot offset within the cursor image. */
+  xhot: number;
+  yhot: number;
+  /** RGBA8888 pixels, row-major, length === width * height * 4. */
+  rgba: Buffer;
 }
 
 export interface NativeUinputProbe {
@@ -87,6 +132,9 @@ interface X11HidAddon {
   injectKeycode(handle: unknown, keycode: number, down: boolean): boolean;
   closeDisplay(handle: unknown): boolean;
   probeUinput(): NativeUinputProbe;
+  listWindows(handle: unknown): NativeWindowInfo[];
+  grabWindowRgba(handle: unknown, windowId: number): NativeWindowFrameRgba;
+  getCursorShape(handle: unknown): NativeCursorShape | null;
 }
 
 let cachedAddon: X11HidAddon | null = null;
@@ -165,12 +213,57 @@ export class NativeX11Capture {
     return this.#addon.queryPointer(this.#requireHandle());
   }
 
+  /**
+   * Enumerate top-level windows on this display (XQueryTree +
+   * XGetWindowAttributes + XFetchName). Filter by `mapState === 2` for
+   * visible windows suitable for `grabWindowRgba`.
+   */
+  listWindows(): NativeWindowInfo[] {
+    return this.#addon.listWindows(this.#requireHandle());
+  }
+
+  /**
+   * Capture one specific window by XID (XGetImage on that window) — true
+   * single-window RemoteApp capture. Throws for unknown/destroyed ids and
+   * for unmapped windows (server BadMatch), so map the window first.
+   */
+  grabWindowRgba(windowId: number): NativeWindowFrameRgba {
+    return this.#addon.grabWindowRgba(this.#requireHandle(), windowId);
+  }
+
+  /**
+   * Real RGBA cursor shape + hotspot via libXfixes (YRP CURSOR_SHAPE, 11).
+   * Returns null gracefully when libXfixes.so.3 or the server-side XFIXES
+   * extension is unavailable.
+   */
+  getCursorShape(): NativeCursorShape | null {
+    return this.#addon.getCursorShape(this.#requireHandle());
+  }
+
   close(): boolean {
     if (!this.#handle) return true;
     const ok = this.#addon.closeDisplay(this.#handle);
     this.#handle = null;
     return ok;
   }
+}
+
+/** Standalone window enumeration on an open capture (see method docs). */
+export function listWindows(capture: NativeX11Capture): NativeWindowInfo[] {
+  return capture.listWindows();
+}
+
+/** Standalone single-window capture on an open capture (see method docs). */
+export function grabWindowRgba(
+  capture: NativeX11Capture,
+  windowId: number,
+): NativeWindowFrameRgba {
+  return capture.grabWindowRgba(windowId);
+}
+
+/** Standalone cursor-shape fetch on an open capture (see method docs). */
+export function getCursorShape(capture: NativeX11Capture): NativeCursorShape | null {
+  return capture.getCursorShape();
 }
 
 export class NativeX11Input {

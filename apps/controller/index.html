@@ -5,12 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>YoYo Remote v6 — 开源高速远程桌面</title>
   <meta name="theme-color" content="#0a1020" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="stylesheet" href="/style.css" />
   <link rel="stylesheet" href="/v6-uu.css" />
   <link rel="stylesheet" href="/v8-styles.css" />
   <link rel="stylesheet" href="/v9-styles.css" />
   <link rel="stylesheet" href="/v11-styles.css" />
+  <link rel="stylesheet" href="/v12-styles.css" />
   <link rel="icon" href="/icon.svg" type="image/svg+xml" />
 </head>
 <body>
@@ -102,6 +104,7 @@
           <div id="device-list" class="device-list">
             <p class="empty">加载中…</p>
           </div>
+          <div id="v12-device-wall-root"></div>
           <p class="hint">启动被控端：<code>node packages/agent/src/index.ts --server ws://localhost:8787 --user 你的账号 --pass 你的密码</code></p>
         </section>
 
@@ -116,6 +119,7 @@
             <input id="connect-code-input" type="text" inputmode="numeric" placeholder="······" maxlength="6" />
             <button class="btn primary" id="btn-connect-code">发起连接</button>
           </div>
+          <div id="v12-quick-assist-root"></div>
           <div class="speed-card">
             <button class="btn small ghost" id="btn-speed-test">网络测速</button>
             <span class="speed-result" id="speed-result">点击测速获取 RTT 与带宽</span>
@@ -744,6 +748,13 @@
   <script src="/v11-perf-hud-pro.js"></script>
   <script src="/v11-multimon-pip.js"></script>
   <script src="/v11-touch-gamepad-studio.js"></script>
+  <!-- v12 UMD studios (classic scripts): window.YoYoDeviceWallProV12 /
+       YoYoQuickAssistModalV12. Plain classic scripts (no defer) so their
+       globals land BEFORE app.js below; app.js still binds them
+       lazily/guarded (bindV12Features) so happy-dom (which never fetches
+       them) degrades silently. -->
+  <script src="/v12-device-wall-pro.js"></script>
+  <script src="/v12-quick-assist-modal.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

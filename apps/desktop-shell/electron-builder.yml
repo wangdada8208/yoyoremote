@@ -1,0 +1,171 @@
+# YoYoRemote v12 — desktop shell packaging (electron-builder).
+#
+# Targets:
+#   Windows x64  -> NSIS installer (.exe)
+#   macOS arm64+x64 -> .dmg (+ .zip for notarized distribution / auto-update)
+#   Linux x64    -> AppImage + .deb
+#
+# Native addons: `.github/workflows/release-desktop.yml` compiles the Node-API
+# addons against the *Electron* headers (matching ABI) on each runner and copies
+# them into `apps/desktop-shell/native-addons/` before packaging:
+#   yoyo_native.node    (packages/native-core: simd_core.c + addon.c, all platforms)
+#   yoyo_opus.node      (packages/native-core: opus_bridge.c via dlopen — POSIX only;
+#                        Windows uses the JS Opus fallback until a LoadLibrary port lands)
+#   yoyo_win32.node     (Windows: simd_core.c + addon.c compiled with MSVC)
+#   yoyo_macos.node     (macOS: simd_core.c + addon.c compiled with clang, arm64/x64)
+#   yoyo_x11_hid.node   (Linux: x11_hid.c — X11/MIT-SHM capture + XTest input)
+# The top-level `extraResources` glob ships whatever that platform built; the
+# per-platform sections below additionally name that platform's addon explicitly.
+#
+# Embedded agent/server: AgentProcessManager (main.cjs) runs
+# `<resources>/agent/index.mjs` + `<resources>/server/index.mjs` when packaged
+# (repo `packages/*/src/index.ts` in dev, or $YOYO_AGENT_ENTRY/$YOYO_SERVER_ENTRY
+# overrides). Bundling those TS entries (ws/werift deps) into resources/ is the
+# remaining packaging step; the lifecycle manager already spawns/reaps them.
+#
+# Icons: drop `build/icon.icns` (macOS), `build/icon.ico` (Windows) and
+# `build/icon.png` 512x512 (Linux) into this directory to replace the defaults.
+
+appId: app.yoyoremote.desktop
+productName: YoYoRemote
+copyright: Copyright © 2026 YoYoRemote contributors
+
+directories:
+  output: dist
+
+files:
+  - main.cjs
+  - preload.cjs
+  - package.json
+
+# Packaged app code is tiny; addons must stay outside the ASAR so the OS loader
+# can mmap/dlopen them, and we prebuilt them against Electron's Node-API ABI.
+asar: true
+asarUnpack:
+  - "**/*.node"
+npmRebuild: false
+nodeGypRebuild: false
+
+# Deep-link protocol: yoyoremote://connect/<deviceId>?code=<9digit>
+protocols:
+  - name: YoYoRemote
+    schemes:
+      - yoyoremote
+
+extraResources:
+  - from: native-addons/
+    to: native-addons/
+    filter:
+      - "*.node"
+  - from: ../controller/
+    to: controller/
+    filter:
+      - "**/*"
+
+win:
+  extraResources:
+    - from: native-addons/yoyo_native.node
+      to: native-addons/yoyo_native.node
+    - from: native-addons/yoyo_win32.node
+      to: native-addons/yoyo_win32.node
+  target:
+    - target: nsis
+      arch:
+        - x64
+  executableName: YoYoRemote
+  requestedExecutionLevel: asInvoker
+  # Code signing: set WIN_CSC_LINK / WIN_CSC_KEY_PASSWORD (or a certificate via
+  # `win.certificateFile`) in release CI to sign the .exe; unsigned builds warn only.
+  artifactName: ${productName}-Setup-${version}-${arch}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: YoYoRemote
+  uninstallDisplayName: YoYoRemote
+  deleteAppDataOnUninstall: false
+
+mac:
+  extraResources:
+    - from: native-addons/yoyo_native.node
+      to: native-addons/yoyo_native.node
+    - from: native-addons/yoyo_opus.node
+      to: native-addons/yoyo_opus.node
+    - from: native-addons/yoyo_macos.node
+      to: native-addons/yoyo_macos.node
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  category: public.app-category.utilities
+  minimumSystemVersion: "12.0"
+  # Hardened runtime: release-desktop.yml generates `entitlements.mac.plist`
+  # (allow-jit / allow-unsigned-executable-memory for Electron+V8, disable
+  # library-validation so the locally compiled .node addons can load, network
+  # client+server for WebRTC/signaling) before packaging on macOS runners.
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: entitlements.mac.plist
+  entitlementsInherit: entitlements.mac.plist
+  # Enable notarization for signed releases by setting APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD /
+  # APPLE_TEAM_ID in CI and flipping this to true; unsigned CI builds stay green with false.
+  notarize: false
+  extendInfo:
+    NSMicrophoneUsageDescription: YoYoRemote uses the microphone to transmit your voice during remote sessions.
+    NSScreenCaptureDescription: YoYoRemote needs Screen Recording permission to capture and share your screen during remote sessions.
+    NSCameraUsageDescription: YoYoRemote may use the camera when a session shares a camera feed.
+    NSLocalNetworkUsageDescription: YoYoRemote discovers local agents and devices on your network for direct connections.
+  artifactName: ${productName}-${version}-${arch}.${ext}
+
+dmg:
+  window:
+    width: 540
+    height: 380
+  contents:
+    - x: 140
+      y: 200
+    - x: 400
+      y: 200
+      type: link
+      path: /Applications
+
+linux:
+  extraResources:
+    - from: native-addons/yoyo_native.node
+      to: native-addons/yoyo_native.node
+    - from: native-addons/yoyo_opus.node
+      to: native-addons/yoyo_opus.node
+    - from: native-addons/yoyo_x11_hid.node
+      to: native-addons/yoyo_x11_hid.node
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  executableName: yoyoremote
+  desktopName: yoyoremote.desktop
+  category: Network
+  synopsis: YoYoRemote remote desktop
+  description: >-
+    YoYoRemote is a free open-source remote desktop tool: hardware-accelerated
+    WebCodecs/WebRTC streaming, multi-monitor popouts, tray quick-assist codes
+    and deep links (yoyoremote://connect/<device>?code=...).
+  vendor: YoYoRemote
+  maintainer: YoYoRemote maintainers
+  artifactName: ${productName}-${version}-${arch}.${ext}
+
+# No update feed is wired up yet (main.cjs checkForUpdates honestly reports
+# `no-update-feed-configured`). Add a generic/GitHub `publish:` block here when
+# an update server exists; release-desktop.yml always builds with `--publish never`.
+publish: null
+compression: normal

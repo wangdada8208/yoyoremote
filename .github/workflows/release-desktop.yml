@@ -1,0 +1,235 @@
+name: Release Desktop
+
+# Builds the YoYoRemote Electron desktop shell on native runners:
+#   windows-latest  -> NSIS .exe        (x64)
+#   macos-14        -> .dmg + .zip      (arm64 and x64, one job each)
+#   ubuntu-latest   -> .AppImage + .deb (x64)
+# Each job compiles that platform's Node-API addons against the Electron
+# headers, runs the desktop-shell test suite, packages with electron-builder
+# (apps/desktop-shell/electron-builder.yml) and uploads the artifacts.
+# Tagging `v*` additionally publishes a GitHub Release with all installers.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            platform: win
+            arch: x64
+            platform_addon: win32
+          - label: macos-arm64
+            os: macos-14
+            platform: mac
+            arch: arm64
+            platform_addon: macos
+          - label: macos-x64
+            os: macos-14
+            platform: mac
+            arch: x64
+            platform_addon: macos
+          - label: linux-x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            platform_addon: x11_hid
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+      PLATFORM_ADDON: ${{ matrix.platform_addon }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Run desktop-shell tests (mock Electron, no download needed)
+        run: node --test test/v12-desktop-shell.test.ts
+
+      - name: Install desktop-shell dependencies (Electron, CI only)
+        run: npm install --prefix apps/desktop-shell --no-audit --no-fund
+
+      - name: Set up Python for node-gyp
+        if: matrix.platform != 'linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile native addons against Electron headers
+        run: |
+          set -euo pipefail
+          ELECTRON_VERSION="$(node -p "require('./apps/desktop-shell/package.json').devDependencies.electron.replace(/[^0-9.]/g, '')")"
+          echo "Building Node-API addons for Electron ${ELECTRON_VERSION} (${PLATFORM}/${ARCH})"
+          mkdir -p apps/desktop-shell/native-build apps/desktop-shell/native-addons
+          SRC="../../../packages/native-core/src"
+          if [ "$PLATFORM" = "linux" ]; then
+            TARGETS='"yoyo_native","yoyo_opus","yoyo_x11_hid"'
+            cat > apps/desktop-shell/native-build/binding.gyp <<EOF
+          {
+            "targets": [
+              { "target_name": "yoyo_native",   "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] },
+              { "target_name": "yoyo_opus",     "sources": ["${SRC}/opus_bridge.c"], "libraries": ["-ldl"] },
+              { "target_name": "yoyo_x11_hid",  "sources": ["${SRC}/x11_hid.c"], "libraries": ["-ldl"] }
+            ]
+          }
+          EOF
+          elif [ "$PLATFORM" = "mac" ]; then
+            TARGETS='"yoyo_native","yoyo_opus","yoyo_macos"'
+            cat > apps/desktop-shell/native-build/binding.gyp <<EOF
+          {
+            "targets": [
+              { "target_name": "yoyo_native", "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] },
+              { "target_name": "yoyo_opus",   "sources": ["${SRC}/opus_bridge.c"] },
+              { "target_name": "yoyo_macos",  "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] }
+            ]
+          }
+          EOF
+          else
+            # Windows: opus_bridge.c/x11_hid.c are dlopen/X11-based POSIX addons and
+            # are not built here (JS fallback on Windows); yoyo_win32 is the native core.
+            TARGETS='"yoyo_native","yoyo_win32"'
+            cat > apps/desktop-shell/native-build/binding.gyp <<EOF
+          {
+            "targets": [
+              { "target_name": "yoyo_native", "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] },
+              { "target_name": "yoyo_win32",  "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] }
+            ]
+          }
+          EOF
+          fi
+          echo "Targets: ${TARGETS}"
+          npx --yes node-gyp@11 rebuild \
+            --directory=apps/desktop-shell/native-build \
+            --target="${ELECTRON_VERSION}" \
+            --arch="${ARCH}" \
+            --dist-url=https://electronjs.org/headers
+          cp apps/desktop-shell/native-build/build/Release/*.node apps/desktop-shell/native-addons/
+          ls -l apps/desktop-shell/native-addons
+          test -f "apps/desktop-shell/native-addons/yoyo_${PLATFORM_ADDON}.node"
+          test -f "apps/desktop-shell/native-addons/yoyo_native.node"
+
+      - name: Generate macOS hardened-runtime entitlements
+        if: matrix.platform == 'mac'
+        run: |
+          cat > apps/desktop-shell/entitlements.mac.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <!-- Electron/V8 JIT -->
+            <key>com.apple.security.cs.allow-jit</key><true/>
+            <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+            <!-- Locally compiled .node addons (yoyo_native/yoyo_opus/yoyo_macos) -->
+            <key>com.apple.security.cs.disable-library-validation</key><true/>
+            <!-- WebRTC / signaling / embedded local agent sockets -->
+            <key>com.apple.security.network.client</key><true/>
+            <key>com.apple.security.network.server</key><true/>
+            <key>com.apple.security.device.audio-input</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint apps/desktop-shell/entitlements.mac.plist
+
+      - name: Install Linux packaging tools
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools fakeroot
+
+      - name: Package with electron-builder
+        run: |
+          set -euo pipefail
+          cd apps/desktop-shell
+          if [ "$PLATFORM" = "win" ]; then
+            npx electron-builder --config electron-builder.yml --publish never --win --x64
+          elif [ "$PLATFORM" = "mac" ]; then
+            npx electron-builder --config electron-builder.yml --publish never --mac --${ARCH}
+          else
+            npx electron-builder --config electron-builder.yml --publish never --linux --x64
+          fi
+
+      - name: Verify release artifacts
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const root = 'apps/desktop-shell/dist';
+          const found = [];
+          (function walk(dir) {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+              const full = path.join(dir, entry.name);
+              if (entry.isDirectory()) walk(full);
+              else found.push(full);
+            }
+          })(root);
+          console.log(found.join('\n'));
+          const need = { win: '.exe', mac: '.dmg', linux: '.AppImage' }[process.env.PLATFORM];
+          if (!found.some((f) => f.endsWith(need))) {
+            console.error(`missing expected ${need} artifact for ${process.env.PLATFORM}`);
+            process.exit(1);
+          }
+          if (process.env.PLATFORM === 'linux' && !found.some((f) => f.endsWith('.deb'))) {
+            console.error('missing expected .deb artifact for linux');
+            process.exit(1);
+          }
+          NODE
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.label }}
+          path: apps/desktop-shell/dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download all desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Attach installers to the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: YoYoRemote ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: release-assets/*

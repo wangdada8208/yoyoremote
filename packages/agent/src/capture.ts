@@ -11,6 +11,14 @@
  * Xvfb) when `--capture x11` / `captureMode === "x11"` and DISPLAY is set.
  * Any open/grab failure falls back gracefully (see createCapture).
  *
+ * v12 tri-platform native paths: on `win32` createCapture auto-tries
+ * `NativeWin32Capture` (DXGI/GDI, packages/native-core/win32.ts) and on
+ * `darwin` `NativeMacOsCapture` (CoreGraphics, packages/native-core/
+ * macos.ts) whenever the compiled addon is built, falling back cleanly
+ * to synthetic when it is not. Native adapters also expose live window
+ * enumeration / single-window capture (and X11 cursor shape) through
+ * the optional CaptureAdapter methods below.
+ *
  * X11Capture (legacy) spawns `ffmpeg -f x11grab` and reads raw RGBA frames
  * from its stdout when DISPLAY and ffmpeg are available.
  *
@@ -27,7 +35,49 @@ export interface CaptureAdapter {
   grab(): Uint8Array;
   /** Optional: external state the renderer should reflect (cursor, keys). */
   setState?(s: RemoteState): void;
+  /** v12: enumerate live top-level windows (native backends only). */
+  listWindows?(): CaptureWindowInfo[];
+  /** v12: capture one window by native id (native backends only). */
+  grabWindowRgba?(windowId: number): CaptureWindowFrame;
+  /** v12: real cursor shape + hotspot (X11/libXfixes; null when unavailable). */
+  getCursorShape?(): CaptureCursorShape | null;
   close(): void;
+}
+
+/** One live top-level window, normalized across X11/Win32/macOS backends. */
+export interface CaptureWindowInfo {
+  /** Native window id: X11 XID, Win32 HWND, or macOS CGWindowID. */
+  windowId: number;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** X11 map state (0=unmapped, 1=unviewable, 2=viewable); native-only. */
+  mapState?: number;
+  /** Owning app / window class when the backend reports one. */
+  appName?: string;
+  minimized?: boolean;
+}
+
+/** Single-window capture result (tight RGBA8888). */
+export interface CaptureWindowFrame {
+  width: number;
+  height: number;
+  data: Uint8Array;
+  windowId?: number;
+  x?: number;
+  y?: number;
+}
+
+/** Real cursor image + hotspot (X11 libXfixes; normalized shape). */
+export interface CaptureCursorShape {
+  serial?: number;
+  width: number;
+  height: number;
+  xhot?: number;
+  yhot?: number;
+  rgba: Uint8Array;
 }
 
 export interface RemoteState {
@@ -370,11 +420,40 @@ interface NativeGrabFrame {
   data: Buffer;
   usingShm: boolean;
 }
+/** Structural mirrors of the v12 x11-hid.ts window/cursor exports. */
+interface NativeX11WindowInfoLike {
+  windowId: number;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  mapState: number;
+}
+interface NativeX11WindowFrameLike {
+  width: number;
+  height: number;
+  data: Buffer;
+  windowId: number;
+  x: number;
+  y: number;
+}
+interface NativeX11CursorShapeLike {
+  serial: number;
+  width: number;
+  height: number;
+  xhot: number;
+  yhot: number;
+  rgba: Buffer;
+}
 interface NativeX11CaptureLike {
   readonly width: number;
   readonly height: number;
   readonly usingShm: boolean;
   grabFrameRgba(): NativeGrabFrame;
+  listWindows?(): NativeX11WindowInfoLike[];
+  grabWindowRgba?(windowId: number): NativeX11WindowFrameLike;
+  getCursorShape?(): NativeX11CursorShapeLike | null;
   close(): boolean;
 }
 
@@ -443,6 +522,70 @@ export class NativeX11CaptureAdapter implements CaptureAdapter {
   /** Last remote state pushed via setState (diagnostics). */
   get remoteState(): RemoteState | null {
     return this.state;
+  }
+
+  /**
+   * v12: enumerate top-level X11 windows via `NativeX11Capture.listWindows()`
+   * (packages/native-core/x11-hid.ts). Throws when closed or when the loaded
+   * addon predates the v12 window API, so callers can fall back cleanly.
+   */
+  listWindows(): CaptureWindowInfo[] {
+    if (this.closed) throw new Error("NativeX11CaptureAdapter: closed");
+    if (typeof this.inner.listWindows !== "function") {
+      throw new Error("NativeX11Capture addon does not expose listWindows() (rebuild yoyo_x11_hid.node)");
+    }
+    return this.inner.listWindows().map((w) => ({
+      windowId: w.windowId,
+      title: w.title ?? "",
+      x: w.x,
+      y: w.y,
+      width: w.width,
+      height: w.height,
+      mapState: w.mapState,
+    }));
+  }
+
+  /**
+   * v12: capture one X11 window by XID via `NativeX11Capture.grabWindowRgba()`.
+   * Throws for unknown/destroyed/unmapped ids (callers fall back to desktop).
+   */
+  grabWindowRgba(windowId: number): CaptureWindowFrame {
+    if (this.closed) throw new Error("NativeX11CaptureAdapter: closed");
+    if (!Number.isInteger(windowId) || windowId <= 0) {
+      throw new Error(`NativeX11CaptureAdapter.grabWindowRgba: invalid windowId ${String(windowId)}`);
+    }
+    if (typeof this.inner.grabWindowRgba !== "function") {
+      throw new Error("NativeX11Capture addon does not expose grabWindowRgba() (rebuild yoyo_x11_hid.node)");
+    }
+    const frame = this.inner.grabWindowRgba(windowId);
+    return {
+      width: frame.width,
+      height: frame.height,
+      data: new Uint8Array(frame.data),
+      windowId: frame.windowId,
+      x: frame.x,
+      y: frame.y,
+    };
+  }
+
+  /**
+   * v12: real RGBA cursor shape + hotspot via `NativeX11Capture.getCursorShape()`
+   * (libXfixes). Returns null gracefully when libXfixes/the XFIXES extension
+   * is unavailable, or when the loaded addon predates the cursor API.
+   */
+  getCursorShape(): CaptureCursorShape | null {
+    if (this.closed) throw new Error("NativeX11CaptureAdapter: closed");
+    if (typeof this.inner.getCursorShape !== "function") return null;
+    const shape = this.inner.getCursorShape();
+    if (!shape) return null;
+    return {
+      serial: shape.serial,
+      width: shape.width,
+      height: shape.height,
+      xhot: shape.xhot,
+      yhot: shape.yhot,
+      rgba: new Uint8Array(shape.rgba),
+    };
   }
 
   close(): void {
@@ -524,6 +667,298 @@ export class X11Capture implements CaptureAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// Native Win32 adapter (v12): yoyo_win32.node DXGI/GDI capture
+// (packages/native-core/win32.ts `NativeWin32Capture`)
+// ---------------------------------------------------------------------------
+
+interface NativeWin32GrabFrameLike {
+  width: number;
+  height: number;
+  data: Buffer;
+  usingDxgi: boolean;
+  usingGdi: boolean;
+  bytesPerLine: number;
+}
+interface NativeWin32WindowInfoLike {
+  hwnd: number;
+  title: string;
+  className: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  isMinimized: boolean;
+}
+interface NativeWin32WindowFrameLike {
+  hwnd: number;
+  title: string;
+  width: number;
+  height: number;
+  data: Buffer;
+  bytesPerLine: number;
+  usingPrintWindow: boolean;
+}
+interface NativeWin32CaptureLike {
+  readonly width: number;
+  readonly height: number;
+  readonly usingDxgi: boolean;
+  readonly usingGdi: boolean;
+  grabFrameRgba(): NativeWin32GrabFrameLike;
+  close(): boolean;
+}
+interface NativeWin32CaptureModuleLike {
+  NativeWin32Capture?: new (monitorIndex?: number) => NativeWin32CaptureLike;
+  listWindows?: () => NativeWin32WindowInfoLike[];
+  grabWindowRgba?: (hwnd: number) => NativeWin32WindowFrameLike;
+}
+
+let nativeWin32CaptureMod: NativeWin32CaptureModuleLike | null | undefined;
+
+/** Lazily resolve `NativeWin32Capture` on win32 only; null otherwise. Never throws. */
+function loadNativeWin32CaptureModule(): NativeWin32CaptureModuleLike | null {
+  if (nativeWin32CaptureMod !== undefined) return nativeWin32CaptureMod;
+  nativeWin32CaptureMod = null;
+  if (process.platform !== "win32") return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/win32.ts") as NativeWin32CaptureModuleLike;
+    if (typeof mod?.NativeWin32Capture === "function") nativeWin32CaptureMod = mod;
+  } catch {
+    nativeWin32CaptureMod = null;
+  }
+  return nativeWin32CaptureMod;
+}
+
+/** True when the `NativeWin32Capture` class can be loaded (win32 + built addon). */
+export function isNativeWin32CaptureAvailable(): boolean {
+  if (process.platform !== "win32") return false;
+  return loadNativeWin32CaptureModule() !== null;
+}
+
+/**
+ * CaptureAdapter backed by `NativeWin32Capture`. Construction throws when
+ * the addon is not built / cannot open a capture — `createCapture` catches
+ * that and falls back gracefully. `grab()` returns tight RGBA8888.
+ */
+export class NativeWin32CaptureAdapter implements CaptureAdapter {
+  readonly width: number;
+  readonly height: number;
+  readonly usingDxgi: boolean;
+  readonly usingGdi: boolean;
+  private inner: NativeWin32CaptureLike;
+  private mod: NativeWin32CaptureModuleLike;
+  private closed = false;
+  private state: RemoteState | null = null;
+
+  constructor(monitorIndex = 0) {
+    const mod = loadNativeWin32CaptureModule();
+    if (!mod?.NativeWin32Capture) throw new Error("NativeWin32Capture addon unavailable (yoyo_win32.node not built)");
+    this.mod = mod;
+    this.inner = new mod.NativeWin32Capture(monitorIndex);
+    this.width = this.inner.width;
+    this.height = this.inner.height;
+    this.usingDxgi = this.inner.usingDxgi;
+    this.usingGdi = this.inner.usingGdi;
+  }
+
+  setState(s: RemoteState): void {
+    this.state = s;
+  }
+
+  grab(): Uint8Array {
+    if (this.closed) throw new Error("NativeWin32CaptureAdapter: closed");
+    return new Uint8Array(this.inner.grabFrameRgba().data);
+  }
+
+  /** Last remote state pushed via setState (diagnostics). */
+  get remoteState(): RemoteState | null {
+    return this.state;
+  }
+
+  /** v12: enumerate visible top-level windows via win32.ts `listWindows()` (EnumWindows). */
+  listWindows(): CaptureWindowInfo[] {
+    if (this.closed) throw new Error("NativeWin32CaptureAdapter: closed");
+    if (typeof this.mod.listWindows !== "function") {
+      throw new Error("NativeWin32Capture addon does not expose listWindows() (rebuild yoyo_win32.node)");
+    }
+    return this.mod.listWindows().map((w) => ({
+      windowId: w.hwnd,
+      title: w.title ?? "",
+      x: w.left,
+      y: w.top,
+      width: w.width,
+      height: w.height,
+      appName: w.className,
+      minimized: w.isMinimized,
+    }));
+  }
+
+  /** v12: capture one window by HWND via win32.ts `grabWindowRgba()` (PrintWindow). */
+  grabWindowRgba(windowId: number): CaptureWindowFrame {
+    if (this.closed) throw new Error("NativeWin32CaptureAdapter: closed");
+    if (!Number.isInteger(windowId) || windowId <= 0) {
+      throw new Error(`NativeWin32CaptureAdapter.grabWindowRgba: invalid windowId ${String(windowId)}`);
+    }
+    if (typeof this.mod.grabWindowRgba !== "function") {
+      throw new Error("NativeWin32Capture addon does not expose grabWindowRgba() (rebuild yoyo_win32.node)");
+    }
+    const frame = this.mod.grabWindowRgba(windowId);
+    return {
+      width: frame.width,
+      height: frame.height,
+      data: new Uint8Array(frame.data),
+      windowId: frame.hwnd,
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.inner.close();
+    } catch {
+      /* capture already gone */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS adapter (v12): yoyo_macos.node CoreGraphics capture
+// (packages/native-core/macos.ts `NativeMacOsCapture`)
+// ---------------------------------------------------------------------------
+
+interface NativeMacOsGrabFrameLike {
+  width: number;
+  height: number;
+  data: Buffer;
+  bytesPerLine: number;
+  api: string;
+}
+interface NativeMacOsWindowLike {
+  windowId: number;
+  owner: string;
+  title: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  layer: number;
+  alpha: number;
+  onScreen: boolean;
+}
+interface NativeMacOsCaptureLike {
+  readonly displayId: number;
+  readonly width: number;
+  readonly height: number;
+  grabFrameRgba(): NativeMacOsGrabFrameLike;
+  listWindows(): NativeMacOsWindowLike[];
+  grabWindowRgba(windowId: number): NativeMacOsGrabFrameLike;
+  close(): boolean;
+}
+interface NativeMacOsCaptureModuleLike {
+  NativeMacOsCapture?: new (displayId?: number) => NativeMacOsCaptureLike;
+}
+
+let nativeMacOsCaptureMod: NativeMacOsCaptureModuleLike | null | undefined;
+
+/** Lazily resolve `NativeMacOsCapture` on darwin only; null otherwise. Never throws. */
+function loadNativeMacOsCaptureModule(): NativeMacOsCaptureModuleLike | null {
+  if (nativeMacOsCaptureMod !== undefined) return nativeMacOsCaptureMod;
+  nativeMacOsCaptureMod = null;
+  if (process.platform !== "darwin") return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/macos.ts") as NativeMacOsCaptureModuleLike;
+    if (typeof mod?.NativeMacOsCapture === "function") nativeMacOsCaptureMod = mod;
+  } catch {
+    nativeMacOsCaptureMod = null;
+  }
+  return nativeMacOsCaptureMod;
+}
+
+/** True when the `NativeMacOsCapture` class can be loaded (darwin + built addon). */
+export function isNativeMacOsCaptureAvailable(): boolean {
+  if (process.platform !== "darwin") return false;
+  return loadNativeMacOsCaptureModule() !== null;
+}
+
+/**
+ * CaptureAdapter backed by `NativeMacOsCapture`. Construction throws when
+ * the addon is not built / cannot open a capture — `createCapture` catches
+ * that and falls back gracefully. `grab()` returns tight RGBA8888.
+ */
+export class NativeMacOsCaptureAdapter implements CaptureAdapter {
+  readonly displayId: number;
+  readonly width: number;
+  readonly height: number;
+  private inner: NativeMacOsCaptureLike;
+  private closed = false;
+  private state: RemoteState | null = null;
+
+  constructor(displayId = 0) {
+    const mod = loadNativeMacOsCaptureModule();
+    if (!mod?.NativeMacOsCapture) throw new Error("NativeMacOsCapture addon unavailable (yoyo_macos.node not built)");
+    this.inner = new mod.NativeMacOsCapture(displayId);
+    this.displayId = this.inner.displayId;
+    this.width = this.inner.width;
+    this.height = this.inner.height;
+  }
+
+  setState(s: RemoteState): void {
+    this.state = s;
+  }
+
+  grab(): Uint8Array {
+    if (this.closed) throw new Error("NativeMacOsCaptureAdapter: closed");
+    return new Uint8Array(this.inner.grabFrameRgba().data);
+  }
+
+  /** Last remote state pushed via setState (diagnostics). */
+  get remoteState(): RemoteState | null {
+    return this.state;
+  }
+
+  /** v12: enumerate on-screen windows via `NativeMacOsCapture.listWindows()`. */
+  listWindows(): CaptureWindowInfo[] {
+    if (this.closed) throw new Error("NativeMacOsCaptureAdapter: closed");
+    return this.inner.listWindows().map((w) => ({
+      windowId: w.windowId,
+      title: w.title ?? "",
+      x: w.x,
+      y: w.y,
+      width: w.width,
+      height: w.height,
+      appName: w.owner,
+    }));
+  }
+
+  /** v12: capture one window by CGWindowID via `NativeMacOsCapture.grabWindowRgba()`. */
+  grabWindowRgba(windowId: number): CaptureWindowFrame {
+    if (this.closed) throw new Error("NativeMacOsCaptureAdapter: closed");
+    if (!Number.isInteger(windowId) || windowId <= 0) {
+      throw new Error(`NativeMacOsCaptureAdapter.grabWindowRgba: invalid windowId ${String(windowId)}`);
+    }
+    const frame = this.inner.grabWindowRgba(windowId);
+    return {
+      width: frame.width,
+      height: frame.height,
+      data: new Uint8Array(frame.data),
+      windowId,
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.inner.close();
+    } catch {
+      /* capture already gone */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
 // factory
 // ---------------------------------------------------------------------------
 
@@ -536,7 +971,7 @@ export function haveFfmpeg(): boolean {
   }
 }
 
-export type CaptureKind = "synthetic" | "x11" | "auto";
+export type CaptureKind = "synthetic" | "x11" | "auto" | "win32" | "macos" | "native";
 
 const CAPTURE_FALLBACK_WARNED = new Set<string>();
 
@@ -545,7 +980,7 @@ function warnCaptureFallback(kind: string, err: unknown): void {
   if (CAPTURE_FALLBACK_WARNED.has(key)) return;
   CAPTURE_FALLBACK_WARNED.add(key);
   console.log(
-    `[capture] native X11 capture unavailable (${err instanceof Error ? err.message : String(err)}); falling back`,
+    `[capture] ${kind} capture unavailable (${err instanceof Error ? err.message : String(err)}); falling back`,
   );
 }
 
@@ -557,13 +992,13 @@ function tryNativeX11OrFallback(display?: string): CaptureAdapter {
   try {
     return new NativeX11CaptureAdapter(display);
   } catch (err) {
-    warnCaptureFallback("x11-native", err);
+    warnCaptureFallback("native X11", err);
   }
   if (process.env.DISPLAY && haveFfmpeg()) {
     try {
       return new X11Capture(1280, 720, display ?? process.env.DISPLAY);
     } catch (err) {
-      warnCaptureFallback("x11-ffmpeg", err);
+      warnCaptureFallback("native X11 (ffmpeg)", err);
     }
   }
   return new SyntheticCapture();
@@ -571,14 +1006,61 @@ function tryNativeX11OrFallback(display?: string): CaptureAdapter {
 
 export function createCapture(kindArg?: string): CaptureAdapter {
   const kind = (kindArg ?? process.env.YOYO_CAPTURE ?? "auto") as CaptureKind;
+  if (kind === "synthetic") return new SyntheticCapture();
+  // v12: on win32 auto-try the DXGI/GDI native capture when the addon is
+  // built (graceful synthetic fallback otherwise); explicit
+  // `--capture win32|native` takes the same path.
+  if (process.platform === "win32") {
+    if (kind === "auto" || kind === "win32" || kind === "native") return tryNativeWin32OrFallback();
+    if (kind === "macos") {
+      warnCaptureFallback("native macOS", new Error(`macOS capture requested on platform ${process.platform}`));
+      return new SyntheticCapture();
+    }
+  }
+  // v12: on darwin auto-try the CoreGraphics native capture when the addon
+  // is built (graceful synthetic fallback otherwise).
+  if (process.platform === "darwin") {
+    if (kind === "auto" || kind === "macos" || kind === "native") return tryNativeMacOsOrFallback();
+    if (kind === "win32") {
+      warnCaptureFallback("native Win32", new Error(`Win32 capture requested on platform ${process.platform}`));
+      return new SyntheticCapture();
+    }
+  }
+  if (kind === "win32" || kind === "macos" || kind === "native") {
+    // Explicit native request on a non-matching platform: clean fallback.
+    warnCaptureFallback(
+      kind === "win32" ? "native Win32" : kind === "macos" ? "native macOS" : "native",
+      new Error(`${kind} capture requested on platform ${process.platform}`),
+    );
+    return new SyntheticCapture();
+  }
   if (kind === "x11") {
     // `--capture x11`: native fast path first (when DISPLAY is set),
     // graceful fallback to ffmpeg/synthetic if X11 open fails.
     if (process.env.DISPLAY) return tryNativeX11OrFallback();
     return new X11Capture();
   }
-  if (kind === "synthetic") return new SyntheticCapture();
-  // auto: native X11 when DISPLAY set, else ffmpeg X11, else synthetic
+  // auto (linux/other): native X11 when DISPLAY set, else ffmpeg X11, else synthetic
   if (process.env.DISPLAY) return tryNativeX11OrFallback();
+  return new SyntheticCapture();
+}
+
+/** Try the native Win32 fast path; synthetic fallback when the addon is absent. Never throws. */
+function tryNativeWin32OrFallback(monitorIndex?: number): CaptureAdapter {
+  try {
+    return new NativeWin32CaptureAdapter(monitorIndex);
+  } catch (err) {
+    warnCaptureFallback("native Win32", err);
+  }
+  return new SyntheticCapture();
+}
+
+/** Try the native macOS fast path; synthetic fallback when the addon is absent. Never throws. */
+function tryNativeMacOsOrFallback(displayId?: number): CaptureAdapter {
+  try {
+    return new NativeMacOsCaptureAdapter(displayId);
+  } catch (err) {
+    warnCaptureFallback("native macOS", err);
+  }
   return new SyntheticCapture();
 }

@@ -24,8 +24,9 @@
  * exit code is set from the returned code.
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes, timingSafeEqual, verify as cryptoVerify } from "node:crypto";
+import { dirname, join } from "node:path";
 import * as readline from "node:readline";
 import {
   CliClient,
@@ -98,6 +99,16 @@ interface Opts {
   output?: string;
   format?: string;
   window?: string;
+  /** `doctor --bundle` was given (bundle output is printed unless a file is named). */
+  bundle: boolean;
+  /** Output file from `--bundle=<file>` (a following positional also works). */
+  bundleOutput?: string;
+  /** Trusted Ed25519 public key for `update verify`: PEM string or PEM file path. */
+  pubkey?: string;
+  /** Base64 Ed25519 signature for `update verify` (`--sig` / `--signature`). */
+  sig?: string;
+  /** Installed version baseline for `update verify` version-monotonicity checks. */
+  currentVersion?: string;
   /** Everything after `--` (term exec command line). */
   rest: string[];
   positional: string[];
@@ -166,13 +177,14 @@ function emptyOpts(): Opts {
     json: false,
     tokenStdin: false,
     codeStdin: false,
+    bundle: false,
     deviceIds: [],
     rest: [],
     positional: [],
   };
 }
 
-const VALUE_FLAGS = new Set(["--server", "--device", "-d", "--room", "--path", "--shell", "--name", "--session", "--timeout", "--retries", "--code", "--pin", "--mac", "--port", "--broadcast", "--local-port", "--target-host", "--target-port", "--devices", "--job-type", "--job", "--payload", "--fleet", "--fleet-id", "--job-id", "--limit", "--output", "-o", "--format", "--window"]);
+const VALUE_FLAGS = new Set(["--server", "--device", "-d", "--room", "--path", "--shell", "--name", "--session", "--timeout", "--retries", "--code", "--pin", "--mac", "--port", "--broadcast", "--local-port", "--target-host", "--target-port", "--devices", "--job-type", "--job", "--payload", "--fleet", "--fleet-id", "--job-id", "--limit", "--output", "-o", "--format", "--window", "--pubkey", "--sig", "--signature", "--current-version"]);
 
 /**
  * Tiny zero-dependency argv parser. Supports `--flag value`, `--flag=value`,
@@ -218,6 +230,12 @@ function parseArgs(argv: string[]): Opts {
       opts.codeStdin = true;
       continue;
     }
+    // `doctor --bundle [out.json]`: boolean flag; a following bare token is
+    // the optional output file (handled as a positional by cmdDoctor).
+    if (arg === "--bundle") {
+      opts.bundle = true;
+      continue;
+    }
     // --flag=value form
     if (arg.startsWith("--") && arg.includes("=")) {
       const eq = arg.indexOf("=");
@@ -228,7 +246,13 @@ function parseArgs(argv: string[]): Opts {
     }
     if (VALUE_FLAGS.has(arg)) {
       const next = argv[i + 1];
-      if (next === undefined || next.startsWith("-")) {
+      // `--pubkey` may carry a PEM literal (`-----BEGIN ...`) and `--sig` a
+      // base64 value, both of which can start with `-`; only treat a known
+      // flag token as "missing value" for those two.
+      const valueBearing = arg === "--pubkey" || arg === "--sig" || arg === "--signature";
+      const nextIsKnownFlag =
+        next === "--pubkey" || next === "--sig" || next === "--signature" || next === "--json" || next === "--bundle";
+      if (next === undefined || (next.startsWith("-") && !valueBearing) || (valueBearing && nextIsKnownFlag)) {
         throw cliErrors.usage(`option ${arg} requires a value`);
       }
       i++;
@@ -345,6 +369,20 @@ function applyValueFlag(opts: Opts, flag: string, value: string): void {
       break;
     case "--window":
       opts.window = value;
+      break;
+    case "--bundle":
+      opts.bundle = true;
+      if (value) opts.bundleOutput = value;
+      break;
+    case "--pubkey":
+      opts.pubkey = value;
+      break;
+    case "--sig":
+    case "--signature":
+      opts.sig = value;
+      break;
+    case "--current-version":
+      opts.currentVersion = value;
       break;
     default:
       throw cliErrors.usage(`unknown option: ${flag}`);
@@ -1260,6 +1298,195 @@ async function cmdFleetJob(ctx: CmdCtx): Promise<CmdResult> {
   return { data, human: `Job ${jobId} (${jobType}) -> ${data.status}` };
 }
 
+// -- doctor / update (v12) --------------------------------------------------
+
+/** `--pubkey` accepts a PEM string literal or a path to a PEM file. */
+function resolvePubKeyInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.includes("-----BEGIN")) {
+    // Shell-passed PEMs sometimes arrive with literal `\n` escapes.
+    return trimmed.includes("\\n") && !trimmed.includes("\n") ? trimmed.replace(/\\n/g, "\n") : trimmed;
+  }
+  try {
+    if (existsSync(trimmed)) return readFileSync(trimmed, "utf8");
+  } catch {
+    /* fall through to using the value as-is */
+  }
+  return trimmed;
+}
+
+/** `--sig` accepts a base64 string, or a `.sig`/`.b64`/`.txt` file holding one. */
+function resolveSignatureInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.endsWith(".sig") || trimmed.endsWith(".b64") || trimmed.endsWith(".txt")) &&
+    existsSync(trimmed)
+  ) {
+    try {
+      return readFileSync(trimmed, "utf8").trim();
+    } catch {
+      /* fall through to using the value as-is */
+    }
+  }
+  return trimmed;
+}
+
+async function cmdDoctor(ctx: CmdCtx): Promise<CmdResult> {
+  // `doctor --bundle [out.json]` — sanitized diagnostic bundle via the
+  // agent's DoctorBundleExporter (every string field secret-scrubbed).
+  // Dynamic import keeps the agent/native-core graph out of other verbs.
+  const mod = await import("../../agent/src/v12-updater-doctor.ts");
+  const exporter = new mod.DoctorBundleExporter({ env: ctx.env });
+  const bundleJson: string = exporter.toJson();
+  const bundle = JSON.parse(bundleJson) as Record<string, unknown>;
+  let output: string | undefined = ctx.opts.bundleOutput ?? ctx.opts.output;
+  if (!output) {
+    // `--bundle [out.json]` / bare `doctor [out.json]`: the file, when
+    // named, arrives as the first positional (after an optional `bundle`).
+    const first = ctx.sub[0];
+    if (first === "bundle") output = ctx.sub[1];
+    else if (first) output = first;
+  }
+  if (output) {
+    try {
+      writeFileSync(output, bundleJson.endsWith("\n") ? bundleJson : bundleJson + "\n", "utf8");
+    } catch (err) {
+      throw cliErrors.usage(
+        `doctor --bundle: cannot write bundle to ${output} (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  }
+  const data: Record<string, unknown> = {
+    ...bundle,
+    bundle,
+    operation: "doctor.bundle",
+    output: output ?? null,
+    written: Boolean(output),
+  };
+  return {
+    data,
+    // Without --json the bundle JSON itself is the human output, so the
+    // command composes directly with `jq` / file redirection.
+    human: output ? `Doctor bundle written to ${output}` : bundleJson,
+  };
+}
+
+async function cmdUpdateVerify(ctx: CmdCtx): Promise<CmdResult> {
+  // `update verify <manifest.json> --pubkey <pem> --sig <base64>`
+  const manifestPath = requirePositional(ctx, 0, "update verify <manifest.json> --pubkey <pem> --sig <base64>");
+  if (!ctx.opts.pubkey) {
+    throw cliErrors.usage("update verify requires --pubkey <pem> (PEM string or path to a .pem file)");
+  }
+  if (!ctx.opts.sig) {
+    throw cliErrors.usage("update verify requires --sig <base64> (base64 Ed25519 signature)");
+  }
+  let manifestText: string;
+  try {
+    manifestText = readFileSync(manifestPath, "utf8");
+  } catch (err) {
+    throw cliErrors.usage(
+      `update verify: cannot read manifest ${manifestPath} (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  let manifest: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(manifestText) as unknown;
+    if (!isRecord(parsed)) throw new Error("manifest must be a JSON object");
+    manifest = parsed;
+  } catch (err) {
+    throw cliErrors.usage(
+      `update verify: invalid manifest JSON in ${manifestPath} (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  const publicKey = resolvePubKeyInput(ctx.opts.pubkey);
+  const signatureBase64 = resolveSignatureInput(ctx.opts.sig);
+  type UpdateManifest = import("../../agent/src/v12-updater-doctor.ts").UpdateManifest;
+  const mod = await import("../../agent/src/v12-updater-doctor.ts");
+  type ArtifactLike = { path?: unknown };
+  const artifacts: ArtifactLike[] = Array.isArray(manifest.artifacts)
+    ? (manifest.artifacts.filter(isRecord) as ArtifactLike[])
+    : [];
+  // Best effort: artifact bytes sitting next to the manifest (or at the
+  // manifest-relative path from the cwd) get hash-checked by the updater.
+  const manifestDir = dirname(manifestPath);
+  const files: Record<string, Uint8Array> = {};
+  for (const artifact of artifacts) {
+    if (typeof artifact.path !== "string") continue;
+    for (const candidate of [join(manifestDir, artifact.path), artifact.path]) {
+      try {
+        if (existsSync(candidate)) {
+          files[artifact.path] = readFileSync(candidate);
+          break;
+        }
+      } catch {
+        /* try the next candidate */
+      }
+    }
+  }
+  // Verify-only baseline: the CLI does not know the installed version, so
+  // `--current-version` wins when given, else the manifest's own floor.
+  const currentVersion =
+    ctx.opts.currentVersion ?? (typeof manifest.fromVersion === "string" ? manifest.fromVersion : "0.0.0");
+  const updater = new mod.SignedDeltaUpdater({ publicKey, installDir: manifestDir, currentVersion });
+  const verificationFailed = (message: string): CliError =>
+    new CliError(`update verify: ${message}`, {
+      code: "signature_verification_failed",
+      stage: "execute",
+      exitCode: EXIT.GENERIC,
+    });
+  let artifactsVerified = false;
+  try {
+    updater.verifyPackage({ manifest: manifest as UpdateManifest, signatureBase64, files });
+    artifactsVerified = true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const missingArtifactBytes =
+      /missing artifact bytes/.test(message) || /artifacts must be a non-empty array/.test(message);
+    if (!missingArtifactBytes) throw verificationFailed(message);
+    // Verify-only invocation (no artifact bytes supplied): still check
+    // the real Ed25519 signature over the canonical manifest bytes with
+    // the same trusted key the updater would use.
+    let signatureValid = false;
+    try {
+      signatureValid = cryptoVerify(
+        null,
+        mod.canonicalManifestBytes(manifest as UpdateManifest),
+        publicKey,
+        Buffer.from(signatureBase64, "base64"),
+      );
+    } catch (verifyErr) {
+      throw verificationFailed(
+        `Ed25519 verification errored (${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)})`,
+      );
+    }
+    if (!signatureValid) {
+      throw verificationFailed("Ed25519 signature verification FAILED — manifest rejected");
+    }
+  }
+  const data: Record<string, unknown> = {
+    operation: "update.verify",
+    ok: true,
+    valid: true,
+    verified: true,
+    signatureValid: true,
+    algorithm: "Ed25519",
+    version: typeof manifest.version === "string" ? manifest.version : null,
+    fromVersion: typeof manifest.fromVersion === "string" ? manifest.fromVersion : null,
+    currentVersion,
+    artifactCount: artifacts.length,
+    artifactsVerified,
+    manifest: manifestPath,
+    stage: "verified",
+  };
+  const artifactNote = artifactsVerified
+    ? " (artifact SHA-256 + sizes verified)"
+    : " (signature only; no artifact bytes supplied)";
+  return {
+    data,
+    human: `Signature verified: Ed25519 OK for version ${String(data.version)} (${artifacts.length} artifacts)${artifactNote}`,
+  };
+}
+
 // -- security ---------------------------------------------------------------
 
 /** RFC 4226 HOTP / RFC 6238 TOTP (SHA-1, 6 digits, 30s step) — zero deps. */
@@ -1453,6 +1680,9 @@ Commands:
   fleet job -d <DEV> [--job-type T] [--payload JSON] [-- -- command]
   security totp-setup [--name account]
   security audit-export [--format json|csv] [--limit N] [--output file]
+  doctor --bundle [out.json]      Sanitized JSON diagnostic bundle (prints, or writes [out.json])
+  update verify <manifest.json> --pubkey <pem> --sig <base64>
+                                  Verify an Ed25519-signed update manifest (--current-version optional)
 
 Terminal-taking verbs (term new) reject --json with exit 2, UU parity.
 
@@ -1497,6 +1727,8 @@ const COMMANDS: Record<string, Handler> = {
   "fleet-job": cmdFleetJob,
   "security-totp-setup": cmdSecurityTotpSetup,
   "security-audit-export": cmdSecurityAuditExport,
+  doctor: cmdDoctor,
+  "update-verify": cmdUpdateVerify,
 };
 
 function resolveCommand(positional: string[]): { key: string; sub: string[] } {
@@ -1510,7 +1742,7 @@ function resolveCommand(positional: string[]): { key: string; sub: string[] } {
     return { key: cmd, sub: positional.slice(1) };
   }
   if (
-    ["device", "assist", "file", "term", "tunnel", "fleet", "security"].includes(cmd) &&
+    ["device", "assist", "file", "term", "tunnel", "fleet", "security", "doctor", "update"].includes(cmd) &&
     sub1 !== undefined
   ) {
     throw cliErrors.usage(`unknown ${cmd} subcommand: ${sub1}`);

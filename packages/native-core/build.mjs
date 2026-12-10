@@ -44,6 +44,7 @@ const args = [
   "-O3",
   "-fPIC",
   "-shared",
+  ...(process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : []),
   "-std=c11",
   "-Wall",
   "-Wextra",
@@ -53,6 +54,16 @@ const args = [
   "-o",
   outFile,
 ];
+if (process.platform === "win32") {
+  const nodeLib = process.env.NODE_LIB
+    || [
+      join(dirname(dirname(includeDir)), "x64", "node.lib"),
+      join(dirname(process.execPath), "node.lib"),
+    ].find((p) => existsSync(p));
+  if (nodeLib) {
+    args.push(`-L${dirname(nodeLib)}`, "-lnode");
+  }
+}
 
 console.log(`[@yoyoremote/native-core] ${cc} ${args.join(" ")}`);
 const res = spawnSync(cc, args, { stdio: "inherit" });

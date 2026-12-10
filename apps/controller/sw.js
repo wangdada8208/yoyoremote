@@ -1,4 +1,4 @@
-/* YoYoRemote v11 — defensive Service Worker
+/* YoYoRemote v12 — defensive Service Worker
  *
  * Policy:
  *  - NEVER touch /api/*, /ws/* or non-GET requests: they go straight to the
@@ -8,14 +8,14 @@
  *    deploy immediately and offline still works (no stale-cache traps).
  *  - Precache the static shell on install so first paint works offline.
  *
- * Cache version history: v8 -> v9 -> v10 -> v11 (VERSION below). The legacy cache
+ * Cache version history: v8 -> v9 -> v10 -> v11 -> v12 (VERSION below). The legacy cache
  * names are retained as literals so activation can purge them on upgrade.
  */
 
 "use strict";
 
-const VERSION = "yoyoremote-v11";
-const LEGACY_VERSIONS = ["yoyoremote-v8", "yoyoremote-v9", "yoyoremote-v10"];
+const VERSION = "yoyoremote-v12";
+const LEGACY_VERSIONS = ["yoyoremote-v8", "yoyoremote-v9", "yoyoremote-v10", "yoyoremote-v11"];
 const STATIC_CACHE = `yoyo-static-${VERSION}`;
 const RUNTIME_CACHE = `yoyo-runtime-${VERSION}`;
 
@@ -56,6 +56,10 @@ const SHELL_ASSETS = [
   "/v11-perf-hud-pro.js",
   "/v11-multimon-pip.js",
   "/v11-touch-gamepad-studio.js",
+  "/manifest.webmanifest",
+  "/v12-styles.css",
+  "/v12-device-wall-pro.js",
+  "/v12-quick-assist-modal.js",
   "/app.js",
   "/manifest.json",
 ];

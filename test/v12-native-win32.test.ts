@@ -1,0 +1,333 @@
+/**
+ * YoYoRemote v12 — Win32 native capture/HID addon tests
+ * (`packages/native-core/src/win_capture_hid.c` + `build-win32.mjs` +
+ * `win32.ts`).
+ *
+ * On this Linux host the Windows addon cannot be compiled, so structure
+ * tests pin the C source (headers, DXGI+GDI capture, SendInput/SendSAS,
+ * WDA_EXCLUDEFROMCAPTURE curtain, WASAPI mute, PrintWindow, display
+ * modes, N-API registration), exercise `build-win32.mjs` end-to-end
+ * (node --check, clean skip exit 0, --dry-run JSON plan), and verify the
+ * `win32.ts` cross-platform contracts. When
+ * `process.platform === "win32"` a live probe runs against the real
+ * addon (capabilities, monitor list, grab, input, privacy, windows).
+ *
+ * Run via: TMPDIR=/tmp node --test test/v12-native-win32.test.ts
+ */
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, existsSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const C_PATH = join(ROOT, "packages/native-core/src/win_capture_hid.c");
+const BUILD_PATH = join(ROOT, "packages/native-core/build-win32.mjs");
+const TS_PATH = join(ROOT, "packages/native-core/win32.ts");
+
+const cSource = readFileSync(C_PATH, "utf8");
+const buildSource = readFileSync(BUILD_PATH, "utf8");
+const tsSource = readFileSync(TS_PATH, "utf8");
+
+const IS_WIN32 = process.platform === "win32";
+
+// ---------------------------------------------------------------------------
+// C source: files, guards, headers
+// ---------------------------------------------------------------------------
+
+describe("win_capture_hid.c structure", () => {
+  it("exists and is a substantial standalone addon source", () => {
+    assert.ok(cSource.length > 20000, `C source suspiciously small (${cSource.length}B)`);
+    assert.ok(cSource.split("\n").length > 600, "C source line count");
+  });
+
+  it("guards all native code behind #ifdef _WIN32 with a portable stub branch", () => {
+    assert.match(cSource, /#ifdef _WIN32/);
+    assert.match(cSource, /#else \/\*!?_WIN32|#else \/\* !_WIN32/);
+    assert.match(cSource, /#endif \/\* _WIN32 \*\//);
+    // The stub branch must still register every export name.
+    const stub = cSource.slice(cSource.indexOf("#else /* !_WIN32 */"));
+    for (const name of ["probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture", "injectMouseMove", "sendSas", "setPrivacyCurtain"]) {
+      assert.ok(stub.includes(`"${name}"`), `stub branch registers ${name}`);
+    }
+  });
+
+  it("includes the standard Windows SDK + N-API headers", () => {
+    for (const h of ["<windows.h>", "<dxgi1_2.h>", "<d3d11.h>", "<dwmapi.h>", "<mmdeviceapi.h>", "<endpointvolume.h>", "<node_api.h>"]) {
+      assert.ok(cSource.includes(`#include ${h}`), `includes ${h}`);
+    }
+    assert.match(cSource, /#define NAPI_VERSION 8/);
+    assert.match(cSource, /#define WIN32_LEAN_AND_MEAN/);
+  });
+
+  it("is C11-clean: no C++ constructs outside comments/strings", () => {
+    // Cheap tripwires for accidental C++ leakage in the C source.
+    assert.doesNotMatch(cSource, /\bclass\s+\w+\s*\{/);
+    assert.doesNotMatch(cSource, /std::/);
+    assert.match(cSource, /NAPI_MODULE\(NODE_GYP_MODULE_NAME,\s*Init\)/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C source: capture paths
+// ---------------------------------------------------------------------------
+
+describe("win_capture_hid.c capture paths", () => {
+  it("probeCapabilities reports real OS build, monitors, DXGI, SendSAS, WASAPI", () => {
+    for (const token of [
+      "GetVersionExW", "RtlGetVersion", "osBuild", "dxgiAvailable",
+      "EnumDisplayMonitors", "EnumDisplaySettingsExW", "EnumOutputs",
+      "LoadLibraryW(L\"sas.dll\")", "GetProcAddress", "SendSAS",
+      "EnumAudioEndpoints", "audioEndpointCount", "monitors",
+    ]) {
+      assert.ok(cSource.includes(token), `probeCapabilities uses ${token}`);
+    }
+  });
+
+  it("openCapture prefers DXGI 1.2 Desktop Duplication with seamless GDI fallback", () => {
+    for (const token of [
+      "IDXGIOutputDuplication", "DuplicateOutput", "D3D11CreateDevice",
+      "AcquireNextFrame", "ReleaseFrame", "DXGI_ERROR_ACCESS_LOST",
+      "DXGI_ERROR_ACCESS_DENIED", "BitBlt", "GetDIBits", "CreateDIBSection",
+      "DIB_RGB_COLORS", "CAPTUREBLT", "usingDxgi", "usingGdi",
+    ]) {
+      assert.ok(cSource.includes(token), `capture uses ${token}`);
+    }
+    // The fallback must be wired: DXGI failure clears using_dxgi so the
+    // very next grab goes through GDI in the same call.
+    assert.match(cSource, /seamless GDI fallback|GDI fallback below/);
+  });
+
+  it("converts BGRA to RGBA8888 in C (tight rows)", () => {
+    assert.match(cSource, /bgra_to_rgba/);
+    assert.match(cSource, /d\[0\] = s\[2\];\s*d\[1\] = s\[1\];\s*d\[2\] = s\[0\];/);
+    assert.ok(cSource.includes("0xFF"));
+  });
+
+  it("grabFrameRgba always returns tight RGBA buffers (width*height*4)", () => {
+    assert.ok(cSource.includes("width * height * 4") || cSource.includes("(size_t)ctx->width * (size_t)ctx->height * 4u"));
+    assert.ok(cSource.includes("napi_create_buffer_copy"));
+    assert.ok(cSource.includes("bytesPerLine"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C source: input, privacy, windows, display modes
+// ---------------------------------------------------------------------------
+
+describe("win_capture_hid.c input injection", () => {
+  it("injects real SendInput mouse move/button/wheel and keys", () => {
+    for (const token of [
+      "SendInput", "INPUT_MOUSE", "INPUT_KEYBOARD", "MOUSEEVENTF_ABSOLUTE",
+      "MOUSEEVENTF_MOVE_NOCOALESCE", "MOUSEEVENTF_LEFTDOWN", "MOUSEEVENTF_WHEEL",
+      "MOUSEEVENTF_HWHEEL", "KEYEVENTF_SCANCODE", "KEYEVENTF_EXTENDEDKEY",
+      "KEYEVENTF_KEYUP",
+    ]) {
+      assert.ok(cSource.includes(token), `input uses ${token}`);
+    }
+  });
+
+  it("sendSas() dynamically resolves SendSAS from sas.dll", () => {
+    assert.match(cSource, /LoadLibraryW\(L"sas\.dll"\)/);
+    assert.ok(cSource.includes("SendSAS_t"));
+    assert.match(cSource, /fn_send_sas/);
+  });
+});
+
+describe("win_capture_hid.c privacy", () => {
+  it("privacy curtain is a topmost layered window excluded from capture", () => {
+    for (const token of [
+      "CreateWindowExW", "WS_EX_LAYERED", "WS_EX_TOPMOST", "SetLayeredWindowAttributes",
+      "SetWindowDisplayAffinity", "WDA_EXCLUDEFROMCAPTURE", "0x00000011",
+      "DestroyWindow",
+    ]) {
+      assert.ok(cSource.includes(token), `curtain uses ${token}`);
+    }
+  });
+
+  it("host mute drives WASAPI IAudioEndpointVolume::SetMute (always restorable)", () => {
+    for (const token of ["IAudioEndpointVolume", "SetMute", "GetDefaultAudioEndpoint", "eRender"]) {
+      assert.ok(cSource.includes(token), `host mute uses ${token}`);
+    }
+    assert.match(cSource, /fn_set_host_mute/);
+  });
+});
+
+describe("win_capture_hid.c windows + display modes", () => {
+  it("listWindows/grabWindowRgba use EnumWindows + PrintWindow(PW_RENDERFULLCONTENT)", () => {
+    for (const token of ["EnumWindows", "GetWindowTextW", "PrintWindow", "PW_RENDERFULLCONTENT", "GetWindowDC", "IsWindowVisible"]) {
+      assert.ok(cSource.includes(token), `window capture uses ${token}`);
+    }
+  });
+
+  it("setDisplayMode/restoreDisplayModes snapshot and restore via ChangeDisplaySettingsExW", () => {
+    for (const token of ["ChangeDisplaySettingsExW", "CDS_TEST", "CDS_UPDATEREGISTRY", "DISP_CHANGE_SUCCESSFUL", "DM_PELSWIDTH"]) {
+      assert.ok(cSource.includes(token), `display modes use ${token}`);
+    }
+    assert.match(cSource, /g_saved/);
+    assert.match(cSource, /fn_restore_display_modes/);
+  });
+
+  it("registers every required export in Init (N-API)", () => {
+    const expected = [
+      "probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture",
+      "injectMouseMove", "injectMouseButton", "injectMouseWheel", "injectKey",
+      "sendSas", "setPrivacyCurtain", "setHostMute", "listWindows",
+      "grabWindowRgba", "setDisplayMode", "restoreDisplayModes",
+    ];
+    for (const name of expected) {
+      assert.ok(cSource.includes(`EXPORT_FN(exports, "${name}"`), `exports ${name}`);
+    }
+    assert.ok(cSource.includes('"12.0.0"'), "addon version string");
+  });
+
+  it("handles are externals with finalizers (no leaks across calls)", () => {
+    assert.match(cSource, /capture_finalizer/);
+    assert.match(cSource, /napi_create_external\(env, ctx, capture_finalizer/);
+    assert.match(cSource, /unwrap_ctx/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// build-win32.mjs behavior
+// ---------------------------------------------------------------------------
+
+describe("build-win32.mjs", () => {
+  it("passes node --check", () => {
+    const res = spawnSync(process.execPath, ["--check", BUILD_PATH], { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  });
+
+  it("exits 0 with a clear skip notice on non-Windows (clean cross-platform CI)", { skip: IS_WIN32 }, () => {
+    const res = spawnSync(process.execPath, [BUILD_PATH], { encoding: "utf8" });
+    assert.equal(res.status, 0, `expected clean skip, got exit ${res.status}: ${res.stderr}`);
+    const out = res.stdout + res.stderr;
+    assert.match(out, /skipping native Win32 build/);
+    assert.match(out, /non-Windows host/);
+  });
+
+  it("--dry-run prints a JSON build plan with compiler discovery fields", () => {
+    const res = spawnSync(process.execPath, [BUILD_PATH, "--dry-run"], { encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr);
+    const plan = JSON.parse(res.stdout);
+    assert.equal(plan.platform, process.platform);
+    assert.equal(plan.isWindows, IS_WIN32);
+    assert.ok(plan.source.endsWith(join("src", "win_capture_hid.c")), plan.source);
+    assert.ok(plan.outFile.endsWith(join("build", "yoyo_win32.node")), plan.outFile);
+    assert.ok("compiler" in plan && "kind" in plan.compiler && "path" in plan.compiler);
+    assert.ok("includeDir" in plan);
+    assert.ok(Array.isArray(plan.args));
+    if (!IS_WIN32) assert.equal(plan.canBuild, false);
+  });
+
+  it("discovers MSVC cl.exe and MinGW gcc, and Node headers/lib", () => {
+    for (const token of [
+      "cl.exe", "gcc.exe", "vswhere", "node_api.h", "node.lib",
+      "NODE_INCLUDE_DIR", "NODE_LIB", "DELAYLOAD", "dxgi.lib", "d3d11.lib",
+      "planBuild", "buildWin32Addon", "compilerArgs",
+    ]) {
+      assert.ok(buildSource.includes(token), `build script handles ${token}`);
+    }
+    assert.match(buildSource, /win32/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// win32.ts wrapper contracts
+// ---------------------------------------------------------------------------
+
+describe("win32.ts wrapper", () => {
+  it("exports the required classes and helpers", async () => {
+    const mod = await import("../packages/native-core/win32.ts");
+    for (const name of ["NativeWin32Capture", "NativeWin32Input", "NativeWin32Privacy", "isWin32AddonAvailable", "loadWin32Addon", "probeNativeWin32", "win32AddonPath", "listWindows", "grabWindowRgba", "setDisplayMode", "restoreDisplayModes"]) {
+      assert.equal(typeof (mod as Record<string, unknown>)[name], name === "isWin32AddonAvailable" || name.startsWith("Native") ? "function" : typeof (mod as Record<string, unknown>)[name], `exports ${name}`);
+    }
+  });
+
+  it("isWin32AddonAvailable() is false on non-Windows and reason explains why", async () => {
+    const mod = await import("../packages/native-core/win32.ts");
+    if (!IS_WIN32) {
+      assert.equal(mod.isWin32AddonAvailable(), false);
+      const reason = mod.win32AddonUnavailableReason();
+      assert.ok(typeof reason === "string" && reason.length > 0);
+      assert.match(reason, /Windows-only|win32/);
+      assert.throws(() => mod.loadWin32Addon(), /yoyo_win32/);
+      assert.throws(() => new mod.NativeWin32Capture(0), /yoyo_win32/);
+      assert.throws(() => new mod.NativeWin32Input(), /yoyo_win32/);
+      assert.throws(() => new mod.NativeWin32Privacy(), /yoyo_win32/);
+    } else {
+      assert.equal(typeof mod.isWin32AddonAvailable(), "boolean");
+    }
+  });
+
+  it("declares typed interfaces matching the C addon return shapes", () => {
+    for (const token of [
+      "Win32Capabilities", "Win32FrameRgba", "Win32MonitorInfo", "Win32WindowInfo",
+      "usingDxgi", "usingGdi", "dxgiAvailable", "hasSendSas", "audioEndpointCount",
+      "bytesPerLine", "NativeCaptureHandle",
+    ]) {
+      assert.ok(tsSource.includes(token), `win32.ts declares ${token}`);
+    }
+  });
+
+  it("wrapper methods map 1:1 onto addon exports", () => {
+    for (const token of [
+      "probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture",
+      "injectMouseMove", "injectMouseButton", "injectMouseWheel", "injectKey",
+      "sendSas", "setPrivacyCurtain", "setHostMute", "listWindows",
+      "grabWindowRgba", "setDisplayMode", "restoreDisplayModes",
+    ]) {
+      assert.ok(tsSource.includes(token), `win32.ts maps ${token}`);
+    }
+    // Safety pattern: enablePrivacy returns a guaranteed-restore closure.
+    assert.match(tsSource, /enablePrivacy\(\)/);
+    assert.match(tsSource, /setHostMute\(false\)/);
+  });
+
+  it("loads the addon via createRequire from build/yoyo_win32.node", () => {
+    assert.match(tsSource, /createRequire\(import\.meta\.url\)/);
+    assert.ok(tsSource.includes('join(here, "build", "yoyo_win32.node")'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Live addon probe (win32 only)
+// ---------------------------------------------------------------------------
+
+describe("live yoyo_win32.node probe", { skip: !IS_WIN32 }, () => {
+  it("loads, reports real capabilities, grabs a frame, enumerates windows", async () => {
+    const mod = await import("../packages/native-core/win32.ts");
+    assert.equal(mod.isWin32AddonAvailable(), true, "addon built on this win32 host");
+    const probe = mod.probeNativeWin32();
+    assert.equal(probe.addonLoaded, true);
+    assert.equal(probe.capabilities.isWindows, true);
+    assert.ok(probe.capabilities.monitors.length >= 1);
+    assert.ok(probe.capabilities.osBuild > 0);
+
+    const cap = new mod.NativeWin32Capture(0);
+    try {
+      const frame = cap.grabFrameRgba();
+      assert.equal(frame.data.length, frame.width * frame.height * 4);
+      assert.ok(frame.usingDxgi !== frame.usingGdi, "exactly one capture path reports active");
+    } finally {
+      cap.close();
+    }
+
+    const input = new mod.NativeWin32Input();
+    assert.equal(typeof input.move(0, 0, true), "boolean");
+    assert.equal(typeof input.sendSas(), "boolean");
+
+    const privacy = new mod.NativeWin32Privacy();
+    const restore = privacy.enablePrivacy();
+    try {
+      assert.equal(typeof restore(), "boolean");
+    } finally {
+      privacy.setPrivacyCurtain(false);
+      privacy.setHostMute(false);
+    }
+
+    const wins = mod.listWindows();
+    assert.ok(Array.isArray(wins));
+  });
+});

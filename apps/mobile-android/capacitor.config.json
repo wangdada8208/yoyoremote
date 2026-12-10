@@ -1,0 +1,30 @@
+{
+  "appId": "com.yoyoremote.controller",
+  "appName": "YoYoRemote",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true,
+    "allowNavigation": [
+      "*"
+    ]
+  },
+  "android": {
+    "allowMixedContent": true,
+    "backgroundColor": "#0b0f19",
+    "webContentsDebuggingEnabled": true
+  },
+  "plugins": {
+    "SplashScreen": {
+      "launchShowDuration": 0,
+      "backgroundColor": "#0b0f19"
+    }
+  },
+  "permissions": [
+    "INTERNET",
+    "ACCESS_NETWORK_STATE",
+    "RECORD_AUDIO",
+    "VIBRATE",
+    "WAKE_LOCK"
+  ]
+}

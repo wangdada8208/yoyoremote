@@ -1,0 +1,1264 @@
+'use strict';
+/**
+ * YoYoRemote v12 — Standalone cross-platform native desktop shell (Electron main process).
+ *
+ * Responsibilities:
+ *  - GPU hardware-acceleration Chromium flags (WebCodecs / WebGL2 / WebRTC HW decode).
+ *  - Single-instance lock + `yoyoremote://connect/<deviceId>?code=<9digit>` deep links
+ *    (Windows registry, macOS `open-url`, Linux `.desktop` MIME handler).
+ *  - Native system tray (minimize-to-tray on close) with a live status menu.
+ *  - Embedded local Agent + Server child-process lifecycle (clean reap on quit, zero orphans).
+ *  - Multi-monitor popout windows (`yoyo:popout-monitor`), fullscreen/kiosk lock,
+ *    display-bounds queries via `screen.getAllDisplays()`.
+ *  - Safe context-isolated IPC (`contextIsolation`, no `nodeIntegration`, sandboxed preload).
+ *
+ * The module is loadable outside Electron (plain Node + a mocked `electron` module in
+ * tests): Electron is required defensively and the app only auto-boots when this file is
+ * the entry point (`require.main === module`).
+ */
+
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawn: defaultSpawn } = require('node:child_process');
+const { pathToFileURL } = require('node:url');
+const { randomInt } = require('node:crypto');
+
+let electron = null;
+try {
+  const loaded = require('electron');
+  electron = loaded && loaded.default && !loaded.app ? loaded.default : loaded;
+} catch {
+  electron = null; // plain-Node / test environment without Electron installed
+}
+
+/* ------------------------------------------------------------------ */
+/* Constants                                                           */
+/* ------------------------------------------------------------------ */
+
+const PROTOCOL = 'yoyoremote';
+const PROTOCOL_PREFIX = `${PROTOCOL}://`;
+const APP_NAME = 'YoYoRemote';
+
+/** Chromium switches applied before `app.whenReady()`. Strings may carry `=value`. */
+const GPU_FLAGS = Object.freeze([
+  'ignore-gpu-blocklist',
+  'enable-gpu-rasterization',
+  'enable-zero-copy',
+  'disable-software-rasterizer',
+  'enable-features=WebCodecsModeHardwareAcceleration,VaapiVideoDecoder,VaapiVideoEncoder,CanvasOopRasterization',
+  'enable-webgl',
+]);
+
+/** Exact `https:` hosts the renderer is allowed to open in the system browser. */
+const DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS = Object.freeze([
+  'yoyoremote.app',
+  'www.yoyoremote.app',
+  'updates.yoyoremote.app',
+  'github.com',
+]);
+
+const IPC_CHANNELS = Object.freeze({
+  GET_PLATFORM_INFO: 'yoyo:get-platform-info',
+  GET_DISPLAYS: 'yoyo:get-displays',
+  POPOUT_MONITOR: 'yoyo:popout-monitor',
+  CLOSE_MONITOR_POPOUT: 'yoyo:close-monitor-popout',
+  TOGGLE_AGENT: 'yoyo:toggle-agent',
+  GET_AGENT_STATUS: 'yoyo:get-agent-status',
+  GET_DEEP_LINK: 'yoyo:get-deep-link',
+  OPEN_EXTERNAL: 'yoyo:open-external',
+  SET_PRIVACY_CURTAIN: 'yoyo:set-privacy-curtain',
+  GET_PRIVACY_CURTAIN: 'yoyo:get-privacy-curtain',
+  GET_QUICK_ASSIST_CODE: 'yoyo:get-quick-assist-code',
+  SET_FULLSCREEN_LOCK: 'yoyo:set-fullscreen-lock',
+  CHECK_FOR_UPDATES: 'yoyo:check-for-updates',
+  SHOW_MAIN_WINDOW: 'yoyo:show-main-window',
+  DEEP_LINK: 'yoyo:deep-link',
+  AGENT_STATUS: 'yoyo:agent-status',
+  PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
+  DISPLAYS_CHANGED: 'yoyo:displays-changed',
+});
+
+const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const ASSIST_CODE_RE = /^\d{9}$/;
+const DEFAULT_AGENT_GRACE_MS = 3000;
+
+/* ------------------------------------------------------------------ */
+/* Pure helpers                                                        */
+/* ------------------------------------------------------------------ */
+
+/** Append every GPU flag to an Electron `app` (or any commandLine-shaped mock). */
+function applyGpuFlags(app) {
+  const commandLine = app && app.commandLine;
+  if (!commandLine || typeof commandLine.appendSwitch !== 'function') return [];
+  const applied = [];
+  for (const flag of GPU_FLAGS) {
+    const eq = flag.indexOf('=');
+    if (eq > 0) commandLine.appendSwitch(flag.slice(0, eq), flag.slice(eq + 1));
+    else commandLine.appendSwitch(flag);
+    applied.push(flag);
+  }
+  return applied;
+}
+
+function isValidDeviceId(deviceId) {
+  return typeof deviceId === 'string' && DEVICE_ID_RE.test(deviceId);
+}
+
+function isValidAssistCode(code) {
+  return typeof code === 'string' && ASSIST_CODE_RE.test(code);
+}
+
+/**
+ * Parse `yoyoremote://connect/<deviceId>?code=<9digit>`.
+ * Returns a frozen `{ deviceId, code }` or `null` for anything malformed/hostile.
+ */
+function parseDeepLink(raw) {
+  if (typeof raw !== 'string') return null;
+  let url;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (url.protocol !== `${PROTOCOL}:`) return null;
+  if (url.username || url.password || url.port) return null;
+  if (url.hostname !== 'connect') return null;
+  let deviceId;
+  try {
+    deviceId = decodeURIComponent(url.pathname.replace(/^\//, ''));
+  } catch {
+    return null;
+  }
+  if (!DEVICE_ID_RE.test(deviceId) || deviceId.includes('/')) return null;
+  const code = url.searchParams.get('code');
+  if (!isValidAssistCode(code)) return null;
+  return Object.freeze({ deviceId, code });
+}
+
+function findDeepLinkInArgv(argv) {
+  if (!Array.isArray(argv)) return null;
+  for (const arg of argv) {
+    if (typeof arg === 'string' && arg.startsWith(PROTOCOL_PREFIX)) {
+      const parsed = parseDeepLink(arg);
+      if (parsed) return parsed;
+    }
+  }
+  return null;
+}
+
+/** Build a deep link; throws `TypeError` on an invalid device id / code. */
+function buildDeepLink(deviceId, code) {
+  if (!isValidDeviceId(deviceId)) throw new TypeError(`invalid deviceId: ${String(deviceId)}`);
+  if (!isValidAssistCode(code)) throw new TypeError('assist code must be exactly 9 digits');
+  return `${PROTOCOL_PREFIX}connect/${encodeURIComponent(deviceId)}?code=${code}`;
+}
+
+/**
+ * `https:`-only, exact-host allowlist check for `shell.openExternal`.
+ * Credentials in the URL, non-https schemes and look-alike hosts are rejected.
+ */
+function isAllowlistedExternalUrl(raw, allowedHosts = DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS) {
+  if (typeof raw !== 'string' || !raw) return false;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:') return false;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  const hosts = Array.isArray(allowedHosts) ? allowedHosts : DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS;
+  return hosts.some((h) => String(h).toLowerCase() === host);
+}
+
+/**
+ * Validate/normalize a monitor-popout request coming from the renderer.
+ * Throws `TypeError`/`RangeError` on malformed payloads (IPC layer converts to errors).
+ */
+function sanitizePopoutRequest(payload = {}) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new TypeError('popout payload must be an object');
+  }
+  let displayId = null;
+  const rawId = payload.displayId !== undefined ? payload.displayId : payload.id;
+  if (rawId !== undefined && rawId !== null && rawId !== '') {
+    displayId = String(rawId);
+    if (displayId.length > 128 || /[\u0000-\u001f\u007f]/.test(displayId)) {
+      throw new TypeError('popout displayId is malformed');
+    }
+  }
+  let displayIndex = null;
+  if (payload.displayIndex !== undefined && payload.displayIndex !== null) {
+    displayIndex = Number(payload.displayIndex);
+    if (!Number.isInteger(displayIndex) || displayIndex < 0) {
+      throw new RangeError('popout displayIndex must be a non-negative integer');
+    }
+  }
+  const mode = payload.mode === undefined ? 'popout' : String(payload.mode);
+  if (!['popout', 'fullscreen', 'window', 'kiosk'].includes(mode)) {
+    throw new TypeError(`unknown popout mode: ${mode}`);
+  }
+  const clampDim = (value, fallback, min, max, name) => {
+    if (value === undefined || value === null) return fallback;
+    const n = Number(value);
+    if (!Number.isFinite(n)) throw new TypeError(`popout ${name} must be a number`);
+    return Math.min(max, Math.max(min, Math.round(n)));
+  };
+  return Object.freeze({
+    displayId,
+    displayIndex,
+    mode,
+    fullscreen: mode === 'fullscreen' || mode === 'kiosk' || payload.fullscreen === true,
+    kiosk: mode === 'kiosk' || payload.kiosk === true,
+    width: clampDim(payload.width, null, 320, 7680, 'width'),
+    height: clampDim(payload.height, null, 200, 4320, 'height'),
+  });
+}
+
+/** Normalize an Electron `Display` into a renderer-safe plain object. */
+function normalizeDisplay(display, primaryId) {
+  if (!display || typeof display !== 'object') return null;
+  const bounds = display.bounds || { x: 0, y: 0, width: 0, height: 0 };
+  const workArea = display.workArea || bounds;
+  const size = display.size || { width: bounds.width, height: bounds.height };
+  const id = String(display.id);
+  return Object.freeze({
+    id,
+    displayId: id,
+    label: typeof display.label === 'string' && display.label ? display.label : `Display ${id}`,
+    bounds: { ...bounds },
+    workArea: { ...workArea },
+    size: { ...size },
+    scaleFactor: typeof display.scaleFactor === 'number' ? display.scaleFactor : 1,
+    rotation: typeof display.rotation === 'number' ? display.rotation : 0,
+    internal: display.internal === true,
+    primary: primaryId !== undefined && primaryId !== null ? id === String(primaryId) : false,
+  });
+}
+
+function isLoopbackHost(hostname) {
+  const h = String(hostname || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
+}
+
+/**
+ * Resolve where the main window loads from:
+ *  1. `$YOYO_CONTROLLER_URL` (https anywhere, http only on loopback — operator-trusted env)
+ *  2. packaged: `<resourcesPath>/controller/index.html` (extraResources)
+ *  3. dev: `<appDir>/../controller/index.html` (the repo `apps/controller` web app)
+ */
+function resolveControllerUrl(opts = {}) {
+  const env = opts.env || process.env;
+  const override = env && env.YOYO_CONTROLLER_URL;
+  if (override) {
+    let url;
+    try {
+      url = new URL(override);
+    } catch {
+      throw new TypeError(`invalid YOYO_CONTROLLER_URL: ${override}`);
+    }
+    if (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
+      return override;
+    }
+    throw new TypeError('YOYO_CONTROLLER_URL must be https (or http on loopback)');
+  }
+  const appPath = opts.appPath || __dirname;
+  const file = opts.isPackaged && opts.resourcesPath
+    ? path.join(opts.resourcesPath, 'controller', 'index.html')
+    : path.join(appPath, '..', 'controller', 'index.html');
+  return pathToFileURL(file).href;
+}
+
+/** Secure `BrowserWindow` options. Renderer never gets Node (`sandbox` + preload only). */
+function buildWindowOptions(opts = {}) {
+  const webPreferences = {
+    preload: opts.preloadPath || path.join(__dirname, 'preload.cjs'),
+    contextIsolation: true,
+    nodeIntegration: false,
+    sandbox: true,
+    webSecurity: true,
+    allowRunningInsecureContent: false,
+    experimentalFeatures: false,
+    spellcheck: false,
+  };
+  const options = {
+    width: 1280,
+    height: 800,
+    minWidth: 900,
+    minHeight: 600,
+    show: true,
+    autoHideMenuBar: true,
+    title: APP_NAME,
+    webPreferences,
+  };
+  for (const key of ['width', 'height', 'minWidth', 'minHeight', 'x', 'y', 'title', 'fullscreen', 'kiosk', 'alwaysOnTop', 'icon']) {
+    if (opts[key] !== undefined) options[key] = opts[key];
+  }
+  if (opts.webPreferences) Object.assign(webPreferences, opts.webPreferences);
+  // Hard invariants: caller overrides can never weaken renderer isolation.
+  webPreferences.contextIsolation = true;
+  webPreferences.nodeIntegration = false;
+  webPreferences.sandbox = true;
+  webPreferences.webSecurity = true;
+  return options;
+}
+
+/**
+ * Tray menu template (pure data + optional handlers). Labels are the live-status surface:
+ * agent state, privacy-curtain state and the current quick-assist code.
+ */
+function buildTrayMenuTemplate(state = {}, handlers = {}) {
+  const code = state.quickAssistCode ? ` (${state.quickAssistCode})` : '';
+  const click = handlers && typeof handlers === 'object' ? handlers : {};
+  const item = (label, handlerName, extra = {}) => {
+    const entry = { label, ...extra };
+    if (handlers && typeof click[handlerName] === 'function') entry.click = click[handlerName];
+    return entry;
+  };
+  return [
+    item('Open Controller', 'openController'),
+    item(`Quick-Assist Code${code}`, 'showQuickAssistCode'),
+    { type: 'separator' },
+    {
+      label: state.privacyCurtain ? 'Privacy Curtain: On' : 'Privacy Curtain: Off',
+      type: 'checkbox',
+      checked: state.privacyCurtain === true,
+      ...(handlers && typeof click.togglePrivacyCurtain === 'function' ? { click: click.togglePrivacyCurtain } : {}),
+    },
+    item(state.agentRunning ? 'Stop Local Agent' : 'Start Local Agent', 'toggleAgent'),
+    { type: 'separator' },
+    item('Check for Updates', 'checkForUpdates'),
+    item('Quit YoYoRemote', 'quit'),
+  ];
+}
+
+/** Linux `.desktop` entry registering the `yoyoremote://` MIME/scheme handler. */
+function buildLinuxDesktopEntry(opts = {}) {
+  const exec = opts.exec || 'yoyoremote';
+  const icon = opts.icon || 'yoyoremote';
+  return [
+    '[Desktop Entry]',
+    'Type=Application',
+    'Name=YoYoRemote',
+    'GenericName=Remote Desktop',
+    `Exec=${exec} %u`,
+    `Icon=${icon}`,
+    'Terminal=false',
+    'Categories=Network;RemoteAccess;',
+    'StartupNotify=true',
+    'MimeType=x-scheme-handler/yoyoremote;',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Write the Linux handler to `~/.local/share/applications/yoyoremote.desktop`
+ * (best-effort; Electron's `setAsDefaultProtocolClient` covers most distros instead).
+ * Returns the written path, or `null` on failure. `fsImpl` is injectable for tests.
+ */
+function writeLinuxDesktopFile(opts = {}) {
+  const fsImpl = opts.fsImpl || fs;
+  const homeDir = opts.homeDir || require('node:os').homedir();
+  const dir = path.join(homeDir, '.local', 'share', 'applications');
+  const file = path.join(dir, 'yoyoremote.desktop');
+  try {
+    fsImpl.mkdirSync(dir, { recursive: true });
+    fsImpl.writeFileSync(file, buildLinuxDesktopEntry(opts.desktopEntry || {}), 'utf8');
+    return file;
+  } catch {
+    return null;
+  }
+}
+
+/** Windows registry script registering the `yoyoremote://` protocol under HKCU. */
+function buildWindowsRegistryScript(opts = {}) {
+  const execPath = String(opts.execPath || 'C:\\Program Files\\YoYoRemote\\YoYoRemote.exe').replace(/"/g, '');
+  const command = `"${execPath}" "%1"`;
+  return [
+    'Windows Registry Editor Version 5.00',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\yoyoremote]',
+    '@="URL:YoYoRemote Protocol"',
+    '"URL Protocol"=""',
+    '',
+    '[HKEY_CURRENT_USER\\Software\\Classes\\yoyoremote\\shell\\open\\command]',
+    `@="${command}"`,
+    '',
+  ].join('\r\n');
+}
+
+/**
+ * Register `yoyoremote://` with the OS. Windows needs the executable path + `%1` arg;
+ * macOS uses `open-url` (see DesktopShell) and Linux the `.desktop` MIME handler above.
+ */
+function registerDefaultProtocolClient(app, opts = {}) {
+  if (!app || typeof app.setAsDefaultProtocolClient !== 'function') return false;
+  const platform = opts.platform || process.platform;
+  try {
+    if (platform === 'win32' && opts.execPath) {
+      app.setAsDefaultProtocolClient(PROTOCOL, opts.execPath, Array.isArray(opts.args) ? opts.args : []);
+    } else {
+      app.setAsDefaultProtocolClient(PROTOCOL);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function generateAssistCode() {
+  // Exactly 9 digits, never a leading zero ambiguity for `?code=` parsing.
+  return String(randomInt(100000000, 1000000000));
+}
+
+/* ------------------------------------------------------------------ */
+/* Embedded Agent/Server child-process lifecycle                       */
+/* ------------------------------------------------------------------ */
+
+class AgentProcessManager {
+  /**
+   * @param {object} [opts]
+   * @param {(cmd:string,args:string[],o:object)=>object} [opts.spawnImpl]
+   * @param {string} [opts.execPath] interpreter/binary used to run entries
+   *   (packaged Electron: set `electronNode: true` to run entries via `ELECTRON_RUN_AS_NODE`)
+   * @param {string} [opts.agentEntry] entry file for the local agent
+   * @param {string} [opts.serverEntry] entry file for the local signaling server
+   * @param {object} [opts.env]
+   * @param {string} [opts.platform]
+   * @param {{log?:Function,error?:Function,warn?:Function}|Console} [opts.logger]
+   */
+  constructor(opts = {}) {
+    this._spawn = typeof opts.spawnImpl === 'function' ? opts.spawnImpl : defaultSpawn;
+    this._execPath = opts.execPath || process.execPath;
+    this._electronNode = opts.electronNode === true;
+    this._env = opts.env || process.env;
+    this._platform = opts.platform || process.platform;
+    this._logger = opts.logger || console;
+    this._graceMs = typeof opts.graceMs === 'number' ? opts.graceMs : DEFAULT_AGENT_GRACE_MS;
+
+    const appDir = opts.appPath || __dirname;
+    const resourcesPath = opts.resourcesPath;
+    const packagedEntry = (name) =>
+      resourcesPath ? path.join(resourcesPath, name, 'index.mjs') : null;
+    this.agentEntry = opts.agentEntry
+      || packagedEntry('agent')
+      || path.join(appDir, '..', '..', 'packages', 'agent', 'src', 'index.ts');
+    this.serverEntry = opts.serverEntry
+      || packagedEntry('server')
+      || path.join(appDir, '..', '..', 'packages', 'server', 'src', 'index.ts');
+    this.agentArgs = Array.isArray(opts.agentArgs) ? opts.agentArgs : [];
+    this.serverArgs = Array.isArray(opts.serverArgs) ? opts.serverArgs : [];
+
+    /** role -> { child, role, pid, startedAt, exitPromise } */
+    this.children = new Map();
+    this._statusListeners = new Set();
+    this._stopPromise = null;
+  }
+
+  onStatus(listener) {
+    if (typeof listener !== 'function') throw new TypeError('status listener must be a function');
+    this._statusListeners.add(listener);
+    return () => this._statusListeners.delete(listener);
+  }
+
+  _emitStatus() {
+    const status = this.status();
+    for (const fn of [...this._statusListeners]) {
+      try { fn(status); } catch { /* a broken listener must not break lifecycle */ }
+    }
+    return status;
+  }
+
+  isRunning(role) {
+    return this._isAlive(this.children.get(role));
+  }
+
+  _isAlive(rec) {
+    if (!rec || !rec.child) return false;
+    // Real ChildProcess: exitCode null while running. Fakes may omit exitCode entirely.
+    return rec.child.exitCode === null || rec.child.exitCode === undefined;
+  }
+
+  status() {
+    const agent = this.children.get('agent');
+    const server = this.children.get('server');
+    return Object.freeze({
+      agentRunning: this._isAlive(agent),
+      serverRunning: this._isAlive(server),
+      agentPid: agent && agent.child ? (agent.child.pid ?? null) : null,
+      serverPid: server && server.child ? (server.child.pid ?? null) : null,
+      agentEntry: this.agentEntry,
+      serverEntry: this.serverEntry,
+    });
+  }
+
+  _spawnRole(role, entry, args) {
+    const existing = this.children.get(role);
+    if (existing && this._isAlive(existing)) return existing;
+    if (!entry) throw new TypeError(`${role} entry is not configured`);
+
+    const env = { ...this._env };
+    if (this._electronNode) env.ELECTRON_RUN_AS_NODE = '1';
+    const child = this._spawn(this._execPath, [entry, ...args], {
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    if (!child || typeof child.on !== 'function') {
+      throw new TypeError(`spawn for ${role} did not return a child process`);
+    }
+    let resolveExit;
+    const exitPromise = new Promise((resolve) => { resolveExit = resolve; });
+    const record = { child, role, pid: child.pid ?? null, startedAt: new Date().toISOString(), exitPromise };
+    this.children.set(role, record);
+
+    const onExit = (code, signal) => {
+      if (this.children.get(role) === record) this.children.delete(role);
+      resolveExit({ code: code ?? null, signal: signal ?? null });
+      this._emitStatus();
+    };
+    child.on('exit', onExit);
+    if (typeof child.on === 'function') {
+      child.on('error', (err) => {
+        this._logger.error?.(`[yoyo-agent:${role}] error: ${err && err.message ? err.message : err}`);
+        if (this.children.get(role) === record) this.children.delete(role);
+        resolveExit({ code: null, signal: null, error: err });
+        this._emitStatus();
+      });
+    }
+    for (const streamName of ['stdout', 'stderr']) {
+      const stream = child[streamName];
+      if (stream && typeof stream.on === 'function') {
+        stream.on('data', (chunk) => {
+          const line = String(chunk).trim();
+          if (line) this._logger.log?.(`[yoyo-${role}] ${line}`);
+        });
+      }
+    }
+    this._emitStatus();
+    return record;
+  }
+
+  startAgent() {
+    return this._spawnRole('agent', this.agentEntry, this.agentArgs);
+  }
+
+  startServer() {
+    return this._spawnRole('server', this.serverEntry, this.serverArgs);
+  }
+
+  /** Server first (signaling), then the agent that connects to it. */
+  startAll() {
+    const server = this.startServer();
+    const agent = this.startAgent();
+    return Object.freeze({ server, agent });
+  }
+
+  async stopRole(role, opts = {}) {
+    const record = this.children.get(role);
+    if (!record || !this._isAlive(record)) {
+      this.children.delete(role);
+      return this.status();
+    }
+    const graceMs = typeof opts.graceMs === 'number' ? opts.graceMs : this._graceMs;
+    const { child } = record;
+    const exited = record.exitPromise || Promise.resolve();
+    const kill = (signal) => {
+      try {
+        if (typeof child.kill === 'function') {
+          if (this._platform === 'win32') child.kill();
+          else child.kill(signal);
+        } else if (typeof child.pid === 'number') {
+          process.kill(child.pid, signal);
+        }
+      } catch { /* already gone */ }
+    };
+    kill('SIGTERM');
+    const graceful = await Promise.race([
+      exited.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), graceMs)),
+    ]);
+    if (!graceful && this._isAlive(record)) {
+      kill('SIGKILL');
+      await Promise.race([
+        exited.then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 1000)),
+      ]);
+    }
+    if (this.children.get(role) === record) this.children.delete(role);
+    this._emitStatus();
+    return this.status();
+  }
+
+  /** Stop agent + server in parallel. Idempotent: concurrent calls share one shutdown. */
+  stopAll(opts = {}) {
+    if (this._stopPromise) return this._stopPromise;
+    this._stopPromise = (async () => {
+      try {
+        const results = await Promise.allSettled([
+          this.stopRole('agent', opts),
+          this.stopRole('server', opts),
+        ]);
+        for (const r of results) {
+          if (r.status === 'rejected') this._logger.error?.(`[yoyo-agent] stop failed: ${r.reason}`);
+        }
+        return this.status();
+      } finally {
+        this._stopPromise = null;
+      }
+    })();
+    return this._stopPromise;
+  }
+
+  async toggleAgent() {
+    const record = this.children.get('agent');
+    if (record && this._isAlive(record)) {
+      await this.stopRole('agent');
+    } else {
+      this.startAgent();
+    }
+    return this.status();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Desktop shell                                                       */
+/* ------------------------------------------------------------------ */
+
+class DesktopShell {
+  /**
+   * @param {object} [deps]
+   * @param {object} [deps.electron] injected Electron module (tests pass a mock)
+   * @param {typeof AgentProcessManager|string} [deps.agentManager]
+   * @param {Function} [deps.spawnImpl]
+   * @param {string} [deps.platform]
+   * @param {string} [deps.arch]
+   * @param {string} [deps.appPath]
+   * @param {string} [deps.resourcesPath]
+   * @param {boolean} [deps.isPackaged]
+   * @param {string} [deps.controllerUrl]
+   * @param {string[]} [deps.allowedExternalHosts]
+   * @param {object} [deps.env]
+   * @param {{log:Function,error:Function,warn:Function}} [deps.logger]
+   */
+  constructor(deps = {}) {
+    this.electron = deps.electron || electron;
+    if (!this.electron || !this.electron.app) {
+      throw new Error('DesktopShell requires Electron (app) — pass deps.electron in tests');
+    }
+    const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell } = this.electron;
+    this.app = app;
+    this.BrowserWindow = BrowserWindow;
+    this.Tray = Tray;
+    this.Menu = Menu;
+    this.nativeImage = nativeImage;
+    this.screen = screen || null;
+    this.ipcMain = ipcMain || null;
+    this.shell = shell || null;
+
+    this.platform = deps.platform || process.platform;
+    this.arch = deps.arch || process.arch;
+    this.appPath = deps.appPath || __dirname;
+    this.resourcesPath = deps.resourcesPath || null;
+    this.isPackaged = deps.isPackaged === true;
+    this.env = deps.env || process.env;
+    this.logger = deps.logger || console;
+    this.allowedExternalHosts = Array.isArray(deps.allowedExternalHosts)
+      ? deps.allowedExternalHosts
+      : DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS;
+
+    this.controllerUrl = deps.controllerUrl || resolveControllerUrl({
+      env: this.env,
+      appPath: this.appPath,
+      resourcesPath: this.resourcesPath,
+      isPackaged: this.isPackaged,
+    });
+
+    this.agentManager = deps.agentManager instanceof AgentProcessManager
+      ? deps.agentManager
+      : new AgentProcessManager({
+          spawnImpl: deps.spawnImpl,
+          env: this.env,
+          platform: this.platform,
+          appPath: this.appPath,
+          resourcesPath: this.resourcesPath,
+          agentEntry: deps.agentEntry,
+          serverEntry: deps.serverEntry,
+          electronNode: deps.electronNode === true,
+          execPath: deps.agentExecPath,
+          logger: this.logger,
+        });
+
+    this.state = {
+      ready: false,
+      quitting: false,
+      privacyCurtain: false,
+      minimizedToTray: false,
+      quickAssistCode: isValidAssistCode(deps.quickAssistCode) ? deps.quickAssistCode : null,
+      lastDeepLink: null,
+      deepLinks: [],
+    };
+    this.gotSingleInstanceLock = false;
+    this.mainWindow = null;
+    this.tray = null;
+    this.popouts = new Map(); // displayId -> BrowserWindow
+    this._windows = new Set();
+    this._ipcRegistered = false;
+    this._shutdownPromise = null;
+    this._quitCleanupDone = false;
+
+    this.agentManager.onStatus?.(() => {
+      this.updateTray();
+      this._sendToAllWindows(IPC_CHANNELS.AGENT_STATUS, this.agentManager.status());
+    });
+  }
+
+  /* -- lifecycle ---------------------------------------------------- */
+
+  async init(opts = {}) {
+    if (this.state.ready) return { started: true, reused: true };
+    applyGpuFlags(this.app);
+
+    const gotLock = typeof this.app.requestSingleInstanceLock === 'function'
+      ? this.app.requestSingleInstanceLock()
+      : true;
+    this.gotSingleInstanceLock = gotLock !== false;
+    if (!this.gotSingleInstanceLock) {
+      // Another YoYoRemote instance owns the tray/agent; hand focus to it and exit.
+      try { this.app.quit(); } catch { /* noop */ }
+      return Object.freeze({ started: false, reason: 'single-instance-lock' });
+    }
+
+    registerDefaultProtocolClient(this.app, {
+      platform: this.platform,
+      execPath: this.platform === 'win32' ? (opts.execPath || process.execPath) : undefined,
+    });
+    if (this.platform === 'linux' && typeof opts.homeDir === 'string') {
+      this.linuxDesktopFile = writeLinuxDesktopFile({ homeDir: opts.homeDir });
+    }
+
+    this.app.on?.('second-instance', (_event, argv) => { this.handleSecondInstance(argv); });
+    if (this.platform === 'darwin') {
+      this.app.on?.('open-url', (event, url) => {
+        event?.preventDefault?.();
+        this.handleDeepLink(url);
+      });
+    }
+    this.app.on?.('before-quit', (event) => { this._onBeforeQuit(event); });
+    this.app.on?.('window-all-closed', () => this._onWindowAllClosed());
+
+    if (typeof this.app.whenReady === 'function') await this.app.whenReady();
+
+    this.registerIpc();
+    this.createTray();
+    this._bindScreenEvents();
+    // Cold start may itself be a deep-link invocation (Windows/Linux argv).
+    const coldLink = findDeepLinkInArgv(process.argv);
+    if (coldLink) this.handleDeepLink(`${PROTOCOL_PREFIX}connect/${coldLink.deviceId}?code=${coldLink.code}`);
+
+    if (opts.createWindow !== false) this.createMainWindow();
+    this.state.ready = true;
+    this.updateTray();
+    return Object.freeze({ started: true, reason: null });
+  }
+
+  _onBeforeQuit(event) {
+    if (this._quitCleanupDone) return; // second pass: let Electron quit for real
+    event?.preventDefault?.();
+    void this.shutdown().then(() => {
+      this._quitCleanupDone = true;
+      try { this.app.quit(); } catch { /* noop */ }
+    });
+  }
+
+  _onWindowAllClosed() {
+    // Minimize-to-tray keeps the process resident; only quit on macOS convention
+    // when there is deliberately no tray.
+    if (this.platform !== 'darwin' && !this.tray) {
+      void this.shutdown().then(() => { try { this.app.quit(); } catch { /* noop */ } });
+    }
+  }
+
+  /** Idempotent full shutdown: popouts -> agent/server reap -> tray destroy -> windows destroy. */
+  shutdown() {
+    if (this._shutdownPromise) return this._shutdownPromise;
+    this.state.quitting = true;
+    this._shutdownPromise = (async () => {
+      for (const win of [...this.popouts.values()]) {
+        try { win.destroy ? win.destroy() : win.close?.(); } catch { /* noop */ }
+      }
+      this.popouts.clear();
+      try { await this.agentManager.stopAll(); } catch (err) {
+        this.logger.error?.(`[yoyo-shell] agent stop failed: ${err && err.message ? err.message : err}`);
+      }
+      try { this.tray?.destroy?.(); } catch { /* noop */ }
+      this.tray = null;
+      if (this.mainWindow) {
+        try { this.mainWindow.destroy ? this.mainWindow.destroy() : this.mainWindow.close?.(); } catch { /* noop */ }
+        this.mainWindow = null;
+      }
+      this._windows.clear();
+      return this.agentManager.status();
+    })();
+    return this._shutdownPromise;
+  }
+
+  async quit() {
+    this.state.quitting = true;
+    await this.shutdown();
+    this._quitCleanupDone = true;
+    try { this.app.quit(); } catch { /* noop */ }
+    return this.agentManager.status();
+  }
+
+  /* -- windows ------------------------------------------------------- */
+
+  _trackWindow(win) {
+    if (!win) return win;
+    this._windows.add(win);
+    if (typeof win.on === 'function') {
+      win.on('closed', () => {
+        this._windows.delete(win);
+        if (this.mainWindow === win) this.mainWindow = null;
+        for (const [id, w] of this.popouts) if (w === win) this.popouts.delete(id);
+      });
+    }
+    return win;
+  }
+
+  createMainWindow() {
+    if (this.mainWindow && !this.mainWindow.isDestroyed?.()) return this.mainWindow;
+    if (typeof this.BrowserWindow !== 'function') throw new Error('BrowserWindow unavailable');
+    const win = new this.BrowserWindow(buildWindowOptions({ preloadPath: path.join(this.appPath, 'preload.cjs') }));
+    this.mainWindow = this._trackWindow(win);
+
+    // Minimize-to-tray: closing the controller window hides it instead of quitting,
+    // unless a real quit is in progress (`state.quitting`).
+    if (typeof win.on === 'function') {
+      win.on('close', (event) => {
+        if (!this.state.quitting) {
+          event?.preventDefault?.();
+          win.hide?.();
+          this.state.minimizedToTray = true;
+        }
+      });
+    }
+    const contents = win.webContents;
+    if (contents && typeof contents.setWindowOpenHandler === 'function') {
+      contents.setWindowOpenHandler(({ url }) => {
+        if (isAllowlistedExternalUrl(url, this.allowedExternalHosts)) {
+          void this.openExternal(url);
+        }
+        return { action: 'deny' };
+      });
+    }
+    if (typeof win.loadURL === 'function') void win.loadURL(this.controllerUrl);
+    else if (typeof win.loadFile === 'function') void win.loadFile(path.join(this.appPath, '..', 'controller', 'index.html'));
+    this.state.minimizedToTray = false;
+    return win;
+  }
+
+  showMainWindow() {
+    if (!this.mainWindow || this.mainWindow.isDestroyed?.()) return this.createMainWindow();
+    const win = this.mainWindow;
+    if (typeof win.isMinimized === 'function' && win.isMinimized()) win.restore?.();
+    win.show?.();
+    win.focus?.();
+    this.state.minimizedToTray = false;
+    return win;
+  }
+
+  hideMainWindow() {
+    this.mainWindow?.hide?.();
+    this.state.minimizedToTray = true;
+    return { hidden: true, minimizedToTray: true };
+  }
+
+  _sendToAllWindows(channel, payload) {
+    for (const win of [...this._windows]) {
+      try { win.webContents?.send?.(channel, payload); } catch { /* window going away */ }
+    }
+    if (this.mainWindow && !this._windows.has(this.mainWindow)) {
+      try { this.mainWindow.webContents?.send?.(channel, payload); } catch { /* noop */ }
+    }
+  }
+
+  _sendToWindow(win, channel, payload) {
+    try { win?.webContents?.send?.(channel, payload); } catch { /* noop */ }
+  }
+
+  /* -- displays + popouts -------------------------------------------- */
+
+  getDisplays() {
+    if (!this.screen || typeof this.screen.getAllDisplays !== 'function') return [];
+    let primary = null;
+    try {
+      primary = typeof this.screen.getPrimaryDisplay === 'function' ? this.screen.getPrimaryDisplay() : null;
+    } catch { primary = null; }
+    const primaryId = primary ? primary.id : null;
+    const list = this.screen.getAllDisplays() || [];
+    const normalized = list.map((d) => normalizeDisplay(d, primaryId)).filter(Boolean);
+    normalized.sort((a, b) => Number(b.primary) - Number(a.primary));
+    return normalized;
+  }
+
+  _findDisplay(request) {
+    const displays = this.getDisplays();
+    if (request.displayId !== null && request.displayId !== undefined) {
+      const byId = displays.find((d) => d.id === request.displayId);
+      if (!byId) throw new RangeError(`unknown displayId: ${request.displayId}`);
+      return byId;
+    }
+    if (request.displayIndex !== null && request.displayIndex !== undefined) {
+      const byIndex = displays[request.displayIndex];
+      if (!byIndex) throw new RangeError(`displayIndex out of range: ${request.displayIndex}`);
+      return byIndex;
+    }
+    return displays[0] || null;
+  }
+
+  /**
+   * Open (or focus) a dedicated popout window bound to one physical display.
+   * IPC channel: `yoyo:popout-monitor`.
+   */
+  openMonitorPopout(payload = {}) {
+    const request = sanitizePopoutRequest(payload);
+    const display = this._findDisplay(request);
+    if (!display) throw new RangeError('no displays available for popout');
+
+    const existing = this.popouts.get(display.id);
+    if (existing && !existing.isDestroyed?.()) {
+      existing.show?.();
+      existing.focus?.();
+      return Object.freeze({ ok: true, reused: true, display, bounds: display.workArea });
+    }
+    if (typeof this.BrowserWindow !== 'function') throw new Error('BrowserWindow unavailable');
+
+    const area = display.workArea || display.bounds;
+    const win = new this.BrowserWindow(buildWindowOptions({
+      preloadPath: path.join(this.appPath, 'preload.cjs'),
+      x: area.x,
+      y: area.y,
+      width: request.width ?? area.width,
+      height: request.height ?? area.height,
+      fullscreen: request.fullscreen,
+      kiosk: request.kiosk,
+      alwaysOnTop: request.kiosk,
+      title: `${APP_NAME} — ${display.label}`,
+    }));
+    this._trackWindow(win);
+    this.popouts.set(display.id, win);
+    if (typeof win.loadURL === 'function') void win.loadURL(this.controllerUrl);
+    const openedPayload = Object.freeze({ displayId: display.id, label: display.label, bounds: display.bounds });
+    if (win.webContents && typeof win.webContents.on === 'function') {
+      win.webContents.on('did-finish-load', () => this._sendToWindow(win, IPC_CHANNELS.POPOUT_MONITOR, openedPayload));
+    }
+    return Object.freeze({ ok: true, reused: false, display, bounds: area, window: win });
+  }
+
+  closeMonitorPopout(payload = {}) {
+    const request = sanitizePopoutRequest(payload && typeof payload === 'object' ? payload : {});
+    let targetId = request.displayId;
+    if (!targetId && request.displayIndex !== null) {
+      const displays = this.getDisplays();
+      targetId = displays[request.displayIndex]?.id || null;
+    }
+    if (!targetId) return Object.freeze({ ok: true, closed: false, reason: 'no-display-specified' });
+    const win = this.popouts.get(targetId);
+    if (!win) return Object.freeze({ ok: true, closed: false, displayId: targetId });
+    try { win.destroy ? win.destroy() : win.close?.(); } catch { /* noop */ }
+    this.popouts.delete(targetId);
+    return Object.freeze({ ok: true, closed: true, displayId: targetId });
+  }
+
+  /** Native fullscreen + kiosk (keyboard-lock approximation) on the main window. */
+  setFullscreenLock(payload = {}) {
+    if (!payload || typeof payload !== 'object') throw new TypeError('fullscreen-lock payload must be an object');
+    const fullscreen = payload.fullscreen === true;
+    const kiosk = payload.kiosk === true || payload.lockKeyboard === true;
+    const win = payload.displayId ? this.popouts.get(String(payload.displayId)) : this.mainWindow;
+    if (!win) throw new RangeError('no window available for fullscreen lock');
+    if (typeof win.setKiosk === 'function') win.setKiosk(kiosk);
+    if (typeof win.setFullScreen === 'function') win.setFullScreen(fullscreen || kiosk);
+    if (typeof win.setAlwaysOnTop === 'function') win.setAlwaysOnTop(kiosk);
+    return Object.freeze({ fullscreen: fullscreen || kiosk, kiosk });
+  }
+
+  _bindScreenEvents() {
+    if (!this.screen || typeof this.screen.on !== 'function') return;
+    const changed = () => {
+      this._sendToAllWindows(IPC_CHANNELS.DISPLAYS_CHANGED, this.getDisplays());
+      this.updateTray();
+    };
+    this.screen.on('display-added', changed);
+    this.screen.on('display-removed', changed);
+    this.screen.on('display-metrics-changed', changed);
+  }
+
+  /* -- tray ------------------------------------------------------------ */
+
+  getTrayState() {
+    const agentStatus = this.agentManager.status();
+    return {
+      agentRunning: agentStatus.agentRunning,
+      serverRunning: agentStatus.serverRunning,
+      privacyCurtain: this.state.privacyCurtain,
+      quickAssistCode: this.state.quickAssistCode,
+      lastDeepLink: this.state.lastDeepLink,
+    };
+  }
+
+  getTrayMenuTemplate() {
+    return buildTrayMenuTemplate(this.getTrayState(), {
+      openController: () => this.showMainWindow(),
+      showQuickAssistCode: () => {
+        const code = this.getQuickAssistCode();
+        this._sendToAllWindows(IPC_CHANNELS.GET_QUICK_ASSIST_CODE, Object.freeze({ code }));
+        this.showMainWindow();
+        return code;
+      },
+      togglePrivacyCurtain: () => this.setPrivacyCurtain(!this.state.privacyCurtain),
+      toggleAgent: () => { void this.toggleAgent(); },
+      checkForUpdates: () => { void this.checkForUpdates(); },
+      quit: () => { void this.quit(); },
+    });
+  }
+
+  createTray() {
+    if (this.tray) return this.tray;
+    if (typeof this.Tray !== 'function' || !this.Menu) return null;
+    let icon = null;
+    const candidate = path.join(this.appPath, 'build', 'icon.png');
+    try {
+      if (this.nativeImage && typeof this.nativeImage.createFromPath === 'function' && fs.existsSync(candidate)) {
+        icon = this.nativeImage.createFromPath(candidate);
+        if (icon && typeof icon.isEmpty === 'function' && icon.isEmpty()) icon = null;
+      }
+      if (!icon && this.nativeImage && typeof this.nativeImage.createEmpty === 'function') {
+        icon = this.nativeImage.createEmpty();
+      }
+    } catch { icon = null; }
+    const tray = new this.Tray(icon);
+    this.tray = tray;
+    tray.setToolTip?.(`${APP_NAME} — right-click for controls`);
+    this.updateTray();
+    if (typeof tray.on === 'function') tray.on('click', () => this.showMainWindow());
+    return tray;
+  }
+
+  updateTray() {
+    if (!this.tray || !this.Menu || typeof this.Menu.buildFromTemplate !== 'function') return false;
+    try {
+      this.tray.setContextMenu?.(this.Menu.buildFromTemplate(this.getTrayMenuTemplate()));
+      const s = this.agentManager.status();
+      this.tray.setToolTip?.(`${APP_NAME} — agent ${s.agentRunning ? 'running' : 'stopped'}${this.state.privacyCurtain ? ' — privacy curtain ON' : ''}`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /* -- deep links ------------------------------------------------------- */
+
+  handleDeepLink(raw) {
+    const parsed = parseDeepLink(raw);
+    if (!parsed) {
+      this.logger.warn?.(`[yoyo-shell] ignoring malformed deep link: ${String(raw).slice(0, 120)}`);
+      return null;
+    }
+    this.state.lastDeepLink = parsed;
+    this.state.deepLinks.push(parsed);
+    this._sendToAllWindows(IPC_CHANNELS.DEEP_LINK, parsed);
+    if (this.mainWindow && !this.mainWindow.isDestroyed?.()) this.showMainWindow();
+    return parsed;
+  }
+
+  handleSecondInstance(argv) {
+    const parsed = findDeepLinkInArgv(argv);
+    if (parsed) this.handleDeepLink(buildDeepLink(parsed.deviceId, parsed.code));
+    if (this.mainWindow) this.showMainWindow();
+    else if (this.state.ready) this.createMainWindow();
+    return parsed;
+  }
+
+  getLastDeepLink() {
+    return this.state.lastDeepLink;
+  }
+
+  /* -- status / actions -------------------------------------------------- */
+
+  getPlatformInfo() {
+    let appVersion = null;
+    try { appVersion = typeof this.app.getVersion === 'function' ? this.app.getVersion() : null; } catch { appVersion = null; }
+    const electronVersion = this.electron.process?.versions?.electron
+      || (typeof process.versions?.electron === 'string' ? process.versions.electron : null);
+    return Object.freeze({
+      platform: this.platform,
+      arch: this.arch,
+      appName: APP_NAME,
+      appVersion,
+      electronVersion,
+      protocol: PROTOCOL,
+      packaged: this.isPackaged,
+      singleInstanceLock: this.gotSingleInstanceLock,
+      gpuFlags: [...GPU_FLAGS],
+      controllerUrl: this.controllerUrl,
+      displays: this.getDisplays().length,
+    });
+  }
+
+  getQuickAssistCode() {
+    if (!isValidAssistCode(this.state.quickAssistCode)) {
+      this.state.quickAssistCode = generateAssistCode();
+      this.updateTray();
+    }
+    return this.state.quickAssistCode;
+  }
+
+  setPrivacyCurtain(enabled) {
+    if (typeof enabled !== 'boolean') throw new TypeError('privacy curtain flag must be boolean');
+    this.state.privacyCurtain = enabled;
+    const payload = Object.freeze({ enabled });
+    this._sendToAllWindows(IPC_CHANNELS.PRIVACY_CURTAIN, payload);
+    this.updateTray();
+    return payload;
+  }
+
+  async toggleAgent() {
+    const status = await this.agentManager.toggleAgent();
+    this.updateTray();
+    this._sendToAllWindows(IPC_CHANNELS.AGENT_STATUS, status);
+    return status;
+  }
+
+  async checkForUpdates() {
+    // No update feed is configured in electron-builder.yml (`publish: null`), so the
+    // honest result is "no feed" rather than a fabricated version comparison. Wire an
+    // `autoUpdater` feed (generic/GitHub publish) and this becomes a real check.
+    const result = Object.freeze({
+      updateAvailable: false,
+      checkedAt: new Date().toISOString(),
+      channel: 'stable',
+      currentVersion: this.getPlatformInfo().appVersion,
+      reason: 'no-update-feed-configured',
+    });
+    return result;
+  }
+
+  async openExternal(rawUrl) {
+    if (!isAllowlistedExternalUrl(rawUrl, this.allowedExternalHosts)) {
+      throw new TypeError(`external URL not allowlisted (https-only): ${String(rawUrl).slice(0, 200)}`);
+    }
+    if (!this.shell || typeof this.shell.openExternal !== 'function') {
+      throw new Error('shell.openExternal unavailable');
+    }
+    await this.shell.openExternal(rawUrl);
+    return Object.freeze({ ok: true, url: rawUrl });
+  }
+
+  /* -- IPC ---------------------------------------------------------------- */
+
+  _assertTrustedSender(event) {
+    const frameUrl = event?.senderFrame?.url;
+    if (typeof frameUrl !== 'string' || !frameUrl) return; // direct/test invocation
+    if (frameUrl.startsWith('file://')) return;
+    try {
+      const url = new URL(frameUrl);
+      if (url.protocol === 'https:' && isAllowlistedExternalUrl(frameUrl, this.allowedExternalHosts)) return;
+      if (url.protocol === 'http:' && isLoopbackHost(url.hostname)) return;
+      if (url.protocol === 'https:' && url.origin === new URL(this.controllerUrl).origin) return;
+    } catch { /* fall through to rejection */ }
+    throw new TypeError(`untrusted IPC sender frame: ${frameUrl.slice(0, 120)}`);
+  }
+
+  registerIpc(ipcMain = this.ipcMain) {
+    if (!ipcMain || this._ipcRegistered) return false;
+    const handler = (channel, fn) => {
+      if (typeof ipcMain.handle === 'function') {
+        ipcMain.handle(channel, async (event, payload) => {
+          this._assertTrustedSender(event);
+          return fn(payload, event);
+        });
+      } else if (typeof ipcMain.on === 'function') {
+        ipcMain.on(channel, (event, payload) => {
+          this._assertTrustedSender(event);
+          void Promise.resolve(fn(payload, event)).catch((err) => {
+            this.logger.error?.(`[yoyo-shell] IPC ${channel} failed: ${err && err.message ? err.message : err}`);
+          });
+        });
+      }
+    };
+    handler(IPC_CHANNELS.GET_PLATFORM_INFO, () => this.getPlatformInfo());
+    handler(IPC_CHANNELS.GET_DISPLAYS, () => this.getDisplays());
+    handler(IPC_CHANNELS.POPOUT_MONITOR, (payload) => {
+      const { window: _win, ...result } = this.openMonitorPopout(payload);
+      return result;
+    });
+    handler(IPC_CHANNELS.CLOSE_MONITOR_POPOUT, (payload) => this.closeMonitorPopout(payload));
+    handler(IPC_CHANNELS.TOGGLE_AGENT, () => this.toggleAgent());
+    handler(IPC_CHANNELS.GET_AGENT_STATUS, () => this.agentManager.status());
+    handler(IPC_CHANNELS.GET_DEEP_LINK, () => this.getLastDeepLink());
+    handler(IPC_CHANNELS.OPEN_EXTERNAL, (payload) => this.openExternal(payload));
+    handler(IPC_CHANNELS.SET_PRIVACY_CURTAIN, (payload) => this.setPrivacyCurtain(payload));
+    handler(IPC_CHANNELS.GET_PRIVACY_CURTAIN, () => Object.freeze({ enabled: this.state.privacyCurtain }));
+    handler(IPC_CHANNELS.GET_QUICK_ASSIST_CODE, () => Object.freeze({ code: this.getQuickAssistCode() }));
+    handler(IPC_CHANNELS.SET_FULLSCREEN_LOCK, (payload) => this.setFullscreenLock(payload));
+    handler(IPC_CHANNELS.CHECK_FOR_UPDATES, () => this.checkForUpdates());
+    handler(IPC_CHANNELS.SHOW_MAIN_WINDOW, () => { this.showMainWindow(); return Object.freeze({ ok: true }); });
+    this._ipcRegistered = true;
+    return true;
+  }
+}
+
+function createDesktopShell(deps = {}) {
+  return new DesktopShell(deps);
+}
+
+/* ------------------------------------------------------------------ */
+/* Auto-boot (real Electron entry point only)                          */
+/* ------------------------------------------------------------------ */
+
+if (typeof module !== 'undefined' && require.main === module && electron && electron.app) {
+  const shell = createDesktopShell({
+    electron,
+    isPackaged: Boolean(electron.app.isPackaged),
+    resourcesPath: typeof process.resourcesPath === 'string' ? process.resourcesPath : null,
+    electronNode: true,
+  });
+  shell.init().catch((err) => {
+    console.error(`[yoyo-shell] startup failed: ${err && err.stack ? err.stack : err}`);
+    try { electron.app.quit(); } catch { /* noop */ }
+  });
+}
+
+module.exports = {
+  PROTOCOL,
+  PROTOCOL_PREFIX,
+  APP_NAME,
+  GPU_FLAGS,
+  DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS,
+  IPC_CHANNELS,
+  DEFAULT_AGENT_GRACE_MS,
+  applyGpuFlags,
+  isValidDeviceId,
+  isValidAssistCode,
+  parseDeepLink,
+  findDeepLinkInArgv,
+  buildDeepLink,
+  isAllowlistedExternalUrl,
+  sanitizePopoutRequest,
+  normalizeDisplay,
+  isLoopbackHost,
+  resolveControllerUrl,
+  buildWindowOptions,
+  buildTrayMenuTemplate,
+  buildLinuxDesktopEntry,
+  writeLinuxDesktopFile,
+  buildWindowsRegistryScript,
+  registerDefaultProtocolClient,
+  generateAssistCode,
+  AgentProcessManager,
+  DesktopShell,
+  createDesktopShell,
+};

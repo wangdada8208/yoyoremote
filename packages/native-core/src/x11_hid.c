@@ -30,6 +30,16 @@
  * socket. A recording X error handler keeps server errors (e.g.
  * BadAccess) from terminating the host process via libX11's default
  * fatal handler, so the fallback can engage cleanly.
+ *
+ * v12 adds true single-window capture + window enumeration + real cursor
+ * shape (still zero X11 dev headers; everything via dlsym):
+ *   XQueryTree(dpy, root, &root, &parent, &children, &nchildren)  (6 args)
+ *   XFetchName(dpy, w, &name) / XFree(name)
+ *   XGetImage(dpy, window, 0, 0, w, h, AllPlanes, ZPixmap) on the window XID
+ *   XFixesGetCursorImage(dpy) via a lazy dlopen("libXfixes.so.3") (optional)
+ * XWindowAttributes offsets below (incl. map_state@92) and the XFixes
+ * cursor-image layout were verified live against libX11.so.6.4.0 /
+ * libXfixes.so.3.1.0 on Xvfb (objdump + mapped/unmapped child window).
  */
 #define NAPI_VERSION 8
 
@@ -95,14 +105,39 @@ typedef struct {
     int _pad1c;           /* +0x1c */
 } XShmSegmentInfoABI;
 
-/* Only the leading ints of XWindowAttributes are read (width/height). */
+/* Leading fields of XWindowAttributes. Offsets verified live against
+ * libX11.so.6.4.0 on Xvfb (real child window, mapped vs unmapped):
+ *   x@0 y@4 width@8 height@12 border_width@16 depth@20 visual*@24
+ *   win_class@40 bit_gravity@44 win_gravity@48 backing_store@52
+ *   backing_planes@56 backing_pixel@64 save_under@72 colormap@80
+ *   map_installed@88 map_state@92 (0=unmapped, 1=unviewable, 2=viewable)
+ * Callers pass zeroed >=128-byte buffers (libX11 writes the full struct). */
 typedef struct {
-    int x;
-    int y;
-    int width;
-    int height;
-    int border_width;
+    int x;              /* +0x00 */
+    int y;              /* +0x04 */
+    int width;          /* +0x08 */
+    int height;         /* +0x0c */
+    int border_width;   /* +0x10 */
+    int depth;          /* +0x14 */
+    void *visual;       /* +0x18 */
+    long _field_20;     /* +0x20 (unused on this libX11 build) */
+    int win_class;      /* +0x28 */
+    int bit_gravity;    /* +0x2c */
+    int win_gravity;    /* +0x30 */
+    int backing_store;  /* +0x34 */
+    unsigned long backing_planes; /* +0x38 */
+    unsigned long backing_pixel;  /* +0x40 */
+    int save_under;     /* +0x48 */
+    int _pad_4c;        /* +0x4c */
+    unsigned long colormap; /* +0x50 */
+    int map_installed;  /* +0x58 */
+    int map_state;      /* +0x5c — 0 unmapped, 1 unviewable, 2 viewable */
 } XWindowAttributesHead;
+
+/* XFixes entry points, resolved lazily from libXfixes.so.3 (optional dep:
+ * getCursorShape returns null when the library/extension is unavailable). */
+typedef void *(*XFixesGetCursorImageFn)(Display *);
+typedef int (*XFixesQueryExtensionFn)(Display *, int *, int *);
 
 /* Resolved libX11/libXext/libXtst entry points (via dlsym). */
 typedef struct {
@@ -129,6 +164,11 @@ typedef struct {
     int (*XTestFakeKeyEvent)(Display *, unsigned int, int, unsigned long);
     int (*XQueryPointer)(Display *, XWindow, XWindow *, XWindow *, int *, int *,
                          int *, int *, unsigned int *);
+    /* Optional (v12 window APIs): absence degrades listWindows only. */
+    int (*XQueryTree)(Display *, XWindow, XWindow *, XWindow *, XWindow **,
+                      unsigned int *);
+    int (*XFetchName)(Display *, XWindow, char **);
+    int (*XFree)(void *);
 } XLibs;
 
 typedef struct {
@@ -150,6 +190,13 @@ typedef struct {
     void *shmaddr;
     XImageABI *shm_image;      /* library-owned, data == shmaddr */
     XShmSegmentInfoABI seg;    /* embedded: stable address for lib calls */
+
+    /* libXfixes (lazy, optional): cursor shape for YRP CURSOR_SHAPE (11). */
+    void *handle_xfixes;
+    XFixesGetCursorImageFn xfixes_get_cursor_image;
+    XFixesQueryExtensionFn xfixes_query_extension;
+    bool xfixes_probed;
+    bool xfixes_present;
 } Ctx;
 
 /* ------------------------------------------------------------------ */
@@ -234,6 +281,12 @@ static bool load_libs(Ctx *ctx, char *errbuf, size_t errcap) {
     ok = ok && sym((void **)&l->XTestFakeButtonEvent, ctx->handle_xtst, "XTestFakeButtonEvent");
     ok = ok && sym((void **)&l->XTestFakeKeyEvent, ctx->handle_xtst, "XTestFakeKeyEvent");
     ok = ok && sym((void **)&l->XQueryPointer, ctx->handle_x11, "XQueryPointer");
+    /* Optional v12 window APIs: do not fail the whole load if absent.
+     * XQueryTree on this libX11 build takes the standard 6 arguments:
+     * (dpy, w, root_return, parent_return, children_return, nchildren). */
+    sym((void **)&l->XQueryTree, ctx->handle_x11, "XQueryTree");
+    sym((void **)&l->XFetchName, ctx->handle_x11, "XFetchName");
+    sym((void **)&l->XFree, ctx->handle_x11, "XFree");
     if (!ok) {
         snprintf(errbuf, errcap, "dlsym failed: %s", dlerror());
         return false;
@@ -273,6 +326,7 @@ static void cleanup_ctx(Ctx *ctx) {
         ctx->lib.XCloseDisplay(ctx->display);
         ctx->display = NULL;
     }
+    if (ctx->handle_xfixes) { dlclose(ctx->handle_xfixes); ctx->handle_xfixes = NULL; }
     if (ctx->handle_xtst) { dlclose(ctx->handle_xtst); ctx->handle_xtst = NULL; }
     if (ctx->handle_xext) { dlclose(ctx->handle_xext); ctx->handle_xext = NULL; }
     if (ctx->handle_x11) { dlclose(ctx->handle_x11); ctx->handle_x11 = NULL; }
@@ -794,6 +848,261 @@ static napi_value fn_probe_uinput(napi_env env, napi_callback_info info) {
     return obj;
 }
 
+/* ------------------------------------------------------------------ */
+/* v12: window enumeration, single-window capture, cursor shape        */
+/* ------------------------------------------------------------------ */
+
+static void x_free_ptr(Ctx *ctx, void *p) {
+    if (!p) return;
+    if (ctx->lib.XFree) ctx->lib.XFree(p);
+    else free(p); /* libX11 allocates these with malloc underneath */
+}
+
+static napi_value js_null(napi_env env) {
+    napi_value v;
+    napi_get_null(env, &v);
+    return v;
+}
+
+/* Enumerate top-level windows (children of the root window) with title,
+ * geometry and map state (0=unmapped, 1=unviewable, 2=viewable) so
+ * callers can pick visible windows for grabWindowRgba. */
+static napi_value fn_list_windows(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "listWindows: handle required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "listWindows: display is closed or invalid");
+    if (!ctx->lib.XQueryTree) {
+        return throw_err(env, "listWindows: XQueryTree unavailable in libX11");
+    }
+
+    XWindow root_ret = 0, parent_ret = 0;
+    XWindow *children = NULL;
+    unsigned int nchildren = 0;
+    x_errors_reset();
+    int ok = ctx->lib.XQueryTree(ctx->display, ctx->root, &root_ret,
+                                 &parent_ret, &children, &nchildren);
+    if (!ok || g_x_error_count > 0) {
+        x_free_ptr(ctx, children);
+        return throw_err(env, "listWindows: XQueryTree failed");
+    }
+    (void)root_ret;
+    (void)parent_ret;
+
+    napi_value arr;
+    napi_create_array(env, &arr);
+    uint32_t out = 0;
+    for (unsigned int i = 0; i < nchildren; i++) {
+        XWindow win = children[i];
+        unsigned char attrbuf[256];
+        memset(attrbuf, 0, sizeof(attrbuf));
+        x_errors_reset();
+        int aok = ctx->lib.XGetWindowAttributes(
+            ctx->display, win, (XWindowAttributesHead *)attrbuf);
+        if (!aok || g_x_error_count > 0) continue; /* destroyed mid-scan: skip */
+        XWindowAttributesHead *a = (XWindowAttributesHead *)attrbuf;
+
+        const char *title = "";
+        char *name = NULL;
+        if (ctx->lib.XFetchName) {
+            x_errors_reset();
+            if (ctx->lib.XFetchName(ctx->display, win, &name) != 0 && name) {
+                title = name;
+            }
+        }
+
+        napi_value obj;
+        napi_create_object(env, &obj);
+        set_prop(env, obj, "windowId", js_uint32(env, (uint32_t)win));
+        set_prop(env, obj, "title", js_string(env, title));
+        set_prop(env, obj, "x", js_int32(env, a->x));
+        set_prop(env, obj, "y", js_int32(env, a->y));
+        set_prop(env, obj, "width", js_int32(env, a->width));
+        set_prop(env, obj, "height", js_int32(env, a->height));
+        set_prop(env, obj, "mapState", js_int32(env, a->map_state));
+        napi_set_element(env, arr, out++, obj);
+        if (name) x_free_ptr(ctx, name);
+    }
+    x_free_ptr(ctx, children);
+    return arr;
+}
+
+/* True single-window capture: XGetImage directly on the window XID.
+ * The server refuses unmapped windows (BadMatch) — mapped/viewable
+ * windows (mapState 2 from listWindows) capture cleanly. */
+static napi_value fn_grab_window_rgba(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        return throw_err(env, "grabWindowRgba: (handle, windowId) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "grabWindowRgba: display is closed or invalid");
+
+    XWindow win = 0;
+    uint32_t id32 = 0;
+    if (get_uint32(env, argv[1], &id32)) {
+        win = (XWindow)id32;
+    } else {
+        double d = 0;
+        if (napi_get_value_double(env, argv[1], &d) != napi_ok || d <= 0) {
+            return throw_err(env, "grabWindowRgba: windowId must be a positive integer");
+        }
+        win = (XWindow)(uint64_t)d;
+    }
+    if (win == 0) return throw_err(env, "grabWindowRgba: windowId 0 invalid");
+
+    unsigned char attrbuf[256];
+    memset(attrbuf, 0, sizeof(attrbuf));
+    x_errors_reset();
+    int aok = ctx->lib.XGetWindowAttributes(ctx->display, win,
+                                             (XWindowAttributesHead *)attrbuf);
+    if (!aok || g_x_error_count > 0) {
+        return throw_err(env, "grabWindowRgba: window not found or destroyed");
+    }
+    XWindowAttributesHead *a = (XWindowAttributesHead *)attrbuf;
+    int w = a->width, h = a->height;
+    if (w <= 0 || h <= 0) {
+        return throw_err(env, "grabWindowRgba: window has empty size");
+    }
+    if (w > 16384 || h > 16384) {
+        return throw_err(env, "grabWindowRgba: window size implausible");
+    }
+
+    size_t out_len = (size_t)w * (size_t)h * 4u;
+    unsigned char *rgba = (unsigned char *)malloc(out_len ? out_len : 1);
+    if (!rgba) return throw_err(env, "grabWindowRgba: out of memory");
+
+    x_errors_reset();
+    XImageABI *img = (XImageABI *)ctx->lib.XGetImage(
+        ctx->display, win, 0, 0, (unsigned int)w, (unsigned int)h,
+        ALL_PLANES, ZPIXMAP);
+    if (!img || !img->data || g_x_error_count > 0) {
+        if (img && ctx->lib.XDestroyImage) ctx->lib.XDestroyImage(img);
+        free(rgba);
+        return throw_err(env, "grabWindowRgba: XGetImage failed (window unmapped or destroyed)");
+    }
+    int bpp = img->bits_per_pixel;
+    int stride = img->bytes_per_line;
+    if (stride <= 0) stride = (bpp >= 30 ? w * 4 : w * 3);
+    convert_to_rgba((const unsigned char *)img->data, stride, bpp, w, h, rgba);
+    ctx->lib.XDestroyImage(img);
+
+    void *buf_data = NULL;
+    napi_value buf;
+    napi_status st = napi_create_buffer_copy(env, out_len, rgba, &buf_data, &buf);
+    free(rgba);
+    if (st != napi_ok) return throw_err(env, "grabWindowRgba: buffer creation failed");
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "width", js_int32(env, w));
+    set_prop(env, obj, "height", js_int32(env, h));
+    set_prop(env, obj, "data", buf);
+    set_prop(env, obj, "windowId", js_uint32(env, (uint32_t)win));
+    set_prop(env, obj, "x", js_int32(env, a->x));
+    set_prop(env, obj, "y", js_int32(env, a->y));
+    return obj;
+}
+
+/* Real cursor shape via libXfixes (lazy dlopen). XFixesCursorImage ABI
+ * verified against libXfixes.so.3.1.0 (objdump + live Xvfb probe):
+ *   serial@0 (u32), width@4 (u16), height@6 (u16), xhot@8 (u16),
+ *   yhot@10 (u16), pixels@48 (CARD32 ARGB each; LE memory bytes B,G,R,A).
+ * The struct is malloc()ed by libXfixes: release with free().
+ * Returns null (never throws for availability) when libXfixes or the
+ * server-side XFIXES extension is missing. */
+static napi_value fn_get_cursor_shape(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "getCursorShape: handle required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "getCursorShape: display is closed or invalid");
+
+    if (!ctx->xfixes_probed) {
+        ctx->xfixes_probed = true;
+        ctx->xfixes_present = false;
+        ctx->handle_xfixes = dlopen("libXfixes.so.3", RTLD_NOW | RTLD_LOCAL);
+        if (ctx->handle_xfixes) {
+            ctx->xfixes_get_cursor_image = (XFixesGetCursorImageFn)dlsym(
+                ctx->handle_xfixes, "XFixesGetCursorImage");
+            ctx->xfixes_query_extension = (XFixesQueryExtensionFn)dlsym(
+                ctx->handle_xfixes, "XFixesQueryExtension");
+            if (ctx->xfixes_get_cursor_image) {
+                if (ctx->xfixes_query_extension) {
+                    int ev_base = 0, err_base = 0;
+                    x_errors_reset();
+                    int present = ctx->xfixes_query_extension(ctx->display,
+                                                               &ev_base, &err_base);
+                    ctx->xfixes_present =
+                        present != 0 && g_x_error_count == 0;
+                } else {
+                    ctx->xfixes_present = true; /* FindDisplay auto-inits */
+                }
+            }
+        }
+    }
+    if (!ctx->xfixes_present || !ctx->xfixes_get_cursor_image) {
+        return js_null(env);
+    }
+
+    x_errors_reset();
+    void *img = ctx->xfixes_get_cursor_image(ctx->display);
+    if (!img || g_x_error_count > 0) {
+        if (img) free(img);
+        return js_null(env);
+    }
+    uint32_t serial = 0, wh = 0, hot = 0;
+    memcpy(&serial, (const char *)img + 0, sizeof(serial));
+    memcpy(&wh, (const char *)img + 4, sizeof(wh));
+    memcpy(&hot, (const char *)img + 8, sizeof(hot));
+    uint32_t cw = wh & 0xFFFFu, ch = (wh >> 16) & 0xFFFFu;
+    uint32_t xhot = hot & 0xFFFFu, yhot = (hot >> 16) & 0xFFFFu;
+    if (cw == 0 || ch == 0 || cw > 2048 || ch > 2048 ||
+        (uint64_t)cw * (uint64_t)ch > (64u << 20) ||
+        xhot > cw || yhot > ch) {
+        free(img);
+        return js_null(env);
+    }
+    size_t npix = (size_t)cw * (size_t)ch;
+    size_t out_len = npix * 4u;
+    unsigned char *rgba = (unsigned char *)malloc(out_len ? out_len : 1);
+    if (!rgba) {
+        free(img);
+        return js_null(env);
+    }
+    const unsigned char *px = (const unsigned char *)img + 48;
+    /* XFixes pixels are CARD32 ARGB (LE memory: B,G,R,A) -> RGBA8888. */
+    for (size_t i = 0; i < npix; i++) {
+        rgba[i * 4 + 0] = px[i * 4 + 2];
+        rgba[i * 4 + 1] = px[i * 4 + 1];
+        rgba[i * 4 + 2] = px[i * 4 + 0];
+        rgba[i * 4 + 3] = px[i * 4 + 3];
+    }
+    free(img);
+
+    void *buf_data = NULL;
+    napi_value buf;
+    napi_status st = napi_create_buffer_copy(env, out_len, rgba, &buf_data, &buf);
+    free(rgba);
+    if (st != napi_ok) return js_null(env);
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "serial", js_uint32(env, serial));
+    set_prop(env, obj, "width", js_int32(env, (int32_t)cw));
+    set_prop(env, obj, "height", js_int32(env, (int32_t)ch));
+    set_prop(env, obj, "xhot", js_int32(env, (int32_t)xhot));
+    set_prop(env, obj, "yhot", js_int32(env, (int32_t)yhot));
+    set_prop(env, obj, "rgba", buf);
+    return obj;
+}
+
 #define EXPORT_FN(name, fn)                                                    \
     do {                                                                       \
         napi_value f;                                                          \
@@ -810,8 +1119,11 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("injectKeycode", fn_inject_keycode);
     EXPORT_FN("closeDisplay", fn_close_display);
     EXPORT_FN("probeUinput", fn_probe_uinput);
+    EXPORT_FN("listWindows", fn_list_windows);
+    EXPORT_FN("grabWindowRgba", fn_grab_window_rgba);
+    EXPORT_FN("getCursorShape", fn_get_cursor_shape);
     napi_value ver;
-    napi_create_string_utf8(env, "yoyo_x11_hid/1 napi8 x11-shm-xtest-uinput",
+    napi_create_string_utf8(env, "yoyo_x11_hid/2 napi8 x11-shm-xtest-uinput-window-xfixes",
                             NAPI_AUTO_LENGTH, &ver);
     napi_set_named_property(env, exports, "version", ver);
     return exports;

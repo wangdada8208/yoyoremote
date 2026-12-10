@@ -76,7 +76,7 @@ import {
   type V9NatType,
 } from "@yoyoremote/protocol";
 import { TurnCredentialBroker, IceTopologyRouter } from "./v9-ice-turn.ts";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 interface ControllerState {
   username: string;
@@ -284,6 +284,18 @@ const V8_CONTROLLER_ONLY = new Set<string>([
   "proc.kill", "proc.list.req",
 ]);
 
+/** v12 latest live thumbnail per device (agent-originated, owner-only fan-out). */
+export interface DeviceThumbnail {
+  dataUrl: string;
+  width: number;
+  height: number;
+  sha256: string;
+  updatedAt: number;
+}
+
+const DEVICE_THUMBNAIL_MAX_BYTES = 256 * 1024; // 262144, per-thumbnail cap
+const DEVICE_THUMBNAIL_MAX_COUNT = 512;
+
 export interface RelayStats {
   bytesPerSec: number;
   framesPerSec: number;
@@ -338,6 +350,8 @@ export class RelayHub {
   private agentUpdateStatus = new Map<string, AgentUpdateStatusMsg>();
   /** v7 active pinned relay node per roomId */
   private roomRelayNode = new Map<string, string>();
+  /** v12 latest thumbnail per deviceId (in-memory, <=256 KiB each) */
+  private deviceThumbnails = new Map<string, DeviceThumbnail>();
   /** relay byte counters for tunnel frames */
   private tunnelBytes = 0;
   private tunnelFrames = 0;
@@ -536,7 +550,9 @@ export class RelayHub {
       }
       default: {
         const msgType = (msg as { type?: unknown }).type;
-        if (msgType === "rtc.ice") {
+        if (msgType === "device.thumbnail") {
+          this.onDeviceThumbnail(ws, msg as unknown as Record<string, unknown>);
+        } else if (msgType === "rtc.ice") {
           this.relayLegacyRtcIce(ws, msg as unknown as Record<string, unknown>);
         } else if (msgType === "gamepad.rumble") {
           // Validated agent->controller haptics; invalid copies are dropped
@@ -1236,6 +1252,59 @@ export class RelayHub {
 
   getAgentUpdateStatus(deviceId: string): AgentUpdateStatusMsg | null {
     return this.agentUpdateStatus.get(deviceId) ?? null;
+  }
+
+  /** v12: latest cached thumbnail for a device (copy), or null if none yet. */
+  getDeviceThumbnail(deviceId: string): DeviceThumbnail | null {
+    const thumb = this.deviceThumbnails.get(deviceId);
+    return thumb ? { ...thumb } : null;
+  }
+
+  /**
+   * v12: handle an agent-originated `device.thumbnail`. Only authenticated
+   * agents (hello set `__device`) may publish, only for their own deviceId,
+   * and only `data:image/...` payloads up to 256 KiB are cached/broadcast
+   * to the device owner's connected controller clients.
+   */
+  private onDeviceThumbnail(ws: RoleSocket, msg: Record<string, unknown>) {
+    const device = ws.__device;
+    if (!device) return;
+    const claimed = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : device.id;
+    if (claimed !== device.id) return;
+    const dataUrl =
+      typeof msg.dataUrl === "string" ? msg.dataUrl : typeof msg.thumbnail === "string" ? msg.thumbnail : "";
+    if (!dataUrl.startsWith("data:image/") || dataUrl.length > DEVICE_THUMBNAIL_MAX_BYTES) return;
+    const toDim = (v: unknown): number =>
+      typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.min(16384, Math.round(v)) : 0;
+    const width = toDim(msg.width);
+    const height = toDim(msg.height);
+    const updatedAt =
+      typeof msg.updatedAt === "number" && Number.isFinite(msg.updatedAt) && msg.updatedAt > 0
+        ? Math.round(msg.updatedAt)
+        : Date.now();
+    const thumb: DeviceThumbnail = {
+      dataUrl,
+      width,
+      height,
+      sha256: createHash("sha256").update(dataUrl).digest("hex"),
+      updatedAt,
+    };
+    this.deviceThumbnails.set(device.id, thumb);
+    while (this.deviceThumbnails.size > DEVICE_THUMBNAIL_MAX_COUNT) {
+      let evicted = false;
+      for (const key of this.deviceThumbnails.keys()) {
+        if (key !== device.id) {
+          this.deviceThumbnails.delete(key);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
+    const out = { v: 1, type: "device.thumbnail", deviceId: device.id, dataUrl, width, height, updatedAt };
+    for (const [cws, cstate] of this.controllers) {
+      if (cstate.username === device.ownerId && this.isOpen(cws)) this.send(cws, out);
+    }
   }
 
   sendAgentUpdate(deviceId: string, msg: Record<string, unknown>): boolean {

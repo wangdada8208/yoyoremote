@@ -5,6 +5,7 @@
  *   YOYO_DATA_DIR=./.data PORT=8787 node packages/server/src/index.ts
  */
 import http from "node:http";
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,6 +108,55 @@ const V8_CAPABILITIES = [
   "zero.trust",
   "totp",
 ];
+
+// ---------------------------------------------------------------------------
+// v12 Quick-Assist sessions (9-digit code -> pending host consent).
+// The code/session state machine itself lives in hub.guestAssist; this map
+// only binds v12 REST sessions (sessionId/roomId) to engine tickets/pendings
+// so connect/revoke can address them uniformly.
+// ---------------------------------------------------------------------------
+interface V12QuickAssistSession {
+  sessionId: string;
+  roomId: string;
+  deviceId: string;
+  code: string;
+  guestId: string;
+  guestName: string;
+  hostUsername: string;
+  requestId?: string;
+  ticketId?: string;
+  status: string;
+  createdAt: number;
+}
+
+const v12QuickAssistSessions = new Map<string, V12QuickAssistSession>();
+const V12_QUICK_ASSIST_TTL_MS = 15 * 60 * 1000;
+
+function normalizeV12AssistCode(input: unknown): string | null {
+  if (typeof input !== "string" && typeof input !== "number") return null;
+  const digits = String(input).replace(/[^0-9]/g, "");
+  return digits.length === 9 ? digits : null;
+}
+
+function formatV12AssistCode(code: string): string | null {
+  const d = normalizeV12AssistCode(code);
+  return d ? `${d.slice(0, 3)}-${d.slice(3, 6)}-${d.slice(6, 9)}` : null;
+}
+
+function v12SyntheticDeviceId(username: string): string {
+  return `v12-quick-assist:${username}`;
+}
+
+function v12HostUsernameForDevice(deviceId: string): string {
+  const dev = store.getDeviceById(deviceId);
+  if (dev) return dev.ownerId;
+  if (deviceId.startsWith("v12-quick-assist:")) return deviceId.slice("v12-quick-assist:".length);
+  return "";
+}
+
+function v12IsHostDevice(deviceId: string, username: string): boolean {
+  return v12HostUsernameForDevice(deviceId) === username;
+}
 
 function enforceRateLimit(req: http.IncomingMessage, res: http.ServerResponse, bucket: string): boolean {
   const r = authLimiter.check(`${bucket}:${clientIp(req, TRUSTED_PROXIES)}`);
@@ -322,6 +372,7 @@ async function handleApi(
       v10: true,
       turnPort: turnServer?.isListening ? turnServer.port : null,
       v11: true,
+      v12: true,
     });
   }
 
@@ -354,6 +405,332 @@ async function handleApi(
         webmRecording: true,
         touchGamepadStudio: true,
       },
+    });
+  }
+
+  // ------------------------- v12 capabilities / thumbnail / quick-assist -------------------------
+  if (pathname === "/api/v1/v12/capabilities" && req.method === "GET") {
+    return json(res, 200, {
+      v12: true,
+      nativePlatforms: ["linux-x11-xshm-xfixes", "win32-dxgi-sendinput-wasapi", "macos-cgdisplay-cgevent-coreaudio"],
+      features: {
+        x11WindowCapture: true,
+        x11CursorShape: true,
+        win32NativeAddon: true,
+        macosNativeAddon: true,
+        electronDesktopShell: true,
+        liveThumbnailWall: true,
+        quickAssistModal: true,
+        liveAudioCapture: true,
+        signedEd25519Updater: true,
+        doctorBundle: true,
+        mobilePwaApk: true,
+      },
+    });
+  }
+
+  // GET /api/v1/devices/:id/thumbnail — v12 live thumbnail wall (owner only).
+  const thumbnailMatch = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/thumbnail$/);
+  if (thumbnailMatch && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const deviceId = decodeURIComponent(thumbnailMatch[1]);
+    const device = store.getDeviceById(deviceId);
+    if (!device || device.ownerId !== username) {
+      return json(res, 404, { ok: false, error: "设备不存在" });
+    }
+    const thumbnail = hub.getDeviceThumbnail(deviceId);
+    if (!thumbnail) return json(res, 200, { ok: true, dataUrl: null, thumbnail: null });
+    return json(res, 200, {
+      ok: true,
+      deviceId,
+      dataUrl: thumbnail.dataUrl,
+      width: thumbnail.width,
+      height: thumbnail.height,
+      sha256: thumbnail.sha256,
+      updatedAt: thumbnail.updatedAt,
+      thumbnail: {
+        dataUrl: thumbnail.dataUrl,
+        width: thumbnail.width,
+        height: thumbnail.height,
+        sha256: thumbnail.sha256,
+        updatedAt: thumbnail.updatedAt,
+      },
+    });
+  }
+
+  // POST /api/v1/quick-assist/create — authenticated host mints/rotates a
+  // 9-digit assist code via the v8 guest-assist engine (deviceCode/refresh).
+  if (pathname === "/api/v1/quick-assist/create" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const explicitDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : "";
+    let deviceId = explicitDeviceId;
+    let dev = deviceId ? store.getDeviceById(deviceId) : null;
+    if (explicitDeviceId) {
+      if (!v12IsHostDevice(deviceId, username)) {
+        return json(res, 404, { ok: false, error: "设备不存在" });
+      }
+    } else {
+      const owned = store.listDevices(username);
+      const chosen = owned.find((d) => hub.isAgentOnline(d.id)) ?? owned[0];
+      if (chosen) {
+        deviceId = chosen.id;
+        dev = chosen;
+      } else {
+        deviceId = v12SyntheticDeviceId(username);
+      }
+    }
+    try {
+      const existing = hub.guestAssist.getIdentity(deviceId);
+      const base = existing ?? hub.guestAssist.registerIdentity({ deviceId, hostName: dev?.name ?? "YoYoRemote Host", platform: dev?.os ?? "unknown" });
+      const identity = existing ? hub.guestAssist.refreshDeviceCode(deviceId) : base;
+      const now = Date.now();
+      const expiresAt = now + V12_QUICK_ASSIST_TTL_MS;
+      const sessionId = randomUUID();
+      const roomId = randomUUID();
+      v12QuickAssistSessions.set(sessionId, {
+        sessionId,
+        roomId,
+        deviceId,
+        code: identity.deviceCode,
+        guestId: "",
+        guestName: "",
+        hostUsername: username,
+        status: "pending_consent",
+        createdAt: now,
+      });
+      store.audit("quick-assist.create", username, { deviceId, detail: `code=${identity.deviceCode} session=${sessionId}` });
+      try {
+        hub.zeroTrust.auditEvent("quick-assist.create", username, { deviceId });
+      } catch {}
+      const formatted = identity.formattedCode ?? formatV12AssistCode(identity.deviceCode);
+      return json(res, 200, {
+        ok: true,
+        code: identity.deviceCode,
+        deviceCode: identity.deviceCode,
+        assistCode: identity.deviceCode,
+        formatted,
+        formattedCode: formatted,
+        deviceId,
+        sessionId,
+        roomId,
+        issuedAt: now,
+        expiresAt,
+        expiresAtMs: expiresAt,
+        ttlMs: V12_QUICK_ASSIST_TTL_MS,
+      });
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  // POST /api/v1/quick-assist/connect — zero-account guest presents the
+  // 9-digit code; on a valid code a session is parked as pending_consent
+  // until the host accepts in the modal (engine pending_confirm when the
+  // identity policy admits code-only form, else a local pending).
+  if (pathname === "/api/v1/quick-assist/connect" && req.method === "POST") {
+    const body = (await readJson(req)) ?? {};
+    const code = normalizeV12AssistCode(body.code ?? body.deviceCode ?? body.assistCode);
+    if (!code) {
+      return json(res, 400, { ok: false, error: "请输入 9 位协助验证码" });
+    }
+    const identity = hub.guestAssist.lookupByCode(code);
+    if (!identity) {
+      return json(res, 404, { ok: false, error: "验证码无效或已过期" });
+    }
+    if (!identity.assistEnabled) {
+      return json(res, 403, { ok: false, error: "该设备未开启远程协助" });
+    }
+    if (identity.codeExpiresAt !== undefined && identity.codeExpiresAt <= Date.now()) {
+      return json(res, 404, { ok: false, error: "验证码无效或已过期" });
+    }
+    const deviceId = identity.deviceId;
+    const hostUsername = v12HostUsernameForDevice(deviceId);
+    const guestNameRaw = typeof body.guestName === "string" && body.guestName.trim() ? body.guestName : typeof body.name === "string" && body.name.trim() ? body.name : "Guest";
+    const guestName = guestNameRaw.slice(0, 100);
+    const suppliedGuestId = typeof body.guestId === "string" && body.guestId ? body.guestId : "";
+    const principal = suppliedGuestId ? null : hub.guestAssist.createGuestPrincipal();
+    const guestId = suppliedGuestId || principal!.guestId;
+    const result = hub.guestAssist.requestJoin({
+      deviceCode: code,
+      pin: typeof body.pin === "string" ? body.pin : undefined,
+      guestId,
+      guestName,
+    });
+    let sessionId = "";
+    let roomId = "";
+    let requestId: string | undefined;
+    let ticketId: string | undefined;
+    if (result.ok) {
+      if (result.state === "pending_confirm" && result.pending) {
+        requestId = result.pending.requestId;
+        sessionId = requestId;
+        roomId = result.pending.roomId ?? randomUUID();
+      } else if (result.ticket) {
+        ticketId = result.ticket.ticketId;
+        sessionId = ticketId;
+        roomId = result.ticket.roomId ?? randomUUID();
+        hub.guestAssist.bindTicketToRoom(ticketId, roomId);
+      } else {
+        sessionId = randomUUID();
+        roomId = randomUUID();
+      }
+    } else if (result.code === "PIN_REQUIRED") {
+      // v12 code-only flow: the 9-digit code is the address and the host
+      // consent gate (pending_consent) is the authorization, so park a
+      // local pending session when the identity still demands a PIN.
+      sessionId = randomUUID();
+      roomId = randomUUID();
+    } else {
+      return json(res, result.code === "DEVICE_NOT_FOUND" ? 404 : 403, {
+        ok: false,
+        error: result.message,
+        code: result.code,
+        ...(result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {}),
+      });
+    }
+    v12QuickAssistSessions.set(sessionId, {
+      sessionId,
+      roomId,
+      deviceId,
+      code,
+      guestId,
+      guestName,
+      hostUsername,
+      ...(requestId ? { requestId } : {}),
+      ...(ticketId ? { ticketId } : {}),
+      status: "pending_consent",
+      createdAt: Date.now(),
+    });
+    store.audit("quick-assist.connect", hostUsername || guestId, { deviceId, detail: `session=${sessionId} guest=${guestName}` });
+    try {
+      hub.zeroTrust.auditEvent("quick-assist.connect", guestId, { deviceId, detail: `session=${sessionId}` });
+    } catch {}
+    return json(res, 200, {
+      ok: true,
+      sessionId,
+      roomId,
+      status: "pending_consent",
+      deviceId,
+      guestId,
+      guestName,
+      requestId: requestId ?? sessionId,
+      ...(ticketId ? { ticketId } : {}),
+      ...(principal ? { guestToken: principal.guestToken, guestExpiresAt: principal.expiresAtMs } : {}),
+      code,
+      deviceCode: code,
+    });
+  }
+
+  // POST /api/v1/quick-assist/revoke — authenticated host emergency-revokes
+  // an active code/session (rotates the 9-digit code + cancels assist).
+  if (pathname === "/api/v1/quick-assist/revoke" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const sessionIdIn = typeof body.sessionId === "string" && body.sessionId ? body.sessionId : "";
+    const requestIdIn = typeof body.requestId === "string" && body.requestId ? body.requestId : "";
+    const ticketIdIn = typeof body.ticketId === "string" && body.ticketId ? body.ticketId : "";
+    const roomIdIn = typeof body.roomId === "string" && body.roomId ? body.roomId : "";
+    const codeIn = body.code !== undefined || body.deviceCode !== undefined ? normalizeV12AssistCode(body.code ?? body.deviceCode) : null;
+    if ((body.code !== undefined || body.deviceCode !== undefined) && !codeIn) {
+      return json(res, 400, { ok: false, error: "请输入 9 位协助验证码" });
+    }
+    const deviceIdIn = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : "";
+    const hasCriteria = Boolean(sessionIdIn || requestIdIn || ticketIdIn || roomIdIn || codeIn || deviceIdIn);
+
+    const deviceIds = new Set<string>();
+    if (deviceIdIn) deviceIds.add(deviceIdIn);
+    if (codeIn) {
+      const byCode = hub.guestAssist.lookupByCode(codeIn);
+      if (!byCode) return json(res, 404, { ok: false, error: "验证码无效或已过期" });
+      deviceIds.add(byCode.deviceId);
+    }
+    if (ticketIdIn) {
+      const ticket = hub.guestAssist.getTicket(ticketIdIn);
+      if (ticket) deviceIds.add(ticket.deviceId);
+    }
+    if (requestIdIn) {
+      const pending = hub.guestAssist.getPending(requestIdIn);
+      if (pending) deviceIds.add(pending.deviceId);
+    }
+
+    const matched = [...v12QuickAssistSessions.values()].filter((s) => {
+      if (!hasCriteria) return s.hostUsername === username || v12IsHostDevice(s.deviceId, username);
+      return (
+        (sessionIdIn !== "" && s.sessionId === sessionIdIn) ||
+        (requestIdIn !== "" && (s.requestId === requestIdIn || s.sessionId === requestIdIn)) ||
+        (ticketIdIn !== "" && (s.ticketId === ticketIdIn || s.sessionId === ticketIdIn)) ||
+        (roomIdIn !== "" && s.roomId === roomIdIn) ||
+        (codeIn !== null && s.code === codeIn) ||
+        (deviceIdIn !== "" && s.deviceId === deviceIdIn)
+      );
+    });
+    for (const s of matched) deviceIds.add(s.deviceId);
+
+    for (const deviceId of deviceIds) {
+      if (!v12IsHostDevice(deviceId, username)) {
+        return json(res, 403, { ok: false, error: "无权撤销该协助会话" });
+      }
+    }
+    if (!hasCriteria) {
+      for (const d of store.listDevices(username)) deviceIds.add(d.id);
+      if (hub.guestAssist.getIdentity(v12SyntheticDeviceId(username))) deviceIds.add(v12SyntheticDeviceId(username));
+      for (const s of matched) deviceIds.add(s.deviceId);
+    }
+    if (hasCriteria && matched.length === 0 && deviceIds.size === 0) {
+      return json(res, 404, { ok: false, error: "协助会话不存在" });
+    }
+
+    let revokedTickets = 0;
+    let cancelledPendings = 0;
+    let revokedSessions = 0;
+    let codeRotated = false;
+    for (const s of matched) {
+      if (s.requestId) {
+        const rejected = hub.guestAssist.rejectPending(s.requestId, typeof body.reason === "string" ? body.reason : "emergency_revoke");
+        if (rejected.ok) cancelledPendings += 1;
+      }
+      if (s.ticketId && hub.guestAssist.revokeTicket(s.ticketId, "emergency_revoke")) revokedTickets += 1;
+      v12QuickAssistSessions.delete(s.sessionId);
+      revokedSessions += 1;
+    }
+    if (ticketIdIn && hub.guestAssist.revokeTicket(ticketIdIn, "emergency_revoke")) revokedTickets += 1;
+    if (requestIdIn) {
+      const rejected = hub.guestAssist.rejectPending(requestIdIn, typeof body.reason === "string" ? body.reason : "emergency_revoke");
+      if (rejected.ok) cancelledPendings += 1;
+    }
+    for (const deviceId of deviceIds) {
+      const cancelled = hub.guestAssist.cancelRemoteAssist({
+        deviceId,
+        ...(roomIdIn ? { roomId: roomIdIn } : {}),
+        reason: typeof body.reason === "string" ? body.reason : "emergency_revoke",
+      });
+      revokedTickets += cancelled.revokedTickets;
+      cancelledPendings += cancelled.cancelledPendings;
+      try {
+        hub.guestAssist.refreshDeviceCode(deviceId);
+        codeRotated = true;
+      } catch {}
+    }
+    store.audit("quick-assist.revoke", username, {
+      deviceId: [...deviceIds][0] ?? "",
+      detail: `sessions=${revokedSessions} tickets=${revokedTickets} pendings=${cancelledPendings}`,
+    });
+    try {
+      hub.zeroTrust.auditEvent("quick-assist.revoke", username, { detail: `sessions=${revokedSessions}` });
+    } catch {}
+    return json(res, 200, {
+      ok: true,
+      revoked: true,
+      sessionId: matched[0]?.sessionId ?? (sessionIdIn || undefined),
+      deviceId: [...deviceIds][0] ?? undefined,
+      revokedSessions,
+      revokedTickets,
+      cancelledPendings,
+      codeRotated,
     });
   }
 

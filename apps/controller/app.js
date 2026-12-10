@@ -146,6 +146,10 @@ const state = {
   // bindV11Features(); see the v11 section below. Also exposed live as
   // window.__yoyoV11 for inspection/E2E.
   v11: null,
+  // v12 live device wall + quick-assist modal — bound lazily by
+  // bindV12Features(); see the v12 section below. Also exposed live as
+  // window.__yoyoV12 ({ deviceWall, quickAssist, thumbnailsReceived }).
+  v12: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -289,6 +293,9 @@ function enterApp() {
   showView("devices");
   showPane("devices");
   connectWs();
+  // v12: bind now that login state/token exist (quick-assist create
+  // registration is token-gated inside bindV12QuickAssist()).
+  try { bindV12Features(); } catch {}
 }
 
 // ---------------------------------------------------------------------------
@@ -728,6 +735,8 @@ function handleControl(msg) {
     case "e2ee.rekey":
     case "e2ee.rekey.ack":
       routeV8Message(msg);
+      // v12 additionally consumes assist.* consent requests (see routeV12Message).
+      try { routeV12Message(msg); } catch {}
       break;
     // --- v9 routing: WebRTC P2P signaling (rtc.*) + HW media reports +
     //     glass-to-glass samples + native host telemetry (host.*). Falls
@@ -755,6 +764,9 @@ function handleControl(msg) {
       }
       break;
     default:
+      // v12 routing first: device.thumbnail live pushes + quick-assist
+      // consent lifecycle (no-op returning false for every other type).
+      try { if (routeV12Message(msg)) break; } catch {}
       // v11 flagship routing: media.qos.stats / media.color.config /
       // media.quirks.report / privacy.curtain.state / healthd.status /
       // session.window.list.res / clip.* -> Perf HUD Pro, capsule,
@@ -802,7 +814,10 @@ function createGroup(name) {
 /** Load custom groups from /api/v1/device/groups/of/my (best effort). */
 async function loadDeviceGroups() {
   try {
-    const res = await fetch("/api/v1/device/groups/of/my");
+    if (!state.token) return;
+    const res = await fetch("/api/v1/device/groups/of/my", {
+      headers: { Authorization: "Bearer " + state.token },
+    });
     const data = await res.json().catch(() => ({}));
     const groups = Array.isArray(data) ? data : data.groups || [];
     if (groups.length) {
@@ -826,6 +841,9 @@ function renderDevices() {
   const list = els.deviceList;
   els.deviceCount.textContent = String(state.devices.length);
   list.innerHTML = "";
+  // v12: keep the live thumbnail wall in sync with the device list
+  // (no-op until bindV12Features() has constructed the wall).
+  syncV12DeviceWall();
   renderDeviceGroups();
   const visible = state.activeGroup
     ? state.devices.filter((d) => (d.group || "ungrouped") === state.activeGroup)
@@ -998,6 +1016,8 @@ function onSessionStarted(session) {
   try { startV10AutoP2p(); } catch (err) { console.warn("[v10] auto P2P failed:", err); }
   // v11: (re)bind flagship capsule/HUD/multi-mon/touch widgets for this room.
   try { bindV11Features(); } catch (err) { console.warn("[v11] bind failed:", err); }
+  // v12: (re)bind live device wall + quick-assist modal for this session.
+  try { bindV12Features(); } catch {}
   if (!sessionTimer) sessionTimer = setTimeout(tickSession, 1000);
   updateStatsPanel();
 }
@@ -4943,6 +4963,500 @@ function bindV11Features() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// v12 live device wall pro + quick-assist modal
+// (window.__yoyoV12 = { deviceWall, quickAssist, thumbnailsReceived })
+// ---------------------------------------------------------------------------
+//
+// Loading contract (see index.html): v12-device-wall-pro.js /
+// v12-quick-assist-modal.js are classic UMD scripts loaded BEFORE app.js,
+// so their globals (window.YoYoDeviceWallProV12 / YoYoQuickAssistModalV12)
+// are normally present already; bindV12Features() still runs lazily + on
+// DOMContentLoaded + bounded poll so happy-dom (which never fetches
+// scripts) degrades silently. Every widget is constructed at most once
+// and every DOM / fetch touchpoint is guarded, so the v1-v11 paths stay
+// untouched when a v12 global or API is unavailable.
+
+function ensureV12State() {
+  if (!state.v12) {
+    state.v12 = {
+      deviceWall: null,
+      quickAssist: null,
+      thumbnailsReceived: 0,
+      _pollTimer: null,
+      _wallRoot: null,
+      _quickRoot: null,
+      _createCode: null,
+    };
+  }
+  return state.v12;
+}
+
+/** Expose the live v12 state object as window.__yoyoV12 (same reference). */
+function exposeV12State() {
+  try {
+    const w = typeof window !== "undefined" ? window : globalThis;
+    if (w) {
+      w.__yoyoV12 = ensureV12State();
+      try { w.bindV12Features = bindV12Features; } catch {}
+    }
+  } catch {}
+}
+
+function v12FetchFn() {
+  try {
+    if (typeof fetch !== "function") return null;
+    return (url, opts) => {
+      const init = opts ? { ...opts } : {};
+      if (state.token) {
+        init.headers = Object.assign({ Authorization: "Bearer " + state.token }, init.headers || {});
+      }
+      return fetch(url, init);
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 1-click instant control: join the device room (same path as the
+ *  legacy device-card button in renderDevices()). */
+function startSession(deviceId) {
+  if (!deviceId) return false;
+  state.lastJoinDeviceId = deviceId;
+  send({ v: 1, type: "room.join", deviceId });
+  return true;
+}
+
+/** Push the live device list into the v12 wall (no-op until bound). */
+function syncV12DeviceWall() {
+  try {
+    const v12 = state.v12;
+    if (!v12 || !v12.deviceWall || typeof v12.deviceWall.setDevices !== "function") return;
+    v12.deviceWall.setDevices(state.devices || []);
+  } catch {}
+}
+
+function v12WallRootEl() {
+  try {
+    if (typeof document === "undefined") return null;
+    let el = document.getElementById("v12-device-wall-root");
+    if (el) return el;
+    const pane = document.getElementById("pane-devices");
+    if (!pane) return null;
+    el = document.createElement("div");
+    el.id = "v12-device-wall-root";
+    const list = document.getElementById("device-list");
+    if (list && list.parentNode) list.parentNode.insertBefore(el, list.nextSibling);
+    else pane.appendChild(el);
+    return el;
+  } catch {
+    return null;
+  }
+}
+
+function v12QuickRootEl() {
+  try {
+    if (typeof document === "undefined") return null;
+    let el = document.getElementById("v12-quick-assist-root");
+    if (el) return el;
+    const pane = document.getElementById("pane-assist");
+    if (!pane) return null;
+    el = document.createElement("div");
+    el.id = "v12-quick-assist-root";
+    pane.appendChild(el);
+    return el;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * REST thumbnail poll for one device: GET /api/v1/devices/:id/thumbnail
+ * (cached-thumbnail JSON carrying a dataUrl). Resolves to a data URL
+ * string, or null when nothing is cached yet — never rejects, so the
+ * wall tick loop cannot be poisoned by a 404/offline transport.
+ */
+async function fetchV12Thumbnail(id) {
+  try {
+    if (typeof fetch !== "function" || !state.token || state.roomId) return null;
+    const url = "/api/v1/devices/" + encodeURIComponent(String(id)) + "/thumbnail";
+    const res = await fetch(url, {
+      headers: { Authorization: "Bearer " + state.token },
+    });
+    if (!res || res.ok === false) return null;
+    const data = res && typeof res.json === "function" ? await res.json().catch(() => null) : null;
+    if (!data || typeof data !== "object") return null;
+    const nested =
+      data.thumbnail && typeof data.thumbnail === "object" ? data.thumbnail.dataUrl : null;
+    const thumb = data.dataUrl || nested || data.thumbnail || data.thumbnailUrl || data.url;
+    return typeof thumb === "string" && thumb ? thumb : null;
+  } catch {
+    return null;
+  }
+}
+
+function bindV12DeviceWall() {
+  const v12 = ensureV12State();
+  if (v12.deviceWall) {
+    syncV12DeviceWall();
+    return v12.deviceWall;
+  }
+  const apiObj = typeof window !== "undefined" ? window.YoYoDeviceWallProV12 : null;
+  const Ctor =
+    apiObj && (typeof apiObj.DeviceWallProV12 === "function" ? apiObj.DeviceWallProV12 : apiObj);
+  if (typeof Ctor !== "function") return null;
+  try {
+    const wall = new Ctor({
+      document: typeof document !== "undefined" ? document : null,
+      window: typeof window !== "undefined" ? window : null,
+      // WOL: the wall POSTs /api/v1/devices/:id/wol through this fetch.
+      fetch: v12FetchFn(),
+      devices: state.devices || [],
+      // 1-click instant control -> startSession (room.join).
+      onControl: (info) => {
+        try {
+          const id =
+            info && (info.deviceId || (info.device && info.device.id)) ||
+            (info && info.id) || null;
+          if (id) startSession(id);
+        } catch {}
+      },
+      onWake: (result) => {
+        try {
+          if (result && result.ok) toast("WoL 唤醒包已发送");
+        } catch {}
+      },
+      fetchThumbnail: (id) => fetchV12Thumbnail(id),
+      isHidden: () => {
+        try {
+          return !!(typeof document !== "undefined" && document.hidden);
+        } catch {
+          return false;
+        }
+      },
+    });
+    v12.deviceWall = wall;
+    const rootEl = v12WallRootEl();
+    v12._wallRoot = rootEl;
+    if (rootEl && typeof wall.mount === "function") {
+      try { wall.mount(rootEl); } catch {}
+    }
+    syncV12DeviceWall();
+    try {
+      if (typeof wall.startWall === "function") wall.startWall();
+    } catch {}
+    exposeV12State();
+    return wall;
+  } catch (err) {
+    console.warn("[v12] DeviceWallProV12 unavailable:", err);
+    return null;
+  }
+}
+
+/**
+ * Register a freshly generated host code with the server:
+ * POST /api/v1/quick-assist/create. Fire-and-forget and deduped per
+ * code; skipped until login (state.token) so a pre-login mount in
+ * happy-dom never fires a stray request. If the server answers with
+ * its own authoritative 9-digit code, adopt it for display.
+ */
+function postV12QuickAssistCreate(hostCode) {
+  try {
+    if (!hostCode || !hostCode.code || typeof fetch !== "function") return;
+    if (!state.token) return;
+    const v12 = ensureV12State();
+    if (v12._createCode === hostCode.code) return;
+    v12._createCode = hostCode.code;
+    const body = {
+      code: hostCode.code,
+      formatted: hostCode.formatted || null,
+      expiresAt: hostCode.expiresAt || null,
+      ttlMs: hostCode.ttlMs || null,
+    };
+    Promise.resolve(
+      fetch("/api/v1/quick-assist/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token },
+        body: JSON.stringify(body),
+      })
+    )
+      .then((res) => (res && typeof res.json === "function" ? res.json().catch(() => null) : null))
+      .then((data) => {
+        try {
+          const qa = state.v12 && state.v12.quickAssist;
+          const code = data && (data.code || data.assistCode);
+          if (
+            qa && typeof code === "string" && /^\d{9}$/.test(code) &&
+            code !== body.code && qa._code === body.code
+          ) {
+            qa._code = code;
+            if (typeof qa.tick === "function") qa.tick();
+          }
+        } catch {}
+      })
+      .catch(() => {
+        try { ensureV12State()._createCode = null; } catch {}
+      });
+  } catch {}
+}
+
+/** Emergency revoke: notify the server via POST /api/v1/quick-assist/revoke. */
+function postV12QuickAssistRevoke(info) {
+  try {
+    if (typeof fetch !== "function") return;
+    const session = (info && info.session) || null;
+    const body = {
+      code: (session && session.code) || null,
+      guestId: (session && session.guestId) || null,
+      sessionId: (session && session.sessionId) || (info && info.sessionId) || null,
+      reason: (info && info.reason) || "emergency_revoke",
+    };
+    try {
+      send({ v: 1, type: "quick-assist.revoke", guestId: body.guestId, reason: body.reason });
+    } catch {}
+    if (!state.token) return;
+    Promise.resolve(
+      fetch("/api/v1/quick-assist/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token },
+        body: JSON.stringify(body),
+      })
+    )
+      .then((res) => (res && typeof res.json === "function" ? res.json().catch(() => null) : null))
+      .catch(() => {});
+  } catch {}
+}
+
+function bindV12QuickAssist() {
+  const v12 = ensureV12State();
+  if (v12.quickAssist) {
+    // A code generated pre-login still needs its /create registration.
+    try {
+      const qa = v12.quickAssist;
+      if (typeof qa.getHostCode === "function") postV12QuickAssistCreate(qa.getHostCode());
+    } catch {}
+    return v12.quickAssist;
+  }
+  const apiObj = typeof window !== "undefined" ? window.YoYoQuickAssistModalV12 : null;
+  const Ctor =
+    apiObj && (typeof apiObj.QuickAssistModalV12 === "function" ? apiObj.QuickAssistModalV12 : apiObj);
+  if (typeof Ctor !== "function") return null;
+  try {
+    const qa = new Ctor({
+      document: typeof document !== "undefined" ? document : null,
+      window: typeof window !== "undefined" ? window : null,
+      // Guest connect: the modal POSTs /api/v1/quick-assist/connect itself.
+      fetch: v12FetchFn(),
+      onCodeChange: (hostCode) => { postV12QuickAssistCreate(hostCode); },
+      onConnect: (payload) => {
+        try {
+          send({
+            v: 1, type: "quick-assist.connect",
+            code: payload && payload.code || null,
+            guestName: state.username || null,
+          });
+        } catch {}
+      },
+      onAccept: (info) => {
+        try {
+          const s = (info && info.session) || {};
+          send({
+            v: 1, type: "quick-assist.accept",
+            guestId: s.guestId || null, code: s.code || null,
+            permissions: s.permissions || null,
+          });
+        } catch {}
+      },
+      onDecline: (info) => {
+        try {
+          const g = (info && info.guest) || {};
+          send({ v: 1, type: "quick-assist.decline", guestId: g.guestId || null });
+        } catch {}
+      },
+      onRevoke: (info) => { postV12QuickAssistRevoke(info); },
+    });
+    v12.quickAssist = qa;
+    const rootEl = v12QuickRootEl();
+    v12._quickRoot = rootEl;
+    if (rootEl && typeof qa.mount === "function") {
+      try { qa.mount(rootEl); } catch {}
+    }
+    exposeV12State();
+    return qa;
+  } catch (err) {
+    console.warn("[v12] QuickAssistModalV12 unavailable:", err);
+    return null;
+  }
+}
+
+/** Normalize any WS consent push into the modal's guest shape. */
+function v12GuestFromMessage(msg) {
+  const guest =
+    msg && typeof msg.guest === "object" && msg.guest ? msg.guest : {};
+  const perms =
+    (msg && typeof msg.permissions === "object" && msg.permissions) ||
+    (typeof guest.permissions === "object" && guest.permissions) ||
+    null;
+  const out = {
+    guestId: msg.guestId || guest.guestId || guest.id || msg.requestId || "guest",
+    guestName: msg.guestName || guest.guestName || guest.name || msg.from || "Guest",
+    ip: msg.ip || msg.guestIp || guest.ip || "",
+  };
+  if (perms) out.permissions = perms;
+  else if (msg.requestedMode) out.permissions = { viewOnly: msg.requestedMode !== "control" };
+  return out;
+}
+
+/**
+ * WS routing for v12: device.thumbnail live pushes into the wall
+ * (counted on thumbnailsReceived) and quick-assist consent lifecycle
+ * into the modal. Returns true when the message was v12-owned.
+ */
+function routeV12Message(msg) {
+  try {
+    if (!msg || typeof msg.type !== "string") return false;
+    const type = msg.type;
+    const v12 = ensureV12State();
+
+    if (type === "device.thumbnail" || type === "device.thumbnail.updated") {
+      v12.thumbnailsReceived += 1;
+      const payload =
+        msg.payload && typeof msg.payload === "object" ? msg.payload : msg;
+      const deviceId =
+        payload.deviceId != null ? String(payload.deviceId) :
+        payload.id != null ? String(payload.id) : null;
+      const dataUrl =
+        payload.dataUrl || payload.thumbnail || payload.thumbnailUrl || payload.image || null;
+      if (deviceId && typeof dataUrl === "string" && dataUrl) {
+        // Merge into the legacy list so renderDevices() syncs preserve it.
+        try {
+          for (const dev of state.devices || []) {
+            if (String(dev.id) === deviceId) { dev.thumbnail = dataUrl; break; }
+          }
+        } catch {}
+      }
+      const wall = v12.deviceWall;
+      if (wall) {
+        let applied = null;
+        try {
+          if (typeof wall.handleMessage === "function") applied = wall.handleMessage(msg);
+        } catch {}
+        if (!applied && deviceId) {
+          try {
+            if (typeof wall.upsertDevice === "function") {
+              wall.upsertDevice({
+                id: deviceId,
+                online: payload.online != null ? payload.online : true,
+                thumbnail: dataUrl || undefined,
+                rttMs: payload.rttMs != null ? payload.rttMs : undefined,
+              });
+            }
+            if (dataUrl && typeof wall.applyThumbnail === "function") {
+              wall.applyThumbnail(deviceId, dataUrl, payload);
+            }
+          } catch {}
+        }
+      }
+      exposeV12State();
+      return true;
+    }
+
+    if (
+      type === "device.latency" || type === "device.rtt" ||
+      type === "device.online" || type === "device.offline"
+    ) {
+      const wall = v12.deviceWall;
+      if (wall && typeof wall.handleMessage === "function") {
+        try { wall.handleMessage(msg); } catch {}
+      }
+      return true;
+    }
+
+    const consentTypes = [
+      "assist.confirm.request",
+      "quick-assist.guest.request",
+      "quick-assist.consent.request",
+      "quick-assist.request",
+      "quick-assist.guest.incoming",
+      "guest.assist.request",
+      "assist.guest.request",
+    ];
+    if (consentTypes.indexOf(type) >= 0) {
+      const qa = v12.quickAssist;
+      if (qa && typeof qa.showIncomingGuest === "function") {
+        try { qa.showIncomingGuest(v12GuestFromMessage(msg)); } catch {}
+        try {
+          if (v12._quickRoot) showPane("assist");
+        } catch {}
+      }
+      return true;
+    }
+
+    if (
+      type === "quick-assist.revoked" || type === "quick-assist.revoke" ||
+      type === "quick-assist.cancel"
+    ) {
+      const qa = v12.quickAssist;
+      if (qa && typeof qa.emergencyRevoke === "function") {
+        try { qa.emergencyRevoke(msg.reason || "revoked"); } catch {}
+      }
+      return true;
+    }
+
+    if (type === "quick-assist.accepted" || type === "quick-assist.declined") {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function v12AllBound() {
+  const v12 = state.v12;
+  return Boolean(v12 && v12.deviceWall && v12.quickAssist);
+}
+
+/**
+ * Idempotent v12 binder. Safe to call repeatedly: each widget
+ * constructs at most once per session, absent globals (happy-dom)
+ * are skipped silently, and the device list stays in sync.
+ */
+function bindV12Features() {
+  try {
+    ensureV12State();
+    bindV12DeviceWall();
+    bindV12QuickAssist();
+    syncV12DeviceWall();
+    exposeV12State();
+  } catch {}
+  // Bounded catch-up poll for globals that land after app.js (v8/v9/v11
+  // pattern): classic v12 scripts normally arrive before app.js, but a
+  // late/injected global still binds within ~5s, then polling stops.
+  try {
+    const v12 = ensureV12State();
+    if (!v12AllBound() && !v12._pollTimer) {
+      let attempts = 0;
+      const poll = () => {
+        attempts += 1;
+        try {
+          bindV12DeviceWall();
+          bindV12QuickAssist();
+          syncV12DeviceWall();
+          exposeV12State();
+        } catch {}
+        if (v12AllBound() || attempts >= 20) {
+          v12._pollTimer = null;
+          return;
+        }
+        v12._pollTimer = setTimeout(poll, 250);
+      };
+      v12._pollTimer = setTimeout(poll, 250);
+    }
+  } catch {}
+}
+
 initDeviceGroupsBar();
 bindV3Features();
 bindV6Features();
@@ -4955,10 +5469,12 @@ if (typeof document !== "undefined" && document.addEventListener) {
   document.addEventListener("DOMContentLoaded", () => bindV9Features());
   document.addEventListener("DOMContentLoaded", () => bindV10Features());
   document.addEventListener("DOMContentLoaded", () => bindV11Features());
+  document.addEventListener("DOMContentLoaded", () => bindV12Features());
 }
 renderDeviceGroups();
 
 bindV11Features();
+bindV12Features();
 if (state.token) {
   enterApp();
 } else {

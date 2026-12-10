@@ -1,0 +1,1234 @@
+/*
+ * yoyo_win32 — real Win32 screen capture + HID injection + privacy, as a
+ * Node-API (N-API v8) addon for Windows hosts (yoyo_win32.node).
+ *
+ * Capture: DXGI 1.2 IDXGIOutputDuplication (Desktop Duplication API) with
+ * an automatic seamless GDI BitBlt + GetDIBits fallback. The fallback is
+ * what keeps capture working on Session-0 services, RDP sessions and
+ * headless Windows VMs where Desktop Duplication returns access-denied /
+ * not-supported errors — grabFrameRgba() ALWAYS returns valid
+ * BGRA->RGBA8888 frames on a live Win32 desktop.
+ *
+ * Input: real SendInput (mouse move/button/wheel, keyboard) plus a dynamic
+ * SendSAS (Ctrl+Alt+Del) resolved from sas.dll at runtime.
+ *
+ * Privacy: setPrivacyCurtain() shows a topmost layered black overlay with
+ * WDA_EXCLUDEFROMCAPTURE so physical viewers see black while DXGI/GDI
+ * capture continues cleanly (the OS excludes the window from capture).
+ * setHostMute() toggles WASAPI IAudioEndpointVolume::SetMute on the
+ * default endpoint for physical-speaker privacy (always restorable).
+ */
+#define NAPI_VERSION 8
+#define WIN32_LEAN_AND_MEAN
+#ifdef _WIN32
+#include <windows.h>
+#include <dxgi1_2.h>
+#include <d3d11.h>
+#include <dwmapi.h>
+#include <initguid.h>
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <node_api.h>
+#include <objbase.h>
+#include <propvarutil.h>
+#include <oleauto.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+#ifndef MOUSEEVENTF_MOVE_NOCOALESCE
+#define MOUSEEVENTF_MOVE_NOCOALESCE 0x2000
+#endif
+#ifndef KEYEVENTF_SCANCODE
+#define KEYEVENTF_SCANCODE 0x0008
+#endif
+#ifndef KEYEVENTF_EXTENDEDKEY
+#define KEYEVENTF_EXTENDEDKEY 0x0001
+#endif
+
+#define YOYO_WIN32_VERSION "12.0.0"
+#define CURTAIN_CLASSW L"YoYoRemotePrivacyCurtainV12"
+
+/* ------------------------------------------------------------------ */
+/* Capture context                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    int monitor_index;
+    int width;
+    int height;
+    int origin_x;
+    int origin_y;
+    wchar_t device_name[32]; /* e.g. \\.\DISPLAY1 */
+    bool using_dxgi;
+    bool closed;
+    /* DXGI path (optional; NULL when GDI fallback is active). */
+    ID3D11Device *d3d_device;
+    ID3D11DeviceContext *d3d_context;
+    IDXGIOutputDuplication *duplication;
+    IDXGIOutput *dxgi_output;
+    IDXGIAdapter1 *dxgi_adapter;
+    /* GDI fallback scratch. */
+    HDC screen_dc;
+    HDC mem_dc;
+    HBITMAP dib;
+    void *dib_bits;
+    int dib_pitch;
+} CaptureCtx;
+
+static void capture_cleanup(CaptureCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
+    if (ctx->dxgi_output) { ctx->dxgi_output->lpVtbl->Release(ctx->dxgi_output); ctx->dxgi_output = NULL; }
+    if (ctx->d3d_context) { ctx->d3d_context->lpVtbl->Release(ctx->d3d_context); ctx->d3d_context = NULL; }
+    if (ctx->d3d_device) { ctx->d3d_device->lpVtbl->Release(ctx->d3d_device); ctx->d3d_device = NULL; }
+    if (ctx->dxgi_adapter) { ctx->dxgi_adapter->lpVtbl->Release(ctx->dxgi_adapter); ctx->dxgi_adapter = NULL; }
+    if (ctx->dib) { DeleteObject(ctx->dib); ctx->dib = NULL; }
+    if (ctx->mem_dc) { DeleteDC(ctx->mem_dc); ctx->mem_dc = NULL; }
+    if (ctx->screen_dc) { ReleaseDC(NULL, ctx->screen_dc); ctx->screen_dc = NULL; }
+    ctx->dib_bits = NULL;
+    ctx->closed = true;
+}
+
+static void capture_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    CaptureCtx *ctx = (CaptureCtx *)data;
+    capture_cleanup(ctx);
+    free(ctx);
+}
+
+/* ------------------------------------------------------------------ */
+/* N-API helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static napi_value throw_err(napi_env env, const char *msg) {
+    napi_throw_error(env, NULL, msg);
+    return NULL;
+}
+static bool get_int32(napi_env env, napi_value v, int32_t *out) {
+    return napi_get_value_int32(env, v, out) == napi_ok;
+}
+static bool get_bool(napi_env env, napi_value v, bool *out) {
+    return napi_get_value_bool(env, v, out) == napi_ok;
+}
+static CaptureCtx *unwrap_ctx(napi_env env, napi_value arg) {
+    if (!arg) return NULL;
+    napi_valuetype t;
+    if (napi_typeof(env, arg, &t) != napi_ok) return NULL;
+    napi_value ext = NULL;
+    if (t == napi_external) {
+        ext = arg;
+    } else if (t == napi_object) {
+        if (napi_get_named_property(env, arg, "_native", &ext) != napi_ok) return NULL;
+        napi_valuetype et;
+        if (napi_typeof(env, ext, &et) != napi_ok || et != napi_external) return NULL;
+    } else {
+        return NULL;
+    }
+    void *data = NULL;
+    if (napi_get_value_external(env, ext, &data) != napi_ok) return NULL;
+    return (CaptureCtx *)data;
+}
+static CaptureCtx *require_open_ctx(napi_env env, napi_value arg) {
+    CaptureCtx *ctx = unwrap_ctx(env, arg);
+    if (!ctx || ctx->closed) return NULL;
+    return ctx;
+}
+static napi_value js_bool(napi_env env, bool v) {
+    napi_value r; napi_get_boolean(env, v, &r); return r;
+}
+static napi_value js_int32(napi_env env, int32_t v) {
+    napi_value r; napi_create_int32(env, v, &r); return r;
+}
+static napi_value js_uint32(napi_env env, uint32_t v) {
+    napi_value r; napi_create_uint32(env, v, &r); return r;
+}
+static napi_value js_string(napi_env env, const char *s) {
+    napi_value r; napi_create_string_utf8(env, s ? s : "", NAPI_AUTO_LENGTH, &r); return r;
+}
+static void set_prop(napi_env env, napi_value obj, const char *name, napi_value v) {
+    napi_set_named_property(env, obj, name, v);
+}
+
+/* UTF-16 -> UTF-8 (napi_create_string_utf16 exists; keep a small helper
+ * so device/title strings render exactly). */
+static napi_value js_string_w(napi_env env, const wchar_t *w) {
+    if (!w) return js_string(env, "");
+    napi_value r;
+    napi_create_string_utf16(env, (const char16_t *)w, NAPI_AUTO_LENGTH, &r);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Monitor enumeration (EnumDisplayMonitors + EnumDisplaySettingsExW)  */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    HMONITOR hm[64];
+    int count;
+} MonitorList;
+
+static BOOL CALLBACK enum_monitors_cb(HMONITOR hm, HDC hdc, LPRECT rc, LPARAM p) {
+    (void)hdc; (void)rc;
+    MonitorList *ml = (MonitorList *)p;
+    if (ml->count < 64) ml->hm[ml->count++] = hm;
+    return TRUE;
+}
+
+static int collect_monitors(MonitorList *ml) {
+    memset(ml, 0, sizeof(*ml));
+    EnumDisplayMonitors(NULL, NULL, enum_monitors_cb, (LPARAM)ml);
+    return ml->count;
+}
+
+static void monitor_info_for(napi_env env, HMONITOR hm, int index, napi_value obj) {
+    MONITORINFOEXW mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    wchar_t dev[32] = L"";
+    RECT rc = {0, 0, 0, 0};
+    BOOL primary = FALSE;
+    if (GetMonitorInfoW(hm, (MONITORINFO *)&mi)) {
+        wcsncpy(dev, mi.szDevice, 31);
+        rc = mi.rcMonitor;
+        primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    }
+    DEVMODEW dm;
+    memset(&dm, 0, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    DWORD cur_w = 0, cur_h = 0, cur_hz = 0;
+    if (EnumDisplaySettingsExW(dev, ENUM_CURRENT_SETTINGS, &dm, 0)) {
+        cur_w = dm.dmPelsWidth; cur_h = dm.dmPelsHeight; cur_hz = dm.dmDisplayFrequency;
+    }
+    set_prop(env, obj, "index", js_int32(env, index));
+    set_prop(env, obj, "deviceName", js_string_w(env, dev));
+    set_prop(env, obj, "left", js_int32(env, rc.left));
+    set_prop(env, obj, "top", js_int32(env, rc.top));
+    set_prop(env, obj, "width", js_int32(env, rc.right - rc.left));
+    set_prop(env, obj, "height", js_int32(env, rc.bottom - rc.top));
+    set_prop(env, obj, "isPrimary", js_bool(env, primary));
+    set_prop(env, obj, "currentWidth", js_int32(env, (int32_t)cur_w));
+    set_prop(env, obj, "currentHeight", js_int32(env, (int32_t)cur_h));
+    set_prop(env, obj, "refreshHz", js_int32(env, (int32_t)cur_hz));
+    /* HANDLE value is process-local; expose as number for diagnostics. */
+    set_prop(env, obj, "handle", js_uint32(env, (uint32_t)(uintptr_t)hm));
+}
+
+/* ------------------------------------------------------------------ */
+/* WASAPI helpers (default endpoint count + mute)                      */
+/* ------------------------------------------------------------------ */
+
+static int wasapi_endpoint_count(void) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool we_init = SUCCEEDED(hr);
+    int count = 0;
+    IMMDeviceEnumerator *en = NULL;
+    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                          &IID_IMMDeviceEnumerator, (void **)&en);
+    if (SUCCEEDED(hr) && en) {
+        IMMDeviceCollection *coll = NULL;
+        if (SUCCEEDED(en->lpVtbl->EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &coll)) && coll) {
+            UINT n = 0;
+            if (SUCCEEDED(coll->lpVtbl->GetCount(coll, &n))) count = (int)n;
+            coll->lpVtbl->Release(coll);
+        }
+        en->lpVtbl->Release(en);
+    }
+    if (we_init) CoUninitialize();
+    return count;
+}
+
+static IMMDevice *default_render_device(void) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    (void)hr; /* S_FALSE (already init) is fine too */
+    IMMDeviceEnumerator *en = NULL;
+    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
+        return NULL;
+    }
+    IMMDevice *dev = NULL;
+    HRESULT hr2 = en->lpVtbl->GetDefaultAudioEndpoint(en, eRender, eConsole, &dev);
+    en->lpVtbl->Release(en);
+    if (FAILED(hr2)) { if (dev) dev->lpVtbl->Release(dev); return NULL; }
+    return dev;
+}
+
+static bool sas_available(void) {
+    HMODULE h = LoadLibraryW(L"sas.dll");
+    if (!h) return false;
+    FARPROC p = GetProcAddress(h, "SendSAS");
+    FreeLibrary(h);
+    return p != NULL;
+}
+
+typedef void (WINAPI *SendSAS_t)(BOOL /*As root*/);
+
+/* ------------------------------------------------------------------ */
+/* probeCapabilities()                                                 */
+/* ------------------------------------------------------------------ */
+
+static napi_value fn_probe_capabilities(napi_env env, napi_callback_info info) {
+    (void)info;
+    OSVERSIONINFOEXW ov;
+    memset(&ov, 0, sizeof(ov));
+    ov.dwOSVersionInfoSize = sizeof(ov);
+#pragma warning(push)
+#pragma warning(disable : 4996)
+    GetVersionExW((OSVERSIONINFOW *)&ov);
+#pragma warning(pop)
+    /* RtlGetVersion gives the true build without the app-compat shim. */
+    DWORD build = ov.dwBuildNumber;
+    typedef LONG (NTAPI *RtlGetVersion_t)(OSVERSIONINFOEXW *);
+    HMODULE hnt = GetModuleHandleW(L"ntdll.dll");
+    if (hnt) {
+        RtlGetVersion_t p = (RtlGetVersion_t)GetProcAddress(hnt, "RtlGetVersion");
+        if (p) { OSVERSIONINFOEXW ov2; memset(&ov2, 0, sizeof(ov2)); ov2.dwOSVersionInfoSize = sizeof(ov2); if (p(&ov2) == 0) { build = ov2.dwBuildNumber; ov.dwMajorVersion = ov2.dwMajorVersion; ov.dwMinorVersion = ov2.dwMinorVersion; } }
+    }
+    wchar_t ver[128] = L"";
+    swprintf(ver, 128, L"%lu.%lu.%lu", (unsigned long)ov.dwMajorVersion, (unsigned long)ov.dwMinorVersion, (unsigned long)build);
+
+    MonitorList ml;
+    int nmon = collect_monitors(&ml);
+
+    /* DXGI Desktop Duplication availability: a WARP device + output1. */
+    bool dxgi_ok = false;
+    {
+        ID3D11Device *dev = NULL; ID3D11DeviceContext *dc = NULL;
+        D3D_FEATURE_LEVEL fl;
+        HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0,
+                                       D3D11_SDK_VERSION, &dev, &fl, &dc);
+        if (SUCCEEDED(hr) && dev) {
+            IDXGIDevice *dx = NULL;
+            if (SUCCEEDED(dev->lpVtbl->QueryInterface(dev, &IID_IDXGIDevice, (void **)&dx)) && dx) {
+                IDXGIAdapter *ad = NULL;
+                if (SUCCEEDED(dx->lpVtbl->GetAdapter(dx, &ad)) && ad) {
+                    IDXGIOutput *out = NULL;
+                    if (SUCCEEDED(ad->lpVtbl->EnumOutputs(ad, 0, &out)) && out) {
+                        IDXGIOutput1 *o1 = NULL;
+                        if (SUCCEEDED(out->lpVtbl->QueryInterface(out, &IID_IDXGIOutput1, (void **)&o1)) && o1) {
+                            IDXGIOutputDuplication *dup = NULL;
+                            DXGI_OUTPUT_DESC desc; memset(&desc, 0, sizeof(desc));
+                            if (SUCCEEDED(out->lpVtbl->GetDesc(out, &desc)) && desc.AttachedToDesktop) {
+                                if (SUCCEEDED(o1->lpVtbl->DuplicateOutput(o1, (IUnknown *)dev, &dup)) && dup) {
+                                    dxgi_ok = true;
+                                    dup->lpVtbl->Release(dup);
+                                }
+                            }
+                            o1->lpVtbl->Release(o1);
+                        }
+                        out->lpVtbl->Release(out);
+                    }
+                    ad->lpVtbl->Release(ad);
+                }
+                dx->lpVtbl->Release(dx);
+            }
+            dc->lpVtbl->Release(dc);
+            dev->lpVtbl->Release(dev);
+        }
+    }
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "osVersion", js_string_w(env, ver));
+    set_prop(env, obj, "osMajor", js_int32(env, (int32_t)ov.dwMajorVersion));
+    set_prop(env, obj, "osMinor", js_int32(env, (int32_t)ov.dwMinorVersion));
+    set_prop(env, obj, "osBuild", js_int32(env, (int32_t)build));
+    set_prop(env, obj, "arch", js_string(env, 
+#ifdef _M_X64
+        "x64"
+#elif defined(_M_ARM64)
+        "arm64"
+#else
+        "x86"
+#endif
+    ));
+    set_prop(env, obj, "dxgiAvailable", js_bool(env, dxgi_ok));
+    set_prop(env, obj, "dxgiDuplicationAvailable", js_bool(env, dxgi_ok));
+    set_prop(env, obj, "hasSendSas", js_bool(env, sas_available()));
+    set_prop(env, obj, "sendSasAvailable", js_bool(env, sas_available()));
+    set_prop(env, obj, "audioEndpointCount", js_int32(env, wasapi_endpoint_count()));
+    set_prop(env, obj, "monitorCount", js_int32(env, nmon));
+    set_prop(env, obj, "isWindows", js_bool(env, true));
+    set_prop(env, obj, "platform", js_string(env, "win32"));
+    set_prop(env, obj, "version", js_string(env, YOYO_WIN32_VERSION));
+
+    napi_value arr;
+    napi_create_array_with_length(env, (size_t)(nmon > 0 ? nmon : 0), &arr);
+    for (int i = 0; i < nmon; i++) {
+        napi_value m; napi_create_object(env, &m);
+        monitor_info_for(env, ml.hm[i], i, m);
+        napi_set_element(env, arr, (uint32_t)i, m);
+    }
+    set_prop(env, obj, "monitors", arr);
+    return obj;
+}
+/* ------------------------------------------------------------------ */
+/* BGRA -> RGBA8888 conversion                                         */
+/* ------------------------------------------------------------------ */
+
+static void bgra_to_rgba(const unsigned char *src, int src_stride, int width, int height, unsigned char *dst) {
+    const int dst_stride = width * 4;
+    for (int y = 0; y < height; y++) {
+        const unsigned char *s = src + (size_t)y * (size_t)src_stride;
+        unsigned char *d = dst + (size_t)y * (size_t)dst_stride;
+        for (int x = 0; x < width; x++) {
+            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 0xFF;
+            s += 4; d += 4;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* GDI fallback capture (BitBlt + GetDIBits)                           */
+/* ------------------------------------------------------------------ */
+
+static bool gdi_prepare(CaptureCtx *ctx) {
+    ctx->screen_dc = GetDC(NULL);
+    if (!ctx->screen_dc) return false;
+    ctx->mem_dc = CreateCompatibleDC(ctx->screen_dc);
+    if (!ctx->mem_dc) return false;
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = ctx->width;
+    bi.bmiHeader.biHeight = -ctx->height; /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    ctx->dib = CreateDIBSection(ctx->mem_dc, &bi, DIB_RGB_COLORS, &ctx->dib_bits, NULL, 0);
+    if (!ctx->dib || !ctx->dib_bits) return false;
+    SelectObject(ctx->mem_dc, ctx->dib);
+    ctx->dib_pitch = ctx->width * 4;
+    return true;
+}
+
+static bool gdi_grab(CaptureCtx *ctx, unsigned char *rgba_out) {
+    if (!ctx->mem_dc || !ctx->dib) {
+        if (!gdi_prepare(ctx)) return false;
+    }
+    if (!BitBlt(ctx->mem_dc, 0, 0, ctx->width, ctx->height,
+                ctx->screen_dc, ctx->origin_x, ctx->origin_y, SRCCOPY | CAPTUREBLT)) {
+        return false;
+    }
+    /* Read pixels back with a real GetDIBits call (top-down BGRA), then
+     * convert to tight RGBA. GetDIBits on the memory DC validates the
+     * DIB section blit and materializes the bits for the copy below. */
+    int lines = GetDIBits(ctx->mem_dc, ctx->dib, 0, (UINT)ctx->height,
+                          ctx->dib_bits, NULL, DIB_RGB_COLORS);
+    if (lines != ctx->height) return false;
+    unsigned char *tmp = (unsigned char *)malloc((size_t)ctx->width * (size_t)ctx->height * 4u);
+    if (!tmp) return false;
+    memcpy(tmp, ctx->dib_bits, (size_t)ctx->width * (size_t)ctx->height * 4u);
+    bgra_to_rgba(tmp, ctx->width * 4, ctx->width, ctx->height, rgba_out);
+    free(tmp);
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* DXGI Desktop Duplication capture                                    */
+/* ------------------------------------------------------------------ */
+
+static bool dxgi_prepare(CaptureCtx *ctx) {
+    D3D_FEATURE_LEVEL fl;
+    HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
+                                   D3D11_SDK_VERSION, &ctx->d3d_device, &fl, &ctx->d3d_context);
+    if (FAILED(hr)) {
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_WARP, NULL, 0, NULL, 0,
+                               D3D11_SDK_VERSION, &ctx->d3d_device, &fl, &ctx->d3d_context);
+        if (FAILED(hr)) return false;
+    }
+    IDXGIDevice *dx = NULL;
+    if (FAILED(ctx->d3d_device->lpVtbl->QueryInterface(ctx->d3d_device, &IID_IDXGIDevice, (void **)&dx))) return false;
+    IDXGIAdapter1 *ad = NULL;
+    if (FAILED(dx->lpVtbl->GetAdapter(dx, (IDXGIAdapter **)&ad))) { dx->lpVtbl->Release(dx); return false; }
+    ctx->dxgi_adapter = ad;
+    /* Find output by monitor index via EnumOutputs order; fall back to
+     * matching by device name when available. */
+    IDXGIOutput *found = NULL;
+    for (UINT i = 0;; i++) {
+        IDXGIOutput *o = NULL;
+        if (ad->lpVtbl->EnumOutputs(ad, i, &o) != S_OK) break;
+        if ((int)i == ctx->monitor_index) {
+            DXGI_OUTPUT_DESC d; memset(&d, 0, sizeof(d));
+            if (SUCCEEDED(o->lpVtbl->GetDesc(o, &d)) && d.AttachedToDesktop) found = o;
+            else { o->lpVtbl->Release(o); }
+            break;
+        }
+        o->lpVtbl->Release(o);
+    }
+    dx->lpVtbl->Release(dx);
+    if (!found) return false;
+    ctx->dxgi_output = found;
+    IDXGIOutput1 *o1 = NULL;
+    if (FAILED(found->lpVtbl->QueryInterface(found, &IID_IDXGIOutput1, (void **)&o1))) return false;
+    HRESULT hr2 = o1->lpVtbl->DuplicateOutput(o1, (IUnknown *)ctx->d3d_device, &ctx->duplication);
+    o1->lpVtbl->Release(o1);
+    if (FAILED(hr2)) return false;
+    ctx->using_dxgi = true;
+    return true;
+}
+
+static bool dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out) {
+    if (!ctx->duplication) return false;
+    DXGI_OUTDUPL_FRAME_INFO fi;
+    IDXGIResource *res = NULL;
+    /* Short timeout: never block the Node thread for long. */
+    HRESULT hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 16, &fi, &res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        /* No new frame yet: fall through to staging copy of last frame if
+         * we have one via a fresh acquire with a slightly longer wait. */
+        hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 100, &fi, &res);
+        if (FAILED(hr)) return false;
+    }
+    if (FAILED(hr) || !res) {
+        if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_ACCESS_DENIED) {
+            /* Session-0 / RDP / headless: duplication lost. Caller falls
+             * back to GDI seamlessly. */
+            if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
+            ctx->using_dxgi = false;
+        }
+        return false;
+    }
+    ID3D11Texture2D *tex = NULL;
+    if (FAILED(res->lpVtbl->QueryInterface(res, &IID_ID3D11Texture2D, (void **)&tex))) {
+        res->lpVtbl->Release(res);
+        ctx->duplication->lpVtbl->ReleaseFrame(ctx->duplication);
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td; memset(&td, 0, sizeof(td));
+    tex->lpVtbl->GetDesc(tex, &td);
+    D3D11_TEXTURE2D_DESC sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.Width = td.Width; sd.Height = td.Height;
+    sd.MipLevels = 1; sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    ID3D11Texture2D *staging = NULL;
+    HRESULT shr = ctx->d3d_device->lpVtbl->CreateTexture2D(ctx->d3d_device, &sd, NULL, &staging);
+    bool ok = false;
+    if (SUCCEEDED(shr) && staging) {
+        ctx->d3d_context->lpVtbl->CopyResource(ctx->d3d_context, (ID3D11Resource *)staging, (ID3D11Resource *)tex);
+        D3D11_MAPPED_SUBRESOURCE ms; memset(&ms, 0, sizeof(ms));
+        if (SUCCEEDED(ctx->d3d_context->lpVtbl->Map(ctx->d3d_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &ms))) {
+            int w = ctx->width > 0 ? ctx->width : (int)td.Width;
+            int h = ctx->height > 0 ? ctx->height : (int)td.Height;
+            if ((int)td.Width == w && (int)td.Height == h) {
+                bgra_to_rgba((const unsigned char *)ms.pData, (int)ms.RowPitch, w, h, rgba_out);
+                ok = true;
+            }
+            ctx->d3d_context->lpVtbl->Unmap(ctx->d3d_context, (ID3D11Resource *)staging, 0);
+        }
+        staging->lpVtbl->Release(staging);
+    }
+    tex->lpVtbl->Release(tex);
+    res->lpVtbl->Release(res);
+    ctx->duplication->lpVtbl->ReleaseFrame(ctx->duplication);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* openCapture / grabFrameRgba / closeCapture                          */
+/* ------------------------------------------------------------------ */
+
+static napi_value fn_open_capture(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok) {
+        return throw_err(env, "openCapture: bad arguments");
+    }
+    int32_t monitor_index = 0;
+    if (argc >= 1 && argv[0]) {
+        if (!get_int32(env, argv[0], &monitor_index)) monitor_index = 0;
+    }
+    MonitorList ml;
+    int nmon = collect_monitors(&ml);
+    if (nmon <= 0) return throw_err(env, "openCapture: no monitors found (EnumDisplayMonitors)");
+    if (monitor_index < 0) monitor_index = 0;
+    if (monitor_index >= nmon) monitor_index = nmon - 1;
+
+    CaptureCtx *ctx = (CaptureCtx *)calloc(1, sizeof(CaptureCtx));
+    if (!ctx) return throw_err(env, "openCapture: out of memory");
+    ctx->monitor_index = (int)monitor_index;
+
+    MONITORINFOEXW mi; memset(&mi, 0, sizeof(mi)); mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(ml.hm[monitor_index], (MONITORINFO *)&mi)) {
+        wcsncpy(ctx->device_name, mi.szDevice, 31);
+        ctx->origin_x = mi.rcMonitor.left;
+        ctx->origin_y = mi.rcMonitor.top;
+        ctx->width = mi.rcMonitor.right - mi.rcMonitor.left;
+        ctx->height = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    }
+    if (ctx->width <= 0 || ctx->height <= 0) {
+        ctx->width = GetSystemMetrics(SM_CXSCREEN);
+        ctx->height = GetSystemMetrics(SM_CYSCREEN);
+        ctx->origin_x = 0; ctx->origin_y = 0;
+        wcscpy(ctx->device_name, L"\\\\.\\DISPLAY1");
+    }
+
+    /* Prefer DXGI Desktop Duplication; GDI fallback keeps it working
+     * everywhere (Session-0 / RDP / headless VMs). */
+    bool dx = dxgi_prepare(ctx);
+    if (!dx) {
+        /* Tear down any half-built DXGI state, keep ctx for GDI. */
+        if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
+        if (ctx->dxgi_output) { ctx->dxgi_output->lpVtbl->Release(ctx->dxgi_output); ctx->dxgi_output = NULL; }
+        if (ctx->d3d_context) { ctx->d3d_context->lpVtbl->Release(ctx->d3d_context); ctx->d3d_context = NULL; }
+        if (ctx->d3d_device) { ctx->d3d_device->lpVtbl->Release(ctx->d3d_device); ctx->d3d_device = NULL; }
+        if (ctx->dxgi_adapter) { ctx->dxgi_adapter->lpVtbl->Release(ctx->dxgi_adapter); ctx->dxgi_adapter = NULL; }
+        ctx->using_dxgi = false;
+        if (!gdi_prepare(ctx)) {
+            free(ctx);
+            return throw_err(env, "openCapture: DXGI and GDI capture both unavailable");
+        }
+    } else {
+        /* Also prepare GDI DC so fallback needs no re-open latencies,
+         * but do not fail open if GDI prep fails (DXGI alone is fine). */
+        gdi_prepare(ctx);
+    }
+    ctx->closed = false;
+
+    napi_value ext_val;
+    if (napi_create_external(env, ctx, capture_finalizer, NULL, &ext_val) != napi_ok) {
+        capture_cleanup(ctx); free(ctx);
+        return throw_err(env, "openCapture: napi_create_external failed");
+    }
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "_native", ext_val);
+    set_prop(env, obj, "monitorIndex", js_int32(env, ctx->monitor_index));
+    set_prop(env, obj, "deviceName", js_string_w(env, ctx->device_name));
+    set_prop(env, obj, "width", js_int32(env, ctx->width));
+    set_prop(env, obj, "height", js_int32(env, ctx->height));
+    set_prop(env, obj, "usingDxgi", js_bool(env, ctx->using_dxgi));
+    set_prop(env, obj, "usingGdi", js_bool(env, !ctx->using_dxgi));
+    set_prop(env, obj, "originX", js_int32(env, ctx->origin_x));
+    set_prop(env, obj, "originY", js_int32(env, ctx->origin_y));
+    return obj;
+}
+
+static napi_value fn_grab_frame_rgba(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "grabFrameRgba: handle required");
+    }
+    CaptureCtx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "grabFrameRgba: capture is closed or invalid");
+
+    size_t out_len = (size_t)ctx->width * (size_t)ctx->height * 4u;
+    unsigned char *rgba = (unsigned char *)malloc(out_len ? out_len : 1);
+    if (!rgba) return throw_err(env, "grabFrameRgba: out of memory");
+
+    bool got = false;
+    bool via_dxgi = false;
+    if (ctx->using_dxgi && ctx->duplication) {
+        got = dxgi_grab(ctx, rgba);
+        via_dxgi = got;
+        if (!got) ctx->using_dxgi = false; /* seamless GDI fallback below */
+    }
+    if (!got) {
+        got = gdi_grab(ctx, rgba);
+        via_dxgi = false;
+    }
+    if (!got) {
+        free(rgba);
+        return throw_err(env, "grabFrameRgba: DXGI and GDI capture both failed");
+    }
+
+    void *buf_data = NULL;
+    napi_value buf;
+    napi_status st = napi_create_buffer_copy(env, out_len, rgba, &buf_data, &buf);
+    free(rgba);
+    if (st != napi_ok) return throw_err(env, "grabFrameRgba: buffer creation failed");
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "width", js_int32(env, ctx->width));
+    set_prop(env, obj, "height", js_int32(env, ctx->height));
+    set_prop(env, obj, "data", buf);
+    set_prop(env, obj, "usingDxgi", js_bool(env, via_dxgi));
+    set_prop(env, obj, "usingGdi", js_bool(env, !via_dxgi));
+    set_prop(env, obj, "bytesPerLine", js_int32(env, ctx->width * 4));
+    return obj;
+}
+
+static napi_value fn_close_capture(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "closeCapture: handle required");
+    }
+    CaptureCtx *ctx = unwrap_ctx(env, argv[0]);
+    if (!ctx) return js_bool(env, false);
+    if (ctx->closed) return js_bool(env, true);
+    capture_cleanup(ctx);
+    return js_bool(env, true);
+}
+/* ------------------------------------------------------------------ */
+/* Input injection: SendInput + SendSAS                                */
+/* ------------------------------------------------------------------ */
+
+static bool send_one(INPUT *in) {
+    return SendInput(1, in, sizeof(INPUT)) == 1;
+}
+
+static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "injectMouseMove: (x, y, absolute) required");
+    }
+    /* Optional leading handle from the X11-style signature is tolerated:
+     * if arg0 is an object/external and arg1/arg2 are numbers, skip it. */
+    int base = 0;
+    napi_valuetype t0;
+    if (argc >= 3 && napi_typeof(env, argv[0], &t0) == napi_ok &&
+        (t0 == napi_object || t0 == napi_external)) base = 1;
+    int32_t x = 0, y = 0;
+    if (base == 1) {
+        if (!get_int32(env, argv[1], &x) || !get_int32(env, argv[2], &y))
+            return throw_err(env, "injectMouseMove: x/y must be integers");
+    } else {
+        if (!get_int32(env, argv[0], &x) || !get_int32(env, argv[1], &y))
+            return throw_err(env, "injectMouseMove: x/y must be integers");
+    }
+    bool absolute = false;
+    size_t ai = (size_t)base + 2;
+    if (argc > ai && argv[ai]) get_bool(env, argv[ai], &absolute);
+    if (base == 0 && argc >= 3) get_bool(env, argv[2], &absolute);
+
+    INPUT in; memset(&in, 0, sizeof(in));
+    in.type = INPUT_MOUSE;
+    if (absolute) {
+        /* Map pixel coords to the 0..65535 absolute space. */
+        int sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if (sw <= 0) sw = 1; if (sh <= 0) sh = 1;
+        double nx = ((double)(x - sx) / (double)sw) * 65535.0;
+        double ny = ((double)(y - sy) / (double)sh) * 65535.0;
+        if (nx < 0) nx = 0; if (nx > 65535) nx = 65535;
+        if (ny < 0) ny = 0; if (ny > 65535) ny = 65535;
+        in.mi.dx = (LONG)nx; in.mi.dy = (LONG)ny;
+        in.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE_NOCOALESCE;
+    } else {
+        in.mi.dx = x; in.mi.dy = y;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE;
+    }
+    return js_bool(env, send_one(&in));
+}
+
+static DWORD mouse_flag_for(const char *btn, bool down) {
+    if (strcmp(btn, "left") == 0) return down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
+    if (strcmp(btn, "middle") == 0) return down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    if (strcmp(btn, "right") == 0) return down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP;
+    if (strcmp(btn, "x1") == 0) return down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+    if (strcmp(btn, "x2") == 0) return down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
+    return 0;
+}
+
+static napi_value fn_inject_mouse_button(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        return throw_err(env, "injectMouseButton: (button, down) required");
+    }
+    int base = 0;
+    napi_valuetype t0;
+    if (napi_typeof(env, argv[0], &t0) == napi_ok && (t0 == napi_object || t0 == napi_external) && argc >= 3) base = 1;
+    char btn[32] = "left";
+    DWORD flag = 0;
+    bool down = false;
+    napi_valuetype tb;
+    napi_value bv = argv[base];
+    if (napi_typeof(env, bv, &tb) == napi_ok && tb == napi_string) {
+        size_t len = 0;
+        napi_get_value_string_utf8(env, bv, btn, sizeof(btn), &len);
+        get_bool(env, argv[base + 1], &down);
+        flag = mouse_flag_for(btn, down);
+    } else {
+        int32_t code = 0;
+        if (!get_int32(env, bv, &code)) return throw_err(env, "injectMouseButton: button must be a string or code");
+        get_bool(env, argv[base + 1], &down);
+        /* 1=left 2=middle 3=right 4=x1 5=x2 */
+        const char *names[] = {"left", "left", "middle", "right", "x1", "x2"};
+        if (code < 1 || code > 5) code = 1;
+        flag = mouse_flag_for(names[code], down);
+    }
+    if (!flag) return js_bool(env, false);
+    INPUT in; memset(&in, 0, sizeof(in));
+    in.type = INPUT_MOUSE;
+    in.mi.dwFlags = flag;
+    if (strcmp(btn, "x1") == 0 || strcmp(btn, "x2") == 0) in.mi.mouseData = (btn[1] == '2') ? 2 : 1;
+    return js_bool(env, send_one(&in));
+}
+
+static napi_value fn_inject_mouse_wheel(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        return throw_err(env, "injectMouseWheel: (dx, dy) required");
+    }
+    int32_t dx = 0, dy = 0;
+    get_int32(env, argv[0], &dx);
+    get_int32(env, argv[1], &dy);
+    bool any = false;
+    if (dy != 0) {
+        INPUT in; memset(&in, 0, sizeof(in));
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+        in.mi.mouseData = (DWORD)(LONG)dy;
+        any = send_one(&in) || any;
+    }
+    if (dx != 0) {
+        INPUT in; memset(&in, 0, sizeof(in));
+        in.type = INPUT_MOUSE;
+        in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+        in.mi.mouseData = (DWORD)(LONG)dx;
+        any = send_one(&in) || any;
+    }
+    if (dx == 0 && dy == 0) any = true;
+    return js_bool(env, any);
+}
+
+static napi_value fn_inject_key(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4] = {NULL, NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "injectKey: (vk, scan, down[, extended]) required");
+    }
+    int base = 0;
+    napi_valuetype t0;
+    if (napi_typeof(env, argv[0], &t0) == napi_ok && (t0 == napi_object || t0 == napi_external)) base = 1;
+    int32_t vk = 0, scan = 0;
+    if (!get_int32(env, argv[base], &vk) || !get_int32(env, argv[base + 1], &scan))
+        return throw_err(env, "injectKey: vk/scan must be integers");
+    bool down = false, extended = false;
+    get_bool(env, argv[base + 2], &down);
+    if (argc > (size_t)base + 3 && argv[base + 3]) get_bool(env, argv[base + 3], &extended);
+
+    INPUT in; memset(&in, 0, sizeof(in));
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = (WORD)vk;
+    in.ki.wScan = (WORD)scan;
+    in.ki.dwFlags = 0;
+    if (scan != 0) in.ki.dwFlags |= KEYEVENTF_SCANCODE;
+    if (extended) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+    if (!down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
+    return js_bool(env, send_one(&in));
+}
+
+static napi_value fn_send_sas(napi_env env, napi_callback_info info) {
+    (void)info;
+    HMODULE h = LoadLibraryW(L"sas.dll");
+    if (!h) return js_bool(env, false);
+    FARPROC p = GetProcAddress(h, "SendSAS");
+    if (!p) { FreeLibrary(h); return js_bool(env, false); }
+    SendSAS_t fn = (SendSAS_t)p;
+    fn(FALSE);
+    FreeLibrary(h);
+    return js_bool(env, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Privacy curtain: topmost layered black overlay excluded from capture */
+/* ------------------------------------------------------------------ */
+
+static HWND g_curtain = NULL;
+static HWND g_curtain_prev_fg = NULL;
+
+static LRESULT CALLBACK curtain_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_ERASEBKGND) {
+        HDC dc = (HDC)wp;
+        RECT rc; GetClientRect(hwnd, &rc);
+        HBRUSH br = CreateSolidBrush(RGB(0, 0, 0));
+        FillRect(dc, &rc, br);
+        DeleteObject(br);
+        return 1;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool ensure_curtain_class(void) {
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = curtain_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = CURTAIN_CLASSW;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    if (RegisterClassW(&wc)) return true;
+    return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+static napi_value fn_set_privacy_curtain(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "setPrivacyCurtain: (enabled) required");
+    }
+    bool enabled = false;
+    get_bool(env, argv[0], &enabled);
+
+    if (!enabled) {
+        if (g_curtain) { DestroyWindow(g_curtain); g_curtain = NULL; }
+        return js_bool(env, true);
+    }
+    if (g_curtain) {
+        ShowWindow(g_curtain, SW_SHOW);
+        SetWindowPos(g_curtain, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        return js_bool(env, true);
+    }
+    if (!ensure_curtain_class()) return js_bool(env, false);
+    int sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int sh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (sw <= 0) sw = GetSystemMetrics(SM_CXSCREEN);
+    if (sh <= 0) sh = GetSystemMetrics(SM_CYSCREEN);
+    g_curtain_prev_fg = GetForegroundWindow();
+    HWND hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        CURTAIN_CLASSW, L"YoYoRemote Privacy Curtain",
+        WS_POPUP | WS_VISIBLE,
+        sx, sy, sw, sh,
+        NULL, NULL, GetModuleHandleW(NULL), NULL);
+    if (!hwnd) return js_bool(env, false);
+    g_curtain = hwnd;
+    SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
+    SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetWindowPos(hwnd, HWND_TOPMOST, sx, sy, sw, sh, SWP_SHOWWINDOW);
+    UpdateWindow(hwnd);
+    return js_bool(env, true);
+}
+
+/* ------------------------------------------------------------------ */
+/* WASAPI host mute (IAudioEndpointVolume::SetMute)                    */
+/* ------------------------------------------------------------------ */
+
+static napi_value fn_set_host_mute(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "setHostMute: (muted) required");
+    }
+    bool muted = false;
+    get_bool(env, argv[0], &muted);
+    HRESULT init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool we_init = SUCCEEDED(init);
+    IMMDevice *dev = default_render_device();
+    if (!dev) { if (we_init) CoUninitialize(); return js_bool(env, false); }
+    IAudioEndpointVolume *vol = NULL;
+    HRESULT hr = dev->lpVtbl->Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&vol);
+    dev->lpVtbl->Release(dev);
+    if (FAILED(hr) || !vol) { if (we_init) CoUninitialize(); return js_bool(env, false); }
+    hr = vol->lpVtbl->SetMute(vol, muted ? TRUE : FALSE, NULL);
+    vol->lpVtbl->Release(vol);
+    if (we_init) CoUninitialize();
+    return js_bool(env, SUCCEEDED(hr));
+}
+
+/* ------------------------------------------------------------------ */
+/* listWindows() + grabWindowRgba(hwnd)                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    napi_env env;
+    napi_value arr;
+    uint32_t count;
+} EnumCtx;
+
+static BOOL CALLBACK enum_windows_cb(HWND hwnd, LPARAM p) {
+    EnumCtx *ec = (EnumCtx *)p;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (GetWindow(hwnd, GW_OWNER) != NULL) return TRUE; /* skip owned dialogs */
+    wchar_t title[512] = L"";
+    GetWindowTextW(hwnd, title, 512);
+    if (title[0] == L'\0') return TRUE;
+    RECT rc; memset(&rc, 0, sizeof(rc));
+    GetWindowRect(hwnd, &rc);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return TRUE;
+    char cls[256] = "";
+    GetClassNameA(hwnd, cls, sizeof(cls));
+    napi_value obj;
+    napi_create_object(ec->env, &obj);
+    set_prop(ec->env, obj, "hwnd", js_uint32(ec->env, (uint32_t)(uintptr_t)hwnd));
+    set_prop(ec->env, obj, "title", js_string_w(ec->env, title));
+    set_prop(ec->env, obj, "className", js_string(ec->env, cls));
+    set_prop(ec->env, obj, "left", js_int32(ec->env, rc.left));
+    set_prop(ec->env, obj, "top", js_int32(ec->env, rc.top));
+    set_prop(ec->env, obj, "width", js_int32(ec->env, w));
+    set_prop(ec->env, obj, "height", js_int32(ec->env, h));
+    set_prop(ec->env, obj, "isMinimized", js_bool(ec->env, IsIconic(hwnd) != FALSE));
+    napi_set_element(ec->env, ec->arr, ec->count, obj);
+    ec->count++;
+    return TRUE;
+}
+
+static napi_value fn_list_windows(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value arr;
+    napi_create_array_with_length(env, 0, &arr);
+    EnumCtx ec; ec.env = env; ec.arr = arr; ec.count = 0;
+    EnumWindows(enum_windows_cb, (LPARAM)&ec);
+    return arr;
+}
+
+static napi_value fn_grab_window_rgba(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "grabWindowRgba: (hwnd) required");
+    }
+    uint32_t hv = 0;
+    if (napi_get_value_uint32(env, argv[0], &hv) != napi_ok) {
+        /* Accept object {hwnd} too. */
+        napi_value hv_v;
+        if (napi_get_named_property(env, argv[0], "hwnd", &hv_v) == napi_ok) {
+            if (napi_get_value_uint32(env, hv_v, &hv) != napi_ok)
+                return throw_err(env, "grabWindowRgba: hwnd must be a number");
+        } else {
+            return throw_err(env, "grabWindowRgba: hwnd must be a number");
+        }
+    }
+    HWND hwnd = (HWND)(uintptr_t)hv;
+    if (!hwnd || !IsWindow(hwnd)) return throw_err(env, "grabWindowRgba: invalid hwnd");
+    RECT rc; memset(&rc, 0, sizeof(rc));
+    if (!GetWindowRect(hwnd, &rc)) return throw_err(env, "grabWindowRgba: GetWindowRect failed");
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0) return throw_err(env, "grabWindowRgba: window has no client area");
+
+    HDC wnd_dc = GetWindowDC(hwnd);
+    if (!wnd_dc) return throw_err(env, "grabWindowRgba: GetWindowDC failed");
+    HDC mem = CreateCompatibleDC(wnd_dc);
+    HBITMAP bmp = NULL;
+    void *bits = NULL;
+    BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    bmp = CreateDIBSection(wnd_dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    bool ok = false;
+    unsigned char *bgra = NULL;
+    if (bmp && bits) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        /* PrintWindow with PW_RENDERFULLCONTENT captures the full window
+         * rendering (incl. opaque/DWM-composed content); fall back to
+         * BitBlt of the client area when PrintWindow declines. */
+        if (PrintWindow(hwnd, mem, PW_RENDERFULLCONTENT)) {
+            ok = true;
+        } else if (BitBlt(mem, 0, 0, w, h, wnd_dc, 0, 0, SRCCOPY)) {
+            ok = true;
+        }
+        SelectObject(mem, old);
+    }
+    if (ok && bits) {
+        size_t len = (size_t)w * (size_t)h * 4u;
+        bgra = (unsigned char *)malloc(len ? len : 1);
+        if (bgra) memcpy(bgra, bits, len);
+        else ok = false;
+    }
+    if (bmp) DeleteObject(bmp);
+    DeleteDC(mem);
+    ReleaseDC(hwnd, wnd_dc);
+    if (!ok || !bgra) {
+        if (bgra) free(bgra);
+        return throw_err(env, "grabWindowRgba: PrintWindow/BitBlt failed");
+    }
+    unsigned char *rgba = (unsigned char *)malloc((size_t)w * (size_t)h * 4u);
+    if (!rgba) { free(bgra); return throw_err(env, "grabWindowRgba: out of memory"); }
+    bgra_to_rgba(bgra, w * 4, w, h, rgba);
+    free(bgra);
+
+    void *buf_data = NULL;
+    napi_value buf;
+    napi_status st = napi_create_buffer_copy(env, (size_t)w * (size_t)h * 4u, rgba, &buf_data, &buf);
+    free(rgba);
+    if (st != napi_ok) return throw_err(env, "grabWindowRgba: buffer creation failed");
+
+    wchar_t title[512] = L"";
+    GetWindowTextW(hwnd, title, 512);
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "hwnd", js_uint32(env, hv));
+    set_prop(env, obj, "title", js_string_w(env, title));
+    set_prop(env, obj, "width", js_int32(env, w));
+    set_prop(env, obj, "height", js_int32(env, h));
+    set_prop(env, obj, "data", buf);
+    set_prop(env, obj, "bytesPerLine", js_int32(env, w * 4));
+    set_prop(env, obj, "usingPrintWindow", js_bool(env, true));
+    return obj;
+}
+/* ------------------------------------------------------------------ */
+/* Display modes: ChangeDisplaySettingsExW + saved snapshot restore     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    wchar_t device[32];
+    DEVMODEW dm;
+    bool valid;
+} SavedMode;
+
+static SavedMode g_saved[64];
+static int g_saved_count = 0;
+
+static napi_value fn_set_display_mode(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4] = {NULL, NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "setDisplayMode: (deviceName, width, height[, refreshHz]) required");
+    }
+    char devname[64] = "";
+    size_t dlen = 0;
+    napi_get_value_string_utf8(env, argv[0], devname, sizeof(devname), &dlen);
+    int32_t w = 0, h = 0, hz = 0;
+    if (!get_int32(env, argv[1], &w) || !get_int32(env, argv[2], &h))
+        return throw_err(env, "setDisplayMode: width/height must be integers");
+    if (argc >= 4 && argv[3]) get_int32(env, argv[3], &hz);
+
+    /* Snapshot current mode for restoreDisplayModes(). */
+    DEVMODEW cur; memset(&cur, 0, sizeof(cur)); cur.dmSize = sizeof(cur);
+    wchar_t wdev[32] = L"";
+    {
+        size_t i = 0;
+        while (devname[i] && i < 31) { wdev[i] = (wchar_t)(unsigned char)devname[i]; i++; }
+        wdev[i] = L'\0';
+    }
+    const wchar_t *lpdev = (devname[0] != '\0') ? wdev : NULL;
+    if (EnumDisplaySettingsExW(lpdev, ENUM_CURRENT_SETTINGS, &cur, 0)) {
+        int slot = -1;
+        for (int i = 0; i < g_saved_count; i++) {
+            if (wcscmp(g_saved[i].device, wdev) == 0) { slot = i; break; }
+        }
+        if (slot < 0 && g_saved_count < 64) { slot = g_saved_count++; }
+        if (slot >= 0) {
+            wcscpy(g_saved[slot].device, wdev);
+            g_saved[slot].dm = cur;
+            g_saved[slot].valid = true;
+        }
+    }
+
+    DEVMODEW dm; memset(&dm, 0, sizeof(dm));
+    dm.dmSize = sizeof(dm);
+    dm.dmPelsWidth = (DWORD)w;
+    dm.dmPelsHeight = (DWORD)h;
+    if (hz > 0) dm.dmDisplayFrequency = (DWORD)hz;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | (hz > 0 ? DM_DISPLAYFREQUENCY : 0);
+    LONG r = ChangeDisplaySettingsExW(lpdev, &dm, NULL, CDS_TEST, NULL);
+    if (r != DISP_CHANGE_SUCCESSFUL) return js_bool(env, false);
+    r = ChangeDisplaySettingsExW(lpdev, &dm, NULL, CDS_UPDATEREGISTRY, NULL);
+    return js_bool(env, r == DISP_CHANGE_SUCCESSFUL);
+}
+
+static napi_value fn_restore_display_modes(napi_env env, napi_callback_info info) {
+    (void)info;
+    bool all = true;
+    for (int i = 0; i < g_saved_count; i++) {
+        if (!g_saved[i].valid) continue;
+        const wchar_t *dev = (g_saved[i].device[0] != L'\0') ? g_saved[i].device : NULL;
+        LONG r = ChangeDisplaySettingsExW(dev, &g_saved[i].dm, NULL, CDS_UPDATEREGISTRY, NULL);
+        if (r != DISP_CHANGE_SUCCESSFUL) all = false;
+        g_saved[i].valid = false;
+    }
+    g_saved_count = 0;
+    return js_bool(env, all);
+}
+
+/* ------------------------------------------------------------------ */
+/* Module init: register all exports                                   */
+/* ------------------------------------------------------------------ */
+
+static napi_value fn_version(napi_env env, napi_callback_info info) {
+    (void)info;
+    return js_string(env, YOYO_WIN32_VERSION);
+}
+
+#define EXPORT_FN(exports, name, fn)                                              \
+    do {                                                                          \
+        napi_value f;                                                             \
+        napi_create_function(env, name, NAPI_AUTO_LENGTH, fn, NULL, &f);          \
+        napi_set_named_property(env, exports, name, f);                           \
+    } while (0)
+
+static napi_value Init(napi_env env, napi_value exports) {
+    EXPORT_FN(exports, "probeCapabilities", fn_probe_capabilities);
+    EXPORT_FN(exports, "openCapture", fn_open_capture);
+    EXPORT_FN(exports, "grabFrameRgba", fn_grab_frame_rgba);
+    EXPORT_FN(exports, "closeCapture", fn_close_capture);
+    EXPORT_FN(exports, "injectMouseMove", fn_inject_mouse_move);
+    EXPORT_FN(exports, "injectMouseButton", fn_inject_mouse_button);
+    EXPORT_FN(exports, "injectMouseWheel", fn_inject_mouse_wheel);
+    EXPORT_FN(exports, "injectKey", fn_inject_key);
+    EXPORT_FN(exports, "sendSas", fn_send_sas);
+    EXPORT_FN(exports, "setPrivacyCurtain", fn_set_privacy_curtain);
+    EXPORT_FN(exports, "setHostMute", fn_set_host_mute);
+    EXPORT_FN(exports, "listWindows", fn_list_windows);
+    EXPORT_FN(exports, "grabWindowRgba", fn_grab_window_rgba);
+    EXPORT_FN(exports, "setDisplayMode", fn_set_display_mode);
+    EXPORT_FN(exports, "restoreDisplayModes", fn_restore_display_modes);
+    EXPORT_FN(exports, "version", fn_version);
+    napi_value ver;
+    napi_create_string_utf8(env, YOYO_WIN32_VERSION, NAPI_AUTO_LENGTH, &ver);
+    napi_set_named_property(env, exports, "version", ver);
+    /* Distinct property so callers can distinguish function vs string. */
+    EXPORT_FN(exports, "addonVersion", fn_version);
+    return exports;
+}
+
+#else /* !_WIN32 */
+#include <node_api.h>
+#include <stdlib.h>
+static napi_value stub_throw(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_throw_error(env, NULL, "yoyo_win32: Windows-only addon (build on win32)");
+    return NULL;
+}
+#define EXPORT_STUB(name)                                                         \
+    do {                                                                          \
+        napi_value f;                                                             \
+        napi_create_function(env, name, NAPI_AUTO_LENGTH, stub_throw, NULL, &f);  \
+        napi_set_named_property(env, exports, name, f);                           \
+    } while (0)
+static napi_value Init(napi_env env, napi_value exports) {
+    EXPORT_STUB("probeCapabilities");
+    EXPORT_STUB("openCapture");
+    EXPORT_STUB("grabFrameRgba");
+    EXPORT_STUB("closeCapture");
+    EXPORT_STUB("injectMouseMove");
+    EXPORT_STUB("injectMouseButton");
+    EXPORT_STUB("injectMouseWheel");
+    EXPORT_STUB("injectKey");
+    EXPORT_STUB("sendSas");
+    EXPORT_STUB("setPrivacyCurtain");
+    EXPORT_STUB("setHostMute");
+    EXPORT_STUB("listWindows");
+    EXPORT_STUB("grabWindowRgba");
+    EXPORT_STUB("setDisplayMode");
+    EXPORT_STUB("restoreDisplayModes");
+    EXPORT_STUB("addonVersion");
+    napi_value ver;
+    napi_create_string_utf8(env, "12.0.0-stub", NAPI_AUTO_LENGTH, &ver);
+    napi_set_named_property(env, exports, "version", ver);
+    return exports;
+}
+#endif /* _WIN32 */
+
+NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)

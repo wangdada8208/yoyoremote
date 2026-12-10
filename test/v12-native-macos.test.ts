@@ -1,0 +1,318 @@
+/**
+ * v12 native macOS addon tests.
+ *
+ * The ObjC source cannot compile on this Linux host, so on non-darwin
+ * these tests validate the real source structure (every required
+ * CoreGraphics/CoreAudio/AppKit/N-API symbol present), the build
+ * script contract, and the TypeScript wrapper's safe cross-platform
+ * behavior. On darwin (e.g. the release workflow's macos-14 runner)
+ * they additionally compile `yoyo_macos.node` with clang and run the
+ * live capture/TCC/input probes against the real machine.
+ */
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  NativeMacOsCapture,
+  NativeMacOsInput,
+  NativeMacOsPrivacy,
+  buildMacOsAddon,
+  isMacOsAddonAvailable,
+  loadMacOsAddon,
+  macOsAddonPath,
+  probeMacOsCapabilities,
+  restoreMacOsDisplayModes,
+  setMacOsDisplayMode,
+  setMacOsHostMute,
+} from "../packages/native-core/macos.ts";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const SRC = join(root, "packages/native-core/src/mac_capture_hid.m");
+const BUILD_MJS = join(root, "packages/native-core/build-macos.mjs");
+const MACOS_TS = join(root, "packages/native-core/macos.ts");
+const isDarwin = process.platform === "darwin";
+
+const src = readFileSync(SRC, "utf8");
+const buildSrc = readFileSync(BUILD_MJS, "utf8");
+const tsSrc = readFileSync(MACOS_TS, "utf8");
+
+describe("v12 native macOS ObjC source structure", () => {
+  it("exists and is a real N-API addon entry point", () => {
+    assert.ok(existsSync(SRC));
+    assert.match(src, /NAPI_MODULE\(yoyo_macos, fn_init\)/);
+    assert.match(src, /#define NAPI_VERSION 8/);
+    assert.match(src, /#include <node_api\.h>/);
+    assert.match(src, /yoyo_macos\/1/);
+  });
+
+  it("probes real displays and TCC permissions", () => {
+    for (const sym of [
+      "CGGetActiveDisplayList",
+      "CGDisplayBounds",
+      "CGDisplayPixelsWide",
+      "CGDisplayPixelsHigh",
+      "CGMainDisplayID",
+      "CGPreflightScreenCaptureAccess",
+      "AXIsProcessTrusted",
+      "kAudioHardwarePropertyDefaultOutputDevice",
+      "AudioObjectGetPropertyData",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+    // Retina backing scale is derived from real pixel/logical geometry.
+    assert.match(src, /backingScaleFactor/);
+    assert.match(src, /display_backing_scale/);
+  });
+
+  it("captures via CGDisplayCreateImage with CGWindowListCreateImage fallback into RGBA8888", () => {
+    for (const sym of [
+      "CGDisplayCreateImage",
+      "CGWindowListCreateImage",
+      "CGBitmapContextCreate",
+      "kCGImageAlphaPremultipliedLast",
+      "kCGBitmapByteOrder32Big",
+      "CGImageGetWidth",
+      "CGImageGetHeight",
+      "CGContextDrawImage",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+    assert.match(src, /fn_open_capture/);
+    assert.match(src, /fn_grab_frame_rgba/);
+    assert.match(src, /fn_close_capture/);
+    // Fallback path is real code, not a comment.
+    assert.match(src, /if \(!img\) \{[\s\S]*?CGWindowListCreateImage/);
+  });
+
+  it("enumerates windows and captures a single window", () => {
+    for (const sym of [
+      "CGWindowListCopyWindowInfo",
+      "kCGWindowListOptionOnScreenOnly",
+      "kCGWindowListOptionIncludingWindow",
+      "kCGWindowBounds",
+      "kCGWindowOwnerName",
+      "kCGWindowNumber",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+    assert.match(src, /fn_list_windows/);
+    assert.match(src, /fn_grab_window_rgba/);
+  });
+
+  it("injects HID input via CGEvent* + CGEventPost(kCGHIDEventTap)", () => {
+    for (const sym of [
+      "CGEventCreateMouseEvent",
+      "CGEventCreateScrollWheelEvent",
+      "CGEventCreateKeyboardEvent",
+      "CGEventPost",
+      "kCGHIDEventTap",
+      "kCGEventMouseMoved",
+      "kCGEventLeftMouseDown",
+      "kCGEventRightMouseDown",
+      "kCGEventOtherMouseDown",
+      "CGEventSetIntegerValueField",
+      "kCGMouseEventDeltaX",
+      "CGEventSetFlags",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+    assert.match(src, /fn_inject_mouse_move/);
+    assert.match(src, /fn_inject_mouse_button/);
+    assert.match(src, /fn_inject_mouse_wheel/);
+    assert.match(src, /fn_inject_key/);
+  });
+
+  it("privacy curtain is a capture-excluded NSWindow on the main thread", () => {
+    for (const sym of [
+      "NSWindow",
+      "NSBorderlessWindowMask",
+      "NSScreenSaverWindowLevel",
+      "setSharingType:NSWindowSharingNone",
+      "NSWindowSharingNone",
+      "dispatch_async(dispatch_get_main_queue()",
+      "isMainThread",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+  });
+
+  it("host mute uses CoreAudio kAudioDevicePropertyMute with saved restore", () => {
+    for (const sym of [
+      "kAudioDevicePropertyMute",
+      "kAudioObjectPropertyScopeOutput",
+      "AudioObjectSetPropertyData",
+      "g_mute_saved",
+      "g_mute_saved_value",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+  });
+
+  it("display modes enumerate/set/restore with a retained snapshot", () => {
+    for (const sym of [
+      "CGDisplayCopyAllDisplayModes",
+      "CGDisplaySetDisplayMode",
+      "CGDisplayCopyDisplayMode",
+      "CGDisplayModeGetPixelWidth",
+      "CGDisplayModeGetRefreshRate",
+      "g_saved_modes",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+    assert.match(src, /fn_set_display_mode/);
+    assert.match(src, /fn_restore_display_modes/);
+  });
+
+  it("exports the full required N-API surface", () => {
+    for (const name of [
+      "probeCapabilities",
+      "openCapture",
+      "grabFrameRgba",
+      "closeCapture",
+      "listWindows",
+      "grabWindowRgba",
+      "injectMouseMove",
+      "injectMouseButton",
+      "injectMouseWheel",
+      "injectKey",
+      "setPrivacyCurtain",
+      "setHostMute",
+      "setDisplayMode",
+      "restoreDisplayModes",
+      "version",
+    ]) {
+      assert.ok(src.includes(`"${name}"`), `missing export ${name}`);
+    }
+  });
+
+  it("is balanced: braces and parens match (catches truncation)", () => {
+    const count = (ch: string) => src.split(ch).length - 1;
+    assert.equal(count("{"), count("}"));
+    assert.equal(count("("), count(")"));
+    assert.equal(count("["), count("]"));
+    assert.ok(src.length > 15000, `source suspiciously short: ${src.length} bytes`);
+  });
+});
+
+describe("v12 native macOS build-macos.mjs contract", () => {
+  it("invokes clang -ObjC with the required frameworks on darwin", () => {
+    assert.match(buildSrc, /"-ObjC"/);
+    assert.match(buildSrc, /"clang"/);
+    assert.match(buildSrc, /"-undefined",\s*"dynamic_lookup"/);
+    for (const fw of ["CoreGraphics", "CoreFoundation", "ApplicationServices", "AppKit", "CoreAudio", "AudioToolbox"]) {
+      assert.ok(buildSrc.includes(`"${fw}"`), `missing framework ${fw}`);
+    }
+    assert.match(buildSrc, /yoyo_macos\.node/);
+    assert.match(buildSrc, /mac_capture_hid\.m/);
+    assert.match(buildSrc, /node_api\.h/);
+  });
+
+  it("auto-discovers node_api.h and cleanly skips on non-macOS", () => {
+    assert.match(buildSrc, /process\.platform !== "darwin"/);
+    assert.match(buildSrc, /findNodeIncludeDir/);
+    assert.match(buildSrc, /process\.execPath/);
+    assert.match(buildSrc, /NODE_INCLUDE_DIR/);
+    assert.match(buildSrc, /skipping/);
+  });
+
+  it("runs cleanly (exit 0) on this host and produces nothing on Linux", () => {
+    const out = execFileSync("node", [BUILD_MJS], { encoding: "utf8" });
+    if (!isDarwin) {
+      assert.match(out, /macOS-only/);
+      assert.match(out, /skipping build/);
+    } else {
+      assert.match(out, /built|clang/);
+    }
+  });
+});
+
+describe("v12 native macOS TS wrapper contracts", () => {
+  it("exports the required classes and helpers", () => {
+    assert.equal(typeof NativeMacOsCapture, "function");
+    assert.equal(typeof NativeMacOsInput, "function");
+    assert.equal(typeof NativeMacOsPrivacy, "function");
+    assert.equal(typeof isMacOsAddonAvailable, "function");
+    assert.equal(typeof loadMacOsAddon, "function");
+    assert.equal(typeof probeMacOsCapabilities, "function");
+    assert.equal(typeof setMacOsHostMute, "function");
+    assert.equal(typeof setMacOsDisplayMode, "function");
+    assert.equal(typeof restoreMacOsDisplayModes, "function");
+    assert.match(tsSrc, /export class NativeMacOsCapture/);
+    assert.match(tsSrc, /export class NativeMacOsInput/);
+    assert.match(tsSrc, /export class NativeMacOsPrivacy/);
+    assert.match(buildMacOsAddon(), /yoyo_macos\.node$/);
+    assert.match(macOsAddonPath(), /yoyo_macos\.node$/);
+  });
+
+  it("fails safe cross-platform: probe reports honestly, classes throw macOS-only", () => {
+    const caps = probeMacOsCapabilities();
+    assert.equal(caps.platform, process.platform);
+    assert.ok(Array.isArray(caps.displays));
+    assert.equal(typeof caps.screenCaptureGranted, "boolean");
+    assert.equal(typeof caps.accessibilityTrusted, "boolean");
+    if (!isDarwin) {
+      assert.equal(caps.version, "unavailable");
+      assert.equal(isMacOsAddonAvailable(), false);
+      assert.deepEqual(caps.displays, []);
+      assert.throws(() => loadMacOsAddon(), /macOS-only/);
+      assert.throws(() => new NativeMacOsCapture(), /macOS-only/);
+      assert.throws(() => new NativeMacOsInput(), /macOS-only/);
+      assert.throws(() => new NativeMacOsPrivacy(), /macOS-only/);
+      assert.throws(() => setMacOsHostMute(true), /macOS-only/);
+      assert.throws(() => setMacOsDisplayMode(0, 1920, 1080), /macOS-only/);
+      assert.throws(() => restoreMacOsDisplayModes(), /macOS-only/);
+    }
+  });
+
+  it("wrapper surface matches the addon exports", () => {
+    for (const name of [
+      "probeCapabilities",
+      "openCapture",
+      "grabFrameRgba",
+      "closeCapture",
+      "listWindows",
+      "grabWindowRgba",
+      "injectMouseMove",
+      "injectMouseButton",
+      "injectMouseWheel",
+      "injectKey",
+      "setPrivacyCurtain",
+      "setHostMute",
+      "setDisplayMode",
+      "restoreDisplayModes",
+    ]) {
+      assert.ok(tsSrc.includes(name), `macos.ts missing ${name}`);
+      assert.ok(src.includes(`"${name}"`), `mac_capture_hid.m missing ${name}`);
+    }
+  });
+});
+
+describe("v12 native macOS live probes (darwin only)", () => {
+  it("compiles and runs the real addon when on macOS", () => {
+    if (!isDarwin) return; // live path exercised on macos-14 CI runners
+    execFileSync("node", [BUILD_MJS], { stdio: "pipe" });
+    assert.ok(existsSync(macOsAddonPath()), "yoyo_macos.node should exist after build");
+    assert.equal(isMacOsAddonAvailable(), true);
+    const caps = probeMacOsCapabilities();
+    assert.ok(caps.displays.length >= 1, "at least one real display");
+    for (const d of caps.displays) {
+      assert.ok(d.displayId > 0);
+      assert.ok(d.pixelWidth > 0 && d.pixelHeight > 0);
+      assert.ok(d.backingScaleFactor >= 1);
+    }
+    const cap = new NativeMacOsCapture(caps.mainDisplayId);
+    try {
+      const frame = cap.grabFrameRgba();
+      assert.equal(frame.data.length, frame.width * frame.height * 4);
+      assert.equal(frame.bytesPerLine, frame.width * 4);
+      const windows = cap.listWindows();
+      assert.ok(Array.isArray(windows));
+    } finally {
+      cap.close();
+    }
+    assert.throws(() => cap.grabFrameRgba(), /closed/);
+  });
+});

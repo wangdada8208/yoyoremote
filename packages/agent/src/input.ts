@@ -14,6 +14,12 @@
  * gracefully to synthetic/xdotool when no X11 display is present or in
  * dry/log mode, and closes its display cleanly on shutdown.
  *
+ * v12 tri-platform native paths: on `win32` createInput auto-tries
+ * `NativeWin32Input` (SendInput, packages/native-core/win32.ts) and on
+ * `darwin` `NativeMacOsInput` (CGEvent, packages/native-core/macos.ts)
+ * whenever the compiled addon is built, falling back cleanly to
+ * synthetic when it is not (explicit `--input synthetic` always wins).
+ *
  * Strict policy: `setViewOnly(true)` blocks EVERY injection (privacy_screen
  * etc. can also lock input via `setLocked`). The agent core enforces
  * view_only before events even reach here, and this is the second gate.
@@ -383,6 +389,381 @@ export class NativeX11InputAdapter implements InputAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// Native Win32 input adapter (v12): yoyo_win32.node SendInput
+// (packages/native-core/win32.ts `NativeWin32Input`)
+// ---------------------------------------------------------------------------
+
+/** DOM code -> Win32 virtual-key code (VK_*). */
+const CODE_TO_VK: Record<string, number> = buildVkMap();
+
+function buildVkMap(): Record<string, number> {
+  const m: Record<string, number> = {
+    Escape: 27, Tab: 9, CapsLock: 20, Space: 32, Enter: 13, Backspace: 8,
+    ShiftLeft: 160, ShiftRight: 161, ControlLeft: 162, ControlRight: 163,
+    AltLeft: 164, AltRight: 165, MetaLeft: 91, MetaRight: 92,
+    ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+    Home: 36, End: 35, PageUp: 33, PageDown: 34, Insert: 45, Delete: 46,
+    Minus: 189, Equal: 187, BracketLeft: 219, BracketRight: 221, Backslash: 220,
+    Semicolon: 186, Quote: 222, Comma: 188, Period: 190, Slash: 191, Backquote: 192,
+  };
+  for (let i = 0; i < 26; i++) m[`Key${String.fromCharCode(65 + i)}`] = 65 + i;
+  for (let d = 0; d <= 9; d++) m[`Digit${d}`] = 48 + d;
+  for (let f = 1; f <= 12; f++) m[`F${f}`] = 111 + f;
+  return m;
+}
+
+/** VKs that need KEYEVENTF_EXTENDEDKEY in SendInput. */
+const VK_EXTENDED_CODES = new Set([
+  "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown",
+  "Home", "End", "PageUp", "PageDown", "Insert", "Delete",
+  "ControlRight", "AltRight",
+]);
+
+/** DOM code (or key) -> Win32 VK code; 0 when unmapped. */
+export function keyCodeToVk(code: string, key?: string): number {
+  const byCode = CODE_TO_VK[code];
+  if (byCode !== undefined) return byCode;
+  if (key && key.length === 1) {
+    const upper = key.toUpperCase();
+    const letter = CODE_TO_VK[`Key${upper}`];
+    if (letter !== undefined) return letter;
+    const digit = CODE_TO_VK[`Digit${key}`];
+    if (digit !== undefined) return digit;
+    if (/[a-z]/i.test(key)) return upper.charCodeAt(0);
+    if (/[0-9]/.test(key)) return key.charCodeAt(0);
+  }
+  if (key === " ") return CODE_TO_VK.Space ?? 32;
+  return 0;
+}
+
+interface NativeWin32InputLike {
+  move(x: number, y: number, absolute?: boolean): boolean;
+  button(button: number, down: boolean): boolean;
+  wheel(dx: number, dy: number): boolean;
+  key(vk: number, scan: number, down: boolean, extended?: boolean): boolean;
+}
+
+let nativeWin32InputCtor: (new () => NativeWin32InputLike) | null | undefined;
+
+function loadNativeWin32InputCtor(): (new () => NativeWin32InputLike) | null {
+  if (nativeWin32InputCtor !== undefined) return nativeWin32InputCtor;
+  nativeWin32InputCtor = null;
+  if (process.platform !== "win32") return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/win32.ts") as {
+      NativeWin32Input?: new () => NativeWin32InputLike;
+    };
+    if (typeof mod?.NativeWin32Input === "function") nativeWin32InputCtor = mod.NativeWin32Input;
+  } catch {
+    nativeWin32InputCtor = null;
+  }
+  return nativeWin32InputCtor;
+}
+
+/** True when the native Win32 input class can be loaded (win32 + built addon). */
+export function isNativeWin32InputAvailable(): boolean {
+  if (process.platform !== "win32") return false;
+  return loadNativeWin32InputCtor() !== null;
+}
+
+/**
+ * InputAdapter backed by `NativeWin32Input` (SendInput). Maintains the same
+ * observable RemoteState as the other adapters while ALSO injecting into
+ * the real desktop. Construction throws when the addon is unavailable
+ * (factory catches). Dry-run records state only, never touches the OS.
+ */
+export class NativeWin32InputAdapter implements InputAdapter {
+  private inner: NativeWin32InputLike | null = null;
+  private viewOnly = false;
+  private closed = false;
+  private dryRun: boolean;
+  private capture: CaptureAdapter | null = null;
+  private _state: RemoteState = { mouseX: 640, mouseY: 360, mouseDown: false, typed: "", scrollY: 0 };
+  /** Events accepted (diagnostics/tests). */
+  appliedCount = 0;
+
+  constructor(opts: { dryRun?: boolean } = {}) {
+    this.dryRun = opts.dryRun ?? false;
+    if (!this.dryRun) {
+      const Ctor = loadNativeWin32InputCtor();
+      if (!Ctor) throw new Error("NativeWin32Input addon unavailable (yoyo_win32.node not built)");
+      this.inner = new Ctor();
+    }
+  }
+
+  attachCapture(c: CaptureAdapter): void {
+    this.capture = c;
+    c.setState?.(this._state);
+  }
+
+  setViewOnly(on: boolean): void {
+    this.viewOnly = on;
+    if (on) this._state.mouseDown = false;
+  }
+
+  private winButton(button: number): number {
+    // protocol: 0=left, 1=middle, 2=right -> SendInput: 1, 2, 3
+    const b = Number.isFinite(button) ? Math.round(button) : 0;
+    return b === 1 ? 2 : b === 2 ? 3 : 1;
+  }
+
+  apply(event: InputEvent): boolean {
+    if (this.viewOnly || this.closed) return false;
+    try {
+      switch (event.kind) {
+        case "mouse.move": {
+          this._state.mouseX = event.x;
+          this._state.mouseY = event.y;
+          this.inner?.move(Math.round(event.x), Math.round(event.y), true);
+          break;
+        }
+        case "mouse.down": {
+          this._state.mouseDown = true;
+          this._state.mouseX = event.x;
+          this._state.mouseY = event.y;
+          this.inner?.move(Math.round(event.x), Math.round(event.y), true);
+          this.inner?.button(this.winButton(event.button), true);
+          break;
+        }
+        case "mouse.up": {
+          this._state.mouseDown = false;
+          this._state.mouseX = event.x;
+          this._state.mouseY = event.y;
+          this.inner?.button(this.winButton(event.button), false);
+          break;
+        }
+        case "mouse.wheel": {
+          this._state.scrollY = Math.max(0, this._state.scrollY + event.deltaY);
+          const steps = Math.abs(event.deltaY) >= 1 ? Math.min(10, Math.max(1, Math.round(Math.abs(event.deltaY) / 40) || 1)) : 1;
+          // Windows: positive wheel delta = wheel up/away, so scroll-down is negative.
+          const dy = event.deltaY > 0 ? -120 : 120;
+          for (let i = 0; i < steps; i++) this.inner?.wheel(0, dy);
+          break;
+        }
+        case "key.down": {
+          if (event.key === "Backspace") this._state.typed = this._state.typed.slice(0, -1);
+          else if (event.key === "Enter") this._state.typed = "";
+          else if (event.key.length === 1) this._state.typed = (this._state.typed + event.key).slice(-64);
+          const vk = keyCodeToVk(event.code, event.key);
+          if (vk > 0) this.inner?.key(vk, 0, true, VK_EXTENDED_CODES.has(event.code));
+          break;
+        }
+        case "key.up": {
+          const vk = keyCodeToVk(event.code, event.key);
+          if (vk > 0) this.inner?.key(vk, 0, false, VK_EXTENDED_CODES.has(event.code));
+          break;
+        }
+        default:
+          return false;
+      }
+    } catch {
+      // A flaky native call must never crash the control loop.
+    }
+    this.appliedCount++;
+    this.capture?.setState?.(this._state);
+    return true;
+  }
+
+  state(): RemoteState {
+    return this._state;
+  }
+
+  get isDryRun(): boolean {
+    return this.dryRun;
+  }
+
+  /** Clean close. Idempotent (the Win32 input handle owns no session state). */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.inner = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Native macOS input adapter (v12): yoyo_macos.node CGEvent
+// (packages/native-core/macos.ts `NativeMacOsInput`)
+// ---------------------------------------------------------------------------
+
+/** DOM code -> macOS virtual keycode (Carbon HIToolbox kVK_* values). */
+const CODE_TO_MAC_KEYCODE: Record<string, number> = {
+  KeyA: 0, KeyS: 1, KeyD: 2, KeyF: 3, KeyH: 4, KeyG: 5, KeyZ: 6, KeyX: 7,
+  KeyC: 8, KeyV: 9, KeyB: 11, KeyQ: 12, KeyW: 13, KeyE: 14, KeyR: 15,
+  KeyY: 16, KeyT: 17, Digit1: 18, Digit2: 19, Digit3: 20, Digit4: 21,
+  Digit6: 22, Digit5: 23, Equal: 24, Digit9: 25, Digit7: 26, Minus: 27,
+  Digit8: 28, Digit0: 29, BracketRight: 30, KeyO: 31, KeyU: 32,
+  BracketLeft: 33, KeyI: 34, KeyP: 35, KeyL: 37, KeyJ: 38, Quote: 39,
+  KeyK: 40, Semicolon: 41, Backslash: 42, Comma: 43, Slash: 44, KeyN: 45,
+  KeyM: 46, Period: 47, Tab: 48, Space: 49, Backquote: 50, Backspace: 51,
+  Enter: 36, Escape: 53,
+  MetaLeft: 55, MetaRight: 54, ShiftLeft: 56, CapsLock: 57, AltLeft: 58,
+  ControlLeft: 59, ShiftRight: 60, AltRight: 61, ControlRight: 62,
+  F1: 122, F2: 120, F3: 99, F4: 118, F5: 96, F6: 97, F7: 98, F8: 100,
+  F9: 101, F10: 109, F11: 103, F12: 111,
+  Home: 115, PageUp: 116, Delete: 117, End: 119, PageDown: 121,
+  ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
+};
+
+/** DOM code (or key) -> macOS virtual keycode; 0 when unmapped. */
+export function keyCodeToMacKeycode(code: string, key?: string): number {
+  const byCode = CODE_TO_MAC_KEYCODE[code];
+  if (byCode !== undefined) return byCode;
+  if (key && key.length === 1) {
+    const upper = key.toUpperCase();
+    const letter = CODE_TO_MAC_KEYCODE[`Key${upper}`];
+    if (letter !== undefined) return letter;
+    const digit = CODE_TO_MAC_KEYCODE[`Digit${key}`];
+    if (digit !== undefined) return digit;
+  }
+  if (key === " ") return CODE_TO_MAC_KEYCODE.Space ?? 49;
+  return 0;
+}
+
+interface NativeMacOsInputLike {
+  move(x: number, y: number, dx?: number, dy?: number, relative?: boolean): boolean;
+  button(button: number, down: boolean): boolean;
+  wheel(dx: number, dy: number): boolean;
+  key(macKeycode: number, down: boolean, flags?: number): boolean;
+}
+
+let nativeMacOsInputCtor: (new () => NativeMacOsInputLike) | null | undefined;
+
+function loadNativeMacOsInputCtor(): (new () => NativeMacOsInputLike) | null {
+  if (nativeMacOsInputCtor !== undefined) return nativeMacOsInputCtor;
+  nativeMacOsInputCtor = null;
+  if (process.platform !== "darwin") return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/macos.ts") as {
+      NativeMacOsInput?: new () => NativeMacOsInputLike;
+    };
+    if (typeof mod?.NativeMacOsInput === "function") nativeMacOsInputCtor = mod.NativeMacOsInput;
+  } catch {
+    nativeMacOsInputCtor = null;
+  }
+  return nativeMacOsInputCtor;
+}
+
+/** True when the native macOS input class can be loaded (darwin + built addon). */
+export function isNativeMacOsInputAvailable(): boolean {
+  if (process.platform !== "darwin") return false;
+  return loadNativeMacOsInputCtor() !== null;
+}
+
+/**
+ * InputAdapter backed by `NativeMacOsInput` (CGEvent). Same observable-state
+ * contract as the other adapters; construction throws when the addon is
+ * unavailable (factory catches). Dry-run records state only.
+ */
+export class NativeMacOsInputAdapter implements InputAdapter {
+  private inner: NativeMacOsInputLike | null = null;
+  private viewOnly = false;
+  private closed = false;
+  private dryRun: boolean;
+  private capture: CaptureAdapter | null = null;
+  private _state: RemoteState = { mouseX: 640, mouseY: 360, mouseDown: false, typed: "", scrollY: 0 };
+  /** Events accepted (diagnostics/tests). */
+  appliedCount = 0;
+
+  constructor(opts: { dryRun?: boolean } = {}) {
+    this.dryRun = opts.dryRun ?? false;
+    if (!this.dryRun) {
+      const Ctor = loadNativeMacOsInputCtor();
+      if (!Ctor) throw new Error("NativeMacOsInput addon unavailable (yoyo_macos.node not built)");
+      this.inner = new Ctor();
+    }
+  }
+
+  attachCapture(c: CaptureAdapter): void {
+    this.capture = c;
+    c.setState?.(this._state);
+  }
+
+  setViewOnly(on: boolean): void {
+    this.viewOnly = on;
+    if (on) this._state.mouseDown = false;
+  }
+
+  private macButton(button: number): number {
+    // protocol: 0=left, 1=middle, 2=right -> macOS addon: 0=left, 1=right, 2=middle
+    const b = Number.isFinite(button) ? Math.round(button) : 0;
+    return b === 1 ? 2 : b === 2 ? 1 : 0;
+  }
+
+  apply(event: InputEvent): boolean {
+    if (this.viewOnly || this.closed) return false;
+    try {
+      switch (event.kind) {
+        case "mouse.move": {
+          this._state.mouseX = event.x;
+          this._state.mouseY = event.y;
+          this.inner?.move(Math.round(event.x), Math.round(event.y));
+          break;
+        }
+        case "mouse.down": {
+          this._state.mouseDown = true;
+          this._state.mouseX = event.x;
+          this._state.mouseY = event.y;
+          this.inner?.move(Math.round(event.x), Math.round(event.y));
+          this.inner?.button(this.macButton(event.button), true);
+          break;
+        }
+        case "mouse.up": {
+          this._state.mouseDown = false;
+          this._state.mouseX = event.x;
+          this._state.mouseY = event.y;
+          this.inner?.button(this.macButton(event.button), false);
+          break;
+        }
+        case "mouse.wheel": {
+          this._state.scrollY = Math.max(0, this._state.scrollY + event.deltaY);
+          const steps = Math.abs(event.deltaY) >= 1 ? Math.min(10, Math.max(1, Math.round(Math.abs(event.deltaY) / 40) || 1)) : 1;
+          const dy = event.deltaY > 0 ? -1 : 1;
+          for (let i = 0; i < steps; i++) this.inner?.wheel(0, dy);
+          break;
+        }
+        case "key.down": {
+          if (event.key === "Backspace") this._state.typed = this._state.typed.slice(0, -1);
+          else if (event.key === "Enter") this._state.typed = "";
+          else if (event.key.length === 1) this._state.typed = (this._state.typed + event.key).slice(-64);
+          const kc = keyCodeToMacKeycode(event.code, event.key);
+          if (kc > 0) this.inner?.key(kc, true);
+          break;
+        }
+        case "key.up": {
+          const kc = keyCodeToMacKeycode(event.code, event.key);
+          if (kc > 0) this.inner?.key(kc, false);
+          break;
+        }
+        default:
+          return false;
+      }
+    } catch {
+      // A flaky native call must never crash the control loop.
+    }
+    this.appliedCount++;
+    this.capture?.setState?.(this._state);
+    return true;
+  }
+
+  state(): RemoteState {
+    return this._state;
+  }
+
+  get isDryRun(): boolean {
+    return this.dryRun;
+  }
+
+  /** Clean close. Idempotent (the macOS input handle owns no session state). */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.inner = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // factory
 // ---------------------------------------------------------------------------
 
@@ -396,11 +777,11 @@ export interface CreateInputOptions {
 
 const INPUT_FALLBACK_WARNED = new Set<string>();
 
-function warnInputFallback(err: unknown): void {
+function warnInputFallback(err: unknown, label = "native X11"): void {
   const key = err instanceof Error ? err.message : String(err);
   if (INPUT_FALLBACK_WARNED.has(key)) return;
   INPUT_FALLBACK_WARNED.add(key);
-  console.log(`[input] native X11 input unavailable (${key}); falling back`);
+  console.log(`[input] ${label} input unavailable (${key}); falling back`);
 }
 
 function isDryLogMode(): boolean {
@@ -426,6 +807,42 @@ export function createInput(kindArg?: string, opts?: CreateInputOptions): InputA
   const captureKind = (opts?.captureKind ?? "").toLowerCase();
 
   if (kind === "xdotool") return new XdotoolInput();
+
+  // v12: on win32/darwin auto-try the platform native input when the addon
+  // is built (graceful synthetic fallback otherwise). An explicit
+  // `--input synthetic` always wins over the capture-kind auto pairing.
+  const explicitSynthetic =
+    kindArg?.toLowerCase() === "synthetic" ||
+    opts?.kind?.toLowerCase() === "synthetic" ||
+    envKind.toLowerCase() === "synthetic";
+  const wantPlatformNative =
+    !explicitSynthetic &&
+    (kind === "win32" || kind === "windows" || kind === "macos" || kind === "darwin" || kind === "native" ||
+      captureKind === "win32" || captureKind === "windows" || captureKind === "macos" || captureKind === "darwin" ||
+      captureKind === "native" || captureKind === "auto");
+  if (wantPlatformNative && process.platform === "win32") {
+    if (isDryLogMode()) return new NativeWin32InputAdapter({ dryRun: true });
+    try {
+      return new NativeWin32InputAdapter();
+    } catch (err) {
+      warnInputFallback(err, "native Win32");
+      // fall through to synthetic (observable, safe)
+    }
+  } else if (wantPlatformNative && process.platform === "darwin") {
+    if (isDryLogMode()) return new NativeMacOsInputAdapter({ dryRun: true });
+    try {
+      return new NativeMacOsInputAdapter();
+    } catch (err) {
+      warnInputFallback(err, "native macOS");
+      // fall through to synthetic (observable, safe)
+    }
+  } else if (
+    (kind === "win32" || kind === "windows" || kind === "macos" || kind === "darwin") &&
+    process.platform !== "win32" &&
+    process.platform !== "darwin"
+  ) {
+    warnInputFallback(new Error(`${kind} input requested on platform ${process.platform}`), "native input");
+  }
 
   const wantX11 = kind === "x11" || kind === "native" || captureKind === "x11";
   if (wantX11 && process.env.DISPLAY && !isDryLogMode()) {

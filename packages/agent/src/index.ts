@@ -217,6 +217,13 @@ import {
   type LiveEncodedFrame,
 } from "./v10-live-codec-stream.ts";
 import { RealBidirectionalAudioEngine } from "./v10-real-audio.ts";
+// ---------------------------------------------------------------------------
+// v12 engines (additive; live window capture, device-wall thumbnails and
+// live audio capture are constructed lazily so importing this module never
+// touches a display, spawns a capture process, or starts a timer)
+// ---------------------------------------------------------------------------
+import { DeviceThumbnailPublisher } from "./v12-device-thumbnail.ts";
+import { LiveAudioCaptureSource, type CapturedAudioFrame } from "./v12-live-audio-capture.ts";
 import {
   RealWebRtcPeer,
   type RtcSignalMsg,
@@ -303,6 +310,9 @@ const CODEC: "tile" | "rgba" | "h264" =
 const INPUT_KIND_RAW = arg("input", "");
 const NO_WEBRTC =
   process.argv.includes("--no-webrtc") || process.env.YOYO_NO_WEBRTC === "1";
+// v12: `--live-audio` (or YOYO_LIVE_AUDIO=1) starts LiveAudioCaptureSource
+// at session start; any `audio.enable` message starts it for that room.
+const LIVE_AUDIO_CLI = process.argv.includes("--live-audio") || process.env.YOYO_LIVE_AUDIO === "1";
 const ALLOW_LAN_TUNNEL = process.argv.includes("--allow-lan-tunnel");
 // v9: live native OS input injection (xdotool/ydotool/SendInput/CGEvent)
 // is opt-in. Default stays dry-run (specs recorded, never executed) so
@@ -1005,6 +1015,158 @@ function v10TeardownSessionEngines(): void {
   void v10StopLiveEncoder();
   v10StopAudioEngine();
   v10AudioFailed = false;
+}
+
+// ---------------------------------------------------------------------------
+// v12 wiring: live window list/capture, device thumbnails, live audio
+// (all guarded: every failure path here must degrade to the pre-v12
+// behaviour above, never break the session/capture/audio loops)
+// ---------------------------------------------------------------------------
+
+/** Live device-wall thumbnails: publisher itself throttles to 5 s + SHA-256 change detection. */
+const v12DeviceThumbnail = new DeviceThumbnailPublisher({ intervalMs: 5000 });
+/** Last thumbnail attempt (ms); gates the publisher so full frames are hashed at most every 5 s. */
+let v12LastThumbnailAttemptMs = 0;
+/** Native window id selected via session.window.capture (null = full desktop). */
+let v12SelectedWindowId: number | null = null;
+/** Active LiveAudioCaptureSource (null = legacy/v10 audio path owns outbound). */
+let v12LiveAudio: LiveAudioCaptureSource | null = null;
+let v12LiveAudioRoomId = "";
+
+/** Parse a wire window id ("12345" XID/HWND/CGWindowID) to a native id, or null. */
+function v12ParseWindowId(id: string): number | null {
+  const n = Number(id);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * Publish a device-wall thumbnail for one captured frame: throttled to
+ * every 5 s and skipped when the SHA-256 is unchanged (both enforced by
+ * DeviceThumbnailPublisher, plus a cheap time gate here so the full-res
+ * frame is hashed at most once per interval). Emits
+ * `{ v: 1, type: "device.thumbnail", deviceId, dataUrl, width, height, sha256 }`.
+ */
+function v12MaybePublishThumbnail(rgba: Uint8Array, width: number, height: number): void {
+  const now = Date.now();
+  if (now - v12LastThumbnailAttemptMs < 5000) return;
+  v12LastThumbnailAttemptMs = now;
+  try {
+    const deviceId = currentDeviceId || DEVICE_NAME;
+    if (!deviceId) return;
+    const result = v12DeviceThumbnail.publish(rgba, width, height);
+    if (result.skipped || !result.thumbnail) return;
+    const dataUrl = v12DeviceThumbnail.lastDataUrl();
+    // The hub caches thumbnails capped at 262144 chars; never send oversize.
+    if (!dataUrl || dataUrl.length > 262144) return;
+    send({
+      v: 1,
+      type: "device.thumbnail",
+      deviceId,
+      dataUrl,
+      width: result.thumbnail.width,
+      height: result.thumbnail.height,
+      sha256: result.thumbnail.sourceSha256,
+    });
+  } catch {
+    /* thumbnails must never break the capture loop */
+  }
+}
+
+/** Stop the live audio capture source (capture child + null-sink teardown). Idempotent. */
+function v12StopLiveAudio(): void {
+  const src = v12LiveAudio;
+  v12LiveAudio = null;
+  v12LiveAudioRoomId = "";
+  if (!src) return;
+  try {
+    src.close();
+  } catch {
+    /* already gone */
+  }
+}
+
+/**
+ * Start LiveAudioCaptureSource for a room and pump its YRM1 AUDIO_OPUS (5)
+ * wire frames out via sendBinary(). Idempotent per room; a failed start
+ * leaves the legacy/v10 audio path untouched.
+ */
+function v12StartLiveAudio(roomId: string): void {
+  if (!roomId) return;
+  if (v12LiveAudio && v12LiveAudioRoomId === roomId) return;
+  v12StopLiveAudio();
+  let src: LiveAudioCaptureSource;
+  try {
+    src = new LiveAudioCaptureSource({
+      roomId,
+      sampleRate: audioSampleRate,
+      channels: audioChannels,
+      bitrateKbps: audioBitrateKbps,
+    });
+  } catch (err) {
+    log(`[v12-audio] live capture unavailable (${err instanceof Error ? err.message : String(err)}); legacy audio path stays active`);
+    return;
+  }
+  v12LiveAudio = src;
+  v12LiveAudioRoomId = roomId;
+  void src
+    .start()
+    .then(() => {
+      if (v12LiveAudio !== src) return; // stopped/replaced while starting
+      log(`[v12-audio] live capture started backend=${src.getBackend()} room=${roomId.slice(0, 8)}`);
+      void v12PumpLiveAudio(src);
+    })
+    .catch((err) => {
+      log(`[v12-audio] live capture start failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (v12LiveAudio === src) {
+        v12LiveAudio = null;
+        v12LiveAudioRoomId = "";
+      }
+      try {
+        src.close();
+      } catch {
+        /* best effort */
+      }
+    });
+}
+
+/** Pump loop: readNextWireFrame() -> sendBinary(frame.wire) until stopped/room ends. */
+async function v12PumpLiveAudio(src: LiveAudioCaptureSource): Promise<void> {
+  let consecutiveNulls = 0;
+  while (
+    v12LiveAudio === src &&
+    session &&
+    session.id === v12LiveAudioRoomId &&
+    ws &&
+    ws.readyState === WebSocket.OPEN
+  ) {
+    let frame: CapturedAudioFrame | null = null;
+    try {
+      frame = await src.readNextWireFrame();
+    } catch {
+      break;
+    }
+    if (v12LiveAudio !== src) break;
+    if (!frame) {
+      // DTX-suppressed frame, capture timeout, or end-of-stream. Back off
+      // briefly so a dead stream cannot spin; give up after ~40 in a row.
+      consecutiveNulls++;
+      if (src.isClosed || consecutiveNulls > 40) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      continue;
+    }
+    consecutiveNulls = 0;
+    if (!session || session.id !== v12LiveAudioRoomId) break;
+    sendBinary(frame.wire);
+  }
+  if (v12LiveAudio === src) {
+    v12LiveAudio = null;
+    v12LiveAudioRoomId = "";
+    try {
+      src.close();
+    } catch {
+      /* best effort */
+    }
+  }
 }
 let v9HwReportCacheKey = "";
 let v9HwProbeInFlight: Promise<MediaHwReportMsg> | null = null;
@@ -2186,16 +2348,38 @@ function v11HandleWindowList(msg: Record<string, unknown>): void {
   const requestId = typeof msg.requestId === "string" ? msg.requestId : undefined;
   void (async () => {
     let windows: V11WindowInfo[] = [];
+    // v12: prefer the live native window list (X11 XQueryTree / Win32
+    // EnumWindows / macOS CGWindowList) when the capture backend exposes
+    // it; fall back to the topology backend below when it does not.
     try {
-      const wins = await eng.topology.listWindows();
-      windows = wins.map((w) => ({
-        id: String(w.id),
-        title: w.title ?? "",
-        appName: (w as unknown as Record<string, unknown>).appName as string | undefined,
-        pid: (w as unknown as Record<string, unknown>).pid as number | undefined,
-      }));
+      const live = capture.listWindows?.() ?? [];
+      windows = live
+        .filter((w) => Number.isInteger(w.windowId) && w.windowId > 0)
+        .map((w) => ({
+          id: String(w.windowId),
+          title: w.title ?? "",
+          appName: w.appName,
+          bounds:
+            Number.isFinite(w.width) && Number.isFinite(w.height)
+              ? { x: w.x ?? 0, y: w.y ?? 0, width: w.width, height: w.height }
+              : undefined,
+          minimized: w.minimized,
+        }));
     } catch {
       windows = [];
+    }
+    if (windows.length === 0) {
+      try {
+        const wins = await eng.topology.listWindows();
+        windows = wins.map((w) => ({
+          id: String(w.id),
+          title: w.title ?? "",
+          appName: (w as unknown as Record<string, unknown>).appName as string | undefined,
+          pid: (w as unknown as Record<string, unknown>).pid as number | undefined,
+        }));
+      } catch {
+        windows = [];
+      }
     }
     if (windows.length === 0) {
       // No window backend on this host: report the displays as windows so
@@ -2226,10 +2410,15 @@ function v11HandleWindowCapture(msg: Record<string, unknown>): void {
   void (async () => {
     try {
       if (mode === "screen") {
+        v12SelectedWindowId = null;
         eng.topology.clearWindowCapture();
         log(`[v11-window] capture -> screen (activeScreen=${String(msg.activeScreenId ?? "")})`);
         return;
       }
+      // v12: remember the native id so captureAndSend grabs that real
+      // window via grabWindowRgba (full-desktop fallback when it closes).
+      // Non-numeric ids (topology screens) keep desktop capture.
+      v12SelectedWindowId = v12ParseWindowId(windowId);
       const res = await eng.topology.setWindowCapture(windowId);
       log(
         `[v11-window] capture ${windowId}: mode=${res.mode} fallback=${res.fallback}` +
@@ -2301,8 +2490,11 @@ function v11HandleTopologyApply(msg: Record<string, unknown>): void {
       eng.topology.setMode("single");
     }
     if (typeof msg.windowCaptureId === "string" && msg.windowCaptureId) {
+      // v12: keep the live-window selection in sync with topology applies.
+      v12SelectedWindowId = v12ParseWindowId(msg.windowCaptureId);
       void eng.topology.setWindowCapture(msg.windowCaptureId);
     } else if (msg.windowCaptureId === null) {
+      v12SelectedWindowId = null;
       eng.topology.clearWindowCapture();
     }
     send({
@@ -3646,6 +3838,10 @@ const audioStreamer = new AudioStreamer();
 let v10PcmCarry = Buffer.alloc(0);
 audioStreamer.onFrame((frame) => {
   if (!session || !ws || ws.readyState !== WebSocket.OPEN) return;
+  // v12: when the live capture source is active it owns outbound audio
+  // (its YRM1 AUDIO_OPUS frames go via sendBinary in v12PumpLiveAudio);
+  // suppress the legacy/v10 path here so controllers never get a double stream.
+  if (v12LiveAudio) return;
   if (v10AudioEngine) {
     // Re-encode the payload's PCM-shaped bytes as one real Opus packet.
     // Legacy synthetic frames carry an 8-byte shaping header + filler;
@@ -4446,6 +4642,10 @@ function handleMessage(msg: Record<string, unknown>) {
       // v10: spin the real libopus engine when audio turns on.
       if (enabled) v10EnsureAudioEngine(roomId);
       else v10StopAudioEngine();
+      // v12: `--live-audio` or any audio.enable starts LiveAudioCaptureSource
+      // (its YRM1 AUDIO_OPUS frames are sent via sendBinary); disabling stops it.
+      if (enabled) v12StartLiveAudio(roomId);
+      else v12StopLiveAudio();
       send({ v: PROTOCOL_VERSION, type: "audio.config", roomId, enabled, sampleRateHz: audioSampleRate, channels: audioChannels, bitrateKbps: audioBitrateKbps });
       return;
     }
@@ -4469,6 +4669,9 @@ function handleMessage(msg: Record<string, unknown>) {
       // legacy streamer; outbound PCM is re-encoded as real Opus packets.
       if (enabled && session && session.id === roomId) v10EnsureAudioEngine(roomId);
       if (!enabled) v10StopAudioEngine();
+      // v12: audio.config is the other enable path — mirror audio.enable.
+      if (enabled) v12StartLiveAudio(roomId);
+      else v12StopLiveAudio();
       send({ v: PROTOCOL_VERSION, type: "audio.config", roomId, enabled, sampleRateHz, channels, bitrateKbps });
       return;
     }
@@ -5163,6 +5366,9 @@ function startSession(roomId: string, quality: Quality) {
   } catch (err) {
     log(`[v11] session start wiring failed: ${err instanceof Error ? err.message : String(err)}`);
   }
+  // v12: `--live-audio` starts the live capture source for this room right
+  // away (audio.enable/audio.config start it on demand when the flag is off).
+  if (LIVE_AUDIO_CLI) v12StartLiveAudio(roomId);
   restartCaptureTimer();
 }
 
@@ -5171,6 +5377,10 @@ function stopSession(reason: string) {
   const id = session.id;
   if (session.timer) clearInterval(session.timer);
   session.timer = null;
+  // v12: stop the live audio capture (child + null-sink teardown) and
+  // forget the selected live window so the next room starts on the desktop.
+  v12StopLiveAudio();
+  v12SelectedWindowId = null;
   // v8: release every held key/button/touch so a room end can never leave
   // stuck modifiers on the host desktop (also covers disconnect below,
   // since the ws close handler funnels into stopSession).
@@ -5283,8 +5493,30 @@ function captureAndSend() {
   const h = Math.max(16, Math.round(capture.height * scale));
   const grabT0 = performance.now();
   let full: Uint8Array;
+  let frameW = capture.width;
+  let frameH = capture.height;
   try {
-    full = capture.grab();
+    // v12: when a specific window is selected (session.window.capture),
+    // grab that real window via the native backend; when the window has
+    // closed (grabWindowRgba throws) fall back to the full desktop grab.
+    let grabbedWindow = false;
+    if (v12SelectedWindowId !== null && typeof capture.grabWindowRgba === "function") {
+      try {
+        const wf = capture.grabWindowRgba(v12SelectedWindowId);
+        if (wf && wf.data && wf.width > 0 && wf.height > 0 && wf.data.length === wf.width * wf.height * 4) {
+          full = new Uint8Array(wf.data);
+          frameW = wf.width;
+          frameH = wf.height;
+          grabbedWindow = true;
+        }
+      } catch (err) {
+        log(
+          `[v12-window] grabWindowRgba(${v12SelectedWindowId}) failed (${err instanceof Error ? err.message : String(err)}); falling back to full desktop`,
+        );
+        v12SelectedWindowId = null;
+      }
+    }
+    if (!grabbedWindow) full = capture.grab();
     v9LastStages.captureMs = Math.max(0, performance.now() - grabT0);
     // v11: remember real capture timing for the FiveStage QoS sample.
     if (v11) v11.lastStages.captureMs = v9LastStages.captureMs;
@@ -5300,7 +5532,12 @@ function captureAndSend() {
     log(`[capture] grab failed, skipping frame: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
-  const rgba = w === capture.width && h === capture.height ? full : downscale(full, capture.width, capture.height, w, h);
+  const rgba = w === frameW && h === frameH ? full : downscale(full, frameW, frameH, w, h);
+  // v12: live device-wall thumbnail for this captured frame (DeviceThumbnailPublisher
+  // throttles to every 5 s and skips unchanged SHA-256 frames; published over WS
+  // as { v: 1, type: "device.thumbnail", deviceId, dataUrl, width, height, sha256 }).
+  // Runs before every codec branch so tile/h264/live-codec sessions all publish.
+  v12MaybePublishThumbnail(full, frameW, frameH);
 
   const timestampMs = Date.now() % 0x100000000;
   const lowLatency = session.quality === "saver" || session.quality === "hd" || session.quality === "auto";
@@ -5683,6 +5920,10 @@ function shutdownAgent(): void {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   releaseAllHeldInput("shutdown");
   stopSession("shutdown");
+  // v12: stop the live audio capture even when no session was active
+  // (stopSession above already stops it when a session exists; idempotent).
+  v12StopLiveAudio();
+  v12SelectedWindowId = null;
   // v11: stop the QoS timer even if no session was active (idempotent).
   v11TeardownSessionEngines("shutdown");
   ptyMux.closeAll();

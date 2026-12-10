@@ -1,0 +1,35 @@
+{
+  "name": "@yoyoremote/mobile-android",
+  "version": "12.0.0",
+  "private": true,
+  "description": "YoYoRemote v12 Capacitor Android APK wrapper — syncs apps/controller (v10 120Hz Gamepad/Gyro, v11 Touch Gamepad Studio, v12 Live Device Wall & Quick-Assist) into an Android WebView project.",
+  "type": "module",
+  "scripts": {
+    "build:apk:dry-run": "bash build-apk.sh --dry-run",
+    "sync": "bash build-apk.sh --dry-run",
+    "build:apk": "bash build-apk.sh",
+    "cap:sync": "bash build-apk.sh --dry-run"
+  },
+  "capacitor": {
+    "appId": "com.yoyoremote.controller",
+    "appName": "YoYoRemote",
+    "webDir": "www",
+    "permissions": [
+      "INTERNET",
+      "ACCESS_NETWORK_STATE",
+      "RECORD_AUDIO",
+      "VIBRATE",
+      "WAKE_LOCK"
+    ]
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  }
+}

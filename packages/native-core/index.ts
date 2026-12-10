@@ -59,6 +59,9 @@ function jsTileDiffRgba(
   height: number,
   tileSize: number,
 ): DirtyRect[] {
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0 || !Number.isInteger(tileSize) || tileSize <= 0) {
+    throw new RangeError(`invalid tileDiff dimensions: width=${width} height=${height} tileSize=${tileSize}`);
+  }
   const expected = width * height * 4;
   if (prev.length !== expected || curr.length !== expected) {
     throw new RangeError(

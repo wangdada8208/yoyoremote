@@ -352,7 +352,8 @@ function defaultNativeServerUrl() {
     const meta = typeof document !== "undefined" ? document.querySelector('meta[name="yoyo-default-server"]') : null;
     if (meta && meta.content && meta.content.trim()) return meta.content.trim().replace(/\/+$/, "");
   } catch {}
-  return "https://yoyo.wangdada8208.xyz";
+  // Self-hosted first: never hardcode a personal server URL in public builds.
+  return "";
 }
 
 function getServerBaseUrl() {
@@ -393,7 +394,8 @@ if (typeof window !== "undefined") {
   const current = getServerBaseUrl();
   if (native || current) {
     els.loginServerWrap.hidden = false;
-    els.loginServerUrl.value = current || defaultNativeServerUrl();
+    els.loginServerUrl.required = native;
+    els.loginServerUrl.value = current || "";
   }
 })();
 
@@ -434,7 +436,11 @@ async function doLogin(register) {
         return;
       }
       try { localStorage.setItem("yoyo_server_url", rawSrv); } catch {}
-    } else if (!isNativeShellOrigin()) {
+    } else if (isNativeShellOrigin()) {
+      els.loginError.textContent = "请先输入您的自建 YoYoRemote 服务器地址（例如 https://remote.example.com）";
+      els.loginError.hidden = false;
+      return;
+    } else {
       try { localStorage.removeItem("yoyo_server_url"); } catch {}
     }
   }

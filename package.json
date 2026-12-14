@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "YoYoRemote - 免费远程桌面控制（基于 UU 远程技术方案实现的开源版本）",
+  "description": "YoYoRemote — open-source high-speed remote desktop with E2EE, WebRTC/WebCodecs and multi-monitor support",
   "workspaces": [
     "packages/*",
     "apps/*"

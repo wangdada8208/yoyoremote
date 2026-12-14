@@ -17,6 +17,8 @@ const els = {
   viewDevices: $("#view-devices"),
   viewSession: $("#view-session"),
   loginForm: $("#login-form"),
+  loginServerWrap: $("#login-server-wrap"),
+  loginServerUrl: $("#login-server-url"),
   loginUsername: $("#login-username"),
   loginPassword: $("#login-password"),
   loginError: $("#login-error"),
@@ -330,11 +332,76 @@ function forceLogin(message) {
   }
 }
 
+function isNativeShellOrigin() {
+  try {
+    if (typeof window !== "undefined" && window.Capacitor && typeof window.Capacitor.isNativePlatform === "function" && window.Capacitor.isNativePlatform()) {
+      return true;
+    }
+    if (typeof location !== "undefined" && (location.protocol === "capacitor:" || location.protocol === "ionic:" || location.protocol === "file:")) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function defaultNativeServerUrl() {
+  try {
+    if (typeof window !== "undefined" && typeof window.YOYO_DEFAULT_SERVER === "string" && window.YOYO_DEFAULT_SERVER.trim()) {
+      return window.YOYO_DEFAULT_SERVER.trim().replace(/\/+$/, "");
+    }
+    const meta = typeof document !== "undefined" ? document.querySelector('meta[name="yoyo-default-server"]') : null;
+    if (meta && meta.content && meta.content.trim()) return meta.content.trim().replace(/\/+$/, "");
+  } catch {}
+  return "https://yoyo.wangdada8208.xyz";
+}
+
+function getServerBaseUrl() {
+  try {
+    const saved = (localStorage.getItem("yoyo_server_url") || "").trim().replace(/\/+$/, "");
+    if (saved && /^https?:\/\//i.test(saved)) return saved;
+  } catch {}
+  if (isNativeShellOrigin()) return defaultNativeServerUrl();
+  return "";
+}
+
+function resolveApiUrl(path) {
+  if (typeof path !== "string") return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  const base = getServerBaseUrl();
+  if (!base) return path;
+  return base + (path.startsWith("/") ? path : "/" + path);
+}
+
+function resolveWsControllerUrl(token) {
+  const base = getServerBaseUrl();
+  if (base) {
+    const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+    return `${wsBase}/ws/controller?token=${encodeURIComponent(token)}`;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${location.host}/ws/controller?token=${encodeURIComponent(token)}`;
+}
+
+if (typeof window !== "undefined") {
+  window.__yoyoResolveApiUrl = resolveApiUrl;
+  window.__yoyoGetServerBaseUrl = getServerBaseUrl;
+}
+
+(function initServerUrlField() {
+  if (!els.loginServerWrap || !els.loginServerUrl) return;
+  const native = isNativeShellOrigin();
+  const current = getServerBaseUrl();
+  if (native || current) {
+    els.loginServerWrap.hidden = false;
+    els.loginServerUrl.value = current || defaultNativeServerUrl();
+  }
+})();
+
 /** Authenticated fetch wrapper: every /api/* call sends Authorization when a token exists. */
 async function authFetch(path, init) {
   const opts = init ? Object.assign({}, init) : {};
   if (isApiPath(path)) opts.headers = authHeaders(opts.headers);
-  const res = await fetch(path, opts);
+  const res = await fetch(resolveApiUrl(path), opts);
   if (res && (res.status === 401 || res.status === 429)) {
     // Clone-free peek: callers re-read json via res.clone() where available.
     const peek = res.clone && typeof res.clone === "function" ? res.clone() : res;
@@ -358,6 +425,19 @@ async function api(path, body) {
 
 async function doLogin(register) {
   els.loginError.hidden = true;
+  if (els.loginServerUrl && !els.loginServerWrap?.hidden) {
+    const rawSrv = els.loginServerUrl.value.trim().replace(/\/+$/, "");
+    if (rawSrv) {
+      if (!/^https?:\/\//i.test(rawSrv)) {
+        els.loginError.textContent = "服务器地址需以 https:// 或 http:// 开头";
+        els.loginError.hidden = false;
+        return;
+      }
+      try { localStorage.setItem("yoyo_server_url", rawSrv); } catch {}
+    } else if (!isNativeShellOrigin()) {
+      try { localStorage.removeItem("yoyo_server_url"); } catch {}
+    }
+  }
   const username = els.loginUsername.value.trim();
   const password = els.loginPassword.value;
   if (!username || !password) {
@@ -397,8 +477,7 @@ function enterApp() {
 // ---------------------------------------------------------------------------
 
 function connectWs() {
-  const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws/controller?token=${encodeURIComponent(state.token)}`);
+  const ws = new WebSocket(resolveWsControllerUrl(state.token));
   ws.binaryType = "arraybuffer"; // media frames arrive as ArrayBuffer, not Blob
   state.ws = ws;
 
@@ -2036,7 +2115,7 @@ els.btnLogout.addEventListener("click", async () => {
   // if the revoke call fails (offline) — the token must not linger.
   if (token) {
     try {
-      await fetch("/api/logout", {
+      await fetch(resolveApiUrl("/api/logout"), {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
         body: "{}",

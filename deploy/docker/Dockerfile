@@ -18,9 +18,7 @@ COPY package.json package-lock.json ./
 COPY packages/protocol/package.json packages/protocol/
 COPY packages/server/package.json packages/server/
 COPY packages/agent/package.json packages/agent/
-COPY apps/desktop-shell/package.json apps/desktop-shell/
-COPY apps/mobile-android/package.json apps/mobile-android/
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+RUN npm ci --omit=dev --ignore-scripts --workspaces=false && npm cache clean --force
 
 # --- Stage 2: runtime (non-root, read-only app tree) --------------------------
 FROM node:22-slim AS runtime
@@ -34,6 +32,10 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json package-lock.json ./
 COPY packages ./packages
 COPY apps ./apps
+RUN mkdir -p node_modules/@yoyoremote \
+ && ln -sfn /app/packages/protocol node_modules/@yoyoremote/protocol \
+ && ln -sfn /app/packages/server node_modules/@yoyoremote/server \
+ && ln -sfn /app/packages/agent node_modules/@yoyoremote/agent
 
 # Unprivileged service user owning only the data volume mount point.
 RUN groupadd --system yoyo && useradd --system --gid yoyo --no-create-home yoyo \

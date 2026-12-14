@@ -106,8 +106,14 @@
     });
   }
 
+  function resolveUrl(url) {
+    return (typeof window !== "undefined" && typeof window.__yoyoResolveApiUrl === "function")
+      ? window.__yoyoResolveApiUrl(url)
+      : url;
+  }
+
   function postJson(url, body, token) {
-    return fetch(url, {
+    return fetch(resolveUrl(url), {
       method: "POST",
       headers: authHeaders({ "Content-Type": "application/json" }, token),
       body: JSON.stringify(body || {}),
@@ -117,7 +123,7 @@
   }
 
   function getJson(url, token) {
-    return fetch(url, { headers: authHeaders({}, token) })
+    return fetch(resolveUrl(url), { headers: authHeaders({}, token) })
       .then(checkedJson)
       .catch(function () { return { ok: false }; });
   }

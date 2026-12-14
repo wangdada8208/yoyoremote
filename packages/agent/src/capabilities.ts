@@ -8,6 +8,8 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { join } from "node:path";
 import { cpus } from "node:os";
 import type { V8HostRuntimeSignals } from "./ability-map.ts";
 
@@ -115,8 +117,12 @@ function probeEncoders(ffmpeg: boolean): { list: Record<string, boolean>; prefer
 function detectWayland(): boolean {
   if (process.platform !== "linux") return false;
   if (process.env.WAYLAND_DISPLAY) return true;
+  // V13: argv-only loginctl probe — never `sh -c` with an interpolated
+  // $XDG_SESSION_ID. No usable session id => not Wayland (honest false).
+  const sessionId = process.env.XDG_SESSION_ID ?? "";
+  if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) return false;
   try {
-    const r = spawnSync("sh", ["-c", 'loginctl show-session "$XDG_SESSION_ID" -p Type --value 2>/dev/null'], {
+    const r = spawnSync("loginctl", ["show-session", sessionId, "-p", "Type", "--value"], {
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 1000,
     });
@@ -310,14 +316,39 @@ export function detectCapabilities(): HostCapabilities {
   };
 }
 
+/** Tool names we ever probe for: bare names only, no paths/metacharacters. */
+const TOOL_NAME_RE = /^[a-z0-9._-]+$/;
+
+/**
+ * PATH scan in JS (V13: never `sh -c "command -v ${cmd}"`, where an
+ * unvalidated name would be shell injection). Returns the resolved path
+ * or null. Win32 honours PATHEXT.
+ */
+export function findToolOnPath(cmd: string): string | null {
+  if (!TOOL_NAME_RE.test(cmd)) return null;
+  const isWin = process.platform === "win32";
+  const exts = isWin
+    ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+    : [""];
+  const dirs = (process.env.PATH ?? "").split(isWin ? ";" : ":");
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const cand = join(dir, cmd + ext.toLowerCase());
+      try {
+        accessSync(cand, constants.X_OK);
+        return cand;
+      } catch {
+        /* keep scanning */
+      }
+    }
+  }
+  return null;
+}
+
 /** Quick single-tool probe used elsewhere in the agent. */
 export function hasTool(cmd: string): boolean {
-  try {
-    const r = spawnSync("sh", ["-c", `command -v ${cmd}`], { stdio: ["ignore", "pipe", "ignore"], timeout: 1000 });
-    return r.status === 0 && (r.stdout?.toString("utf8") ?? "").trim().length > 0;
-  } catch {
-    return false;
-  }
+  return findToolOnPath(cmd) !== null;
 }
 
 /** Compact one-line digest for logs (avoid dumping the whole abilities map). */

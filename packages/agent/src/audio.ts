@@ -11,7 +11,9 @@
  * so end-to-end audio control & frame delivery work reliably everywhere.
  */
 
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { join } from "node:path";
 
 export interface AudioConfig {
   enabled: boolean;
@@ -31,16 +33,38 @@ export interface AudioFrame {
 /** One test packet: 8 B Opus-shaped header + silent PCM tail. */
 export const OPUS_TEST_PAYLOAD_SIZE = 240;
 
-function commandExists(cmd: string): boolean {
-  try {
-    const r = spawnSync("sh", ["-c", `command -v ${cmd}`], {
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 1000,
-    });
-    return r.status === 0 && (r.stdout?.toString("utf8") ?? "").trim().length > 0;
-  } catch {
-    return false;
+/** Tool names we ever probe for: bare names only, no paths/metacharacters. */
+const TOOL_NAME_RE = /^[a-z0-9._-]+$/;
+
+/**
+ * PATH scan in JS (V13: never `sh -c "command -v ${cmd}"`, where an
+ * unvalidated name would be shell injection). Returns the resolved path
+ * or null. Win32 honours PATHEXT.
+ */
+export function findToolOnPath(cmd: string): string | null {
+  if (!TOOL_NAME_RE.test(cmd)) return null;
+  const isWin = process.platform === "win32";
+  const exts = isWin
+    ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";").filter(Boolean)
+    : [""];
+  const dirs = (process.env.PATH ?? "").split(isWin ? ";" : ":");
+  for (const dir of dirs) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const cand = join(dir, cmd + ext.toLowerCase());
+      try {
+        accessSync(cand, constants.X_OK);
+        return cand;
+      } catch {
+        /* keep scanning */
+      }
+    }
   }
+  return null;
+}
+
+function commandExists(cmd: string): boolean {
+  return findToolOnPath(cmd) !== null;
 }
 
 export class AudioStreamer {

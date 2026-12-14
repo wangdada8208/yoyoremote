@@ -1,6 +1,12 @@
 node_modules/
 .data/
 packages/native-core/build/
+dist/
+apps/desktop-shell/runtime/
+apps/desktop-shell/dist/
+apps/mobile-android/www/
+apps/mobile-android/android/.gradle/
+apps/mobile-android/android/app/build/
 *.log
 .DS_Store
 shots/

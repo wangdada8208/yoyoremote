@@ -54,7 +54,8 @@ export interface InviteInfo {
 let seq = 0;
 
 export function newMemberId(): string {
-  return `m${++seq}_${Math.random().toString(36).slice(2, 8)}`;
+  // CSPRNG id (V13-11): keep the `m<seq>_<rand>` shape, drop Math.random.
+  return `m${++seq}_${randomBytes(4).toString("hex")}`;
 }
 
 export interface PendingConfirm {
@@ -320,12 +321,12 @@ export { RoomRegistry as RoomManager };
 // ---------------------------------------------------------------- helpers
 
 function wsId(ws: WebSocket): string {
-  // socket-unique key without importing symbols
-  return (ws as unknown as { __id?: string }).__id ?? ((ws as unknown as { __id: string }).__id = Math.random().toString(36).slice(2));
+  // socket-unique key without importing symbols (CSPRNG, V13-11)
+  return (ws as unknown as { __id?: string }).__id ?? ((ws as unknown as { __id: string }).__id = randomBytes(6).toString("hex"));
 }
 
 function randomId(): string {
-  return `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  return `r${Date.now().toString(36)}${randomBytes(6).toString("hex")}`;
 }
 
 function randomToken(): string {

@@ -110,6 +110,8 @@ let cachedAddon: MacOsAddon | null = null;
 
 export function macOsAddonPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
+  const envP = process.env.YOYO_NATIVE_DIR ? join(process.env.YOYO_NATIVE_DIR, "yoyo_macos.node") : null;
+  if (envP && existsSync(envP)) return envP;
   return join(here, "build", "yoyo_macos.node");
 }
 

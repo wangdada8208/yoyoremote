@@ -128,7 +128,6 @@ describe("v12 native macOS ObjC source structure", () => {
   it("privacy curtain is a capture-excluded NSWindow on the main thread", () => {
     for (const sym of [
       "NSWindow",
-      "NSBorderlessWindowMask",
       "NSScreenSaverWindowLevel",
       "setSharingType:NSWindowSharingNone",
       "NSWindowSharingNone",
@@ -137,6 +136,12 @@ describe("v12 native macOS ObjC source structure", () => {
     ]) {
       assert.ok(src.includes(sym), `missing ${sym}`);
     }
+    // The borderless style mask: current AppKit spelling is
+    // NSWindowStyleMaskBorderless; accept the legacy constant too.
+    assert.ok(
+      src.includes("NSWindowStyleMaskBorderless") || src.includes("NSBorderlessWindowMask"),
+      "missing NSWindowStyleMaskBorderless/NSBorderlessWindowMask",
+    );
   });
 
   it("host mute uses CoreAudio kAudioDevicePropertyMute with saved restore", () => {

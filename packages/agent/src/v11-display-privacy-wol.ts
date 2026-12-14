@@ -1701,10 +1701,6 @@ export class DisplayTopologyManager {
     this.events.push(`capture_window:${found.id}`);
     return { mode: this.captureMode, window: { ...found }, fallback: false };
   }
-  /** Alias. */
-  captureWindow(ref: string | X11Window): Promise<{ mode: CaptureModeValue; window: X11Window | null; fallback: boolean }> {
-    return this.setWindowCapture(ref);
-  }
 
   clearWindowCapture(): CaptureModeValue {
     this.captureMode = "DESKTOP";

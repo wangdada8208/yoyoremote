@@ -598,7 +598,7 @@ describe("HardenedHostBridgeV11 strict origin allowlist & error codes", () => {
     bridge.onEvent("theme_changed", (d: unknown) => receivedEvents.push(d));
     emitIncoming("https://host.yoyo.local", { method: "dispatch", event: "theme_changed", data: { dark: true } });
     assert.deepEqual(receivedEvents, [{ dark: true }]);
-    assert.ok(dispatchedCustomEvents.includes("uuyc_theme_changed"));
+    assert.ok(dispatchedCustomEvents.includes("yoyo_theme_changed"));
 
     // 5. Ready timeout -> code -1
     const waitP = bridge.waitReady(500);

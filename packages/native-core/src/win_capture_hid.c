@@ -419,14 +419,24 @@ static bool gdi_grab(CaptureCtx *ctx, unsigned char *rgba_out) {
         return false;
     }
     /* Read pixels back with a real GetDIBits call (top-down BGRA), then
-     * convert to tight RGBA. GetDIBits on the memory DC validates the
-     * DIB section blit and materializes the bits for the copy below. */
-    int lines = GetDIBits(ctx->mem_dc, ctx->dib, 0, (UINT)ctx->height,
-                          ctx->dib_bits, NULL, DIB_RGB_COLORS);
-    if (lines != ctx->height) return false;
+     * convert to tight RGBA. Passing a populated BITMAPINFO avoids a NULL
+     * deref (0xC0000005) inside GDI when DXGI times out and falls back. */
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = ctx->width;
+    bi.bmiHeader.biHeight = -ctx->height; /* top-down */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
     unsigned char *tmp = (unsigned char *)malloc((size_t)ctx->width * (size_t)ctx->height * 4u);
     if (!tmp) return false;
-    memcpy(tmp, ctx->dib_bits, (size_t)ctx->width * (size_t)ctx->height * 4u);
+    int lines = GetDIBits(ctx->mem_dc, ctx->dib, 0, (UINT)ctx->height,
+                          tmp, &bi, DIB_RGB_COLORS);
+    if (lines != ctx->height) {
+        free(tmp);
+        return false;
+    }
     bgra_to_rgba(tmp, ctx->width * 4, ctx->width, ctx->height, rgba_out);
     free(tmp);
     return true;

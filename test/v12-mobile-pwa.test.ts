@@ -121,7 +121,7 @@ describe("v12 Capacitor Android wrapper config", () => {
     const pkg = readJson(PKG);
     assert.equal(pkg.name, "@yoyoremote/mobile-android");
     assert.equal(pkg.private, true);
-    assert.match(pkg.version, /^12\./);
+    assert.match(pkg.version, /^1[23]\./);
     assert.ok(pkg.dependencies?.["@capacitor/android"]);
     assert.ok(pkg.dependencies?.["@capacitor/core"]);
     assert.ok(pkg.devDependencies?.["@capacitor/cli"]);

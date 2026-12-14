@@ -1,0 +1,65 @@
+# =============================================================================
+# YoYoRemote v13 — Caddy reverse proxy (auto-TLS via ACME)
+#
+# DOMAIN comes from the environment (docker-compose passes deploy/env/.env).
+# For bare-metal installs, replace {$DOMAIN} with your literal hostname.
+#
+# Security posture:
+#  - HTTP -> HTTPS redirect, modern TLS, HSTS, and hardening headers.
+#  - WebSocket upgrade is passed through untouched (Caddy reverse_proxy
+#    handles Upgrade headers; keep default streaming — frames are latency
+#    sensitive).
+#  - /metrics and /api/metrics are restricted to loopback + private
+#    (Docker bridge) sources; public scrapers never reach them. The v13 ops
+#    handler additionally supports Bearer YOYO_METRICS_TOKEN.
+# =============================================================================
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
+		-Server "yoyo"
+	}
+
+	@metricsInternal path /metrics /api/metrics
+	@privateSrc remote_ip 127.0.0.1/32 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 ::1/128
+
+	# --- Metrics: internal network only -------------------------------------
+	handle @metricsInternal {
+		handle @privateSrc {
+			reverse_proxy server:8787
+		}
+		respond 403 "forbidden\n"
+	}
+
+	# --- Health probes (safe to expose) --------------------------------------
+	handle_path /healthz* {
+		reverse_proxy server:8787
+	}
+	handle_path /readyz* {
+		reverse_proxy server:8787
+	}
+	handle_path /api/health* {
+		reverse_proxy server:8787
+	}
+
+	# --- Everything else: app + WebSocket upgrade ----------------------------
+	handle {
+		reverse_proxy server:8787
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
+
+# Bare HTTP listener kept for ACME challenges + the redirect; never serve app.
+http://{$DOMAIN} {
+	respond 308 https://{$DOMAIN}{uri}
+}

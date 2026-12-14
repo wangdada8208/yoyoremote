@@ -1,0 +1,29 @@
+# Placement
+# =============================================================================
+# YoYoRemote v13 — Prometheus scrape configuration
+#
+# Used by the `observability` profile in
+# deploy/docker/docker-compose.yml. Scrapes the internal Docker network only
+# (the server port is never published). If YOYO_METRICS_TOKEN is set,
+# uncomment the authorization block with the same value.
+# =============================================================================
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "yoyoremote"
+    metrics_path: /metrics
+    # authorization:
+    #   type: Bearer
+    #   credentials: "<YOYO_METRICS_TOKEN>"
+    static_configs:
+      - targets: ["server:8787"]
+
+  - job_name: "yoyoremote-legacy"
+    metrics_path: /api/metrics
+    params:
+      format: ["prometheus"]
+    static_configs:
+      - targets: ["server:8787"]

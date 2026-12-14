@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "description": "YoYoRemote standalone cross-platform native desktop app shell (Electron): tray, deep links, embedded agent/server lifecycle, multi-monitor popouts.",
+  "homepage": "https://yoyoremote.example.org",
+  "author": "YoYoRemote contributors <maintainers@yoyoremote.example.org>",
   "main": "main.cjs",
   "license": "MIT",
   "engines": {
@@ -10,6 +12,9 @@
   },
   "scripts": {
     "start": "electron .",
+    "smoke": "electron . --smoke",
+    "bundle:runtime": "node ../../scripts/bundle-runtime.mjs",
+    "gen:icons": "node ../../scripts/gen-icons.mjs",
     "test": "node --test ../../test/v12-desktop-shell.test.ts",
     "pack": "electron-builder --config electron-builder.yml --dir",
     "dist": "electron-builder --config electron-builder.yml --publish never",
@@ -18,7 +23,9 @@
     "dist:linux": "electron-builder --config electron-builder.yml --publish never --linux --x64"
   },
   "devDependencies": {
-    "electron": "^36.4.0",
-    "electron-builder": "^26.0.12"
+    "electron": "36.9.5",
+    "electron-builder": "^26.0.12",
+    "electron-updater": "^6.3.9",
+    "esbuild": "^0.25.0"
   }
 }

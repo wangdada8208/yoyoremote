@@ -1,7 +1,7 @@
 {
   "name": "YoYoRemote — 开源高速远程桌面",
   "short_name": "YoYoRemote",
-  "description": "YoYoRemote v6 — 基于 UU 远程技术方案实现的开源高速远程桌面控制器。零知识 E2EE、脏矩形极速串流、UU Remote 4.50 同级玻璃拟态操控体验。",
+  "description": "YoYoRemote — 开源高速远程桌面控制器。零知识 E2EE、脏矩形极速串流、玻璃拟态操控体验。",
   "id": "/",
   "start_url": "/",
   "scope": "/",

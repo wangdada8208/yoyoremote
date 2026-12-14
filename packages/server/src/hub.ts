@@ -77,6 +77,7 @@ import {
 } from "@yoyoremote/protocol";
 import { TurnCredentialBroker, IceTopologyRouter } from "./v9-ice-turn.ts";
 import { createHash, randomBytes } from "node:crypto";
+import { LoginLockout, WsRateGuard } from "./v13-security.ts";
 
 interface ControllerState {
   username: string;
@@ -90,10 +91,86 @@ type RoleSocket = WebSocket & {
   __role?: "agent" | "controller";
   __device?: DeviceRecord;
   __socketId?: string;
+  __ip?: string;
+  __guardKey?: string;
+  __trackedIp?: string;
+  __opsTracked?: boolean;
+  __guardTripped?: boolean;
+  __closeHandled?: boolean;
 };
 
 const BACKPRESSURE_BYTES = 2 * 1024 * 1024; // 2 MiB bufferedAmount threshold
 const STATS_INTERVAL_MS = 1000;
+
+/** V13-15: ws `maxPayload` bound (larger of the text/binary caps; text cap enforced per-frame via WsRateGuard.checkFrameSize). */
+export const WS_MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+export const WS_MAX_TEXT_BYTES = 2 * 1024 * 1024;
+export const WS_MAX_BINARY_BYTES = 8 * 1024 * 1024;
+
+/** Minimal structural view of v13-ops `Ops` / `metrics.yoyo` used by attachOps (all hooks optional). */
+export interface HubOpsMetrics {
+  wsOpened?: (role?: string) => void;
+  wsClosed?: (role?: string) => void;
+  frameRelayed?: (bytes: number, labels?: Record<string, string>) => void;
+  authFailure?: (kind?: string) => void;
+  setDevicesOnline?: (n: number) => void;
+  setSessionsActive?: (n: number) => void;
+}
+
+export interface HubOpsLog {
+  info?: (...args: unknown[]) => void;
+  warn?: (...args: unknown[]) => void;
+  error?: (...args: unknown[]) => void;
+  debug?: (...args: unknown[]) => void;
+}
+
+export interface HubOps {
+  metrics?: { yoyo?: HubOpsMetrics } | HubOpsMetrics;
+  log?: HubOpsLog;
+  logger?: HubOpsLog;
+  /** Graceful-shutdown coordinator (v13-ops `ops.shutdown`); used to track sockets for the 1012 drain. */
+  shutdown?: { trackSocket?: (ws: never, role?: string) => unknown };
+}
+
+/** V13-13: read-only types a view-only (viewer) session may still use. */
+const VIEW_ONLY_READ_ONLY_TYPES = new Set<string>([
+  "session.window.list",
+  "session.window.list.res",
+  "media.qos.stats",
+]);
+
+/** V13-13: mutating v11/v12 controller->agent types blocked for viewer-role sessions. */
+function isViewOnlyMutatingType(type: string): boolean {
+  if (VIEW_ONLY_READ_ONLY_TYPES.has(type)) return false;
+  return (
+    type === "host.power.action" ||
+    type === "host.wol.send" ||
+    type === "privacy.curtain.set" ||
+    type === "session.window.capture" ||
+    type === "keymap.vkplan.sync" ||
+    type.startsWith("input.") ||
+    type.startsWith("display.") ||
+    type.startsWith("audio.") ||
+    type.startsWith("clip.") ||
+    type.startsWith("file.") ||
+    type.startsWith("media.")
+  );
+}
+
+/** Byte length of a ws `data` payload (Buffer / ArrayBuffer / Buffer[] / string). */
+function frameByteLength(data: unknown): number {
+  if (Buffer.isBuffer(data)) return data.length;
+  if (data instanceof ArrayBuffer) return data.byteLength;
+  if (Array.isArray(data)) return data.reduce<number>((n, part) => n + frameByteLength(part), 0);
+  if (typeof data === "string") return Buffer.byteLength(data);
+  return 0;
+}
+
+function wsMaxConnectionsPerIp(): number {
+  const raw = process.env.YOYO_WS_MAX_CONNECTIONS_PER_IP?.trim();
+  const n = raw ? Number(raw) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : 32;
+}
 
 /** v2+v3 controller -> agent messages that mutate host state (controller-only). */
 const CONTROLLER_ONLY_V2 = new Set<string>([
@@ -143,6 +220,14 @@ export interface HubV8Options {
   fleetWall?: FleetWallEngine;
   /** v9 ICE/TURN engines + broker configuration (all optional). */
   v9?: HubV9Options;
+  /** V13-06: shared login lockout (defaults to a hub-owned instance, exposed as `hub.loginLockout`). */
+  loginLockout?: LoginLockout;
+  /** V13-15: per-socket WS frame/rate guard (defaults constructed with the per-IP connection cap). */
+  wsRateGuard?: WsRateGuard;
+  /** Max simultaneous WS connections per IP for the default guard. Default 32 (env YOYO_WS_MAX_CONNECTIONS_PER_IP). */
+  maxConnectionsPerIp?: number;
+  /** v13 ops handle (see attachOps); may also be attached later via hub.attachOps(ops). */
+  ops?: HubOps;
 }
 
 /** v9 ICE/TURN engines accepted by the hub (all default-constructed). */
@@ -322,6 +407,23 @@ export class RelayHub {
   readonly iceRouter: IceTopologyRouter;
   /** Alias matching the brief name for the ICE/TURN pair. */
   readonly iceTurn: { broker: TurnCredentialBroker; router: IceTopologyRouter };
+  /** V13-06: shared per-user/per-IP login lockout (agent hello; index.ts REST login reuses this instance). */
+  readonly loginLockout: LoginLockout;
+  /** V13-15: per-socket WS frame-size/rate guard + per-IP connection cap. */
+  readonly wsRateGuard: WsRateGuard;
+  /**
+   * V13-15 binary tier: media/file binary frames keep the size cap but get a
+   * high rate budget (live sessions legitimately exceed the text budget:
+   * 60fps video + 50/s audio alone is >600 frames/10s). Text/control frames
+   * use wsRateGuard's default budget above.
+   */
+  private readonly wsBinaryRateGuard = new WsRateGuard({
+    maxTextBytes: WS_MAX_BINARY_BYTES,
+    maxBinaryBytes: WS_MAX_BINARY_BYTES,
+    maxMessagesPerWindow: 20_000,
+  });
+  /** v13 ops handle attached via attachOps() (null until attached). */
+  private opsHandle: HubOps | null = null;
   /** v9 latest host.* telemetry per deviceId (agent-originated). */
   private hostServiceStatus = new Map<string, Record<string, unknown>>();
   private hostDriverStatus = new Map<string, Record<string, unknown>>();
@@ -409,6 +511,15 @@ export class RelayHub {
         probeNodeId: defaultProbeNodeId,
       });
     this.iceTurn = { broker: this.turnBroker, router: this.iceRouter };
+    this.loginLockout = v8Opts.loginLockout ?? new LoginLockout();
+    this.wsRateGuard =
+      v8Opts.wsRateGuard ??
+      new WsRateGuard({
+        maxTextBytes: WS_MAX_TEXT_BYTES,
+        maxBinaryBytes: WS_MAX_BINARY_BYTES,
+        maxConnectionsPerIp: v8Opts.maxConnectionsPerIp ?? wsMaxConnectionsPerIp(),
+      });
+    if (v8Opts.ops) this.opsHandle = v8Opts.ops;
     // Relay callbacks fan rtc.* out by room membership (sender role resolved
     // at dispatch time; see onV9Message). Callbacks alone are insufficient
     // without sender context, so dispatch routes directly and also uses
@@ -421,7 +532,7 @@ export class RelayHub {
       failover: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "both"),
       stats: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "controller"),
     });
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
 
     server.on("upgrade", (req, socket, head) => {
       const { pathname } = new URL(req.url ?? "/", "http://localhost");
@@ -436,9 +547,52 @@ export class RelayHub {
       });
     });
 
-    this.wss.on("connection", (ws) => {
+    this.wss.on("connection", (ws, req) => {
       const sock = ws as RoleSocket;
+      const remote = (req as { socket?: { remoteAddress?: string } } | undefined)?.socket?.remoteAddress ?? "unknown";
+      const ip = remote.startsWith("::ffff:") ? remote.slice("::ffff:".length) : remote;
+      sock.__ip = ip;
+      sock.__guardKey = sock.__socketId ?? `sock-${Math.random().toString(36).slice(2, 12)}`;
+      // V13-15: per-IP connection cap (released in onClose).
+      if (!this.wsRateGuard.trackConnection(ip)) {
+        this.logOps("warn", "ws connection rejected: per-IP cap", { ip, role: sock.__role ?? "unknown" });
+        try {
+          ws.close(1013, "too many connections");
+        } catch {}
+        return;
+      }
+      sock.__trackedIp = ip;
+      // Ops graceful-shutdown tracking (1012 drain). trackSocket also fires
+      // wsOpened metrics, so skip noteWsOpened when it took over.
+      this.trackOpsSocket(sock);
+      if (!sock.__opsTracked) this.noteWsOpened(sock.__role ?? "unknown");
       ws.on("message", (data, isBinary) => {
+        const byteLength = frameByteLength(data);
+        // V13-15: frame-size ceiling BEFORE any parsing (text bound 2 MiB,
+        // binary bound 8 MiB; ws maxPayload above is the larger bound).
+        if (!this.wsRateGuard.checkFrameSize(byteLength, isBinary)) {
+          if (!sock.__guardTripped) {
+            sock.__guardTripped = true;
+            this.logOps("warn", "ws frame too large", { ip: sock.__ip, role: sock.__role ?? "unknown", bytes: byteLength, binary: isBinary });
+          }
+          try {
+            ws.close(1008, "frame too large");
+          } catch {}
+          return;
+        }
+        const verdict = isBinary
+          ? this.wsBinaryRateGuard.accept(`${sock.__guardKey ?? "unknown"}:bin`, byteLength, true)
+          : this.wsRateGuard.accept(sock.__guardKey ?? "unknown", byteLength, isBinary);
+        if (!verdict.allowed) {
+          if (!sock.__guardTripped) {
+            sock.__guardTripped = true;
+            this.logOps("warn", "ws rate limited", { ip: sock.__ip, role: sock.__role ?? "unknown", reason: verdict.reason ?? "rate-limited" });
+          }
+          try {
+            ws.close(verdict.reason === "too-large" ? 1008 : 1013, verdict.reason === "too-large" ? "frame too large" : "rate limited");
+          } catch {}
+          return;
+        }
         try {
           if (isBinary) {
             this.onBinaryFrame(sock, data as Buffer);
@@ -460,17 +614,154 @@ export class RelayHub {
     statsTimer.unref?.();
   }
 
+  // --- v13 ops wiring -------------------------------------------------------
+
+  /** Ops handle attached via attachOps() (null until then). */
+  get ops(): HubOps | null {
+    return this.opsHandle;
+  }
+
+  /**
+   * Attach the v13 ops handle (`createOps()` in v13-ops.ts, or any structural
+   * equivalent). All hooks are optional-chained / try-caught: the hub keeps
+   * working with no ops attached, and metrics/logging can never crash it.
+   */
+  attachOps(ops?: HubOps | null): void {
+    this.opsHandle = ops ?? null;
+    if (this.opsHandle) {
+      // Track sockets accepted before attachOps ran (late attach) so the
+      // shutdown drain sees them too.
+      try {
+        for (const client of this.wss.clients) this.trackOpsSocket(client as RoleSocket);
+      } catch {}
+      this.syncOpsGauges();
+      this.logOps("info", "hub ops attached", {});
+    }
+  }
+
+  /** Register a socket with ops.shutdown (for the 1012 drain); no-op without it. */
+  private trackOpsSocket(sock: RoleSocket): void {
+    if (sock.__opsTracked) return;
+    const shutdown = this.opsHandle?.shutdown;
+    if (!shutdown || typeof shutdown.trackSocket !== "function") return;
+    try {
+      shutdown.trackSocket(sock as never, sock.__role ?? "unknown");
+      sock.__opsTracked = true;
+    } catch {}
+  }
+
+  private yoyoMetrics(): HubOpsMetrics | null {
+    const metrics = this.opsHandle?.metrics as (HubOpsMetrics & { yoyo?: HubOpsMetrics }) | undefined;
+    if (!metrics) return null;
+    return metrics.yoyo ?? metrics;
+  }
+
+  private logOps(level: "info" | "warn" | "error" | "debug", msg: string, fields: Record<string, unknown>): void {
+    try {
+      const log = this.opsHandle?.log ?? this.opsHandle?.logger;
+      log?.[level]?.(msg, fields);
+    } catch {}
+  }
+
+  private noteWsOpened(role: string): void {
+    try {
+      this.yoyoMetrics()?.wsOpened?.(role);
+    } catch {}
+  }
+
+  private noteWsClosed(role: string): void {
+    try {
+      this.yoyoMetrics()?.wsClosed?.(role);
+    } catch {}
+  }
+
+  private noteFrameRelayed(bytes: number): void {
+    try {
+      this.yoyoMetrics()?.frameRelayed?.(bytes);
+    } catch {}
+  }
+
+  private noteAuthFailure(kind: string): void {
+    try {
+      this.yoyoMetrics()?.authFailure?.(kind);
+    } catch {}
+  }
+
+  private syncOpsGauges(): void {
+    try {
+      this.yoyoMetrics()?.setDevicesOnline?.(this.agents.size);
+    } catch {}
+    try {
+      this.yoyoMetrics()?.setSessionsActive?.(this.rooms.countRooms());
+    } catch {}
+  }
+
+  /** True when a controller socket is authenticated (login, guest invite, or assist ticket). */
+  private isControllerAuthenticated(ws: RoleSocket): boolean {
+    return this.controllers.has(ws) || this.assistGuestTickets.has(ws);
+  }
+
+  /** V13-13: whether this sender is view-only for `room` (see guide in onControllerV11Message). */
+  private isViewOnlySender(ws: RoleSocket, room: Room): boolean {
+    const ticketId = this.assistGuestTickets.get(ws);
+    if (ticketId) return !this.guestAssist.canGuestInput(ticketId);
+    const member = this.rooms.memberOf(room, ws);
+    if (!member || member.role === "viewer") return true;
+    const state = this.controllers.get(ws);
+    if (!state) return true;
+    const dev = this.store.getDeviceById(room.deviceId);
+    const owner = dev?.ownerId ?? room.owner;
+    if (state.username === owner) return false;
+    return !this.hasShareActionPermission(room.deviceId, state.username, "canInput");
+  }
+
   // --- agent side ---------------------------------------------------------
 
   private onAgentMessage(ws: RoleSocket, msg: AgentMessage) {
+    // V13-10 (agent side): hard auth gate — nothing except hello/ping is
+    // processed before a successful hello sets __device.
+    const agentMsgType = String((msg as { type?: unknown }).type ?? "");
+    if (agentMsgType === "ping") {
+      this.send(ws, { v: 1, type: "pong" });
+      return;
+    }
+    if (agentMsgType !== "hello" && !ws.__device) {
+      this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+      return;
+    }
     switch (msg.type) {
       case "hello": {
+        const helloUsername = typeof msg.username === "string" ? msg.username : "";
+        const helloIp = ws.__ip ?? "unknown";
+        // V13-06: per-user + per-IP brute-force lockout on agent hello.
+        const lockCheck = this.loginLockout.check(helloUsername, helloIp);
+        if (!lockCheck.allowed) {
+          this.noteAuthFailure("agent_lockout");
+          this.logOps("warn", "agent hello locked out", { username: helloUsername, ip: helloIp, retryAfterMs: lockCheck.retryAfterMs });
+          this.send(ws, { v: 1, type: "auth.fail", reason: "登录失败次数过多，请稍后再试", retryAfterMs: lockCheck.retryAfterMs });
+          ws.close(4001, "auth failed");
+          return;
+        }
+        // V13-06: demo/default agent credentials (agent CLI defaults alice/secret)
+        // are refused unless the operator explicitly opts in.
+        if (helloUsername === "alice" && msg.password === "secret" && process.env.YOYO_ALLOW_DEFAULT_AGENT !== "1") {
+          this.loginLockout.recordFailure(helloUsername, helloIp);
+          this.noteAuthFailure("default_agent");
+          this.logOps("warn", "agent hello rejected default credentials", { username: helloUsername, ip: helloIp });
+          this.send(ws, { v: 1, type: "auth.fail", reason: "默认代理凭据不被允许，请设置强密码" });
+          ws.close(4001, "auth failed");
+          return;
+        }
         const account = this.store.verifyAccount(msg.username, msg.password);
         if (!account) {
+          this.loginLockout.recordFailure(helloUsername, helloIp);
+          this.noteAuthFailure("agent");
+          this.logOps("warn", "agent hello failed", { username: helloUsername, ip: helloIp });
           this.send(ws, { v: 1, type: "auth.fail", reason: "用户名或密码错误" });
           ws.close(4001, "auth failed");
           return;
         }
+        this.loginLockout.recordSuccess(helloUsername, helloIp);
         const device = this.store.registerDevice(account.username, msg.deviceName, msg.os, {
           mac: typeof msg.mac === "string" ? msg.mac : undefined,
         });
@@ -500,6 +791,8 @@ export class RelayHub {
           pairingCode: device.pairingCode,
         });
         this.broadcastDeviceStatus(device);
+        this.syncOpsGauges();
+        this.logOps("info", "agent online", { deviceId: device.id, username: account.username });
         console.log(`[hub] agent online: ${device.name} (${device.id.slice(0, 8)}) code=${device.pairingCode}`);
         break;
       }
@@ -576,10 +869,28 @@ export class RelayHub {
 
   private onControllerMessage(ws: RoleSocket, msg: ControllerMessage) {
     const state = this.controllers.get(ws);
+    // V13-10: hard auth gate at the top of dispatch. Unauthenticated sockets
+    // may only reach the credential-presenting entry points (login token,
+    // guest invite, assist code/PIN/invite — each verified by its own
+    // handler) and ping; everything else (including the V2/V8 fallthroughs
+    // below) requires login state or a live guest ticket bound to this socket.
+    const controllerMsgType = String((msg as { type?: unknown }).type ?? "");
+    if (controllerMsgType === "ping") {
+      this.send(ws, { v: 1, type: "pong" });
+      return;
+    }
+    const isAuthEntryPoint =
+      controllerMsgType === "login" || controllerMsgType === "guest.join" || controllerMsgType === "assist.join";
+    if (!isAuthEntryPoint && !state && !this.assistGuestTickets.has(ws)) {
+      this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+      return;
+    }
     switch (msg.type) {
       case "login": {
         const username = this.auth.resolve(msg.token);
         if (!username) {
+          this.noteAuthFailure("login");
+          this.logOps("warn", "controller login failed", { ip: ws.__ip ?? "unknown" });
           this.send(ws, { v: 1, type: "auth.fail", reason: "token 无效或已过期" });
           ws.close(4001, "auth failed");
           return;
@@ -735,6 +1046,11 @@ export class RelayHub {
   private onV2Message(ws: RoleSocket, msg: Record<string, unknown>) {
     const type = String(msg.type ?? "");
     const state = this.controllers.get(ws);
+    // V13-10 defense in depth: the V2 fallthrough must not process
+    // unauthenticated sockets (guest.join is the invite-presenting entry).
+    if (type !== "guest.join" && !this.isControllerAuthenticated(ws)) {
+      return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+    }
     const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : state?.roomId ?? "";
     const room = roomId ? this.rooms.get(roomId) : null;
 
@@ -746,6 +1062,16 @@ export class RelayHub {
         const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room?.deviceId;
         if (!deviceId) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "缺少目标设备" });
+        }
+        // V13-09: only the device owner may mint guest invites (mirrors REST).
+        const guestDevice = this.store.getDeviceById(deviceId);
+        if (!guestDevice) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "设备不存在" });
+        }
+        if (guestDevice.ownerId !== state.username) {
+          this.store.audit("guest.create.denied", state.username, { deviceId });
+          this.logOps("warn", "guest.create denied for non-owner", { username: state.username, deviceId });
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "仅设备所有者可创建访客邀请" });
         }
         const inv = this.store.createGuestInvite(deviceId, state.username, {
           requiresConfirmation: Boolean(msg.confirmRequired),
@@ -805,7 +1131,7 @@ export class RelayHub {
       }
 
       case "room.confirm.reply": {
-        this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined);
+        this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined, ws);
         return;
       }
 
@@ -1054,7 +1380,7 @@ export class RelayHub {
       return;
     }
     if (type === "room.confirm.reply") {
-      this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined);
+      this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined, ws);
       return;
     }
     // v7 device-scoped telemetry & update status (works even when no room is active)
@@ -1088,7 +1414,37 @@ export class RelayHub {
     this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
   }
 
-  private handleConfirmReply(guestId: string, approved: boolean, reason?: string) {
+  private handleConfirmReply(guestId: string, approved: boolean, reason?: string, sender?: RoleSocket) {
+    // V13-08: only the room's agent socket or the device owner may resolve a
+    // confirm; a guest can never approve itself (or another guest). Peek
+    // first so a denied attempt does not consume the pending request.
+    const peek = this.rooms.getConfirm(guestId);
+    if (!peek) return;
+    const peekRoom = this.rooms.get(peek.roomId);
+    const parkedPeek = this.pendingGuestSockets.get(guestId);
+    const peekDevice = peekRoom ? this.store.getDeviceById(peekRoom.deviceId) : null;
+    const ownerName = peekDevice?.ownerId ?? peekRoom?.owner ?? "";
+    const senderState = sender ? this.controllers.get(sender) : undefined;
+    const isAgentSender = !!(
+      sender &&
+      peekRoom &&
+      (peekRoom.agent === sender ||
+        (sender.__device?.id === peekRoom.deviceId && this.agents.get(peekRoom.deviceId) === sender))
+    );
+    const isOwnerSender = !!(senderState && ownerName && senderState.username === ownerName);
+    const isSelfApproval = !!(sender && parkedPeek && parkedPeek.ws === sender);
+    if (!sender || isSelfApproval || (!isAgentSender && !isOwnerSender)) {
+      if (sender) {
+        this.send(sender, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "无权确认访客请求" });
+      }
+      this.store.audit(
+        "room.confirm.reply.denied",
+        senderState?.username ?? (sender?.__device ? `agent:${sender.__device.id}` : "-"),
+        { deviceId: peekRoom?.deviceId, detail: `guestId=${guestId}` },
+      );
+      this.logOps("warn", "room.confirm.reply denied", { guestId, roomId: peek.roomId });
+      return;
+    }
     const req = this.rooms.resolveConfirm(guestId);
     if (!req) return;
     const room = this.rooms.get(req.roomId);
@@ -1147,6 +1503,8 @@ export class RelayHub {
       const allowedTypes = new Set<number>([FrameType.FILE_CHUNK, FrameType.TUNNEL_DATA]);
       if (isV8ControllerToAgent) allowedTypes.add(header.type);
       if (!allowedTypes.has(header.type)) return;
+      // V13-10: unauthenticated controller sockets must not relay binary either.
+      if (!this.isControllerAuthenticated(ws)) return;
       const state = this.controllers.get(ws);
       const keyed = this.roomByFrameHash(header.roomId);
       const room = keyed ?? (state?.roomId ? this.rooms.get(state.roomId) : null);
@@ -1169,6 +1527,7 @@ export class RelayHub {
       room.agent.send(buf, { binary: true });
       this.stats.bytes += buf.length;
       this.stats.frames++;
+      this.noteFrameRelayed(buf.length);
       if (header.type === FrameType.TUNNEL_DATA) {
         this.tunnelBytes += buf.length;
         this.tunnelFrames++;
@@ -1204,6 +1563,7 @@ export class RelayHub {
 
     this.stats.bytes += buf.length;
     this.stats.frames++;
+    this.noteFrameRelayed(buf.length);
     if (isTunnel) {
       this.tunnelBytes += buf.length;
       this.tunnelFrames++;
@@ -1244,6 +1604,9 @@ export class RelayHub {
     this.stats.totalFrames += this.stats.frames;
     this.stats.bytes = 0;
     this.stats.frames = 0;
+    // Periodic gauge refresh so devicesOnline/sessionsActive track room churn
+    // that happens outside hello/close (joins, ends, takeovers).
+    this.syncOpsGauges();
   }
 
   getAgentHealth(deviceId: string): AgentHealthMsg | null {
@@ -1506,6 +1869,19 @@ export class RelayHub {
   }
 
   private onClose(sock: RoleSocket) {
+    // V13-15 + ops: release the per-IP slot and guard state exactly once
+    // (ws fires both "error" and "close" for a dying socket).
+    if (sock.__closeHandled) return;
+    sock.__closeHandled = true;
+    if (sock.__trackedIp) {
+      this.wsRateGuard.releaseConnection(sock.__trackedIp);
+      sock.__trackedIp = undefined;
+    }
+    if (sock.__guardKey) this.wsRateGuard.forgetSocket(sock.__guardKey);
+    if (sock.__guardKey) this.wsBinaryRateGuard.forgetSocket(`${sock.__guardKey}:bin`);
+    // If ops.shutdown tracked this socket it fires wsClosed on untrack;
+    // only count here when it did not.
+    if (!sock.__opsTracked) this.noteWsClosed(sock.__role ?? "unknown");
     // Clean up any pending guest request held by this socket.
     for (const [gid, entry] of this.pendingGuestSockets) {
       if (entry.ws === sock) this.pendingGuestSockets.delete(gid);
@@ -1532,6 +1908,7 @@ export class RelayHub {
       for (const r of affected) {
         if (this.rooms.get(r.id)) this.broadcastMembers(r);
       }
+      this.syncOpsGauges();
       return;
     }
     const device = sock.__device;
@@ -1544,6 +1921,7 @@ export class RelayHub {
       this.rooms.detachAgent(sock);
       console.log(`[hub] agent offline: ${device.name}`);
     }
+    this.syncOpsGauges();
   }
 
   // --- v8 routing (Wave 2C): assist.* / app.* / fleet.* / relay / rekey ---
@@ -1863,10 +2241,6 @@ export class RelayHub {
 
   private onControllerV11Message(ws: RoleSocket, msg: Record<string, unknown>) {
     const type = String(msg.type ?? "");
-    if (!isV11ControlMessage(msg)) {
-      this.v8Error(ws, ErrorCodes.BAD_REQUEST, `invalid ${type}`);
-      return;
-    }
     if (!V11_CONTROLLER_TO_AGENT_TYPES.has(type) && !V11_BIDIRECTIONAL_TYPES.has(type)) return; // agent-only report from a controller: drop
     const state = this.controllers.get(ws) ?? null;
     if (!state) {
@@ -1880,6 +2254,22 @@ export class RelayHub {
     }
     if (!this.rooms.memberOf(room, ws)) {
       this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
+      return;
+    }
+    // V13-13: viewer-role (view-only) sessions must not relay mutating
+    // v11/v12 types to the agent; read-only types (session.window.list,
+    // media.qos.stats) still pass. Checked BEFORE payload validation so a
+    // viewer probe always gets the structured VIEW_ONLY error (and never a
+    // validation oracle). The sender gets code VIEW_ONLY. Agent->controller
+    // reports (e.g. media.qos.stats receive) are unaffected — this gate is
+    // controller->agent only.
+    if (isViewOnlyMutatingType(type) && this.isViewOnlySender(ws, room)) {
+      this.send(ws, { v: 1, type: "error", code: "VIEW_ONLY", error: "VIEW_ONLY", message: "当前为观看模式，无法执行该操作" });
+      this.logOps("warn", "view-only sender blocked", { type, roomId: room.id, username: state.username });
+      return;
+    }
+    if (!isV11ControlMessage(msg)) {
+      this.v8Error(ws, ErrorCodes.BAD_REQUEST, `invalid ${type}`);
       return;
     }
     if (room.agent && room.agent !== ws && this.isOpen(room.agent)) {
@@ -2106,6 +2496,21 @@ export class RelayHub {
     const body = msg as unknown as { requestId?: string; guestId?: string; roomId?: string; approved?: boolean; mode?: string; reason?: string };
     const room = fromAgent ?? (typeof body.roomId === "string" ? this.rooms.get(body.roomId) : null);
     if (!room) return;
+    // V13-08 (assist twin): only the room's agent socket or the device owner
+    // may confirm/deny a pending assist guest — never the guest itself.
+    const isAgentSender = ws.__role === "agent" && room.agent === ws;
+    let isOwnerSender = false;
+    if (ws.__role !== "agent") {
+      const senderState = this.controllers.get(ws);
+      const senderDevice = this.store.getDeviceById(room.deviceId);
+      const ownerName = senderDevice?.ownerId ?? room.owner;
+      isOwnerSender = !!senderState && senderState.username === ownerName;
+    }
+    if (!isAgentSender && !isOwnerSender) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权确认协助请求");
+      this.logOps("warn", "assist.confirm denied", { roomId: room.id, role: ws.__role ?? "unknown" });
+      return;
+    }
     // Accept either pending requestId (engine) or legacy guestId (room.confirm).
     let requestId = typeof body.requestId === "string" ? body.requestId : "";
     if (!requestId) {
@@ -2310,6 +2715,12 @@ export class RelayHub {
   private onV8Message(ws: RoleSocket, msg: Record<string, unknown>): boolean {
     const type = String(msg.type ?? "");
     const state = this.controllers.get(ws) ?? null;
+    // V13-10 defense in depth: the V8 fallthrough must not process
+    // unauthenticated sockets (assist.join is the code/PIN-presenting entry).
+    if (type !== "assist.join" && !this.isControllerAuthenticated(ws)) {
+      this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
+      return true;
+    }
 
     if (type === "assist.join") {
       this.handleAssistJoin(ws, msg);

@@ -81,6 +81,8 @@ const IPC_CHANNELS = Object.freeze({
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ASSIST_CODE_RE = /^\d{9}$/;
 const DEFAULT_AGENT_GRACE_MS = 3000;
+const SMOKE_FLAG = '--smoke';
+const DEFAULT_SERVER_PORT = 8787;
 
 /* ------------------------------------------------------------------ */
 /* Pure helpers                                                        */
@@ -412,6 +414,53 @@ function generateAssistCode() {
   return String(randomInt(100000000, 1000000000));
 }
 
+/** True when argv carries the v13 packaged-app smoke flag. */
+function hasSmokeFlag(argv) {
+  return Array.isArray(argv) && argv.includes(SMOKE_FLAG);
+}
+
+/**
+ * Generated update-feed block for electron-builder.yml (documentation /
+ * tooling surface): generic provider reading $YOYO_UPDATE_URL. Kept in
+ * sync with `publish:` in electron-builder.yml (`publish: null` in the
+ * committed file so unsigned local builds never try to publish).
+ */
+function buildUpdateFeedConfig(opts = {}) {
+  const env = opts.env || process.env;
+  const url = opts.url || (env && env.YOYO_UPDATE_URL) || '';
+  if (!url) return Object.freeze({ configured: false, provider: 'generic', url: '', channel: 'latest' });
+  return Object.freeze({ configured: true, provider: 'generic', url: String(url), channel: 'latest' });
+}
+
+/**
+ * Resolve the bundled runtime entries produced by scripts/bundle-runtime.mjs:
+ * `<resourcesPath>/runtime/{agent,server}/index.mjs` when packaged.
+ * Returns nulls when no resourcesPath is supplied (dev: repo TS entries).
+ */
+function resolveBundledRuntimeEntries(opts = {}) {
+  const resourcesPath = opts.resourcesPath;
+  if (!resourcesPath) return Object.freeze({ agentEntry: null, serverEntry: null });
+  return Object.freeze({
+    agentEntry: path.join(resourcesPath, 'runtime', 'agent', 'index.mjs'),
+    serverEntry: path.join(resourcesPath, 'runtime', 'server', 'index.mjs'),
+  });
+}
+
+/**
+ * Environment for embedded agent/server children. In packaged mode the
+ * children get explicit web-root/native-dir/update hints; in dev mode
+ * the env is passed through untouched (repo TS entries self-locate).
+ */
+function buildChildEnv(opts = {}) {
+  const env = { ...(opts.env || process.env) };
+  if (opts.resourcesPath) {
+    env.YOYO_WEB_ROOT = env.YOYO_WEB_ROOT || path.join(opts.resourcesPath, 'controller');
+    env.YOYO_NATIVE_DIR = env.YOYO_NATIVE_DIR || path.join(opts.resourcesPath, 'runtime', 'native');
+  }
+  if (opts.updateUrl) env.YOYO_UPDATE_URL = env.YOYO_UPDATE_URL || opts.updateUrl;
+  return env;
+}
+
 /* ------------------------------------------------------------------ */
 /* Embedded Agent/Server child-process lifecycle                       */
 /* ------------------------------------------------------------------ */
@@ -436,15 +485,27 @@ class AgentProcessManager {
     this._platform = opts.platform || process.platform;
     this._logger = opts.logger || console;
     this._graceMs = typeof opts.graceMs === 'number' ? opts.graceMs : DEFAULT_AGENT_GRACE_MS;
+    this._resourcesPath = opts.resourcesPath || null;
+    this._updateUrl = opts.updateUrl || null;
 
     const appDir = opts.appPath || __dirname;
     const resourcesPath = opts.resourcesPath;
+    // Packaged layout (v13): scripts/bundle-runtime.mjs emits
+    // <resources>/runtime/{agent,server}/index.mjs; electron-builder.yml
+    // ships apps/desktop-shell/runtime/ there via extraResources.
+    // Dev layout (no resourcesPath): repo TS entries under Node's
+    // type-stripping loader — unchanged from v12.
+    const bundled = resolveBundledRuntimeEntries({ resourcesPath });
     const packagedEntry = (name) =>
-      resourcesPath ? path.join(resourcesPath, name, 'index.mjs') : null;
+      resourcesPath ? path.join(resourcesPath, 'runtime', name, 'index.mjs') : null;
     this.agentEntry = opts.agentEntry
+      || (this._env && this._env.YOYO_AGENT_ENTRY)
+      || bundled.agentEntry
       || packagedEntry('agent')
       || path.join(appDir, '..', '..', 'packages', 'agent', 'src', 'index.ts');
     this.serverEntry = opts.serverEntry
+      || (this._env && this._env.YOYO_SERVER_ENTRY)
+      || bundled.serverEntry
       || packagedEntry('server')
       || path.join(appDir, '..', '..', 'packages', 'server', 'src', 'index.ts');
     this.agentArgs = Array.isArray(opts.agentArgs) ? opts.agentArgs : [];
@@ -498,7 +559,7 @@ class AgentProcessManager {
     if (existing && this._isAlive(existing)) return existing;
     if (!entry) throw new TypeError(`${role} entry is not configured`);
 
-    const env = { ...this._env };
+    const env = buildChildEnv({ env: this._env, resourcesPath: this._resourcesPath, updateUrl: this._updateUrl });
     if (this._electronNode) env.ELECTRON_RUN_AS_NODE = '1';
     const child = this._spawn(this._execPath, [entry, ...args], {
       env,
@@ -688,6 +749,7 @@ class DesktopShell {
           electronNode: deps.electronNode === true,
           execPath: deps.agentExecPath,
           logger: this.logger,
+          updateUrl: deps.updateUrl || buildUpdateFeedConfig({ env: this.env }).url || null,
         });
 
     this.state = {
@@ -1029,7 +1091,11 @@ class DesktopShell {
     if (this.tray) return this.tray;
     if (typeof this.Tray !== 'function' || !this.Menu) return null;
     let icon = null;
-    const candidate = path.join(this.appPath, 'build', 'icon.png');
+    // Packaged: tray PNGs ship inside runtime/ (extraResources); dev: build/.
+    const trayCandidates = this.resourcesPath
+      ? [path.join(this.resourcesPath, 'runtime', 'tray-icon.png'), path.join(this.appPath, 'build', 'icon.png')]
+      : [path.join(this.appPath, 'build', 'tray-icon.png'), path.join(this.appPath, 'build', 'icon.png')];
+    const candidate = trayCandidates.find((p) => fs.existsSync(p)) || trayCandidates[0];
     try {
       if (this.nativeImage && typeof this.nativeImage.createFromPath === 'function' && fs.existsSync(candidate)) {
         icon = this.nativeImage.createFromPath(candidate);
@@ -1133,17 +1199,74 @@ class DesktopShell {
   }
 
   async checkForUpdates() {
-    // No update feed is configured in electron-builder.yml (`publish: null`), so the
-    // honest result is "no feed" rather than a fabricated version comparison. Wire an
-    // `autoUpdater` feed (generic/GitHub publish) and this becomes a real check.
-    const result = Object.freeze({
-      updateAvailable: false,
-      checkedAt: new Date().toISOString(),
-      channel: 'stable',
-      currentVersion: this.getPlatformInfo().appVersion,
-      reason: 'no-update-feed-configured',
-    });
-    return result;
+    // Default (no feed): $YOYO_UPDATE_URL unset and no electron-updater
+    // feed compiled into the build (`publish: null` in committed
+    // electron-builder.yml) — the honest result is "no feed", never a
+    // fabricated version comparison. When a feed IS configured (env
+    // YOYO_UPDATE_URL at runtime, or electron-updater present with a
+    // baked-in feed), delegate to electron-updater's checkForUpdates.
+    const feed = buildUpdateFeedConfig({ env: this.env });
+    let updater = null;
+    try {
+      // Optional dependency: present in packaged builds, absent in dev/test.
+      const loaded = require('electron-updater');
+      updater = loaded && loaded.autoUpdater ? loaded.autoUpdater : loaded;
+    } catch { updater = null; }
+    if (!feed.configured && !updater) {
+      return Object.freeze({
+        updateAvailable: false,
+        checkedAt: new Date().toISOString(),
+        channel: 'stable',
+        currentVersion: this.getPlatformInfo().appVersion,
+        reason: 'no-update-feed-configured',
+      });
+    }
+    if (!feed.configured) {
+      return Object.freeze({
+        updateAvailable: false,
+        checkedAt: new Date().toISOString(),
+        channel: 'stable',
+        currentVersion: this.getPlatformInfo().appVersion,
+        reason: 'no-update-feed-configured',
+      });
+    }
+    if (!updater || typeof updater.checkForUpdates !== 'function') {
+      return Object.freeze({
+        updateAvailable: false,
+        checkedAt: new Date().toISOString(),
+        channel: feed.channel,
+        currentVersion: this.getPlatformInfo().appVersion,
+        reason: 'updater-unavailable',
+        feedUrl: feed.url,
+      });
+    }
+    try {
+      if (typeof updater.setFeedURL === 'function') {
+        updater.setFeedURL({ provider: 'generic', url: feed.url, channel: feed.channel });
+      }
+      updater.autoDownload = false;
+      const result = await updater.checkForUpdates();
+      const info = (result && result.updateInfo) || {};
+      return Object.freeze({
+        updateAvailable: info.version ? info.version !== this.getPlatformInfo().appVersion : false,
+        checkedAt: new Date().toISOString(),
+        channel: feed.channel,
+        currentVersion: this.getPlatformInfo().appVersion,
+        latestVersion: info.version || null,
+        reason: 'ok',
+        feedUrl: feed.url,
+      });
+    } catch (err) {
+      return Object.freeze({
+        updateAvailable: false,
+        checkedAt: new Date().toISOString(),
+        channel: feed.channel,
+        currentVersion: this.getPlatformInfo().appVersion,
+        reason: 'check-failed',
+        feedUrl: feed.url,
+        error: err && err.message ? err.message : String(err),
+      });
+    }
   }
 
   async openExternal(rawUrl) {
@@ -1216,20 +1339,106 @@ function createDesktopShell(deps = {}) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Smoke mode (`--smoke`, v13 CI): start embedded server+agent, poll    */
+/* /api/health, exit 0 on success / non-zero on failure. Used by the    */
+/* release workflow against the packaged binary (headless via xvfb on   */
+/* Linux runners; no window is created in smoke mode).                  */
+/* ------------------------------------------------------------------ */
+
+function smokeHealthUrl(port) {
+  return `http://127.0.0.1:${port}/api/health`;
+}
+
+async function pollHealth(url, opts = {}) {
+  const fetchImpl = opts.fetchImpl || globalThis.fetch;
+  if (typeof fetchImpl !== 'function') throw new Error('fetch unavailable (Node >= 18 required)');
+  const deadlineMs = typeof opts.deadlineMs === 'number' ? opts.deadlineMs : 30000;
+  const intervalMs = typeof opts.intervalMs === 'number' ? opts.intervalMs : 500;
+  const started = Date.now();
+  let lastError = null;
+  while (Date.now() - started <= deadlineMs) {
+    try {
+      const res = await fetchImpl(url);
+      if (res && res.status === 200) {
+        let body = null;
+        try { body = await res.json(); } catch { body = null; }
+        if (body && body.ok === true) return Object.freeze({ ok: true, url, body });
+        lastError = new Error(`health body not ok: ${JSON.stringify(body)}`);
+      } else {
+        lastError = new Error(`health status ${res && res.status}`);
+      }
+    } catch (err) {
+      lastError = err;
+    }
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  throw lastError || new Error(`health check timed out after ${deadlineMs}ms: ${url}`);
+}
+
+/**
+ * Run the smoke sequence against an AgentProcessManager (injectable for
+ * tests). Starts server+agent, polls /api/health, always reaps children.
+ * @returns {Promise<{ok:true, health:object}>} throws on failure (after reap)
+ */
+async function runSmoke(opts = {}) {
+  const manager = opts.agentManager || new AgentProcessManager({
+    env: opts.env || process.env,
+    resourcesPath: opts.resourcesPath || null,
+    appPath: opts.appPath || __dirname,
+    electronNode: opts.electronNode === true,
+    execPath: opts.execPath,
+    logger: opts.logger || console,
+  });
+  const port = typeof opts.port === 'number' ? opts.port : DEFAULT_SERVER_PORT;
+  const serverEnv = { ...(opts.env || process.env), PORT: String(port), YOYO_SMOKE: '1' };
+  // Ensure the embedded server actually listens on the smoke port even
+  // when the manager was constructed with a bare env snapshot.
+  manager._env = { ...manager._env, ...serverEnv };
+  manager.startAll();
+  try {
+    const health = await pollHealth(smokeHealthUrl(port), {
+      deadlineMs: opts.deadlineMs,
+      intervalMs: opts.intervalMs,
+      fetchImpl: opts.fetchImpl,
+    });
+    return Object.freeze({ ok: true, health });
+  } finally {
+    await manager.stopAll();
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Auto-boot (real Electron entry point only)                          */
 /* ------------------------------------------------------------------ */
 
 if (typeof module !== 'undefined' && require.main === module && electron && electron.app) {
-  const shell = createDesktopShell({
-    electron,
-    isPackaged: Boolean(electron.app.isPackaged),
-    resourcesPath: typeof process.resourcesPath === 'string' ? process.resourcesPath : null,
-    electronNode: true,
-  });
-  shell.init().catch((err) => {
-    console.error(`[yoyo-shell] startup failed: ${err && err.stack ? err.stack : err}`);
-    try { electron.app.quit(); } catch { /* noop */ }
-  });
+  if (hasSmokeFlag(process.argv)) {
+    // Smoke mode must not create windows/tray or take the single-instance
+    // lock in a way that blocks CI; it only exercises the embedded
+    // server+agent lifecycle and /api/health.
+    runSmoke({
+      resourcesPath: typeof process.resourcesPath === 'string' ? process.resourcesPath : null,
+      electronNode: true,
+      port: Number(process.env.PORT || DEFAULT_SERVER_PORT),
+    }).then((result) => {
+      console.log(`[yoyo-smoke] OK ${JSON.stringify(result.health.body || {})}`);
+      process.exit(0);
+    }).catch((err) => {
+      console.error(`[yoyo-smoke] FAIL ${err && err.message ? err.message : err}`);
+      process.exit(1);
+    });
+  } else {
+    const shell = createDesktopShell({
+      electron,
+      isPackaged: Boolean(electron.app.isPackaged),
+      resourcesPath: typeof process.resourcesPath === 'string' ? process.resourcesPath : null,
+      electronNode: true,
+    });
+    shell.init().catch((err) => {
+      console.error(`[yoyo-shell] startup failed: ${err && err.stack ? err.stack : err}`);
+      try { electron.app.quit(); } catch { /* noop */ }
+    });
+  }
 }
 
 module.exports = {
@@ -1258,6 +1467,15 @@ module.exports = {
   buildWindowsRegistryScript,
   registerDefaultProtocolClient,
   generateAssistCode,
+  hasSmokeFlag,
+  buildUpdateFeedConfig,
+  resolveBundledRuntimeEntries,
+  buildChildEnv,
+  SMOKE_FLAG,
+  DEFAULT_SERVER_PORT,
+  smokeHealthUrl,
+  pollHealth,
+  runSmoke,
   AgentProcessManager,
   DesktopShell,
   createDesktopShell,

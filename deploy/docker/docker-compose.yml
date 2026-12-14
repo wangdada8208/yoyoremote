@@ -1,0 +1,128 @@
+# =============================================================================
+# YoYoRemote v13 — full production stack: server + coturn TURN + Caddy TLS
+#
+#   cp deploy/env/.env.example deploy/env/.env   # set DOMAIN + secrets
+#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#
+# Public surface: Caddy on 80/443 (TLS + reverse proxy) and coturn UDP
+# 3478 (+ relay range ${TURN_RELAY_MIN_PORT}-${TURN_RELAY_MAX_PORT}).
+# The app server port and /metrics are NEVER published to the host.
+#
+# Shared TURN secret: the server mints HMAC credentials with
+# YOYO_TURN_SECRET; coturn verifies them with --static-auth-secret set to the
+# SAME value (REST API auth, RFC 8656 "TURN REST API"). Rotate both together
+# (see docs/ops/RUNBOOK.md); YOYO_TURN_PREVIOUS_SECRET overlaps in-flight
+# credentials during rotation on the server side.
+# =============================================================================
+
+name: yoyoremote-v13
+
+services:
+  server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: yoyoremote:v13
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: "8787"
+      YOYO_DATA_DIR: /data
+      YOYO_REGION: ${YOYO_REGION:-local}
+      YOYO_TRUSTED_PROXIES: ${YOYO_TRUSTED_PROXIES:-172.16.0.0/12}
+      YOYO_LOG_LEVEL: ${YOYO_LOG_LEVEL:-info}
+      YOYO_TURN_SECRET: ${YOYO_TURN_SECRET:?set YOYO_TURN_SECRET in deploy/env/.env (openssl rand -hex 32)}
+      YOYO_TURN_PREVIOUS_SECRET: ${YOYO_TURN_PREVIOUS_SECRET:-}
+      YOYO_TURN_TTL_SEC: ${YOYO_TURN_TTL_SEC:-3600}
+      YOYO_TURN_URLS: ${YOYO_TURN_URLS:-turn:${DOMAIN:?set DOMAIN in deploy/env/.env}:3478?transport=udp,turn:${DOMAIN:?set DOMAIN}:3478?transport=tcp}
+      YOYO_STUN_URLS: ${YOYO_STUN_URLS:-stun:${DOMAIN:?set DOMAIN}:3478}
+      YOYO_RATE_LIMIT_MAX: ${YOYO_RATE_LIMIT_MAX:-60}
+      YOYO_RATE_LIMIT_WINDOW_MS: ${YOYO_RATE_LIMIT_WINDOW_MS:-60000}
+      YOYO_RATE_LIMIT_BLOCK_MS: ${YOYO_RATE_LIMIT_BLOCK_MS:-15000}
+      YOYO_OPS_RATE_IP_MAX: ${YOYO_OPS_RATE_IP_MAX:-}
+      YOYO_OPS_RATE_IP_PER_SEC: ${YOYO_OPS_RATE_IP_PER_SEC:-}
+      YOYO_OPS_RATE_USER_MAX: ${YOYO_OPS_RATE_USER_MAX:-}
+      YOYO_OPS_RATE_USER_PER_SEC: ${YOYO_OPS_RATE_USER_PER_SEC:-}
+    volumes:
+      - yoyo_data:/data
+    expose:
+      - "8787"
+    depends_on:
+      - coturn
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: ["ALL"]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: "2.0"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  coturn:
+    image: coturn/coturn:4.6.3
+    restart: unless-stopped
+    command:
+      - -n
+      - --config-file=/etc/coturn/turnserver.conf
+      - --static-auth-secret=${YOYO_TURN_SECRET:?set YOYO_TURN_SECRET in deploy/env/.env (openssl rand -hex 32)}
+      - --realm=${TURN_REALM:-yoyoremote}
+      - --listening-port=3478
+      - --min-port=${TURN_RELAY_MIN_PORT:-49152}
+      - --max-port=${TURN_RELAY_MAX_PORT:-49252}
+    volumes:
+      - ../coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "${TURN_RELAY_MIN_PORT:-49152}-${TURN_RELAY_MAX_PORT:-49252}:${TURN_RELAY_MIN_PORT:-49152}-${TURN_RELAY_MAX_PORT:-49252}/udp"
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in deploy/env/.env}
+    volumes:
+      - ../caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    depends_on:
+      - server
+    cap_add: ["NET_ADMIN"]
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    profiles: ["observability"]
+    restart: unless-stopped
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_data:/prometheus
+    expose:
+      - "9090"
+    depends_on:
+      - server
+
+volumes:
+  yoyo_data:
+  caddy_data:
+  caddy_config:
+  prom_data:

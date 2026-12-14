@@ -345,7 +345,7 @@ test("negotiateSessionAbilities tolerates an empty or missing host map", () => {
     unsupported: [
       {
         key: "desktop_display",
-        reason: "未知能力键：desktop_display 不在 UU Remote 4.50 受控能力表（45 项）中",
+        reason: "未知能力键：desktop_display 不在 YoYoRemote 受控能力表（45 项）中",
       },
     ],
   });

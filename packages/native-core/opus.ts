@@ -179,7 +179,9 @@ export function loadOpusAddon(opts: BuildOpusAddonOptions & { build?: boolean } 
   if (cachedAddon) return cachedAddon;
   const shouldBuild = opts.build ?? true;
   let addonPath = join(opts.buildDir ?? DEFAULT_BUILD_DIR, ADDON_NAME);
-  if (shouldBuild || !existsSync(addonPath)) {
+  const envOpus = process.env.YOYO_NATIVE_DIR ? join(process.env.YOYO_NATIVE_DIR, ADDON_NAME) : null;
+  if (envOpus && existsSync(envOpus)) addonPath = envOpus;
+  else if (shouldBuild || !existsSync(addonPath)) {
     addonPath = buildOpusAddon(opts);
   }
   const mod = require(addonPath) as NativeOpusAddon;

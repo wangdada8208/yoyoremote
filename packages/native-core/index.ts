@@ -135,7 +135,9 @@ function jsXorParity(packets: Uint8Array[]): Uint8Array {
 /* ------------------------------------------------------------------ */
 
 const hereDir = dirname(fileURLToPath(import.meta.url));
-const nativePath = join(hereDir, "build", "yoyo_native.node");
+const nativePath = (process.env.YOYO_NATIVE_DIR && existsSync(join(process.env.YOYO_NATIVE_DIR, "yoyo_native.node")))
+  ? join(process.env.YOYO_NATIVE_DIR, "yoyo_native.node")
+  : join(hereDir, "build", "yoyo_native.node");
 
 let native: NativeAddon | null = null;
 let nativeError: string | null = null;

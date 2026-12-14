@@ -54,19 +54,71 @@
       : {};
   }
 
-  function postJson(url, body) {
+  function storedToken() {
+    try {
+      if (typeof localStorage !== "undefined" && localStorage) return localStorage.getItem("yoyo_token") || "";
+    } catch (e) { /* ignore */ }
+    return "";
+  }
+
+  function authHeaders(extra, token) {
+    var headers = Object.assign({}, extra || {});
+    var tok = token || storedToken();
+    if (tok && !headers.Authorization && !headers.authorization) headers.Authorization = "Bearer " + tok;
+    return headers;
+  }
+
+  function retryAfterSec(res, data) {
+    try {
+      var raw = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("Retry-After") : null;
+      if (raw != null && String(raw).trim() !== "") {
+        var n = Number(raw);
+        if (isFinite(n)) return Math.max(0, Math.ceil(n));
+        var when = Date.parse(raw);
+        if (isFinite(when)) return Math.max(0, Math.ceil((when - Date.now()) / 1000));
+      }
+    } catch (e) { /* ignore */ }
+    return data && typeof data.retryAfterMs === "number" ? Math.ceil(data.retryAfterMs / 1000) : null;
+  }
+
+  function noteAuthError(res, data) {
+    // Test-visible hook, no token logging; app.js owns the toast/login UX.
+    try {
+      if (typeof CustomEvent !== "undefined" && typeof document !== "undefined" && document.dispatchEvent) {
+        document.dispatchEvent(new CustomEvent("yoyo:auth-error", {
+          detail: { status: res && res.status, retryAfterSec: retryAfterSec(res, data || {}) },
+        }));
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function checkedJson(res) {
+    var status = res && res.status;
+    return readJson(res).then(function (data) {
+      if (status === 401 || status === 429) noteAuthError(res, data);
+      if (status === 429) {
+        data = Object.assign({}, data);
+        data.ok = false;
+        data.error = data.error || "请求过于频繁，请稍后再试" +
+          (retryAfterSec(res, data) != null ? "（约 " + retryAfterSec(res, data) + " 秒后重试）" : "");
+      }
+      return data;
+    });
+  }
+
+  function postJson(url, body, token) {
     return fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }, token),
       body: JSON.stringify(body || {}),
     })
-      .then(readJson)
+      .then(checkedJson)
       .catch(function () { return { ok: false }; });
   }
 
-  function getJson(url) {
-    return fetch(url)
-      .then(readJson)
+  function getJson(url, token) {
+    return fetch(url, { headers: authHeaders({}, token) })
+      .then(checkedJson)
       .catch(function () { return { ok: false }; });
   }
 
@@ -300,17 +352,13 @@
   /** Save the binding set to the cloud keymapping store. */
   KeymapStudio.prototype.save = function () {
     var self = this;
-    var headers = { "Content-Type": "application/json" };
-    if (typeof self._hook("getToken") === "function") {
-      var tok = self._hook("getToken")();
-      if (tok) headers.Authorization = "Bearer " + tok;
-    }
+    var tok = typeof self._hook("getToken") === "function" ? self._hook("getToken")() : "";
     return fetch(this.saveEndpoint, {
       method: "POST",
-      headers: headers,
+      headers: authHeaders({ "Content-Type": "application/json" }, tok),
       body: JSON.stringify({ name: "云端键位方案", bindings: this.bindings }),
     })
-      .then(readJson)
+      .then(checkedJson)
       .catch(function () { return { ok: false }; })
       .then(function (data) {
         fire(self.doc, "keymap:save", { bindings: self.bindings, result: data });
@@ -321,13 +369,9 @@
   /** Load the binding set from the cloud keymapping store. */
   KeymapStudio.prototype.load = function () {
     var self = this;
-    var headers = {};
-    if (typeof self._hook("getToken") === "function") {
-      var tok = self._hook("getToken")();
-      if (tok) headers.Authorization = "Bearer " + tok;
-    }
-    return fetch(this.listEndpoint, { headers: headers })
-      .then(readJson)
+    var tok = typeof self._hook("getToken") === "function" ? self._hook("getToken")() : "";
+    return fetch(this.listEndpoint, { headers: authHeaders({}, tok) })
+      .then(checkedJson)
       .catch(function () { return { ok: false }; })
       .then(function (data) {
         var list = data && Array.isArray(data.bindings)
@@ -483,10 +527,10 @@
     var payload = new Uint8Array(65536);
     var uploadReq = fetch(this.speedEndpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/octet-stream" },
+      headers: authHeaders({ "Content-Type": "application/octet-stream" }),
       body: payload,
     })
-      .then(readJson)
+      .then(checkedJson)
       .catch(function () { return { ok: false }; });
     return Promise.all([this._probeRtt(), uploadReq]).then(
       function (results) {

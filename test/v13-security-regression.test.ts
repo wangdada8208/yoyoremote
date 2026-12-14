@@ -1,0 +1,530 @@
+/**
+ * YoYoRemote v13 — REAL-server security regression tests (auth abuse /
+ * authorization / WS abuse). Black-box: spawns packages/server/src/index.ts
+ * on an ephemeral port with a temp YOYO_DATA_DIR, YOYO_STUN_PORT=0,
+ * YOYO_TURN_PORT=0, and drives HTTP/WS only. No Chromium.
+ *
+ * Covers AUDIT-v13.md: V13-01 (audit export), V13-02 (assist/info leak),
+ * V13-03 (admin-only global policy), V13-06 (login lockout), V13-07 (code
+ * brute force), V13-08 (guest self-approve), V13-10 (unauth WS fallthrough),
+ * V13-12 (token revocation), V13-13 (view-only relay), V13-15 (WS abuse),
+ * V13-16 (WoL broadcast/port).
+ *
+ * Each abuse-prone group gets a FRESH server (per-IP limiters key on
+ * 127.0.0.1 and would otherwise pollute sibling tests).
+ *
+ * Run: TMPDIR=/tmp node --test test/v13-security-regression.test.ts
+ */
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createServer as netServer } from "node:net";
+import WebSocket from "ws";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const ENTRY = join(ROOT, "packages/server/src/index.ts");
+const PW = "CorrectHorseBattery42";
+const WRONG = "WrongPassword999";
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const s = netServer();
+    s.once("error", reject);
+    s.listen(0, "127.0.0.1", () => {
+      const p = (s.address() as { port: number }).port;
+      s.close(() => resolve(p));
+    });
+  });
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface ServerHandle {
+  child: ChildProcess;
+  base: string;
+  dataDir: string;
+  logs: () => string;
+  stop: () => Promise<void>;
+}
+async function startServer(extraEnv: Record<string, string> = {}): Promise<ServerHandle> {
+  const dataDir = mkdtempSync(join(tmpdir(), "yoyo-v13-sec-"));
+  const port = await freePort();
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", TMPDIR: "/tmp",
+    HOST: "127.0.0.1", PORT: String(port), YOYO_DATA_DIR: dataDir,
+    YOYO_STUN_PORT: "0", YOYO_TURN_PORT: "0", YOYO_REGION: "local",
+    YOYO_METRICS_TOKEN: "metrics-token-for-tests",
+    ...extraEnv,
+  };
+  const child = spawn(process.execPath, [ENTRY], { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+  let logBuf = "";
+  child.stdout?.on("data", (d) => (logBuf += d.toString()));
+  child.stderr?.on("data", (d) => (logBuf += d.toString()));
+  const base = `http://127.0.0.1:${port}`;
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) break;
+    try { const r = await fetch(`${base}/api/health`); if (r.ok) {
+      return { child, base, dataDir, logs: () => logBuf, stop: async () => {
+        if (child.exitCode === null) child.kill("SIGTERM");
+        await Promise.race([new Promise((r2) => child.once("exit", r2)), sleep(8_000)]);
+        if (child.exitCode === null) try { child.kill("SIGKILL"); } catch {}
+      } };
+    } } catch {}
+    await sleep(150);
+  }
+  try { child.kill("SIGKILL"); } catch {}
+  throw new Error(`server not healthy\n${logBuf.slice(-2500)}`);
+}
+
+async function reqJson(base: string, path: string, init: RequestInit = {}): Promise<{ status: number; body: any; headers: Headers; text: string }> {
+  const r = await fetch(`${base}${path}`, { ...init, signal: AbortSignal.timeout(10_000) });
+  const text = await r.text();
+  let body: any = null;
+  try { body = JSON.parse(text); } catch { body = text; }
+  return { status: r.status, body, headers: r.headers, text };
+}
+const post = (obj: unknown, token?: string): RequestInit => ({
+  method: "POST",
+  headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  body: JSON.stringify(obj),
+});
+const get = (token?: string): RequestInit => ({ headers: token ? { authorization: `Bearer ${token}` } : {} });
+async function register(base: string, username: string, password = PW): Promise<number> {
+  return (await reqJson(base, "/api/register", post({ username, password }))).status;
+}
+async function login(base: string, username: string, password = PW): Promise<{ status: number; token: string; headers: Headers; body: any }> {
+  const r = await reqJson(base, "/api/login", post({ username, password }));
+  return { status: r.status, token: typeof r.body?.token === "string" ? r.body.token : "", headers: r.headers, body: r.body };
+}
+const isLocked = (r: { status: number; headers: Headers; body: any }) =>
+  r.status === 429 || (typeof r.body?.error === "string" && /lock|too many|频繁|锁定/i.test(r.body.error));
+
+// WS client
+interface WsClient {
+  ws: WebSocket; msgs: any[]; closeCode: () => number | null; closed: () => boolean;
+  waitFor: (pred: (m: any) => boolean, ms?: number, fromIndex?: number) => Promise<any | null>;
+  send: (obj: unknown) => void; sendRaw: (data: any) => void; close: () => void;
+}
+function connectWs(url: string): Promise<WsClient> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    const msgs: any[] = [];
+    let code: number | null = null;
+    const client: WsClient = {
+      ws, msgs, closeCode: () => code, closed: () => code !== null,
+      waitFor: async (pred, ms = 4000, fromIndex = 0) => {
+        const deadline = Date.now() + ms;
+        while (Date.now() < deadline) {
+          for (let i = fromIndex; i < msgs.length; i++) if (pred(msgs[i])) return msgs[i];
+          await sleep(20);
+        }
+        return null;
+      },
+      send: (obj) => { try { ws.send(JSON.stringify(obj)); } catch {} },
+      sendRaw: (data) => { try { ws.send(data); } catch {} },
+      close: () => { try { ws.close(); } catch {} },
+    };
+    ws.on("message", (d) => { try { msgs.push(JSON.parse(d.toString())); } catch { msgs.push({ __raw: d.toString() }); } });
+    ws.on("close", (c) => { code = c; });
+    ws.once("open", () => resolve(client));
+    ws.once("error", reject);
+  });
+}
+const wsBase = (base: string) => base.replace("http://", "ws://");
+async function connectAgent(base: string, username: string, deviceName = "SecRig"): Promise<{ client: WsClient; hello: any }> {
+  const client = await connectWs(`${wsBase(base)}/ws/agent`);
+  // Fake-agent behaviour: answer room.request with room.ready (hub only emits
+  // room.joined to controllers after the agent signals readiness).
+  client.ws.on("message", (d) => {
+    try {
+      const m = JSON.parse(d.toString());
+      if (m.type === "room.request" && typeof m.roomId === "string") {
+        client.send({ v: 1, type: "room.ready", roomId: m.roomId, width: 1920, height: 1080, fps: 60 });
+      }
+    } catch {}
+  });
+  client.send({ v: 1, type: "hello", username, password: PW, deviceName, os: "linux" });
+  const hello = await client.waitFor((m) => m.type === "auth.ok" || m.type === "auth.fail", 6000);
+  assert.ok(hello?.type === "auth.ok", `agent hello failed: ${JSON.stringify(hello)}`);
+  return { client, hello };
+}
+async function connectController(base: string, token: string): Promise<WsClient> {
+  const c = await connectWs(`${wsBase(base)}/ws/controller`);
+  c.send({ v: 1, type: "login", token });
+  const ok = await c.waitFor((m) => m.type === "auth.ok" || m.type === "auth.fail", 5000);
+  assert.ok(ok?.type === "auth.ok", `controller login failed: ${JSON.stringify(ok)}`);
+  return c;
+}
+function deepHasKey(value: unknown, keys: string[]): boolean {
+  if (Array.isArray(value)) return value.some((v) => deepHasKey(v, keys));
+  if (value && typeof value === "object") {
+    return Object.entries(value as Record<string, unknown>).some(([k, v]) => keys.includes(k) || deepHasKey(v, keys));
+  }
+  return false;
+}
+
+// ===========================================================================
+// C1. Per-user login lockout (V13-06)
+// ===========================================================================
+test("C: 6th wrong password locks the account — 429+Retry-After, correct password also refused during backoff", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "victim_user"), 200);
+    const attempts: { status: number; headers: Headers; body: any }[] = [];
+    for (let i = 0; i < 6; i++) attempts.push(await login(s.base, "victim_user", WRONG));
+    const lockedAt = attempts.findIndex((r) => r.status === 429);
+    assert.ok(lockedAt >= 0 && lockedAt <= 5,
+      `no 429 within 6 wrong attempts: statuses=${attempts.map((a) => a.status).join(",")}\n${s.logs().slice(-1200)}`);
+    const locked = attempts[lockedAt];
+    const retryAfter = locked.headers.get("retry-after") ?? (locked.body?.retryAfterMs ? String(Math.ceil(locked.body.retryAfterMs / 1000)) : null);
+    assert.ok(retryAfter && Number(retryAfter) >= 1, `429 without Retry-After: headers=${JSON.stringify(Object.fromEntries(locked.headers))} body=${JSON.stringify(locked.body)}`);
+    // correct password immediately afterwards must still be refused (lockout, not credential check)
+    const correct = await login(s.base, "victim_user", PW);
+    assert.ok(correct.status === 429, `correct password during lockout -> ${correct.status} (expected 429); body=${JSON.stringify(correct.body)}`);
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// C2. Per-IP login lockout (V13-06)
+// ===========================================================================
+test("C: per-IP lockout — failures across many accounts lock the IP for a fresh account", async () => {
+  const s = await startServer();
+  try {
+    const users = ["ip_u0", "ip_u1", "ip_u2", "ip_u3"];
+    for (const u of users) assert.equal(await register(s.base, u), 200, `register ${u}`);
+    assert.equal(await register(s.base, "ip_fresh"), 200);
+    // 4 users x 5 wrong = 20 IP failures (per-user threshold is 5, IP default 20)
+    for (const u of users) for (let i = 0; i < 5; i++) await login(s.base, u, WRONG);
+    const fresh = await login(s.base, "ip_fresh", PW);
+    assert.ok(fresh.status === 429 || isLocked(fresh),
+      `fresh correct login from locked IP -> ${fresh.status} (expected 429 IP lockout); body=${JSON.stringify(fresh.body)}\n${s.logs().slice(-1200)}`);
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// C3. Token revocation: /api/logout + /api/logout-all (REST + WS) (V13-12)
+// ===========================================================================
+test("C: /api/logout revokes the token (REST 401 + WS login fails); /api/logout-all revokes all sessions", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "revoke_user"), 200);
+    const a = await login(s.base, "revoke_user");
+    const b = await login(s.base, "revoke_user");
+    assert.ok(a.token && b.token && a.token !== b.token);
+
+    // sanity: token works before logout
+    assert.equal((await reqJson(s.base, "/api/devices", get(a.token))).status, 200);
+
+    const out = await reqJson(s.base, "/api/logout", post({}, a.token));
+    assert.equal(out.status, 200, `/api/logout -> ${out.status} ${out.text.slice(0, 200)}`);
+    const afterA = await reqJson(s.base, "/api/devices", get(a.token));
+    assert.equal(afterA.status, 401, `revoked token still works on REST (${afterA.status})`);
+
+    // WS login with revoked token must fail
+    const ws1 = await connectWs(`${wsBase(s.base)}/ws/controller`);
+    ws1.send({ v: 1, type: "login", token: a.token });
+    const wsRes = await ws1.waitFor((m) => m.type === "auth.ok" || m.type === "auth.fail", 4000);
+    assert.ok(wsRes?.type === "auth.fail" || ws1.closed(), `revoked token accepted over WS: ${JSON.stringify(wsRes)}`);
+    ws1.close();
+
+    // other token still alive, then logout-all kills it (and a token presented in body too)
+    assert.equal((await reqJson(s.base, "/api/devices", get(b.token))).status, 200, "second token died early");
+    const outAll = await reqJson(s.base, "/api/logout-all", post({}, b.token));
+    assert.equal(outAll.status, 200, `/api/logout-all -> ${outAll.status} ${outAll.text.slice(0, 200)}`);
+    assert.equal((await reqJson(s.base, "/api/devices", get(b.token))).status, 401, "logout-all did not revoke other token");
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// C4. assist/info + quick-assist leak / auto-register (V13-02), brute force (V13-07)
+// ===========================================================================
+test("C: assist/info + quick-assist do not leak deviceCode/PIN to anonymous or non-owner callers", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "assist_owner"), 200);
+    assert.equal(await register(s.base, "assist_other"), 200);
+    const owner = await login(s.base, "assist_owner");
+    const other = await login(s.base, "assist_other");
+    const { client: agent, hello } = await connectAgent(s.base, "assist_owner");
+    const deviceId = hello.deviceId as string;
+
+    const LEAK_KEYS = ["deviceCode", "temporaryPin", "formattedCode", "pin", "customPin"];
+    const anon = await reqJson(s.base, `/api/v1/assist/info/${deviceId}`);
+    assert.ok([401, 403, 404].includes(anon.status) || !deepHasKey(anon.body, LEAK_KEYS),
+      `anon assist/info leaked secrets: status=${anon.status} body=${anon.text.slice(0, 400)}`);
+    if (anon.status === 200) {
+      assert.ok(!deepHasKey(anon.body, LEAK_KEYS), `anon assist/info 200 with leak keys: ${anon.text.slice(0, 400)}`);
+    }
+
+    const nonOwner = await reqJson(s.base, `/api/v1/assist/info/${deviceId}`, get(other.token));
+    assert.ok(nonOwner.status === 403 || nonOwner.status === 404 || !deepHasKey(nonOwner.body, LEAK_KEYS),
+      `non-owner assist/info leaked: status=${nonOwner.status} body=${nonOwner.text.slice(0, 400)}`);
+
+    // anonymous quick-assist create must not mint/rotate a code
+    const anonCreate = await reqJson(s.base, "/api/v1/quick-assist/create", post({ deviceId }));
+    assert.ok([401, 403].includes(anonCreate.status), `anon quick-assist/create -> ${anonCreate.status} (expected 401/403)`);
+    assert.ok(!deepHasKey(anonCreate.body, LEAK_KEYS), "anon quick-assist/create leaked code");
+
+    // nonexistent device: uniform 404, no auto-registration side effect observable as 200
+    const ghost = await reqJson(s.base, "/api/v1/assist/info/00000000-0000-4000-8000-000000000000");
+    assert.notEqual(ghost.status, 200, "assist/info for nonexistent device returned 200 (auto-register?)");
+    agent.close();
+    void owner;
+  } finally { await s.stop(); }
+});
+
+test("C: quick-assist connect brute force hits the IP/global limiter (429)", async () => {
+  const s = await startServer();
+  try {
+    let saw429 = false;
+    let lastRetryAfter: string | null = null;
+    for (let i = 0; i < 16 && !saw429; i++) {
+      const code = String(100000000 + i * 111111).padStart(9, "0");
+      const r = await reqJson(s.base, "/api/v1/quick-assist/connect", post({ code, guestName: "probe" }));
+      if (r.status === 429) { saw429 = true; lastRetryAfter = r.headers.get("retry-after"); }
+    }
+    assert.ok(saw429, "16 wrong quick-assist codes produced no 429 — CodeAttemptLimiter not wired?\n" + s.logs().slice(-1200));
+    assert.ok(lastRetryAfter, "429 on quick-assist connect without Retry-After header");
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// D1. Admin-only audit export + global policy (V13-01, V13-03)
+// ===========================================================================
+test("D: non-admin cannot read audit export or set global CIDR policy (403); first registered (admin) can", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "first_admin"), 200);
+    assert.equal(await register(s.base, "plain_member"), 200);
+    const admin = await login(s.base, "first_admin");
+    const member = await login(s.base, "plain_member");
+
+    const memberAudit = await reqJson(s.base, "/api/v1/security/audit/export", get(member.token));
+    assert.equal(memberAudit.status, 403, `member audit export -> ${memberAudit.status} (expected 403)`);
+    const adminAudit = await reqJson(s.base, "/api/v1/security/audit/export", get(admin.token));
+    assert.equal(adminAudit.status, 200, `admin audit export -> ${adminAudit.status} ${adminAudit.text.slice(0, 200)}`);
+
+    const memberCidr = await reqJson(s.base, "/api/v1/security/cidr", post({ allowlist: ["127.0.0.1/32"] }, member.token));
+    assert.equal(memberCidr.status, 403, `member CIDR set -> ${memberCidr.status} (expected 403)`);
+    const adminCidr = await reqJson(s.base, "/api/v1/security/cidr", post({ allowlist: ["127.0.0.1/32"], denylist: [], trustedProxies: [] }, admin.token));
+    assert.equal(adminCidr.status, 200, `admin CIDR set -> ${adminCidr.status} ${adminCidr.text.slice(0, 200)}`);
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// D2. WoL broadcast/port restrictions (V13-16)
+// ===========================================================================
+test("D: WoL to a public broadcast IP and to non-{7,9} ports rejected for non-admins; admin control works", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "wol_admin"), 200);
+    assert.equal(await register(s.base, "wol_member"), 200);
+    const admin = await login(s.base, "wol_admin");
+    const member = await login(s.base, "wol_member");
+    const adminDev = (await connectAgent(s.base, "wol_admin", "AdminRig")).hello.deviceId as string;
+    const memberAgent = await connectAgent(s.base, "wol_member", "MemberRig");
+    const memberDev = memberAgent.hello.deviceId as string;
+    const MAC = "AA:BB:CC:DD:EE:FF";
+
+    for (const route of [`/api/v1/device/${memberDev}/wol`, `/api/v1/devices/${memberDev}/wol`]) {
+      const pub = await reqJson(s.base, route, post({ mac: MAC, broadcast: "8.8.8.8", port: 9 }, member.token));
+      assert.ok([400, 403, 422].includes(pub.status), `member WoL public broadcast via ${route} -> ${pub.status} (expected rejection)`);
+      const badPort = await reqJson(s.base, route, post({ mac: MAC, broadcast: "255.255.255.255", port: 12345 }, member.token));
+      assert.ok([400, 403, 422].includes(badPort.status), `member WoL bad port via ${route} -> ${badPort.status} (expected rejection)`);
+    }
+    // positive control: admin, standard WoL port/broadcast accepted
+    const okWol = await reqJson(s.base, `/api/v1/device/${adminDev}/wol`, post({ mac: MAC, broadcast: "255.255.255.255", port: 9 }, admin.token));
+    assert.ok(okWol.status === 200 || okWol.status === 202, `admin WoL control -> ${okWol.status} ${okWol.text.slice(0, 200)}`);
+    memberAgent.client.close();
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// Room setup helper (agent + owner controller in a room, member as viewer)
+// ===========================================================================
+async function setupRoom(s: ServerHandle) {
+  assert.equal(await register(s.base, "room_owner"), 200);
+  assert.equal(await register(s.base, "room_member"), 200);
+  const owner = await login(s.base, "room_owner");
+  const member = await login(s.base, "room_member");
+  const { client: agent, hello } = await connectAgent(s.base, "room_owner", "RoomRig");
+  const deviceId = hello.deviceId as string;
+  // share device to member as viewer (no input/power)
+  const share = await reqJson(s.base, `/api/devices/${deviceId}/shares`,
+    post({ targetUser: "room_member", role: "viewer", permissions: { canInput: false, canPowerControl: false, canAnnotate: false } }, owner.token));
+  assert.equal(share.status, 200, `share grant failed: ${share.status} ${share.text.slice(0, 300)}`);
+  const ownerCtrl = await connectController(s.base, owner.token);
+  ownerCtrl.send({ v: 1, type: "room.join", deviceId, quality: "hd" });
+  const joined = await ownerCtrl.waitFor((m) => m.type === "room.joined", 6000);
+  assert.ok(joined, `owner room.join failed; msgs=${JSON.stringify(ownerCtrl.msgs).slice(0, 500)}`);
+  const roomId = joined.room?.roomId ?? joined.roomId;
+  assert.ok(roomId, `roomId missing in joined: ${JSON.stringify(joined)}`);
+  return { owner, member, agent, deviceId, roomId, ownerCtrl };
+}
+
+// ===========================================================================
+// D3. View-only session relay restrictions (V13-13) + QoS receive
+// ===========================================================================
+test("D: view-only member cannot relay host.power.action/input.*/clip.*/file.parallel.* (VIEW_ONLY) but receives QoS; owner control works", async () => {
+  const s = await startServer();
+  try {
+    const { agent, ownerCtrl, deviceId, roomId } = await setupRoom(s);
+    void deviceId;
+    const memberTok = (await login(s.base, "room_member")).token;
+    const viewer = await connectController(s.base, memberTok);
+    viewer.send({ v: 1, type: "room.join", deviceId, joinExisting: true });
+    const vJoined = await viewer.waitFor((m) => m.type === "room.joined", 6000);
+    assert.ok(vJoined, `viewer joinExisting failed; msgs=${JSON.stringify(viewer.msgs).slice(0, 500)}`);
+
+    // positive control FIRST: active controller's power action reaches agent
+    const ctrlMark = agent.msgs.length;
+    ownerCtrl.send({ v: 1, type: "host.power.action", roomId, action: "LOCK" });
+    const ctrlGot = await agent.waitFor((m) => m.type === "host.power.action", 4000, ctrlMark);
+    assert.ok(ctrlGot, "positive control failed: owner host.power.action did not reach agent");
+
+    const stage = { avgMs: 1, p50Ms: 1, p90Ms: 1, p99Ms: 1 };
+    const probes: { label: string; msg: Record<string, unknown> }[] = [
+      { label: "host.power.action", msg: { v: 1, type: "host.power.action", roomId, action: "SHUTDOWN" } },
+      { label: "input.pen", msg: { v: 1, type: "input.pen", roomId, pressure: 100, x: 10, y: 10 } },
+      { label: "clip.text_change", msg: { v: 1, type: "clip.text_change", roomId, text: "viewer-pwn" } },
+      { label: "file.parallel.init", msg: { v: 1, type: "file.parallel.init", roomId, transferId: "tv1", fileName: "x.txt", sizeBytes: 10, chunkSize: 1024 } },
+    ];
+    for (const probe of probes) {
+      const agentMark = agent.msgs.length;
+      const viewerMark = viewer.msgs.length;
+      viewer.send(probe.msg);
+      await sleep(600);
+      const leaked = agent.msgs.slice(agentMark).filter((m) => m.type === probe.msg.type);
+      assert.equal(leaked.length, 0, `viewer ${probe.label} was relayed to agent: ${JSON.stringify(leaked)}`);
+      const errs = viewer.msgs.slice(viewerMark).filter((m) => m.type === "error");
+      const viewOnly = viewer.msgs.slice(viewerMark).some((m) => /VIEW_ONLY|view.only|viewOnly|观看模式/i.test(JSON.stringify(m)));
+      assert.ok(viewOnly || errs.length > 0, `viewer ${probe.label}: no error reply (msgs=${JSON.stringify(viewer.msgs.slice(viewerMark))})`);
+      assert.ok(viewOnly, `viewer ${probe.label}: error is not VIEW_ONLY: ${JSON.stringify(viewer.msgs.slice(viewerMark))}`);
+    }
+
+    // viewer CAN receive QoS from agent
+    const viewerMark = viewer.msgs.length;
+    const stageSet = { capture: stage, encode: stage, pacer: stage, network: stage, decode: stage, render: stage };
+    agent.send({ v: 1, type: "media.qos.stats", roomId, stages: stageSet, fps: { capture: 30, encode: 30, recv: 30, render: 30 }, fec: { recovered: 0, lost: 0 }, transport: "ws_relay" });
+    const qos = await viewer.waitFor((m) => m.type === "media.qos.stats", 4000, viewerMark);
+    assert.ok(qos, `viewer did not receive media.qos.stats from agent; msgs=${JSON.stringify(viewer.msgs.slice(viewerMark)).slice(0, 500)}`);
+    viewer.close(); ownerCtrl.close(); agent.close();
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// D4. Guest cannot self-approve room.confirm.reply (V13-08)
+// ===========================================================================
+test("D: guest cannot self-approve room.confirm.reply; agent (host) approval still attaches the guest", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "guest_owner"), 200);
+    const owner = await login(s.base, "guest_owner");
+    const { client: agent, hello } = await connectAgent(s.base, "guest_owner", "GuestRig");
+    const deviceId = hello.deviceId as string;
+
+    async function pendingGuest() {
+      const inv = await reqJson(s.base, "/api/v1/guest/create", post({ deviceId, confirmRequired: true }, owner.token));
+      assert.equal(inv.status, 200, `guest/create -> ${inv.status} ${inv.text.slice(0, 300)}`);
+      const guest = await connectWs(`${wsBase(s.base)}/ws/controller`);
+      const agentMark = agent.msgs.length;
+      guest.send({ v: 1, type: "guest.join", token: inv.body.token, name: "GuestProbe" });
+      const reqMsg = await agent.waitFor((m) => m.type === "room.confirm.request", 5000, agentMark);
+      assert.ok(reqMsg?.guestId, `no room.confirm.request to agent: ${JSON.stringify(reqMsg)}`);
+      return { guest, guestId: reqMsg.guestId as string };
+    }
+
+    // (1) self-approval attempt from the guest socket itself
+    const first = await pendingGuest();
+    const agentMark = agent.msgs.length;
+    first.guest.send({ v: 1, type: "room.confirm.reply", guestId: first.guestId, approved: true });
+    await sleep(700);
+    const approvals = agent.msgs.slice(agentMark).filter((m) => m.type === "room.confirm.reply" && m.approved === true);
+    assert.equal(approvals.length, 0, `guest self-approval reached agent: ${JSON.stringify(approvals)}`);
+    const selfJoined = first.guest.msgs.some((m) => m.type === "room.joined");
+    assert.equal(selfJoined, false, "guest attached itself via self-approval (room.joined received)");
+    first.guest.close();
+
+    // (2) legitimate host (agent socket) approval attaches a fresh guest
+    const second = await pendingGuest();
+    agent.send({ v: 1, type: "room.confirm.reply", guestId: second.guestId, approved: true });
+    const attached = await second.guest.waitFor((m) => m.type === "room.joined", 5000);
+    assert.ok(attached, `agent-approved guest was not attached; msgs=${JSON.stringify(second.guest.msgs).slice(0, 500)}`);
+    second.guest.close(); agent.close();
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// D5. Unauthenticated WS cannot reach v2/v8/v11 fallthrough handlers (V13-10)
+// ===========================================================================
+test("D: unauthenticated WS cannot reach v2/v8/v11 fallthrough handlers (no relay to agent)", async () => {
+  const s = await startServer();
+  try {
+    const { agent, deviceId, roomId } = await setupRoom(s);
+    const anon = await connectWs(`${wsBase(s.base)}/ws/controller`);
+    const probes: { label: string; msg: Record<string, unknown> }[] = [
+      { label: "v2 chat.message", msg: { v: 1, type: "chat.message", roomId, text: "anon-probe" } },
+      { label: "v2 flat relay (clipboard.sync)", msg: { v: 1, type: "clipboard.sync", roomId, text: "anon-clip" } },
+      { label: "v11 host.power.action", msg: { v: 1, type: "host.power.action", roomId, action: "SHUTDOWN" } },
+      { label: "v8 file.list", msg: { v: 1, type: "file.list", deviceId, roomId, path: "/" } },
+    ];
+    for (const probe of probes) {
+      const agentMark = agent.msgs.length;
+      anon.send(probe.msg);
+      await sleep(550);
+      const leaked = agent.msgs.slice(agentMark).filter((m) => m.type === probe.msg.type);
+      assert.equal(leaked.length, 0, `unauthenticated ${probe.label} reached agent: ${JSON.stringify(leaked)}`);
+    }
+    // sender should have been refused (error replies) or disconnected — silent success is a fail
+    const errCount = anon.msgs.filter((m) => m.type === "error").length;
+    assert.ok(errCount >= 1 || anon.closed(), `unauthenticated probes produced neither errors nor close (errors=${errCount}, closed=${anon.closed()})`);
+    anon.close(); agent.close();
+  } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// E. WS abuse: oversize frame + message flood (V13-15)
+// ===========================================================================
+test("E: oversize frame (>8MiB) closes the socket; server stays alive", async () => {
+  const s = await startServer();
+  try {
+    const c = await connectWs(`${wsBase(s.base)}/ws/controller`);
+    let sendErr = "";
+    try { c.sendRaw(Buffer.alloc(9 * 1024 * 1024, 0x61)); } catch (e) { sendErr = String(e); }
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline && !c.closed()) await sleep(50);
+    assert.ok(c.closed(), `oversize binary frame did not close socket (sendErr=${sendErr})`);
+    assert.ok([1009, 1008, 1013, 4008, 1006].includes(c.closeCode() as number),
+      `oversize close code ${c.closeCode()} unexpected`);
+    // server alive: health + fresh login flow
+    const h = await reqJson(s.base, "/api/health");
+    assert.equal(h.status, 200, "server died after oversize frame");
+    assert.equal(await register(s.base, "post_oversize"), 200);
+    const { token } = await login(s.base, "post_oversize");
+    assert.ok(token, "login broken after oversize frame");
+    c.close();
+  } finally { await s.stop(); }
+});
+
+test("E: message flood trips WsRateGuard (close 1008/1013/4008) without crashing the server", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "flood_user"), 200);
+    const { token } = await login(s.base, "flood_user");
+    const c = await connectController(s.base, token);
+    // 800 rapid small frames (guard default: 600 / 10s window)
+    for (let i = 0; i < 800; i++) c.send({ v: 1, type: "devices.list" });
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !c.closed()) await sleep(50);
+    assert.ok(c.closed(), "flood of 800 frames did not trip WsRateGuard (socket still open)");
+    assert.ok([1008, 1013, 4008].includes(c.closeCode() as number),
+      `flood close code ${c.closeCode()} (expected 1008/1013 per spec, 4008 accepted as app rate-limit code)`);
+    const h = await reqJson(s.base, "/api/health");
+    assert.equal(h.status, 200, "server crashed after WS flood");
+    c.close();
+  } finally { await s.stop(); }
+});

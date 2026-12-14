@@ -36,7 +36,8 @@
  *     Opt out with `--no-webrtc`.
  */
 import { WebSocket } from "ws";
-import { createHash, hkdfSync } from "node:crypto";
+import { createHash, createPublicKey, hkdfSync, verify as edVerify, type KeyObject } from "node:crypto";
+import { createRequire } from "node:module";
 import { mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -145,6 +146,26 @@ import {
   type V9FailoverReason,
   isMediaHwReportMsg,
 } from "@yoyoremote/protocol";
+// ---------------------------------------------------------------------------
+// v13 wiring engines (additive; imported lazily-safe — constructors run
+// per session/update only, never at module load)
+// ---------------------------------------------------------------------------
+import {
+  EncoderSelector,
+  EncoderWatchdog,
+  attachWatchdogToLiveEncoder,
+  type EncoderCandidate,
+  type EncoderSelection,
+} from "./v13-hw-fallback.ts";
+import {
+  DriverManager,
+  resolvePrivacyMode,
+} from "./v13-driver-manager.ts";
+import {
+  SignedDeltaUpdater,
+  compareVersions,
+  type UpdateManifest,
+} from "./v12-updater-doctor.ts";
 // ---------------------------------------------------------------------------
 // v8 Wave 2B engines (additive; v1..v7 behaviour above stays byte-compatible)
 // ---------------------------------------------------------------------------
@@ -286,6 +307,615 @@ import {
 function log(msg: string) {
   console.log(`[yoyo:${String(Date.now() % 100000).padStart(5, "0")}] ${msg}`);
 }
+
+// ---------------------------------------------------------------------------
+// v13 wiring helpers (V13-04 update signing, V13-13 view-only defense in
+// depth, PTY shell allowlist, virtual-display driver degradation, HW
+// encoder selection/watchdog, packaged native-addon resolution). All are
+// runtime-guarded: a failure here must never break the v1..v12 session.
+// ---------------------------------------------------------------------------
+
+/** Packaged builds set `YOYO_NATIVE_DIR` (desktop-shell main.cjs) to the
+ *  dir holding the shipped `*.node` addons under `runtime/native`. */
+const YOYO_NATIVE_DIR = (process.env.YOYO_NATIVE_DIR ?? "").trim();
+const KNOWN_NATIVE_ADDONS = [
+  "yoyo_native.node",
+  "yoyo_opus.node",
+  "yoyo_x11_hid.node",
+  "yoyo_win32.node",
+  "yoyo_macos.node",
+];
+
+/** Resolve a shipped native addon by bare file name from YOYO_NATIVE_DIR. */
+export function resolveNativeAddonPath(name: string): string | null {
+  if (!YOYO_NATIVE_DIR || !KNOWN_NATIVE_ADDONS.includes(name)) return null;
+  const p = join(YOYO_NATIVE_DIR, name);
+  return existsSync(p) ? p : null;
+}
+
+/**
+ * Redirect CJS `require("<abs>/build/yoyo_*.node")` resolutions to
+ * YOYO_NATIVE_DIR when the bundled build dir does not carry the addon.
+ * This covers the lazily-loaded native-core addons (x11/win32/macos/opus)
+ * from agent code; `yoyo_native.node` is loaded eagerly at native-core
+ * module init (before this body runs), so it additionally needs the
+ * env-first lookup in native-core itself — see the coordinator summary.
+ */
+function installNativeDirRedirect(): void {
+  if (!YOYO_NATIVE_DIR) return;
+  try {
+    const reqMod = createRequire(import.meta.url) as {
+      default?: { _resolveFilename?: unknown };
+      _resolveFilename?: unknown;
+    };
+    const ctor = (reqMod?.default ?? reqMod) as { _resolveFilename?: unknown };
+    const orig = ctor?._resolveFilename;
+    if (typeof orig !== "function" || (orig as { __yoyoNativeDirRedirect?: boolean }).__yoyoNativeDirRedirect) return;
+    const patched = function (this: unknown, request: string, ...rest: unknown[]) {
+      const base = String(request).split(/[\\/]/).pop() ?? "";
+      if (KNOWN_NATIVE_ADDONS.includes(base)) {
+        const cand = join(YOYO_NATIVE_DIR, base);
+        if (existsSync(cand)) return cand;
+      }
+      return (orig as (...a: unknown[]) => unknown).apply(this, [request, ...rest]);
+    };
+    (patched as unknown as { __yoyoNativeDirRedirect: boolean }).__yoyoNativeDirRedirect = true;
+    ctor._resolveFilename = patched;
+    log(`[v13-native] YOYO_NATIVE_DIR=${YOYO_NATIVE_DIR} redirect installed for ${KNOWN_NATIVE_ADDONS.join(",")}`);
+  } catch (err) {
+    log(`[v13-native] YOYO_NATIVE_DIR redirect install failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+installNativeDirRedirect();
+
+/**
+ * V13-13 defense in depth: mutating message types that a view-only
+ * session must never execute on the agent, even if the hub also gates.
+ * Reads (window.list, fs.list/stat, display.list, replies) stay allowed.
+ */
+const V13_V11_MUTATING_TYPES = new Set([
+  "input.pen",
+  "input.macro.run",
+  "input.multitouch",
+  "input.fps_lock.set",
+  "input.hotkeys.config",
+  "input.kbd.heartbeat",
+  "host.power.action",
+  "host.wol.send",
+  "display.topology.apply",
+  "display.virtual.create",
+  "display.virtual.remove",
+  "privacy.curtain.set",
+  "session.window.capture",
+  "keymap.vkplan.sync",
+  "clip.format_list",
+  "clip.ask",
+  "clip.confirm",
+  "clip.text_change",
+  "file.ole_drop",
+  "file.parallel.init",
+  "file.parallel.chunk",
+  "file.parallel.resume",
+  "audio.privacy_mute.set",
+  "audio.dsp.config",
+  "audio.route.set",
+]);
+const V13_LEGACY_MUTATING_TYPES = new Set([
+  "display.select",
+  "display.virtual",
+  "privacy.config",
+  "clipboard.sync",
+  "clipboard.image",
+  "clipboard.files",
+  "file.offer",
+  "file.accept",
+  "file.complete",
+  "file.cancel",
+  "file.pause",
+  "file.resume",
+  "fs.mkdir",
+  "fs.rename",
+  "fs.remove",
+  "file.transfer.config",
+  "pty.open",
+  "pty.data",
+  "pty.resize",
+  "pty.close",
+  "pty.detach",
+  "pty.attach",
+  "pty.window.new",
+  "pty.window.close",
+  "pty.pane.split",
+  "pty.pane.close",
+  "pty.pane.focus",
+  "input.mode",
+  "input.mouse_mode",
+  "gamepad.rumble.req",
+  "keymap.sync",
+  "audio.enable",
+  "audio.config",
+  "audio.mic.state",
+  "audio.mixer.set",
+  "tunnel.open",
+  "proc.kill",
+  "host.unlock",
+]);
+
+export function v13IsViewOnlyBlockedType(type: string): boolean {
+  if (!session?.viewOnly) return false;
+  return V13_V11_MUTATING_TYPES.has(type) || V13_LEGACY_MUTATING_TYPES.has(type);
+}
+
+function v13ViewOnlyLog(type: string): void {
+  log(`[v13-viewonly] blocked ${type} in view-only session`);
+}
+
+function v13ShellBasename(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return (parts[parts.length - 1] ?? p).toLowerCase();
+}
+
+/**
+ * PTY/shell allowlist (V13): a controller-supplied `shell` is honoured
+ * only when its basename is allowlisted — `YOYO_PTY_SHELLS` (comma list
+ * of names or paths) when set, otherwise the platform shell family
+ * (bash/sh + $SHELL on POSIX; pwsh/powershell/cmd on Windows). Anything
+ * else (metacharacters, args, paths to arbitrary executables) falls
+ * back to the backend's platform-default shell. The spawn itself stays
+ * argv-only in the mux backends; no user command string is ever built.
+ */
+export function resolveAllowedPtyShell(requested: unknown): string | undefined {
+  if (typeof requested !== "string") return undefined;
+  const req = requested.trim();
+  if (!req) return undefined;
+  if (/[\s;|&$`<>"'\\\n\r*?~()[\]{}!]/.test(req) || !/^[A-Za-z0-9._\/-]+$/.test(req)) {
+    log(`[v13-pty] rejected shell ${JSON.stringify(req.slice(0, 64))} (not a bare shell name/path)`);
+    return undefined;
+  }
+  const envList = (process.env.YOYO_PTY_SHELLS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const names = new Set<string>();
+  const paths = new Set<string>();
+  if (envList.length > 0) {
+    for (const e of envList) {
+      names.add(v13ShellBasename(e));
+      paths.add(e.replace(/\\/g, "/").toLowerCase());
+    }
+  } else {
+    names.add("bash");
+    names.add("sh");
+    if (process.env.SHELL) names.add(v13ShellBasename(process.env.SHELL));
+    if (process.platform === "win32") {
+      names.add("pwsh");
+      names.add("powershell");
+      names.add("cmd");
+      if (process.env.ComSpec) names.add(v13ShellBasename(process.env.ComSpec));
+    }
+  }
+  const base = v13ShellBasename(req);
+  if (names.has(base) || paths.has(req.replace(/\\/g, "/").toLowerCase())) return req;
+  log(`[v13-pty] shell ${JSON.stringify(req.slice(0, 64))} not in allowlist (${[...names].join(",")}); using platform default shell`);
+  return undefined;
+}
+
+// --- V13-04: Ed25519-signed remote updates ---------------------------------
+
+interface PendingUpdateCtx {
+  targetVersion: string;
+  downloadUrl: string;
+  sha256: string;
+  sizeBytes: number;
+  manifest?: unknown;
+  rollbackOnFailure?: boolean;
+}
+let pendingUpdateCtx: PendingUpdateCtx | null = null;
+
+/**
+ * Trusted update public key from `YOYO_UPDATE_PUBKEY`: PEM/SPKI string,
+ * base64 SPKI DER, or raw 32-byte Ed25519 key (base64 or hex).
+ */
+export function loadYoyoUpdatePublicKey(): KeyObject | null {
+  const raw = (process.env.YOYO_UPDATE_PUBKEY ?? "").trim();
+  if (!raw) return null;
+  try {
+    if (raw.includes("BEGIN")) return createPublicKey(raw);
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) {
+      const spki = Buffer.concat([
+        Buffer.from("302a300506032b6570032100", "hex"),
+        Buffer.from(raw, "hex"),
+      ]);
+      return createPublicKey({ key: spki, format: "der", type: "spki" });
+    }
+    const buf = Buffer.from(raw.replace(/\s+/g, ""), "base64");
+    if (buf.length === 32) {
+      const spki = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), buf]);
+      return createPublicKey({ key: spki, format: "der", type: "spki" });
+    }
+    if (buf.length > 0) return createPublicKey({ key: buf, format: "der", type: "spki" });
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function decodeEd25519Signature(sig: string): Buffer | null {
+  const s = sig.trim();
+  if (/^[0-9a-fA-F]{128}$/.test(s)) return Buffer.from(s, "hex");
+  try {
+    const b = Buffer.from(s, "base64");
+    return b.length === 64 ? b : null;
+  } catch {
+    return null;
+  }
+}
+
+function v13NormalizeUpdateManifest(raw: unknown): UpdateManifest | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const m = raw as Record<string, unknown>;
+  if (typeof m.version !== "string" || !m.version) return null;
+  if (!Array.isArray(m.artifacts) || m.artifacts.length === 0) return null;
+  const artifacts: unknown[] = [];
+  for (const a of m.artifacts) {
+    if (!a || typeof a !== "object") return null;
+    const o = a as Record<string, unknown>;
+    if (typeof o.path !== "string" || !o.path || typeof o.sha256 !== "string" || typeof o.sizeBytes !== "number") return null;
+    artifacts.push({ ...o, path: o.path, sha256: o.sha256, sizeBytes: o.sizeBytes });
+  }
+  return { ...m, version: m.version, artifacts } as unknown as UpdateManifest;
+}
+
+/**
+ * Signature verifier injected into Sha256RemoteUpdater. Fail-closed:
+ * requires the pinned `YOYO_UPDATE_PUBKEY`, a present 64-byte Ed25519
+ * signature, and version monotonicity. Verifies via SignedDeltaUpdater
+ * over the canonical manifest (supplied manifest first, then the flat
+ * fields constructed as {version, artifacts:[{path:"agent",…}]}), with
+ * the direct artifact-bytes form as a final equivalent-strength check
+ * (SHA-256 binding to the flat fields has already passed by this point).
+ */
+async function v13VerifyUpdateSignature(bytes: Uint8Array, signature: string | undefined): Promise<boolean> {
+  const ctx = pendingUpdateCtx;
+  if (!ctx) {
+    log("[v13-update] signature verification with no pending update context; rejecting");
+    return false;
+  }
+  const pub = loadYoyoUpdatePublicKey();
+  if (!pub) {
+    log("[v13-update] YOYO_UPDATE_PUBKEY not configured/unloadable; rejecting update");
+    return false;
+  }
+  if (!signature) {
+    log("[v13-update] missing Ed25519 signature; rejecting update");
+    return false;
+  }
+  const sig = decodeEd25519Signature(signature);
+  if (!sig) {
+    log("[v13-update] signature is not a 64-byte Ed25519 signature (base64/hex); rejecting");
+    return false;
+  }
+  try {
+    if (compareVersions(ctx.targetVersion, AGENT_VERSION) <= 0) {
+      log(`[v13-update] non-monotonic target ${ctx.targetVersion} vs current ${AGENT_VERSION}; rejecting`);
+      return false;
+    }
+  } catch {
+    log("[v13-update] unparseable target version; rejecting");
+    return false;
+  }
+  const updater = new SignedDeltaUpdater({
+    publicKey: pub,
+    installDir: UPDATE_DIR,
+    currentVersion: AGENT_VERSION,
+  });
+  const sigB64 = sig.toString("base64");
+  const constructed: UpdateManifest = {
+    version: ctx.targetVersion,
+    artifacts: [{ path: "agent", sha256: ctx.sha256.toLowerCase(), sizeBytes: ctx.sizeBytes }],
+  };
+  const forms: Array<{ label: string; manifest: UpdateManifest }> = [];
+  const supplied = v13NormalizeUpdateManifest(ctx.manifest);
+  if (supplied && supplied.version === ctx.targetVersion) forms.push({ label: "supplied manifest", manifest: supplied });
+  forms.push({ label: "constructed manifest", manifest: constructed });
+  for (const form of forms) {
+    try {
+      const files: Record<string, Uint8Array> = {};
+      for (const a of form.manifest.artifacts) files[a.path] = bytes;
+      updater.verifyPackage({ manifest: form.manifest, signatureBase64: sigB64, files });
+      log(`[v13-update] Ed25519 signature verified via SignedDeltaUpdater (${form.label}) for ${ctx.targetVersion}`);
+      return true;
+    } catch (err) {
+      log(`[v13-update] ${form.label} verification failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  try {
+    if (edVerify(null, bytes, pub, sig)) {
+      log(`[v13-update] Ed25519 signature verified over artifact bytes for ${ctx.targetVersion}`);
+      return true;
+    }
+  } catch {
+    /* fall through to reject */
+  }
+  log("[v13-update] Ed25519 signature verification FAILED; rejecting update");
+  return false;
+}
+
+function v13SendUpdateFailed(deviceId: string, targetVersion: string, message: string): void {
+  try {
+    send({
+      v: 1,
+      type: "agent.update.status",
+      deviceId,
+      stage: "failed",
+      currentVersion: remoteUpdater?.getCurrentVersion() ?? AGENT_VERSION,
+      ...(targetVersion ? { targetVersion } : {}),
+      progressPct: 0,
+      sha256Verified: false,
+      message,
+      timestamp: Date.now(),
+    } as unknown as Record<string, unknown>);
+  } catch {
+    /* status send is best-effort */
+  }
+}
+
+// --- v13 driver degradation: virtual-display presence ----------------------
+
+let v13VadCache: { present: boolean; detail: string; atMs: number } | null = null;
+
+/**
+ * Virtual-display driver presence via DriverManager.status (cached 30s,
+ * 2s probe timeout; unknown/timeout counts as absent — privacy enhanced
+ * requires a positively-present virtual display). `YOYO_VIRTUAL_DISPLAY_PRESENT=1|0`
+ * overrides the probe (tests / packaged diagnostics).
+ */
+async function v13VirtualDisplayPresent(): Promise<{ present: boolean; detail: string }> {
+  const forced = (process.env.YOYO_VIRTUAL_DISPLAY_PRESENT ?? "").trim().toLowerCase();
+  if (forced === "1" || forced === "true") return { present: true, detail: "YOYO_VIRTUAL_DISPLAY_PRESENT=1" };
+  if (forced === "0" || forced === "false") return { present: false, detail: "YOYO_VIRTUAL_DISPLAY_PRESENT=0" };
+  const now = Date.now();
+  if (v13VadCache && now - v13VadCache.atMs < 30_000) return v13VadCache;
+  const componentId =
+    process.platform === "win32"
+      ? "win-virtual-display"
+      : process.platform === "darwin"
+        ? "macos-virtual-display"
+        : "linux-virtual-display";
+  try {
+    const mgr = new DriverManager({});
+    const status = await Promise.race([
+      mgr.status(componentId),
+      new Promise<never>((_, reject) => {
+        const t = setTimeout(() => reject(new Error("driver status probe timed out after 2000ms")), 2000);
+        (t as unknown as { unref?: () => void }).unref?.();
+      }),
+    ]);
+    const r = { present: status.present, detail: status.detail, atMs: now };
+    v13VadCache = r;
+    return r;
+  } catch (err) {
+    const r = {
+      present: false,
+      detail: `virtual-display driver probe failed: ${err instanceof Error ? err.message : String(err)}`,
+      atMs: now,
+    };
+    v13VadCache = r;
+    return r;
+  }
+}
+
+// --- v13 HW encoder selection + watchdog -----------------------------------
+
+type V13HwSelection = EncoderSelection & { roomId: string };
+let v13HwSelection: V13HwSelection | null = null;
+let v13HwPendingKey = "";
+let v13HwAttemptedKey = "";
+let v13HwGen = 0;
+let v13HwWatchdogDetach: (() => void) | null = null;
+/** Per-session explicit hardware preference (null = auto from env). */
+let v13HwRequestedSession: boolean | null = null;
+
+function v13HwEnvAllows(): boolean {
+  const pref = (process.env.YOYO_HW_ENCODER ?? "auto").trim().toLowerCase();
+  return !["software", "off", "none", "0", "false"].includes(pref);
+}
+
+function v13NoteHwPreferenceFromMsg(msg: Record<string, unknown>): void {
+  if (msg.hardware === false || msg.hw === false || msg.vendor === "software" || msg.encoder === "software") {
+    v13HwRequestedSession = false;
+  } else if (msg.hardware === true || msg.hw === true || typeof msg.vendor === "string" || typeof msg.encoder === "string") {
+    v13HwRequestedSession = true;
+  }
+}
+
+function v13CandidateWire(c: EncoderCandidate | null | undefined): Record<string, unknown> | null {
+  if (!c) return null;
+  return { vendor: c.vendor, codec: c.codec, encoder: c.ffmpegEncoder, ffmpegEncoder: c.ffmpegEncoder, software: !!c.software };
+}
+
+function v13SendEncoderFallback(
+  roomId: string,
+  from: EncoderCandidate | null,
+  to: EncoderCandidate | null,
+  reason: string,
+  extra?: Record<string, unknown>,
+): void {
+  try {
+    send({
+      v: 1,
+      type: "encoder.fallback",
+      roomId,
+      from: v13CandidateWire(from),
+      to: v13CandidateWire(to),
+      reason,
+      ...(extra ?? {}),
+    } as unknown as Record<string, unknown>);
+  } catch {
+    /* fallback telemetry is best-effort */
+  }
+}
+
+function v13SendSelectionQuirks(sel: EncoderSelection, roomId: string): void {
+  try {
+    send({ ...(sel.report as unknown as Record<string, unknown>), roomId });
+  } catch {
+    /* quirks telemetry is best-effort */
+  }
+}
+
+function v13DetachWatchdog(): void {
+  const detach = v13HwWatchdogDetach;
+  v13HwWatchdogDetach = null;
+  try {
+    detach?.();
+  } catch {
+    /* watchdog detach is best-effort */
+  }
+}
+
+function v13AttachWatchdog(enc: LiveVideoStreamEncoder, sel: V13HwSelection): void {
+  v13DetachWatchdog();
+  try {
+    const wd = new EncoderWatchdog({
+      // Generous stall budget: ffmpeg start-up/first-keyframe on a loaded
+      // host must not burn the whole fallback chain spuriously.
+      stallMs: 5000,
+      keyframeTimeoutMs: 5000,
+      candidates: sel.fallbackChain,
+      onEvent: (ev) => {
+        if (ev.type === "encoder.fallback") {
+          v13SendEncoderFallback(sel.roomId, ev.from, ev.to, ev.reason, { backoffMs: ev.backoffMs, attempt: ev.attempt });
+          const rep = wd.toQuirksReport(sel.gpuFingerprint);
+          if (rep) {
+            try {
+              send({ ...(rep as unknown as Record<string, unknown>), roomId: sel.roomId });
+            } catch {
+              /* telemetry only */
+            }
+          }
+        } else if (ev.type === "encoder.exhausted") {
+          v13SendEncoderFallback(sel.roomId, ev.candidate, null, ev.reason, { exhausted: true });
+        }
+      },
+    });
+    v13HwWatchdogDetach = attachWatchdogToLiveEncoder(wd, enc, sel.candidate, {
+      pollIntervalMs: 250,
+      onFallback: (d) => {
+        log(`[v13-hw] watchdog fallback -> ${d.nextCandidate?.ffmpegEncoder ?? "none"} (reason=${d.reason ?? "?"}, attempt=${d.attempt})`);
+      },
+    });
+    log(`[v13-hw] watchdog attached for ${sel.candidate.ffmpegEncoder} chain=${sel.fallbackChain.map((c) => c.ffmpegEncoder).join(">")}`);
+  } catch (err) {
+    log(`[v13-hw] watchdog attach failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Run `EncoderSelector.select()` once per (session, codec) when HW is
+ * requested/auto. Non-blocking: frames keep flowing on the default
+ * (software) encoder options meanwhile; on timeout/failure the software
+ * path stays and a quirks report says so. On success the selection is
+ * cached, reported, and the live-encoder key invalidated so the next
+ * frame rebuilds with `selection.liveOptions` + watchdog attached.
+ */
+function v13KickHwSelection(roomId: string, codec: LiveCodec): void {
+  if (!roomId || !codec) return;
+  if (v13HwRequestedSession === false || !v13HwEnvAllows()) return;
+  const key = `${roomId}|${codec}`;
+  if (v13HwSelection && v13HwSelection.roomId === roomId && v13HwSelection.codec === codec) return;
+  if (v13HwPendingKey === key || v13HwAttemptedKey === key) return;
+  v13HwPendingKey = key;
+  const gen = ++v13HwGen;
+  const eng = v11 && v11.roomId === roomId ? v11 : null;
+  const selector = new EncoderSelector({
+    timeoutMs: 2000,
+    quirkEngine: eng?.quirkEngine,
+    deviceFacts: v11DeviceFacts(),
+    width: Math.max(16, Math.round(capture.width) || 640),
+    height: Math.max(16, Math.round(capture.height) || 360),
+  });
+  const timeoutMs = Number(process.env.YOYO_HW_SELECT_TIMEOUT_MS ?? 3000) || 3000;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    const t = setTimeout(() => reject(new Error(`HW encoder selection timed out after ${timeoutMs}ms`)), timeoutMs);
+    (t as unknown as { unref?: () => void }).unref?.();
+  });
+  Promise.race([selector.select(codec), timeoutPromise]).then(
+    (sel) => {
+      if (gen !== v13HwGen) return;
+      v13HwPendingKey = "";
+      v13HwAttemptedKey = key;
+      if (!session || session.id !== roomId || session.codec !== codec) return;
+      v13HwSelection = { ...sel, roomId };
+      log(
+        `[v13-hw] selected ${sel.candidate.ffmpegEncoder} (${sel.candidate.vendor}/${sel.codec}) ` +
+          `requested=${sel.requestedCodec} fromCache=${sel.fromCache} notes=${sel.quirkNotes.join("; ") || "none"}`,
+      );
+      v13SendSelectionQuirks(sel, roomId);
+      const firstFailed = sel.probeResults.find((r) => !r.ok);
+      const chainFirst = sel.fallbackChain[0];
+      if (
+        firstFailed ||
+        sel.codec !== sel.requestedCodec ||
+        (chainFirst && chainFirst.ffmpegEncoder !== sel.candidate.ffmpegEncoder)
+      ) {
+        v13SendEncoderFallback(
+          roomId,
+          firstFailed?.candidate ?? chainFirst ?? null,
+          sel.candidate,
+          firstFailed?.reason ?? (sel.quirkNotes.join("; ") || "selected fallback encoder"),
+          { attempt: 0, backoffMs: 0 },
+        );
+      }
+      // Rebuild next frame with selection.liveOptions (+ watchdog attach).
+      if (v10LiveEncoder) v10LiveEncoderKey = "";
+    },
+    (err: unknown) => {
+      if (gen !== v13HwGen) return;
+      v13HwPendingKey = "";
+      v13HwAttemptedKey = key;
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`[v13-hw] selection failed/timed out (${msg}); software fallback encoder stays active`);
+      const engNow = v11 && v11.roomId === roomId ? v11 : null;
+      if (engNow) {
+        v11SendQuirksReport(engNow);
+      } else {
+        try {
+          send({
+            v: 1,
+            type: "media.quirks.report",
+            roomId,
+            encoder: ffmpegEncoderForLive(codec, "software"),
+            quirkId: "v13-hw-selection-failed",
+            action: "force_software",
+            codec,
+            vendor: "software",
+            details: `v13 HW encoder selection failed: ${msg}; software fallback encoder in use`,
+            matched: false,
+          } as unknown as Record<string, unknown>);
+        } catch {
+          /* telemetry only */
+        }
+      }
+      v13SendEncoderFallback(
+        roomId,
+        null,
+        { vendor: "software", codec, ffmpegEncoder: ffmpegEncoderForLive(codec, "software"), software: true, priority: 99 } as unknown as EncoderCandidate,
+        msg,
+        { attempt: 0, backoffMs: 0 },
+      );
+      void session;
+      void roomId;
+    },
+  );
+}
+
+function v13ClearHwSelectionState(): void {
+  v13DetachWatchdog();
+  v13HwSelection = null;
+  v13HwPendingKey = "";
+  v13HwAttemptedKey = "";
+  v13HwGen++;
+  v13HwRequestedSession = null;
+}
+
 
 
 // ---------------------------------------------------------------------------
@@ -778,7 +1408,10 @@ function v11SendQuirksReport(eng: V11SessionEngines): void {
   try {
     const facts = v11DeviceFacts();
     const snap = eng.quirkEngine.evaluate(facts);
-    const encoder = v10LiveEncoder?.stats.encoder ?? ffmpegEncoderForLive((session?.codec as LiveCodec) ?? "h264", "software");
+    // v13: once HW selection lands, the report names the selected encoder
+    // (and chain) instead of the pre-selection software default.
+    const hwSel = v13HwSelection && v13HwSelection.roomId === eng.roomId ? v13HwSelection : null;
+    const encoder = hwSel?.candidate.ffmpegEncoder ?? v10LiveEncoder?.stats.encoder ?? ffmpegEncoderForLive((session?.codec as LiveCodec) ?? "h264", "software");
     const matched = snap.matched.length > 0;
     const msg = {
       v: 1,
@@ -787,11 +1420,15 @@ function v11SendQuirksReport(eng: V11SessionEngines): void {
       encoder,
       quirkId: matched ? snap.matched.join(",") : "none",
       action: matched ? "disable_codec" : "none",
-      codec: session?.codec ?? CODEC,
-      vendor: "software",
-      details: matched
-        ? `quirks matched: ${snap.matched.join(", ")}`
-        : "no quirk rules matched this host",
+      codec: hwSel?.codec ?? session?.codec ?? CODEC,
+      vendor: hwSel?.candidate.vendor ?? "software",
+      details:
+        (matched
+          ? `quirks matched: ${snap.matched.join(", ")}`
+          : "no quirk rules matched this host") +
+        (hwSel
+          ? `; v13 HW selected ${hwSel.candidate.ffmpegEncoder} (${hwSel.candidate.vendor}/${hwSel.codec}) chain=${hwSel.fallbackChain.map((c) => c.ffmpegEncoder).join(">")}`
+          : ""),
       matched,
       gpuFingerprint: snap.gpuFingerprint,
       adapterId: 0,
@@ -967,6 +1604,7 @@ async function v10StopLiveEncoder(): Promise<void> {
   const enc = v10LiveEncoder;
   v10LiveEncoder = null;
   v10LiveEncoderKey = "";
+  v13DetachWatchdog();
   if (!enc) return;
   try {
     await enc.stop();
@@ -1015,6 +1653,8 @@ function v10TeardownSessionEngines(): void {
   void v10StopLiveEncoder();
   v10StopAudioEngine();
   v10AudioFailed = false;
+  // v13: drop HW selection/watchdog so nothing leaks into the next room.
+  v13ClearHwSelectionState();
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,6 +2372,12 @@ function handleV9RtcFailover(msg: RtcFailoverMsg): void {
 
 function handleV9TrayAction(msg: HostTrayActionMsg): void {
   const action = msg.action;
+  // V13: tray actions (lock screen, disconnect all, toggle remote…) are
+  // host-owner operations — never from a view-only session.
+  if (session?.viewOnly) {
+    v13ViewOnlyLog(`host.tray.action:${String(action)}`);
+    return;
+  }
   try {
     switch (action) {
       case "lock_screen":
@@ -1971,7 +2617,7 @@ function v11HandleHotkeysConfig(msg: Record<string, unknown>): void {
 
 function v11HandleKbdHeartbeat(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
-  if (!eng) return;
+  if (!eng || !session || session.viewOnly) return;
   const atMs = typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp) ? msg.timestamp : Date.now();
   eng.keyGuard.heartbeat(atMs);
   if (Array.isArray(msg.keysDown)) {
@@ -2431,7 +3077,11 @@ function v11HandleWindowCapture(msg: Record<string, unknown>): void {
   })();
 }
 
-function v11SendPrivacyState(eng: V11SessionEngines, restored = false): void {
+function v11SendPrivacyState(
+  eng: V11SessionEngines,
+  restored = false,
+  extra?: { degraded?: boolean; reason?: string },
+): void {
   const st = eng.privacy.getState();
   const msg = {
     v: 1,
@@ -2440,6 +3090,10 @@ function v11SendPrivacyState(eng: V11SessionEngines, restored = false): void {
     mode: st.effectiveType,
     active: st.active,
     ...(restored ? { restored: true } : {}),
+    // v13 driver degradation: validator allows `reason` natively and
+    // ignores extra fields, so `degraded: true` rides along safely.
+    ...(extra?.degraded ? { degraded: true } : {}),
+    ...(extra?.reason ? { reason: extra.reason } : {}),
   };
   send(msg as unknown as Record<string, unknown>);
 }
@@ -2451,6 +3105,24 @@ function v11HandlePrivacyCurtainSet(msg: Record<string, unknown>): void {
   const mode: PrivacyType = modeRaw === "normal" || modeRaw === "enhanced" ? modeRaw : "off";
   void (async () => {
     try {
+      // v13: 'enhanced' needs a present virtual-display driver; without
+      // one, degrade to 'normal' and report it on the wire.
+      if (mode === "enhanced") {
+        const pres = await v13VirtualDisplayPresent();
+        const resolved = resolvePrivacyMode("enhanced", pres.present);
+        try {
+          await eng.privacy.enter(resolved.effective as PrivacyType);
+        } catch (err) {
+          log(`[v11-privacy] enter(${resolved.effective}) failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        if (resolved.fallback) {
+          log(`[v13-driver] privacy 'enhanced' unavailable (${pres.detail}); degraded to 'normal'`);
+          v11SendPrivacyState(eng, false, { degraded: true, reason: resolved.reason });
+        } else {
+          v11SendPrivacyState(eng);
+        }
+        return;
+      }
       await eng.privacy.enter(mode);
     } catch (err) {
       log(`[v11-privacy] enter(${mode}) failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2713,6 +3385,12 @@ function handleV11Message(msg: Record<string, unknown>): boolean {
     type === "file.parallel.ack" ||
     type === "healthd.status"
   ) {
+    return true;
+  }
+  // V13-13 defense in depth: view-only sessions never execute mutating
+  // v11 handlers on the agent (hub gating is the first layer).
+  if (v13IsViewOnlyBlockedType(type)) {
+    v13ViewOnlyLog(type);
     return true;
   }
   try {
@@ -3168,7 +3846,9 @@ function handleV8PtyWindowNew(msg: Record<string, unknown>): void {
       cols: typeof msg.cols === "number" ? msg.cols : undefined,
       rows: typeof msg.rows === "number" ? msg.rows : undefined,
       cwd: typeof msg.cwd === "string" ? msg.cwd : undefined,
-      shell: typeof msg.shell === "string" ? msg.shell : undefined,
+      // V13 PTY allowlist: controller-supplied shells are honoured only
+      // when allowlisted; anything else falls back to the platform shell.
+      shell: resolveAllowedPtyShell(msg.shell),
     });
     // The wire `windowId` is controller-chosen; alias it to the mux window
     // (@N) so later split/close/focus addressed by that id resolve here.
@@ -3374,6 +4054,7 @@ function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
         session.codec = negotiated.codec as ActiveSession["codec"];
         encoder.forceKeyframe();
         restartCaptureTimer();
+        v13KickHwSelection(roomId, negotiated.codec as LiveCodec);
       } else if (negotiated.codec === "tile") {
         session.codec = "tile";
         encoder.forceKeyframe();
@@ -3785,6 +4466,11 @@ function initV7DeviceServices(deviceId: string) {
     workDir: UPDATE_DIR,
     allowLocalHttp: process.env.YOYO_ALLOW_LOCAL_UPDATE_HTTP === "1",
     deferWhenBusy: true,
+    // V13-04: fail-closed Ed25519 verification (SignedDeltaUpdater over
+    // the canonical manifest) against the pinned YOYO_UPDATE_PUBKEY.
+    // No signature / no pinned key / mismatch / non-monotonic => reject
+    // before staging (the SHA-256 check alone is attacker-supplied).
+    verifySignature: (bytes, signature) => v13VerifyUpdateSignature(bytes, signature),
     onStatus: (status) => {
       send(status);
     },
@@ -4096,6 +4782,11 @@ function handleBinary(buf: Buffer) {
   if (frame.type !== FrameType.FILE_CHUNK) return;
   const parsed = decodeFileChunkFrame(frame);
   if (!parsed) return;
+  // V13: binary upload chunks are writes — dropped in view-only sessions.
+  if (session.viewOnly) {
+    v13ViewOnlyLog("file.chunk(binary)");
+    return;
+  }
   const transferId = transferHashMap.get(parsed.transferIdHash);
   if (!transferId) return;
   const res = files.writeChunk(transferId, parsed.chunk.offset, Buffer.from(parsed.chunk.data));
@@ -4120,6 +4811,11 @@ function handleBinary(buf: Buffer) {
 //   payload = [u32be seq][u8 flags(bit0=FIN)][bytes...]
 function handleTunnelFrame(frame: ReturnType<typeof decodeMediaFrame>) {
   if (!session || !frame) return;
+  // V13: tunnel data plane is closed to view-only sessions.
+  if (session.viewOnly) {
+    v13ViewOnlyLog("tunnel.data(binary)");
+    return;
+  }
   const parsed = decodeTunnelFrame(frame);
   if (!parsed) return;
   const entry = tunnelsByHash.get(parsed.tunnelIdHash);
@@ -4151,6 +4847,13 @@ function handleMessage(msg: Record<string, unknown>) {
     log(`[v9] handler failed for ${String(msg.type ?? "?")}: ${err instanceof Error ? err.message : String(err)}`);
   }
   const type = String(msg.type ?? "");
+  // V13-13 defense in depth: view-only sessions never execute mutating
+  // legacy handlers on the agent (hub gating is the first layer). The
+  // plain `input` type is excluded — handleInput already acks applied:false.
+  if (v13IsViewOnlyBlockedType(type)) {
+    v13ViewOnlyLog(type);
+    return;
+  }
   switch (type) {
     case "auth.ok":
       console.log(`[agent] authenticated: deviceId=${msg.deviceId}`);
@@ -4607,6 +5310,11 @@ function handleMessage(msg: Record<string, unknown>) {
         session.customBitrateKbps = bitrate;
         encoder.forceKeyframe();
         restartCaptureTimer();
+        const liveSel = v10LiveCodecOf(codec);
+        if (liveSel) {
+          v13NoteHwPreferenceFromMsg(msg);
+          v13KickHwSelection(roomId, liveSel);
+        }
       }
       return;
     }
@@ -4619,6 +5327,11 @@ function handleMessage(msg: Record<string, unknown>) {
         session.codec = codec as ActiveSession["codec"];
         encoder.forceKeyframe();
         restartCaptureTimer();
+        const liveSelStart = v10LiveCodecOf(codec);
+        if (liveSelStart) {
+          v13NoteHwPreferenceFromMsg(msg);
+          v13KickHwSelection(roomId, liveSelStart);
+        }
       }
       break;
     }
@@ -5120,6 +5833,49 @@ function handleMessage(msg: Record<string, unknown>) {
 
     case "agent.update.apply": {
       if (!remoteUpdater) break;
+      const applyDeviceId = currentDeviceId || String(msg.deviceId ?? "");
+      const applyTargetVersion = String(msg.targetVersion ?? "");
+      const applySignature =
+        typeof msg.signature === "string" && msg.signature
+          ? msg.signature
+          : typeof msg.signatureBase64 === "string" && msg.signatureBase64
+            ? msg.signatureBase64
+            : undefined;
+      // V13-04 fail-closed pre-checks, before any download/staging:
+      // pinned Ed25519 key required, signature required, monotonic version.
+      if (!loadYoyoUpdatePublicKey()) {
+        log("[v13-update] agent.update.apply rejected: YOYO_UPDATE_PUBKEY not configured on this agent");
+        v13SendUpdateFailed(applyDeviceId, applyTargetVersion, "update rejected: YOYO_UPDATE_PUBKEY is not configured on this agent");
+        break;
+      }
+      if (!applySignature) {
+        log("[v13-update] agent.update.apply rejected: missing Ed25519 signature");
+        v13SendUpdateFailed(applyDeviceId, applyTargetVersion, "update rejected: missing Ed25519 signature");
+        break;
+      }
+      let monotonic = false;
+      try {
+        monotonic = compareVersions(applyTargetVersion, remoteUpdater.getCurrentVersion()) > 0;
+      } catch {
+        monotonic = false;
+      }
+      if (!monotonic) {
+        log(`[v13-update] agent.update.apply rejected: target ${applyTargetVersion} is not newer than ${remoteUpdater.getCurrentVersion()}`);
+        v13SendUpdateFailed(
+          applyDeviceId,
+          applyTargetVersion,
+          `update rejected: target version ${applyTargetVersion} is not newer than ${remoteUpdater.getCurrentVersion()}`,
+        );
+        break;
+      }
+      pendingUpdateCtx = {
+        targetVersion: applyTargetVersion,
+        downloadUrl: String(msg.downloadUrl ?? ""),
+        sha256: String(msg.sha256 ?? ""),
+        sizeBytes: Number(msg.sizeBytes ?? 0),
+        manifest: (msg as Record<string, unknown>).manifest,
+        rollbackOnFailure: msg.rollbackOnFailure !== false,
+      };
       const applyMsg: AgentUpdateApplyMsg = {
         v: 1,
         type: "agent.update.apply",
@@ -5128,7 +5884,7 @@ function handleMessage(msg: Record<string, unknown>) {
         downloadUrl: String(msg.downloadUrl ?? ""),
         sha256: String(msg.sha256 ?? ""),
         sizeBytes: Number(msg.sizeBytes ?? 0),
-        signature: typeof msg.signature === "string" ? msg.signature : undefined,
+        signature: applySignature,
         rollbackOnFailure: msg.rollbackOnFailure !== false,
       };
       void remoteUpdater.apply(applyMsg, { activeRooms: session ? 1 : 0 });
@@ -5556,7 +6312,16 @@ function captureAndSend() {
       const colorKey = v11?.negotiated
         ? `|${v11.negotiated.chromaSampling}-${v11.negotiated.bitDepthMinus8}-${v11.negotiated.hdr ? 1 : 0}`
         : "";
-      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${session.customBitrateKbps ?? ""}${colorKey}`;
+      // v13: run EncoderSelector.select() once per (session, codec) when
+      // HW is requested/auto (non-blocking; software options until it
+      // lands). A landed selection changes the rebuild key once, so the
+      // encoder respawns with selection.liveOptions + watchdog attached.
+      v13KickHwSelection(session.id, liveCodec);
+      const hwSel =
+        v13HwSelection && v13HwSelection.roomId === session.id && v13HwSelection.codec === liveCodec
+          ? v13HwSelection
+          : null;
+      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${session.customBitrateKbps ?? ""}${colorKey}|${hwSel?.candidate.ffmpegEncoder ?? ""}`;
       if (!v10LiveEncoder || v10LiveEncoderKey !== key) {
         void v10StopLiveEncoder();
         const enc = new LiveVideoStreamEncoder({
@@ -5566,6 +6331,8 @@ function captureAndSend() {
           fps,
           bitrateKbps: session.customBitrateKbps ?? 2500,
           roomId: session.id,
+          vendor: hwSel?.liveOptions.vendor,
+          encoder: hwSel?.liveOptions.encoder,
           chromaSampling: v11?.negotiated?.chromaSampling,
           bitDepthMinus8: v11?.negotiated?.bitDepthMinus8,
           hdr: v11?.negotiated?.hdr,
@@ -5614,6 +6381,7 @@ function captureAndSend() {
           storeFrameForRtxFec(s, buf, f.keyframe);
           sendBinary(buf);
         });
+        if (hwSel) v13AttachWatchdog(enc, hwSel);
         v10LiveEncoder = enc;
         v10LiveEncoderKey = key;
       }
@@ -5773,6 +6541,13 @@ function handleInput(roomId: string, seq: number, eventIn: InputEvent) {
 function handleRoomCommand(roomId: string, command: RoomCommand) {
   if (!session || session.id !== roomId) return;
   const ack = (applied: boolean) => send({ v: PROTOCOL_VERSION, type: "room.command.ack", roomId, command, applied });
+  // V13: only the view_only toggle itself may run in a view-only session;
+  // privacy_screen/lock/power/mute/mic/channel are all refused there.
+  if (session.viewOnly && command.kind !== "view_only") {
+    v13ViewOnlyLog(`room.command.set:${command.kind}`);
+    ack(false);
+    return;
+  }
 
   switch (command.kind) {
     case "view_only":

@@ -352,7 +352,12 @@ export class LiveVideoStreamEncoder {
 
   private proc: ChildProcess | null = null;
   private splitter: AnnexBFrameSplitter | HevcAnnexBFrameSplitter | IvfAv1FrameSplitter | null = null;
-  private onFrameCb: LiveFrameCallback | null = null;
+  /**
+   * Access-unit listeners. Additive (v13): the primary frame callback and
+   * the HW-fallback watchdog both observe every AU — registering the
+   * watchdog must never replace the sender callback.
+   */
+  private onFrameCbs = new Set<LiveFrameCallback>();
   private seq = 0;
   private framesPushed = 0;
   private framesEmitted = 0;
@@ -400,10 +405,29 @@ export class LiveVideoStreamEncoder {
     };
   }
 
-  /** Register the access-unit callback ( also settable via onFrame()). */
+  /**
+   * Register an access-unit callback. Additive: multiple listeners are
+   * supported (frame sender + v13 watchdog). Returns `this`.
+   */
   onFrame(cb: LiveFrameCallback): this {
-    this.onFrameCb = cb;
+    this.onFrameCbs.add(cb);
     return this;
+  }
+
+  /** Remove a previously registered access-unit callback. */
+  offFrame(cb: LiveFrameCallback): this {
+    this.onFrameCbs.delete(cb);
+    return this;
+  }
+
+  private emitFrame(out: LiveEncodedFrame): void {
+    for (const cb of [...this.onFrameCbs]) {
+      try {
+        cb(out);
+      } catch (e) {
+        this.lastError = e instanceof Error ? e.message : String(e);
+      }
+    }
   }
 
   /** Lazily spawn the persistent ffmpeg child for the current codec. */
@@ -465,7 +489,7 @@ export class LiveVideoStreamEncoder {
     this.seq++;
     this.framesEmitted++;
     if (keyframe) this.keyframesEmitted++;
-    this.onFrameCb?.(out);
+    this.emitFrame(out);
   }
 
   /**
@@ -552,7 +576,7 @@ export class LiveVideoStreamEncoder {
         };
         this.seq++; this.framesEmitted++;
         if (tail.keyframe) this.keyframesEmitted++;
-        this.onFrameCb?.(out);
+        this.emitFrame(out);
       }
     }
     this.ensureProc();

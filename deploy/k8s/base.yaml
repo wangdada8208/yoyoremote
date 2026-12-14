@@ -1,0 +1,143 @@
+# YoYoRemote v13 — deployment manifests (optional Kubernetes overlay)
+#
+# Minimal single-replica Deployment + girated Service/Ingress for teams that
+# already run Kubernetes. The supported production paths are Docker Compose
+# (deploy/docker/docker-compose.yml) and systemd (deploy/systemd) — see
+# docs/ops/DEPLOY.md. TURN (UDP) needs a LoadBalancer/NodePort in real K8s
+# clusters; treat the coturn block here as a starting point, not a turnkey HA
+# TURN fleet. Secrets must be injected by your secret manager — the
+# placeholder below is intentionally non-functional.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: yoyoremote
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: yoyoremote-config
+  namespace: yoyoremote
+data:
+  HOST: "0.0.0.0"
+  PORT: "8787"
+  YOYO_DATA_DIR: "/data"
+  YOYO_REGION: "local"
+  YOYO_LOG_LEVEL: "info"
+  YOYO_TURN_TTL_SEC: "3600"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: yoyoremote-secrets
+  namespace: yoyoremote
+type: Opaque
+stringData:
+  # Replace via your secret manager; never commit real values.
+  YOYO_TURN_SECRET: "REPLACE-ME-via-secret-manager"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: yoyoremote-data
+  namespace: yoyoremote
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: yoyoremote-server
+  namespace: yoyoremote
+spec:
+  replicas: 1 # singletons: in-memory hub state; scale-out needs sticky WS + shared store (docs/ops/RUNBOOK.md)
+  selector:
+    matchLabels: { app: yoyoremote-server }
+  template:
+    metadata:
+      labels: { app: yoyoremote-server }
+    spec:
+      containers:
+        - name: server
+          image: yoyoremote:v13
+          ports:
+            - { name: http, containerPort: 8787 }
+          envFrom:
+            - configMapRef: { name: yoyoremote-config }
+            - secretRef: { name: yoyoremote-secrets }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: yoyoremote-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: yoyoremote-server
+  namespace: yoyoremote
+spec:
+  selector: { app: yoyoremote-server }
+  ports:
+    - { name: http, port: 80, targetPort: http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coturn
+  namespace: yoyoremote
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: coturn }
+  template:
+    metadata:
+      labels: { app: coturn }
+    spec:
+      containers:
+        - name: coturn
+          image: coturn/coturn:4.6.3
+          args:
+            - "-n"
+            - "--use-auth-secret"
+            - "--realm=yoyoremote"
+            - "--listening-port=3478"
+            - "--min-port=49152"
+            - "--max-port=49252"
+          env:
+            - name: YOYO_TURN_SECRET
+              valueFrom:
+                secretKeyRef: { name: yoyoremote-secrets, key: YOYO_TURN_SECRET }
+          ports:
+            - { name: turn-udp, containerPort: 3478, protocol: UDP }
+            - { name: turn-tcp, containerPort: 3478, protocol: TCP }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: coturn
+  namespace: yoyoremote
+spec:
+  type: LoadBalancer # UDP LoadBalancer support is provider-dependent; verify before relying on this.
+  selector: { app: coturn }
+  ports:
+    - { name: turn-udp, port: 3478, targetPort: turn-udp, protocol: UDP }
+    - { name: turn-tcp, port: 3478, targetPort: turn-tcp, protocol: TCP }

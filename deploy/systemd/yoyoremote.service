@@ -1,0 +1,59 @@
+# =============================================================================
+# YoYoRemote v13 — hardened systemd unit (bare-metal server)
+#
+# Install (see docs/ops/DEPLOY.md):
+#   useradd --system --no-create-home --shell /usr/sbin/nologin yoyo
+#   install -d -o yoyo -g yoyo /opt/yoyoremote /var/lib/yoyoremote
+#   cp deploy/env/.env.example /etc/yoyoremote/server.env && chmod 600 it
+#   cp deploy/systemd/yoyoremote.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now yoyoremote
+#
+# Container users: use deploy/docker instead; this unit is for the VPS path
+# where Caddy + coturn run as their own distro services (docs/ops/DEPLOY.md).
+# =============================================================================
+
+[Unit]
+Description=YoYoRemote v13 relay/signaling server
+Documentation=file:///opt/yoyoremote/docs/ops/DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+BindsTo=coturn.service
+
+[Service]
+Type=simple
+User=yoyo
+Group=yoyo
+WorkingDirectory=/opt/yoyoremote
+ExecStart=/usr/bin/node /opt/yoyoremote/packages/server/src/index.ts
+EnvironmentFile=/etc/yoyoremote/server.env
+Environment=NODE_ENV=production
+Environment=YOYO_DATA_DIR=/var/lib/yoyoremote
+
+# --- Hardening ---------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths=/var/lib/yoyoremote
+
+# --- Lifecycle -----------------------------------------------------------------
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+LimitNOFILE=65536
+TasksMax=512
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

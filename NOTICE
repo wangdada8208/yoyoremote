@@ -1,0 +1,21 @@
+YoYoRemote
+Copyright (c) YoYoRemote contributors. All rights reserved.
+
+This product includes software developed by third parties. See
+THIRD_PARTY_LICENSES.md for the full inventory and license texts.
+
+Key third-party components (verify at release — NEEDS COUNSEL REVIEW):
+- npm dependencies inventoried in THIRD_PARTY_LICENSES.md (majority MIT/BSD;
+  mediabunny is MPL-2.0 weak copyleft).
+- libopus (loaded via dlopen in native addons) — BSD-3-Clause; include the
+  upstream Opus license text in shipped artifacts.
+- Electron/Chromium (desktop shell) — MIT/BSD-style; see upstream notices.
+- ffmpeg is NOT bundled by default (see THIRD_PARTY_LICENSES.md for the
+  GPL/codec rationale). If ever bundled, its license and exact build
+  configuration must be recorded here and in THIRD_PARTY_LICENSES.md.
+
+Trademarks belong to their respective owners. No affiliation with or
+endorsement by any third-party vendor is implied by interoperability
+references in internal documentation.
+
+NEEDS COUNSEL REVIEW before release.

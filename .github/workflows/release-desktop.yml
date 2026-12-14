@@ -7,7 +7,12 @@ name: Release Desktop
 # Each job compiles that platform's Node-API addons against the Electron
 # headers, runs the desktop-shell test suite, packages with electron-builder
 # (apps/desktop-shell/electron-builder.yml) and uploads the artifacts.
-# Tagging `v*` additionally publishes a GitHub Release with all installers.
+# Tagging `v*` additionally publishes a draft GitHub Release with all installers.
+# Signing is OPTIONAL and env-driven (repo secrets): CSC_LINK +
+# CSC_KEY_PASSWORD (Windows/macOS code signing), APPLE_ID +
+# APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID (macOS notarization).
+# Without them every job builds UNSIGNED (with a console notice below)
+# and stays green — see docs/release/SIGNING.md.
 
 on:
   push:
@@ -69,11 +74,18 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
+      - name: Install dependencies (npm ci)
+        run: npm ci --ignore-scripts
+
       - name: Run desktop-shell tests (mock Electron, no download needed)
         run: node --test test/v12-desktop-shell.test.ts
 
       - name: Install desktop-shell dependencies (Electron, CI only)
-        run: npm install --prefix apps/desktop-shell --no-audit --no-fund
+        run: |
+          # electron/electron-builder/esbuild/electron-updater are pinned in
+          # apps/desktop-shell/package.json; the committed root lockfile does
+          # not carry the desktop-shell workspace, so install explicitly.
+          npm install --prefix apps/desktop-shell --no-audit --no-fund
 
       - name: Set up Python for node-gyp
         if: matrix.platform != 'linux'
@@ -137,24 +149,31 @@ jobs:
       - name: Generate macOS hardened-runtime entitlements
         if: matrix.platform == 'mac'
         run: |
-          cat > apps/desktop-shell/entitlements.mac.plist <<'PLIST'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <!-- Electron/V8 JIT -->
-            <key>com.apple.security.cs.allow-jit</key><true/>
-            <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
-            <!-- Locally compiled .node addons (yoyo_native/yoyo_opus/yoyo_macos) -->
-            <key>com.apple.security.cs.disable-library-validation</key><true/>
-            <!-- WebRTC / signaling / embedded local agent sockets -->
-            <key>com.apple.security.network.client</key><true/>
-            <key>com.apple.security.network.server</key><true/>
-            <key>com.apple.security.device.audio-input</key><true/>
-          </dict>
-          </plist>
-          PLIST
+          # v13: entitlements.mac.plist is committed in apps/desktop-shell/
+          # (com.apple.security.cs.allow-jit,
+          # com.apple.security.cs.allow-unsigned-executable-memory,
+          # com.apple.security.cs.disable-library-validation for .node addons,
+          # com.apple.security.network.client/server, device.audio-input).
+          # Lint the committed file (source of truth for electron-builder.yml).
+          grep -q "com.apple.security.cs.disable-library-validation" apps/desktop-shell/entitlements.mac.plist
           plutil -lint apps/desktop-shell/entitlements.mac.plist
+
+      - name: Generate brand icons (original YoYo mark, zero deps)
+        run: node scripts/gen-icons.mjs
+
+      - name: Bundle agent + server runtime (single-file ESM)
+        run: node scripts/bundle-runtime.mjs
+
+      - name: Convert macOS icon source to .icns
+        if: matrix.platform == 'mac'
+        run: |
+          mkdir -p apps/desktop-shell/build/icon.iconset
+          for pair in "1024 icon_512x512@2x" "512 icon_512x512" "256 icon_256x256@2x" "256 icon_256x256" "128 icon_128x128@2x" "128 icon_128x128" "64 icon_32x32@2x" "32 icon_32x32" "32 icon_16x16@2x" "16 icon_16x16"; do
+            set -- $pair
+            sips -z $1 $1 apps/desktop-shell/build/icon.png --out "apps/desktop-shell/build/icon.iconset/$2.png" >/dev/null
+          done
+          iconutil -c icns apps/desktop-shell/build/icon.iconset -o apps/desktop-shell/build/icon.icns
+          ls -l apps/desktop-shell/build/icon.icns
 
       - name: Install Linux packaging tools
         if: matrix.platform == 'linux'
@@ -162,7 +181,24 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libarchive-tools fakeroot
 
+      - name: Report signing inputs (optional, env-driven)
+        run: |
+          if [ -n "${CSC_LINK:-}" ]; then echo "::notice::code-signing certificate present (CSC_LINK set)"; else echo "::warning::unsigned build — CSC_LINK not set (see docs/release/SIGNING.md)"; fi
+          if [ -n "${APPLE_ID:-}" ]; then echo "::notice::Apple notarization inputs present (APPLE_ID set)"; else echo "::warning::notarization skipped — APPLE_ID/APPLE_APP_SPECIFIC_PASSWORD/APPLE_TEAM_ID not set"; fi
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+
       - name: Package with electron-builder
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           cd apps/desktop-shell
@@ -173,6 +209,33 @@ jobs:
           else
             npx electron-builder --config electron-builder.yml --publish never --linux --x64
           fi
+          # Unsigned builds are expected (and green) when no certs are set;
+          # electron-builder prints its own notice. Make ours explicit too:
+          if [ -z "${CSC_LINK:-}" ]; then echo "::warning::produced UNSIGNED artifacts (no CSC_LINK) — end users will see OS security prompts"; fi
+
+      - name: Smoke-launch the packaged app (--smoke)
+        if: matrix.platform != 'mac'
+        run: |
+          set -euo pipefail
+          APP=""
+          if [ "$PLATFORM" = "win" ]; then
+            APP="$(find apps/desktop-shell/dist -name 'YoYoRemote.exe' | head -n1)"
+          else
+            APP="$(find apps/desktop-shell/dist -name 'yoyoremote' -type f | head -n1)"
+            if [ -z "$APP" ]; then APP="$(find apps/desktop-shell/dist -name '*.AppImage' | head -n1)"; fi
+          fi
+          echo "Smoke-launching: $APP"
+          if [ "$PLATFORM" = "linux" ]; then
+            sudo apt-get install -y xvfb >/dev/null 2>&1 || true
+            ENTRY="$APP"
+            case "$APP" in *.AppImage) ENTRY="$APP --appimage-extract-and-run";; esac
+            timeout 120 xvfb-run -a $ENTRY --smoke
+          elif [ "$PLATFORM" = "win" ]; then
+            timeout 120 "$APP" --smoke || timeout 120 ./"$APP" --smoke
+          else
+            timeout 120 "$APP" --smoke
+          fi
+          echo "smoke OK ($PLATFORM)"
 
       - name: Verify release artifacts
         run: |
@@ -229,7 +292,7 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: YoYoRemote ${{ github.ref_name }}
-          draft: false
+          draft: true
           prerelease: false
           fail_on_unmatched_files: true
           files: release-assets/*

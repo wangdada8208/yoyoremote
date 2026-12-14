@@ -209,6 +209,12 @@ body {
   transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
+.annotate-swatch[data-annotate-color="#ff4d4f"] { background: #ff4d4f; }
+.annotate-swatch[data-annotate-color="#fadb14"] { background: #fadb14; }
+.annotate-swatch[data-annotate-color="#52c41a"] { background: #52c41a; }
+.annotate-swatch[data-annotate-color="#00c8ff"] { background: #00c8ff; }
+.annotate-swatch[data-annotate-color="#ffffff"] { background: #ffffff; }
+
 .annotate-swatch:hover {
   transform: scale(1.12);
 }

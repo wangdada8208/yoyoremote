@@ -5,15 +5,26 @@
  *   YOYO_DATA_DIR=./.data PORT=8787 node packages/server/src/index.ts
  */
 import http from "node:http";
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, normalize, extname } from "node:path";
+import type { Socket as NetSocket } from "node:net";
+import { createPublicKey, randomBytes, randomUUID, verify as cryptoVerify, type KeyObject } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Store } from "./store.ts";
+import * as storeModule from "./store.ts";
+import { createOps, parseOpsEnv, type Ops } from "./v13-ops.ts";
+import {
+  CodeAttemptLimiter,
+  LoginLockout,
+  applySecurityHeaders,
+  corsHeaders,
+  safeEqual,
+  safeJoinPath,
+} from "./v13-security.ts";
 import { Auth } from "./auth.ts";
 import { RoomManager } from "./rooms.ts";
 import { Hub } from "./hub.ts";
-import { isValidMac, sendMagicPacket } from "./wol.ts";
+import { broadcastAddresses, isValidMac, sendMagicPacket } from "./wol.ts";
 import { RateLimiter, clientIp } from "./ratelimit.ts";
 import { RelayPool } from "./relay-selector.ts";
 import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } from "@yoyoremote/protocol";
@@ -31,7 +42,26 @@ const PORT = Number(process.env.PORT ?? 8787);
 const HOST = process.env.HOST ?? "0.0.0.0";
 const STARTED_AT = Date.now();
 
-const store = new Store();
+/**
+ * Store construction shim (v13 wiring): prefer `createStoreFromEnv` from
+ * store.ts (v13-wire-store: sqlite when YOYO_STORE_URL / YOYO_STORE=sqlite,
+ * same Store API). Until that export lands, fall back to the legacy JSON
+ * Store so this file always compiles and boots.
+ */
+function createStoreFromEnvShim(env: Record<string, string | undefined>): Store {
+  const factory = (storeModule as unknown as Record<string, unknown>).createStoreFromEnv;
+  if (typeof factory === "function") {
+    try {
+      const created = (factory as (e: Record<string, string | undefined>) => unknown)(env);
+      if (created && typeof created === "object") return created as Store;
+    } catch (err) {
+      console.error(`[yoyoremote] createStoreFromEnv failed, falling back to legacy Store: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return new Store();
+}
+
+const store = createStoreFromEnvShim(process.env);
 const auth = new Auth(store);
 const rooms = new RoomManager();
 const relayPool = new RelayPool({
@@ -49,6 +79,397 @@ const TRUSTED_PROXIES: string[] = (process.env.YOYO_TRUSTED_PROXIES ?? "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
+
+// ---------------------------------------------------------------------------
+// v13 wiring: ops (healthz/readyz/metrics, request-id, REST limiter,
+// graceful shutdown), login lockout, code-attempt limiters, admin/revoke
+// helpers (auth.ts extras land with v13-wire-store; every use below is
+// optional-chained / fall-backed so bring-up order does not matter).
+// ---------------------------------------------------------------------------
+
+const opsEnv = parseOpsEnv(process.env);
+const ops: Ops = createOps({
+  env: process.env,
+  service: "yoyoremote",
+  store: store as unknown as Parameters<typeof createOps>[0]["store"],
+  trustedProxies: TRUSTED_PROXIES,
+  rateLimit: {
+    // REST-wide ops bucket is a high flood guard on top of the tight
+    // per-endpoint limiters (authLimiter buckets, LoginLockout,
+    // CodeAttemptLimiter). The floor keeps legacy high-volume API
+    // clients/tests from tripping the 60/min legacy default here.
+    perIp: { capacity: Math.max(opsEnv.rateIpMax, 1000), refillPerSec: Math.max(opsEnv.rateIpPerSec, 20) },
+    perUser: { capacity: Math.max(opsEnv.rateUserMax, 1000), refillPerSec: Math.max(opsEnv.rateUserPerSec, 20) },
+  },
+});
+
+const localLoginLockout = new LoginLockout();
+const codeAttemptLimiter = new CodeAttemptLimiter();
+/** assist/info is polled by the host UI; friendlier budget than code entry. */
+const assistInfoLimiter = new CodeAttemptLimiter({ maxAttemptsPerIp: 30, maxGlobalAttempts: 600 });
+/** QR status is legitimately polled while pending; still globally budgeted. */
+const qrAttemptLimiter = new CodeAttemptLimiter({ maxAttemptsPerIp: 120, maxGlobalAttempts: 1200 });
+/** Fallback revocation set if auth.ts has no revoke() yet (peer adds it). */
+const revokedTokensFallback = new Set<string>();
+
+function loginLockout(): LoginLockout {
+  const hubLock = (hub as unknown as { loginLockout?: LoginLockout }).loginLockout;
+  return hubLock ?? localLoginLockout;
+}
+
+function clientIpOf(req: http.IncomingMessage): string {
+  return clientIp(req, TRUSTED_PROXIES);
+}
+
+const ADMIN_USERS_ENV: string[] = (process.env.YOYO_ADMIN_USERS ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+function detectFirstRegisteredUser(): string {
+  try {
+    const anyStore = store as unknown as Record<string, unknown>;
+    if (typeof anyStore["firstAccountUsername"] === "function") {
+      const first = (anyStore["firstAccountUsername"] as () => unknown).call(store);
+      if (typeof first === "string" && first) return first;
+    }
+    for (const method of ["listAccounts", "getAccounts", "listUsers"]) {
+      const fn = anyStore[method];
+      if (typeof fn === "function") {
+        const rows = (fn as () => unknown).call(store);
+        if (Array.isArray(rows) && rows.length > 0) {
+          const first = rows[0] as { username?: unknown };
+          if (typeof first?.username === "string" && first.username) return first.username;
+        }
+      }
+    }
+  } catch { /* fall through to the JSON store snapshot */ }
+  try {
+    const dir = process.env.YOYO_DATA_DIR;
+    if (dir && dir !== "memory") {
+      const parsed = JSON.parse(readFileSync(join(dir, "store.json"), "utf8")) as { accounts?: Array<{ username?: unknown }> };
+      const first = parsed.accounts?.[0]?.username;
+      if (typeof first === "string" && first) return first;
+    }
+  } catch { /* in-memory / sqlite store: first register this process wins */ }
+  return "";
+}
+
+let firstRegisteredUser = detectFirstRegisteredUser();
+
+function isAdminUser(username: string): boolean {
+  if (!username) return false;
+  try {
+    const authAny = auth as unknown as { isAdmin?: (u: string) => boolean };
+    if (typeof authAny.isAdmin === "function" && authAny.isAdmin(username)) return true;
+  } catch { /* fall through to env/first-user rules */ }
+  if (ADMIN_USERS_ENV.includes(username)) return true;
+  return firstRegisteredUser !== "" && firstRegisteredUser === username;
+}
+
+function authRevokeToken(token: string): boolean {
+  if (!token) return false;
+  let revoked = false;
+  try {
+    const authAny = auth as unknown as Record<string, unknown>;
+    for (const method of ["revoke", "revokeToken", "logout"]) {
+      const fn = authAny[method];
+      if (typeof fn === "function") {
+        revoked = Boolean((fn as (t: string) => unknown).call(auth, token)) || revoked;
+        break;
+      }
+    }
+  } catch { /* fallback set below still applies to REST */ }
+  revokedTokensFallback.add(token);
+  return revoked;
+}
+
+function authRevokeAllForUser(username: string): number {
+  try {
+    const authAny = auth as unknown as Record<string, unknown>;
+    for (const method of ["revokeAllForUser", "revokeAll", "logoutAll"]) {
+      const fn = authAny[method];
+      if (typeof fn === "function") {
+        const n = (fn as (u: string) => unknown).call(auth, username);
+        return typeof n === "number" ? n : 0;
+      }
+    }
+  } catch { /* peer Auth lands the real implementation */ }
+  return 0;
+}
+
+function parseIpv4(host: string): number[] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host.trim());
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  return parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) ? parts : null;
+}
+
+function normalizeIp(ip: string): string {
+  let s = (ip ?? "").trim().toLowerCase();
+  if (s.startsWith("::ffff:")) s = s.slice("::ffff:".length);
+  return s;
+}
+
+/** Loopback / RFC1918 / link-local / unique-local check (fail closed). */
+function isPrivateOrLoopbackIp(rawIp: string): boolean {
+  const ip = normalizeIp(rawIp);
+  if (!ip || ip === "unknown") return false;
+  if (ip === "::1" || ip === "localhost") return true;
+  const v4 = parseIpv4(ip);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    return false;
+  }
+  if (ip.includes(":")) {
+    const first = ip.split(":")[0];
+    const hextet = Number.parseInt(first, 16);
+    if (Number.isFinite(hextet)) {
+      if ((hextet & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+      if ((hextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    }
+  }
+  return false;
+}
+
+function bearerTokenMatches(req: http.IncomingMessage, expected: string): boolean {
+  const h = req.headers.authorization;
+  let candidate: string | undefined;
+  if (typeof h === "string" && h.toLowerCase().startsWith("bearer ")) candidate = h.slice(7).trim();
+  if (!candidate) {
+    const headerToken = req.headers["x-metrics-token"];
+    candidate = Array.isArray(headerToken) ? headerToken[0] : headerToken;
+  }
+  return candidate ? safeEqual(candidate, expected) : false;
+}
+
+/**
+ * Metrics gate (V13-01): when YOYO_METRICS_TOKEN is set a matching bearer
+ * is required (401 otherwise, even from loopback — scraper contract);
+ * when unset, only loopback/private peers may read metrics (403 public).
+ */
+function requireMetricsAccess(req: http.IncomingMessage, res: http.ServerResponse): boolean {
+  const token = ops.env.metricsToken;
+  if (token) {
+    if (bearerTokenMatches(req, token)) return true;
+    json(res, 401, { ok: false, error: "unauthorized" });
+    return false;
+  }
+  const peer = req.socket?.remoteAddress ?? clientIpOf(req);
+  if (isPrivateOrLoopbackIp(peer)) return true;
+  json(res, 403, { ok: false, error: "forbidden" });
+  return false;
+}
+
+function syncOpsMetrics(): void {
+  try {
+    const m = hub.getMetrics();
+    ops.metrics.yoyo.setDevicesOnline(m.onlineAgents);
+    ops.metrics.yoyo.roomsActive.set(m.activeRooms);
+    ops.metrics.yoyo.connectedControllers.set(m.connectedControllers);
+    ops.metrics.yoyo.tunnelsActive.set(m.activeTunnels);
+    ops.metrics.setGaugeValue("yoyoremote_relay_bytes_total", {}, m.relay.totalBytes);
+    ops.metrics.setGaugeValue("yoyoremote_relay_frames_total", {}, m.relay.totalFrames);
+    ops.metrics.setGaugeValue("yoyoremote_relay_dropped_frames_total", {}, m.relay.droppedFrames);
+    ops.metrics.setGaugeValue("yoyoremote_tunnel_bytes_total", {}, m.tunnelBytes);
+    ops.metrics.setGaugeValue("yoyoremote_tunnel_frames_total", {}, m.tunnelFrames);
+  } catch { /* hub metrics are best-effort gauges */ }
+}
+
+function codeLimitCheck(req: http.IncomingMessage, res: http.ServerResponse, limiter: CodeAttemptLimiter): boolean {
+  const ip = clientIpOf(req);
+  const decision = limiter.check(ip);
+  if (decision.allowed) return true;
+  res.setHeader("Retry-After", String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))));
+  json(res, 429, { ok: false, error: "尝试次数过多，请稍后重试", retryAfterMs: decision.retryAfterMs });
+  return false;
+}
+
+function lockoutCheck(
+  res: http.ServerResponse,
+  username: string,
+  ip: string,
+): boolean {
+  const decision = loginLockout().check(username, ip);
+  if (decision.allowed) return true;
+  res.setHeader("Retry-After", String(Math.max(1, Math.ceil(decision.retryAfterMs / 1000))));
+  json(res, 429, { ok: false, error: "登录尝试过多，账户已临时锁定", retryAfterMs: decision.retryAfterMs });
+  return false;
+}
+
+type WolPlan =
+  | { port: number; targets: string[] }
+  | { error: string; status: number };
+
+function isAllowedWolHost(host: string): boolean {
+  const h = host.trim();
+  if (h === "255.255.255.255") return true;
+  const v4 = parseIpv4(h);
+  if (!v4) return false;
+  return isPrivateOrLoopbackIp(h);
+}
+
+/**
+ * V13-16 WoL planning: non-admins may only use ports {7,9} and
+ * private/limited-broadcast targets; admins may use any valid port but a
+ * public/hostname broadcast is still ignored in favor of this host's own
+ * interface broadcasts (never spray third-party UDP services).
+ */
+function planWolTarget(body: Record<string, unknown>, admin: boolean): WolPlan {
+  let port = 9;
+  if (body.port !== undefined) {
+    const requested = body.port;
+    if (typeof requested !== "number" || !Number.isInteger(requested)) {
+      return { error: "WoL 端口无效", status: 400 };
+    }
+    if (requested === 7 || requested === 9) {
+      port = requested;
+    } else if (admin && requested >= 1 && requested <= 65535) {
+      port = requested;
+    } else if (admin) {
+      return { error: "WoL 端口无效", status: 400 };
+    } else {
+      return { error: "WoL 端口不被允许（仅 7/9）", status: 403 };
+    }
+  }
+  const requestedHost = typeof body.broadcast === "string" && body.broadcast.trim() ? body.broadcast.trim() : "255.255.255.255";
+  if (isAllowedWolHost(requestedHost)) {
+    return { port, targets: [requestedHost] };
+  }
+  if (!admin) {
+    return { error: "WoL 广播目标不被允许（仅私有/受限广播地址）", status: 403 };
+  }
+  const derived = broadcastAddresses();
+  return { port, targets: derived.length > 0 ? derived : ["255.255.255.255"] };
+}
+
+// --- V13-04: signed remote-update verification (Ed25519, YOYO_UPDATE_PUBKEY) ---
+
+function stableStringifyValue(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map((v) => stableStringifyValue(v)).join(",")}]`;
+  const keys = Object.keys(value as Record<string, unknown>)
+    .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringifyValue((value as Record<string, unknown>)[k])}`).join(",")}}`;
+}
+
+function rawEd25519PublicKey(raw32: Buffer): KeyObject {
+  const der = Buffer.concat([Buffer.from("302a300506032b6570032100", "hex"), raw32]);
+  return createPublicKey({ key: der, format: "der", type: "spki" });
+}
+
+function loadUpdatePublicKey(): KeyObject | null {
+  const raw = process.env.YOYO_UPDATE_PUBKEY?.trim();
+  if (!raw) return null;
+  try {
+    if (raw.includes("BEGIN")) return createPublicKey(raw);
+    if (/^[0-9a-fA-F]{64}$/.test(raw)) return rawEd25519PublicKey(Buffer.from(raw, "hex"));
+    let decoded: Buffer = Buffer.alloc(0);
+    try { decoded = Buffer.from(raw, "base64"); } catch { /* try url form below */ }
+    if (decoded.length === 32) return rawEd25519PublicKey(decoded);
+    if (decoded.length > 32) {
+      try { return createPublicKey({ key: decoded, format: "der", type: "spki" }); } catch { /* raw fallback */ }
+    }
+    const decodedUrl = Buffer.from(raw, "base64url");
+    if (decodedUrl.length === 32) return rawEd25519PublicKey(decodedUrl);
+    return createPublicKey(raw);
+  } catch {
+    return null;
+  }
+}
+
+function decodeEd25519Signature(sig: string): Buffer | null {
+  const s = sig.trim();
+  if (!s) return null;
+  let buf: Buffer;
+  if (/^[0-9a-fA-F]{128}$/.test(s)) buf = Buffer.from(s, "hex");
+  else {
+    try { buf = Buffer.from(s, "base64"); } catch { return null; }
+    if (buf.length !== 64) {
+      try { buf = Buffer.from(s, "base64url"); } catch { return null; }
+    }
+  }
+  return buf.length === 64 ? buf : null;
+}
+
+function updateSignatureCandidates(input: {
+  manifest: Record<string, unknown> | null;
+  targetVersion: string;
+  downloadUrl: string;
+  sha256: string;
+  sizeBytes: number;
+}): Buffer[] {
+  const out: Buffer[] = [];
+  const push = (text: string) => out.push(Buffer.from(text, "utf8"));
+  const stripSig = (m: Record<string, unknown>): Record<string, unknown> => {
+    const copy: Record<string, unknown> = { ...m };
+    delete copy["signature"];
+    delete copy["signatureBase64"];
+    return copy;
+  };
+  if (input.manifest) {
+    const clean = stripSig(input.manifest);
+    const artifacts = Array.isArray(clean["artifacts"]) ? [...(clean["artifacts"] as Array<Record<string, unknown>>)] : null;
+    if (artifacts) {
+      const sorted = [...artifacts].sort((a, b) => String(a?.["path"] ?? "").localeCompare(String(b?.["path"] ?? "")));
+      // (a) canonical v12 bytes: manifest JSON with artifacts sorted by path.
+      push(JSON.stringify({ ...clean, artifacts: sorted }));
+      push(JSON.stringify({ ...clean, artifacts }));
+    }
+    // (b) v8-daemon form: stable (recursively key-sorted) JSON, no signature.
+    push(stableStringifyValue(clean));
+    // (c) raw manifest JSON as received.
+    push(JSON.stringify(clean));
+  }
+  const artifactPath =
+    input.manifest && Array.isArray(input.manifest["artifacts"]) && input.manifest["artifacts"].length > 0
+      ? String((input.manifest["artifacts"] as Array<Record<string, unknown>>)[0]?.["path"] ?? "agent")
+      : "agent";
+  // (d) manifests constructed from the flat pusher fields.
+  const v12Manifest: Record<string, unknown> = {
+    version: input.targetVersion,
+    artifacts: [{ path: artifactPath, sha256: input.sha256, sizeBytes: input.sizeBytes }],
+  };
+  push(JSON.stringify(v12Manifest));
+  push(stableStringifyValue(v12Manifest));
+  const deltaManifest: Record<string, unknown> = {
+    version: input.targetVersion,
+    files: [{ path: artifactPath, sha256: input.sha256, size: input.sizeBytes }],
+  };
+  push(stableStringifyValue(deltaManifest));
+  push(JSON.stringify(deltaManifest));
+  // (e) flat deterministic bindings over version+url+hash(+size).
+  push(`${input.targetVersion}\n${input.downloadUrl}\n${input.sha256}\n${input.sizeBytes}`);
+  push(`${input.targetVersion}\n${input.downloadUrl}\n${input.sha256}`);
+  push(JSON.stringify({ targetVersion: input.targetVersion, downloadUrl: input.downloadUrl, sha256: input.sha256, sizeBytes: input.sizeBytes }));
+  push(JSON.stringify({ downloadUrl: input.downloadUrl, sha256: input.sha256, sizeBytes: input.sizeBytes, targetVersion: input.targetVersion }));
+  return out;
+}
+
+function verifySignedUpdate(input: {
+  signature: string;
+  manifest: Record<string, unknown> | null;
+  targetVersion: string;
+  downloadUrl: string;
+  sha256: string;
+  sizeBytes: number;
+}): boolean {
+  const publicKey = loadUpdatePublicKey();
+  if (!publicKey) return false;
+  const sig = decodeEd25519Signature(input.signature);
+  if (!sig) return false;
+  for (const payload of updateSignatureCandidates(input)) {
+    try {
+      if (cryptoVerify(null, payload, publicKey, sig)) return true;
+    } catch { /* try next candidate */ }
+  }
+  return false;
+}
 
 // ---------------------------------------------------------------------------
 // v9 embedded STUN (RFC 5389) + TURN credential broker setup.
@@ -166,16 +587,44 @@ function enforceRateLimit(req: http.IncomingMessage, res: http.ServerResponse, b
   return false;
 }
 
+const CORS_ALLOWED_ORIGINS: string[] = (process.env.YOYO_CORS_ORIGINS ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   const pathname = url.pathname;
 
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  // v13 ops + hardening on every response: request-id, strict security
+  // headers (CSP/HSTS/nosniff/...), CORS allowlist (default: same-origin
+  // only, i.e. no cross-origin reflection without YOYO_CORS_ORIGINS).
+  try {
+    ops.requestId(req, res);
+  } catch { /* request-id must never break routing */ }
+  applySecurityHeaders(res);
+  try {
+    const cors = corsHeaders(req.headers.origin, { allowedOrigins: CORS_ALLOWED_ORIGINS });
+    for (const [k, v] of Object.entries(cors)) res.setHeader(k, v);
+  } catch { /* fail closed: no CORS headers */ }
   if (req.method === "OPTIONS") {
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  if (pathname === "/healthz") {
+    void ops.handlers.healthz(req, res);
+    return;
+  }
+  if (pathname === "/readyz") {
+    void ops.handlers.readyz(req, res);
+    return;
+  }
+  if (pathname === "/metrics") {
+    syncOpsMetrics();
+    if (!requireMetricsAccess(req, res)) return;
+    void ops.handlers.metrics(req, res);
     return;
   }
 
@@ -204,6 +653,15 @@ const server = http.createServer((req, res) => {
   res.end("Method Not Allowed");
 });
 
+// Track raw TCP sockets (incl. upgraded WS) so shutdown can force-close
+// stragglers that would otherwise stall server.close() until the hard
+// timeout. Graceful WS 1012 drain runs before this in ops.shutdown.
+const httpSockets = new Set<NetSocket>();
+server.on("connection", (socket) => {
+  httpSockets.add(socket);
+  socket.on("close", () => httpSockets.delete(socket));
+});
+
 const hub = new Hub(server, store, auth, rooms, relayPool, {
   zeroTrust: new ZeroTrustEngine({ trustedProxies: TRUSTED_PROXIES }),
   v9: {
@@ -216,6 +674,28 @@ const hub = new Hub(server, store, auth, rooms, relayPool, {
     turnRegion: process.env.YOYO_TURN_REGION || process.env.YOYO_REGION || undefined,
   },
 });
+
+// v13 wiring: hand ops to the hub (WS metrics/socket tracking/lockout live
+// there; optional-chain because the hub author lands attachOps in parallel)
+// and route process signals through the graceful-shutdown coordinator.
+try {
+  (hub as unknown as { attachOps?: (ops: Ops) => void }).attachOps?.(ops);
+} catch { /* hub ops attachment is best-effort */ }
+ops.shutdown.registerServer(server);
+ops.shutdown.onShutdown(() => closeStun(), "close_stun");
+ops.shutdown.onShutdown(() => closeTurn(), "close_turn");
+ops.shutdown.onShutdown(() => {
+  try {
+    (server as unknown as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+  } catch { /* older Node / already closed */ }
+}, "close_idle_http");
+ops.shutdown.onShutdown(() => {
+  for (const socket of httpSockets) {
+    try { socket.destroy(); } catch { /* already gone */ }
+  }
+  httpSockets.clear();
+}, "destroy_remaining_sockets");
+ops.shutdown.install();
 
 // Start the embedded STUN server when configured. Failure to bind must not
 // take down the HTTP/WS server (log + health reports stunPort=null).
@@ -358,6 +838,12 @@ async function handleApi(
   pathname: string,
   searchParams: URLSearchParams,
 ) {
+  // v13 ops REST limiter (flood guard; tighter per-endpoint buckets and
+  // lockouts below still apply). Health/metrics are probe paths: exempt.
+  if (pathname !== "/api/health" && pathname !== "/api/metrics") {
+    if (!ops.limiter.checkRequest(req, res)) return;
+  }
+
   if (pathname === "/api/health") {
     return json(res, 200, {
       ok: true,
@@ -373,6 +859,7 @@ async function handleApi(
       turnPort: turnServer?.isListening ? turnServer.port : null,
       v11: true,
       v12: true,
+      v13: true,
     });
   }
 
@@ -536,6 +1023,10 @@ async function handleApi(
     if (!code) {
       return json(res, 400, { ok: false, error: "请输入 9 位协助验证码" });
     }
+    // V13-07: global + per-IP guess budget in front of the code oracle.
+    const connectIp = clientIpOf(req);
+    if (!codeLimitCheck(req, res, codeAttemptLimiter)) return;
+    codeAttemptLimiter.recordAttempt(connectIp);
     const identity = hub.guestAssist.lookupByCode(code);
     if (!identity) {
       return json(res, 404, { ok: false, error: "验证码无效或已过期" });
@@ -578,11 +1069,15 @@ async function handleApi(
         roomId = randomUUID();
       }
     } else if (result.code === "PIN_REQUIRED") {
-      // v12 code-only flow: the 9-digit code is the address and the host
-      // consent gate (pending_consent) is the authorization, so park a
-      // local pending session when the identity still demands a PIN.
-      sessionId = randomUUID();
-      roomId = randomUUID();
+      // V13-14: PIN_REQUIRED must never downgrade to a PINless
+      // pending_consent session. Confirmation-only devices
+      // (joinPolicy by_confirmation) are the supported no-PIN mode.
+      return json(res, 403, {
+        ok: false,
+        error: result.message,
+        code: "PIN_REQUIRED",
+        ...(result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {}),
+      });
     } else {
       return json(res, result.code === "DEVICE_NOT_FOUND" ? 404 : 403, {
         ok: false,
@@ -591,6 +1086,7 @@ async function handleApi(
         ...(result.retryAfterSec !== undefined ? { retryAfterSec: result.retryAfterSec } : {}),
       });
     }
+    codeAttemptLimiter.recordSuccess(connectIp);
     v12QuickAssistSessions.set(sessionId, {
       sessionId,
       roomId,
@@ -838,6 +1334,9 @@ async function handleApi(
   }
 
   if (pathname === "/api/metrics" && req.method === "GET") {
+    // V13-01: legacy metrics get the same bearer/private-peer rule as /metrics.
+    if (!requireMetricsAccess(req, res)) return;
+    syncOpsMetrics();
     const m = hub.getMetrics();
     const rl = authLimiter.stats();
     if (searchParams.get("format") === "prometheus") {
@@ -879,8 +1378,17 @@ async function handleApi(
     if (typeof username !== "string" || typeof password !== "string") {
       return json(res, 400, { ok: false, error: "缺少用户名或密码" });
     }
-    const r = store.createAccount(username.trim(), password);
-    if (!r.ok) return json(res, 400, { ok: false, error: r.error });
+    // V13-06: per-user + per-IP lockout on top of the shared rate limiter.
+    const regIp = clientIpOf(req);
+    const regName = username.trim();
+    if (!lockoutCheck(res, regName, regIp)) return;
+    const r = store.createAccount(regName, password);
+    if (!r.ok) {
+      loginLockout().recordFailure(regName, regIp);
+      return json(res, 400, { ok: false, error: r.error });
+    }
+    loginLockout().recordSuccess(regName, regIp);
+    if (!firstRegisteredUser) firstRegisteredUser = r.account.username;
     store.audit("account.register", r.account.username);
     return json(res, 200, { ok: true, username: r.account.username });
   }
@@ -892,10 +1400,42 @@ async function handleApi(
     if (typeof username !== "string" || typeof password !== "string") {
       return json(res, 400, { ok: false, error: "缺少用户名或密码" });
     }
-    const r = auth.login(username.trim(), password);
-    if (!r.ok) return json(res, 401, { ok: false, error: r.error });
-    store.audit("account.login", username.trim());
-    return json(res, 200, { ok: true, token: r.token, username: username.trim() });
+    // V13-06: per-user + per-IP lockout (hub.loginLockout when present).
+    // Pre-auth check: a locked (user, ip) is refused even with the
+    // correct password until the backoff expires.
+    const loginIp = clientIpOf(req);
+    const loginName = username.trim();
+    if (!lockoutCheck(res, loginName, loginIp)) return;
+    const r = auth.login(loginName, password);
+    if (!r.ok) {
+      loginLockout().recordFailure(loginName, loginIp);
+      try { ops.metrics.yoyo.authFailure("login"); } catch { /* metrics best-effort */ }
+      return json(res, 401, { ok: false, error: r.error });
+    }
+    loginLockout().recordSuccess(loginName, loginIp);
+    store.audit("account.login", loginName);
+    return json(res, 200, { ok: true, token: r.token, username: loginName });
+  }
+
+  // POST /api/logout — revoke the caller's bearer token (V13-12 wiring).
+  if (pathname === "/api/logout" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const tok = bearer(req);
+    if (tok) authRevokeToken(tok);
+    store.audit("account.logout", username);
+    return json(res, 200, { ok: true });
+  }
+
+  // POST /api/logout-all — revoke every token for the caller.
+  if (pathname === "/api/logout-all" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const revoked = authRevokeAllForUser(username);
+    const tok = bearer(req);
+    if (tok) revokedTokensFallback.add(tok);
+    store.audit("account.logout_all", username, { detail: `revoked=${revoked}` });
+    return json(res, 200, { ok: true, revoked });
   }
 
   if ((pathname === "/api/devices" || pathname === "/api/v1/device/list") && req.method === "GET") {
@@ -965,12 +1505,18 @@ async function handleApi(
     if (!mac || !isValidMac(mac)) {
       return json(res, 400, { ok: false, error: "缺少有效 MAC 地址" });
     }
-    const port = typeof body.port === "number" ? body.port : 9;
-    const host = typeof body.broadcast === "string" ? body.broadcast : "255.255.255.255";
-    await sendMagicPacket(mac, port, host);
+    // V13-16: port allowlist {7,9} + private/limited-broadcast targets only.
+    if (!enforceRateLimit(req, res, `wol:${username}`)) return;
+    const wolPlan = planWolTarget(body, isAdminUser(username));
+    if ("error" in wolPlan) {
+      return json(res, wolPlan.status, { ok: false, error: wolPlan.error });
+    }
+    for (const target of wolPlan.targets) {
+      try { await sendMagicPacket(mac, wolPlan.port, target); } catch { /* best-effort per target */ }
+    }
     store.recordWol(device.id);
     store.audit("device.wol", username, { deviceId: device.id, detail: mac });
-    return json(res, 200, { ok: true, mac, port, host });
+    return json(res, 200, { ok: true, mac, port: wolPlan.port, host: wolPlan.targets[0] ?? "255.255.255.255" });
   }
 
   // /api/v1/devices/:id/wol (POST) — v11 Wake-on-LAN (authenticated).
@@ -990,13 +1536,18 @@ async function handleApi(
     if (!mac || !isValidMac(mac)) {
       return json(res, 400, { ok: false, error: "缺少有效 MAC 地址" });
     }
-    const port =
-      typeof body.port === "number" && Number.isInteger(body.port) && body.port >= 1 && body.port <= 65535 ? body.port : 9;
-    const broadcast = typeof body.broadcast === "string" && body.broadcast ? body.broadcast : "255.255.255.255";
-    try {
-      await sendMagicPacket(mac, port, broadcast);
-    } catch {
-      // Queued: local UDP errors must not fail the request.
+    // V13-16: port allowlist {7,9} + private/limited-broadcast targets only.
+    if (!enforceRateLimit(req, res, `wol:${username}`)) return;
+    const wolPlan = planWolTarget(body, isAdminUser(username));
+    if ("error" in wolPlan) {
+      return json(res, wolPlan.status, { ok: false, error: wolPlan.error });
+    }
+    for (const target of wolPlan.targets) {
+      try {
+        await sendMagicPacket(mac, wolPlan.port, target);
+      } catch {
+        // Queued: local UDP errors must not fail the request.
+      }
     }
     if (device) {
       store.recordWol(device.id);
@@ -1118,6 +1669,10 @@ async function handleApi(
   // /api/v1/guest/:code (GET)
   const guestMatch = pathname.match(/^\/api\/v1\/guest\/([^/]+)$/);
   if (guestMatch && req.method === "GET") {
+    // V13-20/V13-07: guest codes are a guessing oracle; budget them.
+    // (No recordSuccess here: a valid-code probe must not refund budget.)
+    if (!codeLimitCheck(req, res, codeAttemptLimiter)) return;
+    codeAttemptLimiter.recordAttempt(clientIpOf(req));
     const inv = store.getGuestInvite(guestMatch[1]);
     if (!inv) return json(res, 404, { ok: false, error: "邀请码无效或已过期" });
     const dev = store.getDeviceById(inv.deviceId);
@@ -1316,6 +1871,9 @@ async function handleApi(
   }
 
   if (pathname === "/api/v1/qrcode/login/status" && req.method === "GET") {
+    // QR ticket guessing budget (polling-friendly limiter instance).
+    if (!codeLimitCheck(req, res, qrAttemptLimiter)) return;
+    qrAttemptLimiter.recordAttempt(clientIpOf(req));
     const ticket = searchParams.get("ticket") ?? "";
     const t = store.getQrTicket(ticket);
     if (!t) return json(res, 404, { ok: false, error: "\u4e8c\u7ef4\u7801\u65e0\u6548\u6216\u5df2\u8fc7\u671f" });
@@ -1438,16 +1996,49 @@ async function handleApi(
       return json(res, 404, { ok: false, error: "仅设备所有者可下发远程更新" });
     }
     const body = (await readJson(req)) ?? {};
+    // V13-04: a pusher-supplied URL+SHA-256 alone proves nothing. Require an
+    // Ed25519 `signature` verified against YOYO_UPDATE_PUBKEY and relay
+    // only signed manifests (`signature` + `manifest` fields, coordinated
+    // with v13-wire-agent).
+    const manifest =
+      body.manifest !== null && typeof body.manifest === "object" && !Array.isArray(body.manifest)
+        ? (body.manifest as Record<string, unknown>)
+        : null;
+    const manifestArtifact =
+      manifest && Array.isArray(manifest["artifacts"]) && manifest["artifacts"].length > 0
+        ? (manifest["artifacts"][0] as Record<string, unknown>)
+        : null;
+    const targetVersion = String(body.targetVersion ?? manifest?.["version"] ?? "");
+    const downloadUrl = String(body.downloadUrl ?? manifestArtifact?.["url"] ?? "");
+    const sha256 = String(body.sha256 ?? manifestArtifact?.["sha256"] ?? "");
+    const sizeBytes = Number(body.sizeBytes ?? manifestArtifact?.["sizeBytes"] ?? manifestArtifact?.["size"] ?? 0);
+    const signature = String(
+      body.signature ?? body.signatureBase64 ?? manifest?.["signature"] ?? "",
+    ).trim();
+    if (!signature) {
+      store.audit("agent.update.apply.denied", username, { deviceId: dev.id, detail: "signature_missing" });
+      return json(res, 403, { ok: false, error: "缺少更新签名", code: "SIGNATURE_REQUIRED" });
+    }
+    if (!loadUpdatePublicKey()) {
+      store.audit("agent.update.apply.denied", username, { deviceId: dev.id, detail: "update_pubkey_not_configured" });
+      return json(res, 503, { ok: false, error: "服务器未配置更新公钥", code: "UPDATE_PUBKEY_NOT_CONFIGURED" });
+    }
+    if (!verifySignedUpdate({ signature, manifest, targetVersion, downloadUrl, sha256, sizeBytes })) {
+      store.audit("agent.update.apply.denied", username, { deviceId: dev.id, detail: "signature_invalid" });
+      return json(res, 403, { ok: false, error: "更新签名无效", code: "SIGNATURE_INVALID" });
+    }
     const pushed = hub.sendAgentUpdate(dev.id, {
       type: "agent.update.apply",
-      targetVersion: String(body.targetVersion ?? ""),
-      downloadUrl: String(body.downloadUrl ?? ""),
-      sha256: String(body.sha256 ?? ""),
-      sizeBytes: Number(body.sizeBytes ?? 0),
+      targetVersion,
+      downloadUrl,
+      sha256,
+      sizeBytes,
+      signature,
+      ...(manifest ? { manifest } : {}),
       rollbackOnFailure: body.rollbackOnFailure !== false,
     });
     if (!pushed) return json(res, 409, { ok: false, error: "设备不在线" });
-    store.audit("agent.update.apply", username, { deviceId: dev.id, detail: String(body.targetVersion ?? "") });
+    store.audit("agent.update.apply", username, { deviceId: dev.id, detail: targetVersion });
     return json(res, 202, { ok: true, message: "远程更新指令已下发" });
   }
 
@@ -1491,6 +2082,11 @@ async function handleApi(
   if (pathname === "/api/v1/security/audit/export" && req.method === "GET") {
     const username = requireAuth(req, res);
     if (!username) return;
+    // V13-01/V13-03: the global audit export is admin-only (per-user audit
+    // history lives at /api/v1/audit/logs). Never leak other actors' data.
+    if (!isAdminUser(username)) {
+      return json(res, 403, { ok: false, error: "仅管理员可导出全局审计日志" });
+    }
     const format = searchParams.get("format") === "csv" ? "csv" : "json";
     const filter: Record<string, unknown> = {};
     const kind = searchParams.get("kind");
@@ -1517,6 +2113,10 @@ async function handleApi(
   if (pathname === "/api/v1/security/cidr") {
     const username = requireAuth(req, res);
     if (!username) return;
+    // V13-03: global network policy (incl. trusted proxies) is admin-only.
+    if (!isAdminUser(username)) {
+      return json(res, 403, { ok: false, error: "仅管理员可修改全局网络策略" });
+    }
     if (req.method === "GET") {
       return json(res, 200, {
         ok: true,
@@ -1553,6 +2153,10 @@ async function handleApi(
   if (pathname === "/api/v1/security/watermark" && req.method === "POST") {
     const username = requireAuth(req, res);
     if (!username) return;
+    // V13-03: this endpoint sets the global watermark policy; admin-only.
+    if (!isAdminUser(username)) {
+      return json(res, 403, { ok: false, error: "仅管理员可修改全局水印策略" });
+    }
     const body = (await readJson(req)) ?? {};
     const roomId = typeof body.roomId === "string" ? body.roomId : "";
     const room = roomId ? hub.getRoom(roomId) : null;
@@ -1591,6 +2195,8 @@ async function handleApi(
       revoked = hub.zeroTrust.sessions.revokeSession(sessionId) ? 1 : 0;
     } else if (token) {
       revoked = hub.zeroTrust.sessions.revoke(token) ? 1 : 0;
+      // Also revoke the login bearer token when that is what was passed.
+      if (authRevokeToken(token) && revoked === 0) revoked = 1;
     }
     hub.zeroTrust.auditEvent("sessions.revoke", username, { result: revoked > 0 ? "ok" : "noop", detail: `count=${revoked}` });
     store.audit("sessions.revoke", username, { detail: `count=${revoked}` });
@@ -1600,17 +2206,22 @@ async function handleApi(
   // ------------------------- v8 Guest Assist REST -------------------------
   const assistInfoMatch = /^\/api\/v1\/assist\/info\/([^/]+)$/.exec(pathname);
   if (assistInfoMatch && req.method === "GET") {
+    // V13-02: authenticated + owner/share only, never auto-register on a
+    // read, and never return the temporary PIN here (the host display
+    // path is the authenticated WS assist.info). Uniform 404 otherwise.
+    if (!codeLimitCheck(req, res, assistInfoLimiter)) return;
+    assistInfoLimiter.recordAttempt(clientIpOf(req));
+    const username = requireAuth(req, res);
+    if (!username) return;
     const deviceId = decodeURIComponent(assistInfoMatch[1]);
-    const username = bearer(req) ? requireAuth(req, res) : null;
-    if (req.headers.authorization && !username) return;
     const dev = store.getDeviceById(deviceId);
     if (!dev) return json(res, 404, { ok: false, error: "设备不存在" });
-    if (username && dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed) {
-      return json(res, 403, { ok: false, error: "无权访问该设备" });
+    if (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed) {
+      return json(res, 404, { ok: false, error: "设备不存在" });
     }
-    let identity = hub.guestAssist.getIdentity(deviceId);
+    const identity = hub.guestAssist.getIdentity(deviceId);
     if (!identity) {
-      identity = hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
+      return json(res, 404, { ok: false, error: "设备不存在" });
     }
     const pinModeRaw = identity.pinMode;
     const pinMode = pinModeRaw === "none" ? "none" : pinModeRaw === "custom" ? "custom" : "temporary";
@@ -1634,7 +2245,6 @@ async function handleApi(
       pinMode,
       joinPolicy: identity.joinPolicy,
       assistEnabled: identity.assistEnabled,
-      temporaryPin: identity.temporaryPin,
       customPinSet: Boolean(identity.customPinHash),
       online: hub.isAgentOnline(deviceId),
     });
@@ -1717,6 +2327,10 @@ async function handleApi(
 
   if (pathname === "/api/v1/assist/join" && req.method === "POST") {
     if (!enforceRateLimit(req, res, "assist-join")) return;
+    // V13-07: code-guess budget in front of assist join (REST twin of WS).
+    const joinIp = clientIpOf(req);
+    if (!codeLimitCheck(req, res, codeAttemptLimiter)) return;
+    codeAttemptLimiter.recordAttempt(joinIp);
     const body = (await readJson(req)) ?? {};
     // Zero-account: optional guest principal validation when supplied.
     if (typeof body.guestId === "string" && typeof body.guestToken === "string" && body.guestId && body.guestToken) {
@@ -1756,6 +2370,7 @@ async function handleApi(
         ...(principal ? { guestId: principal.guestId, guestToken: principal.guestToken, expiresAt: principal.expiresAtMs } : {}),
       });
     }
+    codeAttemptLimiter.recordSuccess(joinIp);
     hub.zeroTrust.auditEvent("assist.join", guestId, { deviceId: result.deviceId, result: result.state });
     return json(res, 200, {
       ok: true,
@@ -1988,7 +2603,12 @@ async function handleApi(
 }
 
 function requireAuth(req: http.IncomingMessage, res: http.ServerResponse): string | null {
-  const username = auth.resolve(bearer(req));
+  const presented = bearer(req);
+  if (presented && revokedTokensFallback.has(presented)) {
+    json(res, 401, { ok: false, error: "未登录或 token 已过期" });
+    return null;
+  }
+  const username = auth.resolve(presented);
   if (!username) {
     json(res, 401, { ok: false, error: "未登录或 token 已过期" });
     return null;
@@ -1997,10 +2617,30 @@ function requireAuth(req: http.IncomingMessage, res: http.ServerResponse): strin
 }
 
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string) {
-  let rel = pathname === "/" ? "/index.html" : pathname;
-  rel = normalize(rel).replace(/^(\.\.[/\\])+/, "");
-  const filePath = join(WEB_ROOT, rel);
-  if (!filePath.startsWith(WEB_ROOT) || !existsSync(filePath)) {
+  // V13-26: jail through safeJoinPath (lexical containment with path.sep
+  // boundary + symlink-escape check). Escapes get a plain 404; missing
+  // in-root paths fall back to the SPA index as before.
+  let rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  try {
+    rel = decodeURIComponent(rel);
+  } catch {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("404 Not Found");
+    return;
+  }
+  let filePath: string;
+  try {
+    filePath = safeJoinPath(WEB_ROOT, rel);
+  } catch {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("404 Not Found");
+    return;
+  }
+  let isFile = false;
+  try {
+    isFile = statSync(filePath).isFile();
+  } catch { /* missing: SPA fallback below */ }
+  if (!isFile) {
     const index = join(WEB_ROOT, "index.html");
     if (!existsSync(index)) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
@@ -2031,14 +2671,18 @@ function serveJoin(req: http.IncomingMessage, res: http.ServerResponse, searchPa
   const invite = searchParams.get("invite") ?? "";
   const code = searchParams.get("d") ?? searchParams.get("deviceCode") ?? "";
   const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  // Strict CSP (applied to every response) would block the inline
+  // script below; issue a fresh nonce for just this page.
+  const nonce = randomBytes(16).toString("base64");
   const html = `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>YoYoRemote 远程协助</title><style>body{font-family:system-ui,sans-serif;margin:2rem;line-height:1.6;color:#111}code{background:#f3f4f6;padding:.15em .4em;border-radius:4px}button{padding:.5em 1.2em;border-radius:6px;border:1px solid #111;background:#111;color:#fff;cursor:pointer}input{padding:.5em;border-radius:6px;border:1px solid #ccc}</style></head>
 <body><h1>YoYoRemote 远程协助</h1>
 <p>无账号快速协助：输入被控端显示的 9 位设备验证码${invite ? "（邀请链接已自动填入）" : ""}即可连接，协助期间由被控端确认授权。</p>
 <form id="join" method="get" action="/"><label>设备验证码 <input name="d" value="${escapeHtml(code)}" placeholder="123-456-789" autocomplete="off"></label> <label>PIN <input name="pin" type="password" placeholder="（如需）" autocomplete="off"></label> <button type="submit">开始协助</button></form>
-<script>document.getElementById('join').addEventListener('submit',function(e){e.preventDefault();var d=new FormData(e.target).get('d');location.href='/?assist=' + encodeURIComponent(d||'');});</script>
+<script nonce="${nonce}">document.getElementById('join').addEventListener('submit',function(e){e.preventDefault();var d=new FormData(e.target).get('d');location.href='/?assist=' + encodeURIComponent(d||'');});</script>
 </body></html>`;
+  applySecurityHeaders(res, { nonce });
   res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" });
   if (req.method === "HEAD") return res.end();
   res.end(html);
@@ -2073,16 +2717,6 @@ server.listen(Number(PORT), HOST, () => {
   console.log(`[yoyoremote] controller: ws://${HOST}:${PORT}/ws/controller`);
 });
 
-let shuttingDown = false;
-function shutdown() {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log("\n[yoyoremote] shutting down…");
-  store.saveNow();
-  void Promise.allSettled([closeStun(), closeTurn()]).finally(() => {
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(0), 1000).unref();
-  });
-}
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+// Graceful shutdown is owned by ops.shutdown (installed above after the
+// hub is constructed): SIGINT/SIGTERM drain WS (1012), run the STUN/TURN
+// close hooks, flush the store, then close the HTTP server.

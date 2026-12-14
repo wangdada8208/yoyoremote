@@ -1771,6 +1771,10 @@
       try {
         var CustomEventCtor = this._listenWindow.CustomEvent || (typeof CustomEvent !== "undefined" ? CustomEvent : null);
         if (typeof CustomEventCtor === "function") {
+          this._listenWindow.dispatchEvent(new CustomEventCtor("yoyo_" + name, { detail: data }));
+          // Back-compat alias: external hosts built against the legacy
+          // event prefix keep working during the transition. New code
+          // should listen for "yoyo_<name>".
           this._listenWindow.dispatchEvent(new CustomEventCtor("uuyc_" + name, { detail: data }));
         }
       } catch (e) {

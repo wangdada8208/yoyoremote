@@ -662,7 +662,7 @@ export function negotiateSessionAbilities(
     if (!descriptor) {
       unsupported.push({
         key,
-        reason: `未知能力键：${key} 不在 UU Remote 4.50 受控能力表（45 项）中`,
+        reason: `未知能力键：${key} 不在 YoYoRemote 受控能力表（45 项）中`,
       });
       continue;
     }

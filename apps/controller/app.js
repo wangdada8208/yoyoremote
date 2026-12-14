@@ -176,6 +176,16 @@ function setOverlay(text) {
   els.overlay.hidden = !text;
 }
 
+// v3-pro.js reports 401/429 through this event (it has no toast access).
+if (typeof document !== "undefined" && document && typeof document.addEventListener === "function") {
+  document.addEventListener("yoyo:auth-error", (ev) => {
+    const d = ev && ev.detail;
+    if (!d) return;
+    if (d.status === 401) forceLogin("登录已失效，请重新登录");
+    else if (d.status === 429) toast(d.retryAfterSec != null ? `请求过于频繁，请稍后再试（约 ${d.retryAfterSec} 秒后重试）` : "请求过于频繁，请稍后再试");
+  });
+}
+
 function toast(msg) {
   if (!els.toast) return;
   els.toast.textContent = msg;
@@ -251,13 +261,97 @@ function setStatsPanel(open) {
 // auth / device list
 // ---------------------------------------------------------------------------
 
+/** True for /api paths that must carry the bearer token when one exists. */
+function isApiPath(path) {
+  return typeof path === "string" && (path === "/api" || path.startsWith("/api/"));
+}
+
+/** Attach Authorization to /api requests when a token exists (login/register excluded: no token yet). */
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  if (state.token && !headers.Authorization && !headers.authorization) {
+    headers.Authorization = "Bearer " + state.token;
+  }
+  return headers;
+}
+
+/** Parse Retry-After (delta-seconds or HTTP-date) into seconds, or null. */
+function parseRetryAfterSec(res) {
+  try {
+    const raw = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("Retry-After") : null;
+    if (!raw) return null;
+    const secs = Number(raw);
+    if (Number.isFinite(secs)) return Math.max(0, Math.ceil(secs));
+    const when = Date.parse(raw);
+    if (Number.isFinite(when)) return Math.max(0, Math.ceil((when - Date.now()) / 1000));
+  } catch {}
+  return null;
+}
+
+/** Human message for rate-limit / lockout responses (429, Retry-After, retryAfterMs). */
+function rateLimitMessage(res, data) {
+  const retrySec = parseRetryAfterSec(res) ??
+    (data && typeof data.retryAfterMs === "number" ? Math.ceil(data.retryAfterMs / 1000) : null) ??
+    (data && typeof data.retryAfterSec === "number" ? data.retryAfterSec : null);
+  const locked = data && (data.locked || /LOCKED|lockout/i.test(String(data.error || data.code || "")));
+  const base = locked ? "登录已锁定，请稍后再试" : "请求过于频繁，请稍后再试";
+  return retrySec != null ? `${base}（约 ${retrySec} 秒后重试）` : base;
+}
+
+/**
+ * Central auth-error handling: 401 -> clear token + back to login;
+ * 429 -> toast with Retry-After. Returns true when handled (caller stops).
+ * Never logs tokens. Safe before login view exists (happy-dom tests).
+ */
+function handleAuthError(res, data) {
+  if (!res) return false;
+  if (res.status === 401 && state.token) {
+    forceLogin("登录已失效，请重新登录");
+    return true;
+  }
+  if (res.status === 429) {
+    toast(rateLimitMessage(res, data));
+    return true;
+  }
+  return false;
+}
+
+function forceLogin(message) {
+  try { localStorage.removeItem("yoyo_token"); } catch {}
+  try { localStorage.removeItem("yoyo_user"); } catch {}
+  state.token = "";
+  state.username = "";
+  try { if (state.ws) state.ws.close(); } catch {}
+  state.ws = null;
+  showView("login");
+  if (els.loginError) {
+    els.loginError.textContent = message || "登录失效，请重新登录";
+    els.loginError.hidden = false;
+  }
+}
+
+/** Authenticated fetch wrapper: every /api/* call sends Authorization when a token exists. */
+async function authFetch(path, init) {
+  const opts = init ? Object.assign({}, init) : {};
+  if (isApiPath(path)) opts.headers = authHeaders(opts.headers);
+  const res = await fetch(path, opts);
+  if (res && (res.status === 401 || res.status === 429)) {
+    // Clone-free peek: callers re-read json via res.clone() where available.
+    const peek = res.clone && typeof res.clone === "function" ? res.clone() : res;
+    const data = peek && typeof peek.json === "function" ? await peek.json().catch(() => ({})) : {};
+    handleAuthError(res, data);
+  }
+  return res;
+}
+
 async function api(path, body) {
-  const res = await fetch(path, {
+  const res = await authFetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 429) throw new Error(rateLimitMessage(res, data));
   if (!res.ok || data.ok === false) throw new Error(data.error || `请求失败 (${res.status})`);
   return data;
 }
@@ -347,11 +441,7 @@ function handleControl(msg) {
     case "auth.ok":
       break; // devices message follows
     case "auth.fail":
-      localStorage.removeItem("yoyo_token");
-      state.token = "";
-      showView("login");
-      els.loginError.textContent = msg.reason || "登录失效，请重新登录";
-      els.loginError.hidden = false;
+      forceLogin(msg.reason || "登录失效，请重新登录");
       break;
     case "devices":
       state.devices = msg.items || [];
@@ -702,7 +792,16 @@ function handleControl(msg) {
       if (msg.message) toast(`[更新:${msg.stage}] ${msg.message}`);
       break;
     }
-    case "error":
+    case "error": {
+      const errText = `${msg.code || ""} ${msg.message || ""} ${msg.reason || ""}`;
+      if (/VIEW_ONLY|VIEWONLY/i.test(errText) || /观看|只读/.test(errText) && msg.code === "VIEW_ONLY") {
+        toast("当前为观看模式（VIEW_ONLY）：无法发送输入或控制指令");
+        break;
+      }
+      if (/RATE_LIMIT|TOO_MANY|LOCKED|lockout/i.test(errText) || msg.status === 429 || msg.retryAfterMs != null || msg.retryAfterSec != null) {
+        toast(rateLimitMessage({ status: 429, headers: null }, msg));
+        break;
+      }
       if (msg.code === "DEVICE_BUSY" && state.lastJoinDeviceId) {
         const tm = document.getElementById("takeover-modal");
         const tmsg = document.getElementById("takeover-msg");
@@ -711,6 +810,7 @@ function handleControl(msg) {
       }
       toast(msg.message || msg.code || "操作失败");
       break;
+    }
     // --- v8 studio routing (fs.* / pty.layout / assist.* / fleet / keymap /
     //     proc / audio mixer / cursor / watermark / rekey) ---
     case "fs.list.res":
@@ -815,9 +915,8 @@ function createGroup(name) {
 async function loadDeviceGroups() {
   try {
     if (!state.token) return;
-    const res = await fetch("/api/v1/device/groups/of/my", {
-      headers: { Authorization: "Bearer " + state.token },
-    });
+    const res = await authFetch("/api/v1/device/groups/of/my");
+    if (!state.token) return;
     const data = await res.json().catch(() => ({}));
     const groups = Array.isArray(data) ? data : data.groups || [];
     if (groups.length) {
@@ -1931,11 +2030,25 @@ els.loginForm.addEventListener("submit", (ev) => {
   doLogin(false);
 });
 $("#btn-register").addEventListener("click", () => doLogin(true));
-els.btnLogout.addEventListener("click", () => {
+els.btnLogout.addEventListener("click", async () => {
+  const token = state.token;
+  // Ask the server to revoke first (V13-12), then clear local state even
+  // if the revoke call fails (offline) — the token must not linger.
+  if (token) {
+    try {
+      await fetch("/api/logout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
+        body: "{}",
+      }).catch(() => {});
+    } catch {}
+  }
   localStorage.removeItem("yoyo_token");
   localStorage.removeItem("yoyo_user");
   state.token = "";
+  state.username = "";
   state.ws?.close();
+  state.ws = null;
   showView("login");
 });
 
@@ -2052,9 +2165,9 @@ async function runSpeedTest() {
   const sample = 64 * 1024;
   try {
     const t0 = performance.now();
-    await fetch("/api/v1/echo_server");
+    await authFetch("/api/v1/echo_server");
     const rtt = Math.max(1, Math.round(performance.now() - t0));
-    const res = await fetch("/api/v1/network/speed", {
+    const res = await authFetch("/api/v1/network/speed", {
       method: "POST",
       headers: { "Content-Type": "application/octet-stream" },
       body: new Uint8Array(sample),
@@ -2120,7 +2233,7 @@ function bindQrLogin() {
   };
   const pollLogin = () => {
     if (!currentTicket) return;
-    fetch(`/api/v1/qrcode/login/status?ticket=${encodeURIComponent(currentTicket)}`)
+    authFetch(`/api/v1/qrcode/login/status?ticket=${encodeURIComponent(currentTicket)}`)
       .then((r) => r.json())
       .then((data) => {
         if (!data) return;
@@ -4175,10 +4288,8 @@ async function fetchV10IceConfig(roomId, client) {
   v10._iceConfigFetchedRoom = roomId;
   const fallback = [{ urls: ["stun:stun.l.google.com:19302"] }];
   try {
-    const headers = {};
-    if (state.token) headers.Authorization = `Bearer ${state.token}`;
     const url = `/api/v1/rtc/ice-config?roomId=${encodeURIComponent(roomId || "")}`;
-    const res = await fetch(url, { headers });
+    const res = await authFetch(url);
     if (!res || !res.ok) throw new Error(`ice-config HTTP ${res && res.status}`);
     const body = await res.json().catch(() => null);
     const cfg = (body && (body.config || body)) || null;
@@ -5006,13 +5117,8 @@ function exposeV12State() {
 function v12FetchFn() {
   try {
     if (typeof fetch !== "function") return null;
-    return (url, opts) => {
-      const init = opts ? { ...opts } : {};
-      if (state.token) {
-        init.headers = Object.assign({ Authorization: "Bearer " + state.token }, init.headers || {});
-      }
-      return fetch(url, init);
-    };
+    // Delegate to authFetch so 401/429 handling applies to v12 submodules too.
+    return (url, opts) => authFetch(url, opts);
   } catch {
     return null;
   }
@@ -5080,9 +5186,7 @@ async function fetchV12Thumbnail(id) {
   try {
     if (typeof fetch !== "function" || !state.token || state.roomId) return null;
     const url = "/api/v1/devices/" + encodeURIComponent(String(id)) + "/thumbnail";
-    const res = await fetch(url, {
-      headers: { Authorization: "Bearer " + state.token },
-    });
+    const res = await authFetch(url);
     if (!res || res.ok === false) return null;
     const data = res && typeof res.json === "function" ? await res.json().catch(() => null) : null;
     if (!data || typeof data !== "object") return null;
@@ -5174,9 +5278,9 @@ function postV12QuickAssistCreate(hostCode) {
       ttlMs: hostCode.ttlMs || null,
     };
     Promise.resolve(
-      fetch("/api/v1/quick-assist/create", {
+      authFetch("/api/v1/quick-assist/create", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       })
     )
@@ -5216,9 +5320,9 @@ function postV12QuickAssistRevoke(info) {
     } catch {}
     if (!state.token) return;
     Promise.resolve(
-      fetch("/api/v1/quick-assist/revoke", {
+      authFetch("/api/v1/quick-assist/revoke", {
         method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: "Bearer " + state.token },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       })
     )

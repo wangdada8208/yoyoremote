@@ -141,6 +141,8 @@ let cachedAddon: X11HidAddon | null = null;
 
 function addonPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
+  const envP = process.env.YOYO_NATIVE_DIR ? join(process.env.YOYO_NATIVE_DIR, "yoyo_x11_hid.node") : null;
+  if (envP && existsSync(envP)) return envP;
   return join(here, "build", "yoyo_x11_hid.node");
 }
 

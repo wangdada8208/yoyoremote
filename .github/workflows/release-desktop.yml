@@ -75,7 +75,7 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install dependencies (npm ci)
-        run: npm ci --ignore-scripts
+        run: npm ci --ignore-scripts --workspaces=false
 
       - name: Run desktop-shell tests (mock Electron, no download needed)
         run: node --test test/v12-desktop-shell.test.ts

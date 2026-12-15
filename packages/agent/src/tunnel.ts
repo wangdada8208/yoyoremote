@@ -23,13 +23,11 @@ import {
   encodeMediaFrame,
 } from "@yoyoremote/protocol";
 
-export const FRAME_TYPE_TUNNEL_DATA = FrameType.TUNNEL_DATA;
 export { TUNNEL_FLAG_FIN };
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
 
 /** Stable 32-bit transfer-id hash for a tunnel (re-exports protocol tunnelIdHash). */
-export const tunnelTransferIdHash = tunnelIdHash;
 
 export interface TunnelOpenRequest {
   roomId: string;

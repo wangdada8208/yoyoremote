@@ -239,9 +239,6 @@ function buildDomKeyMap(): Record<string, DomKeyMapping> {
 /** DOM `KeyboardEvent.code` -> per-OS native key tokens. */
 export const DOM_KEY_MAP: Readonly<Record<string, DomKeyMapping>> = buildDomKeyMap();
 
-export function domKeyMapping(code: string): DomKeyMapping | null {
-  return DOM_KEY_MAP[code] ?? null;
-}
 
 export function domCodeToX11Keysym(code: string): string | null {
   return DOM_KEY_MAP[code]?.x11 ?? null;
@@ -384,7 +381,6 @@ export function buildWindowsTextSpec(text: string, powershellPath = "powershell.
 
 export type NativeInputKind = "synthetic" | "xdotool" | "ydotool" | "uinput" | "sendinput" | "cgevent";
 
-export type NativeInputKindAlias = NativeInputKind | "auto" | "x11" | "wayland" | "win32" | "darwin" | "hid";
 
 const INPUT_KIND_ALIASES: Record<string, NativeInputKind | "auto"> = {
   synthetic: "synthetic",
@@ -452,7 +448,6 @@ export interface NativeInputBridgeOptions extends RunnerCoreOptions {
   powershellPath?: string;
 }
 
-export type NativeIoBridgeOptions = NativeInputBridgeOptions;
 
 export interface ReleaseAllHeldResult {
   ok: boolean;
@@ -1123,10 +1118,6 @@ export class NativeInputBridge implements InputAdapter {
 /** Evidence §4.2 name for the same bridge class. */
 export const NativeIoBridge = NativeInputBridge;
 
-export function createNativeInputBridge(opts: NativeInputBridgeOptions = {}): NativeInputBridge {
-  return new NativeInputBridge(opts);
-}
-
 // ---------------------------------------------------------------------------
 // NativeAudioBridge
 // ---------------------------------------------------------------------------
@@ -1642,10 +1633,6 @@ export class NativeAudioBridge {
   }
 }
 
-export function createNativeAudioBridge(opts: NativeAudioBridgeOptions = {}): NativeAudioBridge {
-  return new NativeAudioBridge(opts);
-}
-
 // ---------------------------------------------------------------------------
 // NativeDisplayBridge
 // ---------------------------------------------------------------------------
@@ -2078,10 +2065,6 @@ export class NativeDisplayBridge {
       detail: this.helperPath !== null ? "bundled CG display helper present" : "requires bundled CG display helper (v9.1+)",
     };
   }
-}
-
-export function createNativeDisplayBridge(opts: NativeDisplayBridgeOptions = {}): NativeDisplayBridge {
-  return new NativeDisplayBridge(opts);
 }
 
 // ---------------------------------------------------------------------------

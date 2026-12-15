@@ -804,8 +804,6 @@ export const STANDARD_DISPLAY_PROFILES: Readonly<Record<string, DisplayProfile>>
 };
 
 /** Alias kept for consumers of the v6 preset naming. */
-export const DISPLAY_PROFILE_PRESETS = STANDARD_DISPLAY_PROFILES;
-export const STANDARD_PROFILE_IDS = Object.keys(STANDARD_DISPLAY_PROFILES);
 
 /**
  * Validate + normalize a profile spec. Widths must be multiples of 8 and
@@ -933,9 +931,7 @@ export function calculateCvtRbModeline(width: number, height: number, refreshHz:
 }
 
 /** Alias. */
-export const calculateCvtModeline = calculateCvtRbModeline;
 /** Alias. */
-export const computeCvtRbModeline = calculateCvtRbModeline;
 
 /** xrandr/xorg-style modeline line for a CvtRbModeline. */
 export function formatCvtModeline(m: CvtRbModeline): string {
@@ -1149,7 +1145,6 @@ export function generateEdid(profileOrSpec: DisplayProfile | DisplayProfileSpec,
 }
 
 /** Alias for generateEdid. */
-export const generateEdidBlock = generateEdid;
 
 /**
  * Generate a 128-byte CTA-861 extension block (checksum-valid). HDR profiles
@@ -1255,7 +1250,6 @@ export function validateEdid(block: Uint8Array): EdidValidation {
 }
 
 /** Alias for validateEdid. */
-export const parseEdid = validateEdid;
 
 // ---------------------------------------------------------------------------
 // EdidDisplayProfileManager — safe apply/revert state machine

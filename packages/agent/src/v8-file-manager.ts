@@ -85,7 +85,6 @@ export interface FsEntry {
 }
 
 export type FsSortKey = "name" | "size" | "mtime";
-export type ListSort = `${FsSortKey}` | `-${FsSortKey}`;
 export type ListOrder = "asc" | "desc";
 
 export interface ListDirOptions {

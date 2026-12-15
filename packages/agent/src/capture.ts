@@ -730,10 +730,6 @@ function loadNativeWin32CaptureModule(): NativeWin32CaptureModuleLike | null {
 }
 
 /** True when the `NativeWin32Capture` class can be loaded (win32 + built addon). */
-export function isNativeWin32CaptureAvailable(): boolean {
-  if (process.platform !== "win32") return false;
-  return loadNativeWin32CaptureModule() !== null;
-}
 
 /**
  * CaptureAdapter backed by `NativeWin32Capture`. Construction throws when
@@ -877,10 +873,6 @@ function loadNativeMacOsCaptureModule(): NativeMacOsCaptureModuleLike | null {
 }
 
 /** True when the `NativeMacOsCapture` class can be loaded (darwin + built addon). */
-export function isNativeMacOsCaptureAvailable(): boolean {
-  if (process.platform !== "darwin") return false;
-  return loadNativeMacOsCaptureModule() !== null;
-}
 
 /**
  * CaptureAdapter backed by `NativeMacOsCapture`. Construction throws when

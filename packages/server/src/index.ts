@@ -1430,6 +1430,12 @@ async function handleApi(
     if (!username) return;
     const tok = bearer(req);
     if (tok) authRevokeToken(tok);
+    // I4a: immediately evict bound controller WebSockets for the revoked token.
+    if (tok) {
+      try {
+        hub.evictToken(tok);
+      } catch {}
+    }
     store.audit("account.logout", username);
     return json(res, 200, { ok: true });
   }
@@ -1440,6 +1446,10 @@ async function handleApi(
     if (!username) return;
     const revoked = authRevokeAllForUser(username);
     const tok = bearer(req);
+    // I4a: immediately evict every bound controller WebSocket for this user.
+    try {
+      hub.evictUser(username);
+    } catch {}
     if (tok) revokedTokensFallback.add(tok);
     store.audit("account.logout_all", username, { detail: `revoked=${revoked}` });
     return json(res, 200, { ok: true, revoked });

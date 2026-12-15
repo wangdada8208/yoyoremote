@@ -660,4 +660,3 @@ export function inspectOsPermissions(
 
 /** Alias matching the §3.4 spec name in `.re/evidence/v9/05-os-driver-abstraction.md`. */
 export const preflightOsPermissions = inspectOsPermissions;
-export const preflightOsPermissionsDetailed = inspectOsPermissionsDetailed;

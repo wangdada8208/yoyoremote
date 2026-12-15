@@ -237,14 +237,50 @@ const USERNAME_RE = /^[a-zA-Z0-9_\u4e00-\u9fa5]{2,24}$/;
 // --- shared pure helpers (single source of legacy semantics) ----------------
 
 function clone<T>(value: T): T {
-  return value === undefined ? value : (JSON.parse(JSON.stringify(value)) as T);
+  if (value === undefined) return value;
+  try {
+    return JSON.parse(JSON.stringify(value)) as T;
+  } catch {
+    return value;
+  }
+}
+
+// --- boundary type guards -----------------------------------------------------
+// Defense-in-depth: chaos/type-confused callers must never push non-string /
+// non-finite values into SQLite bindings or scrypt. Every public method
+// sanitizes its inputs at entry and returns its clean typed failure instead.
+const isStr = (v: unknown): v is string => typeof v === "string";
+const isFinNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function sanitizeRetention(opts: unknown): RetentionOptions {
+  if (!isObj(opts)) return {};
+  const out: RetentionOptions = {};
+  if (isFinNum(opts.now)) out.now = opts.now;
+  if (isFinNum(opts.auditMaxRows)) out.auditMaxRows = Math.max(0, Math.floor(opts.auditMaxRows));
+  if (isFinNum(opts.auditOlderThanMs)) out.auditOlderThanMs = opts.auditOlderThanMs;
+  if (isFinNum(opts.wolOlderThanMs)) out.wolOlderThanMs = opts.wolOlderThanMs;
+  if (isFinNum(opts.thumbnailOlderThanMs)) out.thumbnailOlderThanMs = opts.thumbnailOlderThanMs;
+  return out;
+}
+
+function sanitizeAuditQuery(q: unknown): AuditQuery {
+  if (!isObj(q)) return {};
+  const out: AuditQuery = {};
+  if (typeof q.kind === "string") out.kind = q.kind;
+  if (typeof q.deviceId === "string") out.deviceId = q.deviceId;
+  if (isFinNum(q.before)) out.before = q.before;
+  if (isFinNum(q.limit)) out.limit = q.limit;
+  return out;
 }
 
 function hashPassword(password: string, salt: string): string {
+  if (typeof password !== "string" || typeof salt !== "string") return "";
   return scryptSync(password, salt, 32).toString("hex");
 }
 
 function verifyHash(password: string, salt: string, storedHash: string): boolean {
+  if (typeof password !== "string" || typeof salt !== "string" || typeof storedHash !== "string") return false;
   const candidate = Buffer.from(hashPassword(password, salt), "hex");
   const stored = Buffer.from(storedHash, "hex");
   if (candidate.length !== stored.length) return false;
@@ -252,8 +288,9 @@ function verifyHash(password: string, salt: string, storedHash: string): boolean
 }
 
 function validateAccountInput(username: string, password: string): string | null {
+  if (typeof username !== "string") return "用户名需为 2-24 位字母/数字/下划线/中文";
   if (!USERNAME_RE.test(username)) return "用户名需为 2-24 位字母/数字/下划线/中文";
-  if (password.length < 4) return "密码至少 4 位";
+  if (typeof password !== "string" || password.length < 4) return "密码至少 4 位";
   return null;
 }
 
@@ -262,7 +299,7 @@ function randomSixDigitCode(): string {
 }
 
 function applyDeviceExtra(device: DeviceRecord, extra?: { notes?: string; tags?: string[]; mac?: string }): void {
-  if (!extra) return;
+  if (!extra || typeof extra !== "object") return;
   if (typeof extra.notes === "string") device.notes = extra.notes;
   if (Array.isArray(extra.tags)) device.tags = extra.tags.filter((t) => typeof t === "string").slice(0, 32);
   if (typeof extra.mac === "string" && extra.mac.trim()) {
@@ -272,12 +309,14 @@ function applyDeviceExtra(device: DeviceRecord, extra?: { notes?: string; tags?:
 }
 
 function applyDevicePatch(device: DeviceRecord, patch: { notes?: string; tags?: string[]; mac?: string }): void {
+  if (!patch || typeof patch !== "object") return;
   if (typeof patch.notes === "string") device.notes = patch.notes.slice(0, 1024);
   if (Array.isArray(patch.tags)) device.tags = patch.tags.filter((t) => typeof t === "string").slice(0, 32);
   if (typeof patch.mac === "string") device.mac = patch.mac.trim() ? normalizeMac(patch.mac) : "";
 }
 
 function applyPreferencesPatch(p: DevicePreferences, patch: Partial<DevicePreferences>): void {
+  if (!patch || typeof patch !== "object") return;
   if (typeof patch.disconnectLock === "boolean") p.disconnectLock = patch.disconnectLock;
   if (typeof patch.autoUnlock === "boolean") p.autoUnlock = patch.autoUnlock;
   if (typeof patch.privacyEnhanced === "boolean") p.privacyEnhanced = patch.privacyEnhanced;
@@ -362,7 +401,7 @@ class QrTicketJar {
   }
 
   get(ticketId: string): QrTicket | null {
-    if (!ticketId) return null;
+    if (typeof ticketId !== "string" || !ticketId) return null;
     const t = this.tickets.get(ticketId);
     if (!t) return null;
     if (t.status === "pending" && t.expiresAt < Date.now()) t.status = "expired";
@@ -370,6 +409,7 @@ class QrTicketJar {
   }
 
   confirm(ticketId: string, username: string, token: string): QrTicket | null {
+    if (typeof ticketId !== "string" || typeof username !== "string" || typeof token !== "string") return null;
     const t = this.tickets.get(ticketId);
     if (!t) return null;
     if (t.status === "pending" && t.expiresAt < Date.now()) t.status = "expired";
@@ -460,6 +500,7 @@ function normalizeLegacyShape(parsed: Record<string, unknown>): LegacyShape {
 }
 
 function resolveLegacySourceFile(dirOrFile: string): string {
+  if (typeof dirOrFile !== "string" || !dirOrFile) throw new Error("[v13-store] legacy store path must be a non-empty string");
   return dirOrFile.endsWith(".json") ? dirOrFile : join(dirOrFile, "store.json");
 }
 
@@ -572,6 +613,7 @@ class JsonFileStore implements V13Store {
   }
 
   backupTo(path: string): BackupResult {
+    if (typeof path !== "string" || !path) throw new Error("[v13-store] backup path must be a non-empty string");
     this.saveNow();
     mkdirSync(dirname(path) || ".", { recursive: true });
     if (this.file && existsSync(this.file)) {
@@ -587,6 +629,7 @@ class JsonFileStore implements V13Store {
   }
 
   pruneRetention(opts: RetentionOptions = {}): PruneResult {
+    opts = sanitizeRetention(opts);
     const now = opts.now ?? Date.now();
     let auditDeleted = 0;
     const maxRows = opts.auditMaxRows ?? AUDIT_MAX;
@@ -686,6 +729,7 @@ class JsonFileStore implements V13Store {
 
   // accounts
   createAccount(username: string, password: string) {
+    if (typeof username !== "string" || typeof password !== "string") return { ok: false as const, error: "invalid account input" };
     const invalid = validateAccountInput(username, password);
     if (invalid) return { ok: false as const, error: invalid };
     if (this.data.accounts.some((a) => a.username === username)) return { ok: false as const, error: "用户名已存在" };
@@ -697,6 +741,7 @@ class JsonFileStore implements V13Store {
   }
 
   verifyAccount(username: string, password: string): Account | null {
+    if (typeof username !== "string" || typeof password !== "string") return null;
     const acc = this.data.accounts.find((a) => a.username === username);
     if (!acc) return null;
     return verifyHash(password, acc.salt, acc.hash) ? clone(acc) : null;
@@ -704,9 +749,12 @@ class JsonFileStore implements V13Store {
 
   // devices
   registerDevice(owner: string, name: string, os: string, extra?: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord {
-    let device = this.data.devices.find((d) => d.ownerId === owner && d.name === name);
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeName = typeof name === "string" ? name : "";
+    const safeOs = typeof os === "string" ? os : "";
+    let device = this.data.devices.find((d) => d.ownerId === safeOwner && d.name === safeName);
     if (!device) {
-      device = freshDevice(owner, name, os);
+      device = freshDevice(safeOwner, safeName, safeOs);
       this.data.devices.push(device);
     }
     applyDeviceExtra(device, extra);
@@ -716,47 +764,57 @@ class JsonFileStore implements V13Store {
   }
 
   getDeviceByToken(token: string): DeviceRecord | null {
+    if (typeof token !== "string") return null;
     const d = this.data.devices.find((x) => x.token === token);
     return d ? clone(d) : null;
   }
 
   getDeviceById(id: string): DeviceRecord | null {
+    if (typeof id !== "string") return null;
     const d = this.data.devices.find((x) => x.id === id);
     return d ? clone(d) : null;
   }
 
   findDeviceByCode(code: string): DeviceRecord | null {
+    if (typeof code !== "string") return null;
     const d = this.data.devices.find((x) => x.pairingCode === code && x.online);
     return d ? clone(d) : null;
   }
 
   listDevices(owner: string): DeviceRecord[] {
+    if (typeof owner !== "string") return [];
     return clone(this.data.devices.filter((d) => d.ownerId === owner));
   }
 
   markOffline(id: string): void {
+    if (typeof id !== "string") return;
     const d = this.data.devices.find((x) => x.id === id);
     if (d) { d.online = false; this.scheduleSave(); }
   }
 
   touch(id: string): void {
+    if (typeof id !== "string") return;
     const d = this.data.devices.find((x) => x.id === id);
     if (d) { d.online = true; d.lastSeen = Date.now(); this.scheduleSave(); }
   }
 
   recordWol(id: string, actor = ""): void {
+    if (typeof id !== "string") return;
+    const safeActor = typeof actor === "string" ? actor : "";
     const d = this.data.devices.find((x) => x.id === id);
     if (d) {
       d.lastWol = Date.now();
-      this.data.wolHistory.push({ id: randomUUID(), deviceId: id, at: d.lastWol, actor });
+      this.data.wolHistory.push({ id: randomUUID(), deviceId: id, at: d.lastWol, actor: safeActor });
       this.scheduleSave();
     }
   }
 
   updateDevice(id: string, patch: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord | null {
+    if (typeof id !== "string") return null;
+    const safePatch: { notes?: string; tags?: string[]; mac?: string } = isObj(patch) ? (patch as { notes?: string; tags?: string[]; mac?: string }) : {};
     const d = this.data.devices.find((x) => x.id === id);
     if (!d) return null;
-    applyDevicePatch(d, patch);
+    applyDevicePatch(d, safePatch);
     this.scheduleSave();
     return clone(d);
   }
@@ -766,14 +824,17 @@ class JsonFileStore implements V13Store {
   }
 
   getDevicePreferences(id: string): DevicePreferences | null {
+    if (typeof id !== "string") return null;
     const d = this.data.devices.find((x) => x.id === id);
     return d ? clone(d.preferences) : null;
   }
 
   updateDevicePreferences(id: string, patch: Partial<DevicePreferences>): DevicePreferences | null {
+    if (typeof id !== "string") return null;
+    const safePatch: Partial<DevicePreferences> = isObj(patch) ? (patch as Partial<DevicePreferences>) : {};
     const d = this.data.devices.find((x) => x.id === id);
     if (!d) return null;
-    applyPreferencesPatch(d.preferences, patch);
+    applyPreferencesPatch(d.preferences, safePatch);
     this.scheduleSave();
     return clone(d.preferences);
   }
@@ -781,6 +842,7 @@ class JsonFileStore implements V13Store {
   // groups
   private ownedDeviceIds(owner: string, deviceIds: unknown): string[] {
     if (!Array.isArray(deviceIds)) return [];
+    if (typeof owner !== "string") return [];
     const owned = new Set(this.data.devices.filter((d) => d.ownerId === owner).map((d) => d.id));
     const seen = new Set<string>();
     const out: string[] = [];
@@ -794,15 +856,18 @@ class JsonFileStore implements V13Store {
   }
 
   listGroups(owner: string): DeviceGroup[] {
+    if (typeof owner !== "string") return [];
     return clone(this.data.deviceGroups.filter((g) => g.ownerId === owner).slice().reverse());
   }
 
   createGroup(owner: string, name: string, deviceIds: string[]): DeviceGroup {
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeName = typeof name === "string" ? name : "";
     const group: DeviceGroup = {
       id: randomUUID(),
-      name: normalizeGroupName(name),
-      ownerId: owner,
-      deviceIds: this.ownedDeviceIds(owner, deviceIds),
+      name: normalizeGroupName(safeName),
+      ownerId: safeOwner,
+      deviceIds: this.ownedDeviceIds(safeOwner, Array.isArray(deviceIds) ? deviceIds : []),
       createdAt: Date.now(),
     };
     this.data.deviceGroups.push(group);
@@ -811,15 +876,18 @@ class JsonFileStore implements V13Store {
   }
 
   updateGroup(owner: string, id: string, patch: { name?: string; deviceIds?: string[] }): DeviceGroup | null {
+    if (typeof owner !== "string" || typeof id !== "string") return null;
+    const safePatch: { name?: string; deviceIds?: string[] } = isObj(patch) ? (patch as { name?: string; deviceIds?: string[] }) : {};
     const g = this.data.deviceGroups.find((x) => x.id === id && x.ownerId === owner);
     if (!g) return null;
-    if (typeof patch.name === "string" && patch.name.trim()) g.name = patch.name.trim().slice(0, 64);
-    if (Array.isArray(patch.deviceIds)) g.deviceIds = this.ownedDeviceIds(owner, patch.deviceIds);
+    if (typeof safePatch.name === "string" && safePatch.name.trim()) g.name = safePatch.name.trim().slice(0, 64);
+    if (Array.isArray(safePatch.deviceIds)) g.deviceIds = this.ownedDeviceIds(owner, safePatch.deviceIds);
     this.scheduleSave();
     return clone(g);
   }
 
   deleteGroup(owner: string, id: string): boolean {
+    if (typeof owner !== "string" || typeof id !== "string") return false;
     const idx = this.data.deviceGroups.findIndex((x) => x.id === id && x.ownerId === owner);
     if (idx < 0) return false;
     this.data.deviceGroups.splice(idx, 1);
@@ -829,13 +897,16 @@ class JsonFileStore implements V13Store {
 
   // keymaps
   listKeymaps(owner: string): KeymapProfile[] {
+    if (typeof owner !== "string") return [];
     return clone(this.data.keymaps.filter((k) => k.ownerId === owner).sort((a, b) => b.updatedAt - a.updatedAt));
   }
 
   saveKeymap(owner: string, profile: { id?: string; name: string; bindings?: unknown }): KeymapProfile {
-    const name = normalizeKeymapName(profile.name);
-    const bindings = profile.bindings ?? {};
-    const existing = typeof profile.id === "string" ? this.data.keymaps.find((k) => k.id === profile.id && k.ownerId === owner) : undefined;
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeProfile: { id?: string; name: string; bindings?: unknown } = isObj(profile) ? (profile as { id?: string; name: string; bindings?: unknown }) : { name: "" };
+    const name = normalizeKeymapName(typeof safeProfile.name === "string" ? safeProfile.name : "");
+    const bindings = safeProfile.bindings ?? {};
+    const existing = typeof safeProfile.id === "string" ? this.data.keymaps.find((k) => k.id === safeProfile.id && k.ownerId === safeOwner) : undefined;
     if (existing) {
       existing.name = name;
       existing.bindings = clone(bindings);
@@ -843,18 +914,19 @@ class JsonFileStore implements V13Store {
       this.scheduleSave();
       return clone(existing);
     }
-    const created: KeymapProfile = { id: randomUUID(), ownerId: owner, name, bindings: clone(bindings), updatedAt: Date.now() };
+    const created: KeymapProfile = { id: randomUUID(), ownerId: safeOwner, name, bindings: clone(bindings), updatedAt: Date.now() };
     this.data.keymaps.push(created);
-    const mine = this.data.keymaps.filter((k) => k.ownerId === owner);
+    const mine = this.data.keymaps.filter((k) => k.ownerId === safeOwner);
     if (mine.length > KEYMAP_MAX_PER_OWNER) {
       const keep = new Set(mine.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, KEYMAP_MAX_PER_OWNER).map((k) => k.id));
-      this.data.keymaps = this.data.keymaps.filter((k) => k.ownerId !== owner || keep.has(k.id));
+      this.data.keymaps = this.data.keymaps.filter((k) => k.ownerId !== safeOwner || keep.has(k.id));
     }
     this.scheduleSave();
     return clone(created);
   }
 
   deleteKeymap(owner: string, id: string): boolean {
+    if (typeof owner !== "string" || typeof id !== "string") return false;
     const idx = this.data.keymaps.findIndex((k) => k.id === id && k.ownerId === owner);
     if (idx < 0) return false;
     this.data.keymaps.splice(idx, 1);
@@ -864,19 +936,24 @@ class JsonFileStore implements V13Store {
 
   // guest invites
   createGuestInvite(deviceId: string, ownerId: string, opts?: { requiresConfirmation?: boolean; ttlMs?: number }): GuestInvite {
+    const safeDeviceId = typeof deviceId === "string" ? deviceId : "";
+    const safeOwnerId = typeof ownerId === "string" ? ownerId : "";
+    const safeOpts: { requiresConfirmation?: boolean; ttlMs?: number } = isObj(opts)
+      ? { ...(typeof opts.requiresConfirmation === "boolean" ? { requiresConfirmation: opts.requiresConfirmation } : {}), ...(isFinNum(opts.ttlMs) ? { ttlMs: opts.ttlMs } : {}) }
+      : {};
     let code = randomSixDigitCode();
     while (this.data.guestInvites.some((g) => g.code === code && g.expiresAt > Date.now())) code = randomSixDigitCode();
-    const ttl = opts?.ttlMs ?? GUEST_TTL_MS;
+    const ttl = safeOpts.ttlMs ?? GUEST_TTL_MS;
     const now = Date.now();
     const invite: GuestInvite = {
       token: randomBytes(16).toString("hex"),
       code,
-      deviceId,
-      ownerId,
+      deviceId: safeDeviceId,
+      ownerId: safeOwnerId,
       createdAt: now,
       expiresAt: now + ttl,
       used: false,
-      requiresConfirmation: opts?.requiresConfirmation ?? false,
+      requiresConfirmation: safeOpts.requiresConfirmation ?? false,
     };
     this.data.guestInvites.push(invite);
     this.data.guestInvites = this.data.guestInvites.filter((g) => g.expiresAt > Date.now() - GUEST_TTL_MS);
@@ -885,7 +962,7 @@ class JsonFileStore implements V13Store {
   }
 
   getGuestInvite(codeOrToken: string): GuestInvite | null {
-    if (!codeOrToken) return null;
+    if (typeof codeOrToken !== "string" || !codeOrToken) return null;
     const inv = this.data.guestInvites.find((g) => g.code === codeOrToken || g.token === codeOrToken);
     if (!inv) return null;
     if (inv.expiresAt < Date.now() || inv.used) return null;
@@ -893,18 +970,22 @@ class JsonFileStore implements V13Store {
   }
 
   markGuestInviteUsed(codeOrToken: string): void {
+    if (typeof codeOrToken !== "string") return;
     const inv = this.data.guestInvites.find((g) => g.code === codeOrToken || g.token === codeOrToken);
     if (inv) { inv.used = true; this.scheduleSave(); }
   }
 
   // QR tickets
   createQrTicket(): QrTicket { return this.qr.create(); }
-  getQrTicket(ticket: string): QrTicket | null { return this.qr.get(ticket); }
-  confirmQrTicket(ticket: string, username: string, token: string): QrTicket | null { return this.qr.confirm(ticket, username, token); }
+  getQrTicket(ticket: string): QrTicket | null { return typeof ticket === "string" ? this.qr.get(ticket) : null; }
+  confirmQrTicket(ticket: string, username: string, token: string): QrTicket | null { return typeof ticket === "string" && typeof username === "string" && typeof token === "string" ? this.qr.confirm(ticket, username, token) : null; }
 
   // audit
   audit(kind: string, actor: string, opts?: { deviceId?: string; detail?: string }): AuditEvent {
-    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind, actor, ...opts };
+    const safeOpts: { deviceId?: string; detail?: string } = isObj(opts)
+      ? { ...(typeof opts.deviceId === "string" ? { deviceId: opts.deviceId } : {}), ...(typeof opts.detail === "string" ? { detail: opts.detail } : {}) }
+      : {};
+    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind: typeof kind === "string" ? kind : "", actor: typeof actor === "string" ? actor : "-", ...safeOpts };
     this.data.audit.push(ev);
     if (this.data.audit.length > AUDIT_MAX) this.data.audit.splice(0, this.data.audit.length - AUDIT_MAX);
     this.scheduleSave();
@@ -912,21 +993,26 @@ class JsonFileStore implements V13Store {
   }
 
   queryAudit(q: AuditQuery): AuditEvent[] {
+    const safeQ = sanitizeAuditQuery(q);
     let rows = this.data.audit;
-    if (q.kind) rows = rows.filter((e) => e.kind === q.kind);
-    if (q.deviceId) rows = rows.filter((e) => e.deviceId === q.deviceId);
-    if (q.before !== undefined) rows = rows.filter((e) => e.at < q.before!);
-    const limit = Math.min(Math.max(q.limit ?? 100, 1), AUDIT_MAX);
+    if (safeQ.kind) rows = rows.filter((e) => e.kind === safeQ.kind);
+    if (safeQ.deviceId) rows = rows.filter((e) => e.deviceId === safeQ.deviceId);
+    if (safeQ.before !== undefined) rows = rows.filter((e) => e.at < safeQ.before!);
+    const limit = Math.min(Math.max(safeQ.limit ?? 100, 1), AUDIT_MAX);
     return clone(rows.slice(-limit).reverse());
   }
 
   // v13 extras
   listWolHistory(deviceId: string, limit = 100): WolHistoryEntry[] {
-    const lim = Math.min(Math.max(limit, 1), 1000);
+    if (typeof deviceId !== "string") return [];
+    const lim = Math.min(Math.max(isFinNum(limit) ? limit : 100, 1), 1000);
     return clone(this.data.wolHistory.filter((w) => w.deviceId === deviceId).slice(-lim).reverse());
   }
 
   putShareGrant(grant: DeviceShareGrant): DeviceShareGrant {
+    if (!isObj(grant) || typeof grant.shareId !== "string" || typeof grant.deviceId !== "string" || typeof grant.ownerId !== "string" || typeof grant.targetUser !== "string" || typeof grant.role !== "string" || !isFinNum(grant.createdAtMs) || (grant.expiresAtMs !== undefined && grant.expiresAtMs !== null && !isFinNum(grant.expiresAtMs)) || (grant.note !== undefined && typeof grant.note !== "string")) {
+      return clone(grant);
+    }
     const copy = clone(grant);
     const idx = this.data.shareGrants.findIndex((g) => g.shareId === copy.shareId);
     if (idx >= 0) this.data.shareGrants[idx] = copy;
@@ -936,18 +1022,23 @@ class JsonFileStore implements V13Store {
   }
 
   getShareGrant(shareId: string): DeviceShareGrant | null {
+    if (typeof shareId !== "string") return null;
     const g = this.data.shareGrants.find((x) => x.shareId === shareId);
     return g ? clone(g) : null;
   }
 
   listShareGrants(filter: ShareGrantFilter = {}): DeviceShareGrant[] {
+    const safeFilter: ShareGrantFilter = isObj(filter)
+      ? { ...(typeof filter.deviceId === "string" ? { deviceId: filter.deviceId } : {}), ...(typeof filter.ownerId === "string" ? { ownerId: filter.ownerId } : {}), ...(typeof filter.targetUser === "string" ? { targetUser: filter.targetUser } : {}) }
+      : {};
     return clone(this.data.shareGrants.filter((g) =>
-      (!filter.deviceId || g.deviceId === filter.deviceId) &&
-      (!filter.ownerId || g.ownerId === filter.ownerId) &&
-      (!filter.targetUser || g.targetUser === filter.targetUser)));
+      (!safeFilter.deviceId || g.deviceId === safeFilter.deviceId) &&
+      (!safeFilter.ownerId || g.ownerId === safeFilter.ownerId) &&
+      (!safeFilter.targetUser || g.targetUser === safeFilter.targetUser)));
   }
 
   deleteShareGrant(shareId: string): boolean {
+    if (typeof shareId !== "string") return false;
     const idx = this.data.shareGrants.findIndex((g) => g.shareId === shareId);
     if (idx < 0) return false;
     this.data.shareGrants.splice(idx, 1);
@@ -956,6 +1047,9 @@ class JsonFileStore implements V13Store {
   }
 
   putThumbnail(deviceId: string, thumb: DeviceThumbnailRecord): DeviceThumbnailRecord {
+    if (typeof deviceId !== "string" || !isObj(thumb) || typeof thumb.dataUrl !== "string" || !isFinNum(thumb.width) || !isFinNum(thumb.height) || typeof thumb.sha256 !== "string" || !isFinNum(thumb.updatedAt)) {
+      throw new Error("[v13-store] thumbnail requires string deviceId/dataUrl/sha256 and finite numeric width/height/updatedAt");
+    }
     assertThumbnailSize(thumb);
     const copy = clone(thumb);
     this.thumbnailsMap.set(deviceId, copy);
@@ -964,11 +1058,13 @@ class JsonFileStore implements V13Store {
   }
 
   getThumbnail(deviceId: string): DeviceThumbnailRecord | null {
+    if (typeof deviceId !== "string") return null;
     const t = this.thumbnailsMap.get(deviceId);
     return t ? clone(t) : null;
   }
 
   deleteThumbnail(deviceId: string): boolean {
+    if (typeof deviceId !== "string") return false;
     const had = this.thumbnailsMap.delete(deviceId);
     if (had) this.scheduleSave();
     return had;
@@ -1043,7 +1139,8 @@ class SqliteStore implements V13Store {
     this.db.exec("PRAGMA journal_mode=WAL;");
     this.db.exec("PRAGMA synchronous=FULL;");
     this.db.exec("PRAGMA foreign_keys=ON;");
-    this.db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeoutMs))};`);
+    const safeBusyTimeoutMs = isFinNum(busyTimeoutMs) ? busyTimeoutMs : 5000;
+    this.db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(safeBusyTimeoutMs))};`);
     this.db.exec("PRAGMA cache_size=-16000;");
     runMigrations(this.db);
   }
@@ -1130,6 +1227,7 @@ class SqliteStore implements V13Store {
   }
 
   backupTo(path: string): BackupResult {
+    if (typeof path !== "string" || !path) throw new Error("[v13-store] backup path must be a non-empty string");
     mkdirSync(dirname(path) || ".", { recursive: true });
     if (existsSync(path)) rmSync(path, { force: true });
     const escaped = path.replace(/'/g, "''");
@@ -1144,6 +1242,7 @@ class SqliteStore implements V13Store {
   }
 
   pruneRetention(opts: RetentionOptions = {}): PruneResult {
+    opts = sanitizeRetention(opts);
     const now = opts.now ?? Date.now();
     return this.withTx(() => {
       let auditDeleted = 0;
@@ -1303,7 +1402,18 @@ class SqliteStore implements V13Store {
     };
   }
 
+  private accountExists(username: string): boolean {
+    if (typeof username !== "string") return false;
+    return this.get("SELECT 1 AS x FROM accounts WHERE username = ?", username) !== undefined;
+  }
+
+  private deviceExists(id: string): boolean {
+    if (typeof id !== "string") return false;
+    return this.get("SELECT 1 AS x FROM devices WHERE id = ?", id) !== undefined;
+  }
+
   private deviceRowById(id: string): Row | undefined {
+    if (typeof id !== "string") return undefined;
     return this.get(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE id = ?`, id);
   }
 
@@ -1320,6 +1430,7 @@ class SqliteStore implements V13Store {
 
   // accounts
   createAccount(username: string, password: string) {
+    if (typeof username !== "string" || typeof password !== "string") return { ok: false as const, error: "invalid account input" };
     const invalid = validateAccountInput(username, password);
     if (invalid) return { ok: false as const, error: invalid };
     if (this.get("SELECT 1 AS x FROM accounts WHERE username = ?", username)) return { ok: false as const, error: "用户名已存在" };
@@ -1330,6 +1441,7 @@ class SqliteStore implements V13Store {
   }
 
   verifyAccount(username: string, password: string): Account | null {
+    if (typeof username !== "string" || typeof password !== "string") return null;
     const row = this.get("SELECT username, salt, hash, created_at FROM accounts WHERE username = ?", username);
     if (!row) return null;
     if (!verifyHash(password, str(row, "salt"), str(row, "hash"))) return null;
@@ -1338,9 +1450,13 @@ class SqliteStore implements V13Store {
 
   // devices
   registerDevice(owner: string, name: string, os: string, extra?: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord {
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeName = typeof name === "string" ? name : "";
+    const safeOs = typeof os === "string" ? os : "";
     return this.withTx(() => {
-      const existing = this.get(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE owner_id = ? AND name = ?`, owner, name);
-      let device = existing ? this.rowToDevice(existing) : freshDevice(owner, name, os);
+      const existing = this.get(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE owner_id = ? AND name = ?`, safeOwner, safeName);
+      if (!existing && !this.accountExists(safeOwner)) throw new Error("[v13-store] registerDevice requires an existing account owner");
+      let device = existing ? this.rowToDevice(existing) : freshDevice(safeOwner, safeName, safeOs);
       applyDeviceExtra(device, extra);
       rotateDeviceCredentials(device);
       if (existing) {
@@ -1357,48 +1473,58 @@ class SqliteStore implements V13Store {
   }
 
   getDeviceByToken(token: string): DeviceRecord | null {
+    if (typeof token !== "string") return null;
     const row = this.get(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE token = ? ORDER BY rowid LIMIT 1`, token);
     return row ? this.rowToDevice(row) : null;
   }
 
   getDeviceById(id: string): DeviceRecord | null {
+    if (typeof id !== "string") return null;
     const row = this.deviceRowById(id);
     return row ? this.rowToDevice(row) : null;
   }
 
   findDeviceByCode(code: string): DeviceRecord | null {
+    if (typeof code !== "string") return null;
     const row = this.get(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE pairing_code = ? AND online = 1 ORDER BY rowid LIMIT 1`, code);
     return row ? this.rowToDevice(row) : null;
   }
 
   listDevices(owner: string): DeviceRecord[] {
+    if (typeof owner !== "string") return [];
     return this.all(`SELECT ${DEVICE_COLUMNS} FROM devices WHERE owner_id = ? ORDER BY rowid`, owner).map((r) => this.rowToDevice(r));
   }
 
   markOffline(id: string): void {
+    if (typeof id !== "string") return;
     this.run("UPDATE devices SET online = 0 WHERE id = ?", id);
   }
 
   touch(id: string): void {
+    if (typeof id !== "string") return;
     this.run("UPDATE devices SET online = 1, last_seen = ? WHERE id = ?", Date.now(), id);
   }
 
   recordWol(id: string, actor = ""): void {
+    if (typeof id !== "string") return;
+    const safeActor = typeof actor === "string" ? actor : "";
     this.withTx(() => {
       const now = Date.now();
       const r = this.run("UPDATE devices SET last_wol = ? WHERE id = ?", now, id);
       if (r.changes > 0) {
-        this.run("INSERT INTO wol_history (id, device_id, at, actor) VALUES (?, ?, ?, ?)", randomUUID(), id, now, actor);
+        this.run("INSERT INTO wol_history (id, device_id, at, actor) VALUES (?, ?, ?, ?)", randomUUID(), id, now, safeActor);
       }
     });
   }
 
   updateDevice(id: string, patch: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord | null {
+    if (typeof id !== "string") return null;
+    const safePatch: { notes?: string; tags?: string[]; mac?: string } = isObj(patch) ? (patch as { notes?: string; tags?: string[]; mac?: string }) : {};
     return this.withTx(() => {
       const row = this.deviceRowById(id);
       if (!row) return null;
       const device = this.rowToDevice(row);
-      applyDevicePatch(device, patch);
+      applyDevicePatch(device, safePatch);
       this.updateDeviceRow(device);
       return clone(device);
     });
@@ -1410,16 +1536,19 @@ class SqliteStore implements V13Store {
   }
 
   getDevicePreferences(id: string): DevicePreferences | null {
+    if (typeof id !== "string") return null;
     const row = this.deviceRowById(id);
     return row ? this.rowToDevice(row).preferences : null;
   }
 
   updateDevicePreferences(id: string, patch: Partial<DevicePreferences>): DevicePreferences | null {
+    if (typeof id !== "string") return null;
+    const safePatch: Partial<DevicePreferences> = isObj(patch) ? (patch as Partial<DevicePreferences>) : {};
     return this.withTx(() => {
       const row = this.deviceRowById(id);
       if (!row) return null;
       const device = this.rowToDevice(row);
-      applyPreferencesPatch(device.preferences, patch);
+      applyPreferencesPatch(device.preferences, safePatch);
       this.updateDeviceRow(device);
       return clone(device.preferences);
     });
@@ -1428,6 +1557,7 @@ class SqliteStore implements V13Store {
   // groups
   private ownedDeviceIds(owner: string, deviceIds: unknown): string[] {
     if (!Array.isArray(deviceIds)) return [];
+    if (typeof owner !== "string") return [];
     const seen = new Set<string>();
     const out: string[] = [];
     for (const id of deviceIds) {
@@ -1444,18 +1574,23 @@ class SqliteStore implements V13Store {
   }
 
   private groupDeviceIds(groupId: string): string[] {
+    if (typeof groupId !== "string") return [];
     return this.all("SELECT device_id FROM group_devices WHERE group_id = ? ORDER BY position", groupId).map((r) => str(r, "device_id"));
   }
 
   listGroups(owner: string): DeviceGroup[] {
+    if (typeof owner !== "string") return [];
     return this.all("SELECT id, name, owner_id, created_at FROM device_groups WHERE owner_id = ? ORDER BY rowid DESC", owner)
       .map((r) => this.rowToGroup(r, this.groupDeviceIds(str(r, "id"))));
   }
 
   createGroup(owner: string, name: string, deviceIds: string[]): DeviceGroup {
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeName = typeof name === "string" ? name : "";
+    if (!this.accountExists(safeOwner)) throw new Error("[v13-store] createGroup requires an existing account owner");
     return this.withTx(() => {
-      const owned = this.ownedDeviceIds(owner, deviceIds);
-      const group: DeviceGroup = { id: randomUUID(), name: normalizeGroupName(name), ownerId: owner, deviceIds: owned, createdAt: Date.now() };
+      const owned = this.ownedDeviceIds(safeOwner, Array.isArray(deviceIds) ? deviceIds : []);
+      const group: DeviceGroup = { id: randomUUID(), name: normalizeGroupName(safeName), ownerId: safeOwner, deviceIds: owned, createdAt: Date.now() };
       this.run("INSERT INTO device_groups (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)", group.id, group.name, group.ownerId, group.createdAt);
       owned.forEach((deviceId, i) => {
         this.run("INSERT INTO group_devices (group_id, device_id, position) VALUES (?, ?, ?)", group.id, deviceId, i);
@@ -1465,14 +1600,16 @@ class SqliteStore implements V13Store {
   }
 
   updateGroup(owner: string, id: string, patch: { name?: string; deviceIds?: string[] }): DeviceGroup | null {
+    if (typeof owner !== "string" || typeof id !== "string") return null;
+    const safePatch: { name?: string; deviceIds?: string[] } = isObj(patch) ? (patch as { name?: string; deviceIds?: string[] }) : {};
     return this.withTx(() => {
       const row = this.get("SELECT id, name, owner_id, created_at FROM device_groups WHERE id = ? AND owner_id = ?", id, owner);
       if (!row) return null;
       let name = str(row, "name");
-      if (typeof patch.name === "string" && patch.name.trim()) name = patch.name.trim().slice(0, 64);
+      if (typeof safePatch.name === "string" && safePatch.name.trim()) name = safePatch.name.trim().slice(0, 64);
       this.run("UPDATE device_groups SET name = ? WHERE id = ?", name, id);
-      if (Array.isArray(patch.deviceIds)) {
-        const owned = this.ownedDeviceIds(owner, patch.deviceIds);
+      if (Array.isArray(safePatch.deviceIds)) {
+        const owned = this.ownedDeviceIds(owner, safePatch.deviceIds);
         this.run("DELETE FROM group_devices WHERE group_id = ?", id);
         owned.forEach((deviceId, i) => {
           this.run("INSERT INTO group_devices (group_id, device_id, position) VALUES (?, ?, ?)", id, deviceId, i);
@@ -1484,6 +1621,7 @@ class SqliteStore implements V13Store {
   }
 
   deleteGroup(owner: string, id: string): boolean {
+    if (typeof owner !== "string" || typeof id !== "string") return false;
     return this.run("DELETE FROM device_groups WHERE id = ? AND owner_id = ?", id, owner).changes > 0;
   }
 
@@ -1499,36 +1637,42 @@ class SqliteStore implements V13Store {
   }
 
   listKeymaps(owner: string): KeymapProfile[] {
+    if (typeof owner !== "string") return [];
     return this.all("SELECT id, owner_id, name, bindings_json, updated_at FROM keymaps WHERE owner_id = ? ORDER BY updated_at DESC, rowid DESC", owner)
       .map((r) => this.rowToKeymap(r));
   }
 
   saveKeymap(owner: string, profile: { id?: string; name: string; bindings?: unknown }): KeymapProfile {
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeProfile: { id?: string; name: string; bindings?: unknown } = isObj(profile) ? (profile as { id?: string; name: string; bindings?: unknown }) : { name: "" };
+    if (!this.accountExists(safeOwner)) throw new Error("[v13-store] saveKeymap requires an existing account owner");
     return this.withTx(() => {
-      const name = normalizeKeymapName(profile.name);
-      const bindings = profile.bindings ?? {};
-      const existing = typeof profile.id === "string"
-        ? this.get("SELECT id FROM keymaps WHERE id = ? AND owner_id = ?", profile.id, owner)
+      const name = normalizeKeymapName(typeof safeProfile.name === "string" ? safeProfile.name : "");
+      const bindings = safeProfile.bindings ?? {};
+      const bindingsJson = JSON.stringify(bindings) ?? "{}";
+      const existing = typeof safeProfile.id === "string"
+        ? this.get("SELECT id FROM keymaps WHERE id = ? AND owner_id = ?", safeProfile.id, safeOwner)
         : undefined;
       const now = Date.now();
       if (existing) {
-        this.run("UPDATE keymaps SET name = ?, bindings_json = ?, updated_at = ? WHERE id = ?", name, JSON.stringify(bindings), now, profile.id);
-        return this.rowToKeymap(this.get("SELECT id, owner_id, name, bindings_json, updated_at FROM keymaps WHERE id = ?", profile.id)!);
+        this.run("UPDATE keymaps SET name = ?, bindings_json = ?, updated_at = ? WHERE id = ?", name, bindingsJson, now, safeProfile.id);
+        return this.rowToKeymap(this.get("SELECT id, owner_id, name, bindings_json, updated_at FROM keymaps WHERE id = ?", safeProfile.id)!);
       }
-      const created: KeymapProfile = { id: randomUUID(), ownerId: owner, name, bindings: clone(bindings), updatedAt: now };
+      const created: KeymapProfile = { id: randomUUID(), ownerId: safeOwner, name, bindings: clone(bindings), updatedAt: now };
       this.run(
         "INSERT INTO keymaps (id, owner_id, name, bindings_json, updated_at) VALUES (?, ?, ?, ?, ?)",
         created.id, created.ownerId, created.name, JSON.stringify(bindings), created.updatedAt,
       );
       this.run(
         "DELETE FROM keymaps WHERE owner_id = ? AND rowid NOT IN (SELECT rowid FROM keymaps WHERE owner_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ?)",
-        owner, owner, KEYMAP_MAX_PER_OWNER,
+        safeOwner, safeOwner, KEYMAP_MAX_PER_OWNER,
       );
       return clone(created);
     });
   }
 
   deleteKeymap(owner: string, id: string): boolean {
+    if (typeof owner !== "string" || typeof id !== "string") return false;
     return this.run("DELETE FROM keymaps WHERE id = ? AND owner_id = ?", id, owner).changes > 0;
   }
 
@@ -1547,6 +1691,12 @@ class SqliteStore implements V13Store {
   }
 
   createGuestInvite(deviceId: string, ownerId: string, opts?: { requiresConfirmation?: boolean; ttlMs?: number }): GuestInvite {
+    const safeDeviceId = typeof deviceId === "string" ? deviceId : "";
+    const safeOwnerId = typeof ownerId === "string" ? ownerId : "";
+    const safeOpts: { requiresConfirmation?: boolean; ttlMs?: number } = isObj(opts)
+      ? { ...(typeof opts.requiresConfirmation === "boolean" ? { requiresConfirmation: opts.requiresConfirmation } : {}), ...(isFinNum(opts.ttlMs) ? { ttlMs: opts.ttlMs } : {}) }
+      : {};
+    if (!this.deviceExists(safeDeviceId)) throw new Error("[v13-store] createGuestInvite requires an existing device");
     return this.withTx(() => {
       const now = Date.now();
       let code = randomSixDigitCode();
@@ -1554,12 +1704,12 @@ class SqliteStore implements V13Store {
       const invite: GuestInvite = {
         token: randomBytes(16).toString("hex"),
         code,
-        deviceId,
-        ownerId,
+        deviceId: safeDeviceId,
+        ownerId: safeOwnerId,
         createdAt: now,
-        expiresAt: now + (opts?.ttlMs ?? GUEST_TTL_MS),
+        expiresAt: now + (safeOpts.ttlMs ?? GUEST_TTL_MS),
         used: false,
-        requiresConfirmation: opts?.requiresConfirmation ?? false,
+        requiresConfirmation: safeOpts.requiresConfirmation ?? false,
       };
       this.run(
         "INSERT INTO guest_invites (token, code, device_id, owner_id, created_at, expires_at, used, requires_confirmation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1571,7 +1721,7 @@ class SqliteStore implements V13Store {
   }
 
   getGuestInvite(codeOrToken: string): GuestInvite | null {
-    if (!codeOrToken) return null;
+    if (typeof codeOrToken !== "string" || !codeOrToken) return null;
     const row = this.get(
       "SELECT token, code, device_id, owner_id, created_at, expires_at, used, requires_confirmation FROM guest_invites WHERE code = ? OR token = ? ORDER BY rowid LIMIT 1",
       codeOrToken, codeOrToken,
@@ -1583,17 +1733,21 @@ class SqliteStore implements V13Store {
   }
 
   markGuestInviteUsed(codeOrToken: string): void {
+    if (typeof codeOrToken !== "string") return;
     this.run("UPDATE guest_invites SET used = 1 WHERE code = ? OR token = ?", codeOrToken, codeOrToken);
   }
 
   // QR tickets
   createQrTicket(): QrTicket { return this.qr.create(); }
-  getQrTicket(ticket: string): QrTicket | null { return this.qr.get(ticket); }
-  confirmQrTicket(ticket: string, username: string, token: string): QrTicket | null { return this.qr.confirm(ticket, username, token); }
+  getQrTicket(ticket: string): QrTicket | null { return typeof ticket === "string" ? this.qr.get(ticket) : null; }
+  confirmQrTicket(ticket: string, username: string, token: string): QrTicket | null { return typeof ticket === "string" && typeof username === "string" && typeof token === "string" ? this.qr.confirm(ticket, username, token) : null; }
 
   // audit
   audit(kind: string, actor: string, opts?: { deviceId?: string; detail?: string }): AuditEvent {
-    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind, actor, ...opts };
+    const safeOpts: { deviceId?: string; detail?: string } = isObj(opts)
+      ? { ...(typeof opts.deviceId === "string" ? { deviceId: opts.deviceId } : {}), ...(typeof opts.detail === "string" ? { detail: opts.detail } : {}) }
+      : {};
+    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind: typeof kind === "string" ? kind : "", actor: typeof actor === "string" ? actor : "-", ...safeOpts };
     this.withTx(() => {
       const r = this.run(
         "INSERT INTO audit_log (id, at, kind, actor, device_id, detail) VALUES (?, ?, ?, ?, ?, ?)",
@@ -1618,12 +1772,13 @@ class SqliteStore implements V13Store {
   }
 
   queryAudit(q: AuditQuery): AuditEvent[] {
+    const safeQ = sanitizeAuditQuery(q);
     const clauses: string[] = [];
     const args: unknown[] = [];
-    if (q.kind) { clauses.push("kind = ?"); args.push(q.kind); }
-    if (q.deviceId) { clauses.push("device_id = ?"); args.push(q.deviceId); }
-    if (q.before !== undefined) { clauses.push("at < ?"); args.push(q.before); }
-    const limit = Math.min(Math.max(q.limit ?? 100, 1), AUDIT_MAX);
+    if (safeQ.kind) { clauses.push("kind = ?"); args.push(safeQ.kind); }
+    if (safeQ.deviceId) { clauses.push("device_id = ?"); args.push(safeQ.deviceId); }
+    if (safeQ.before !== undefined) { clauses.push("at < ?"); args.push(safeQ.before); }
+    const limit = Math.min(Math.max(safeQ.limit ?? 100, 1), AUDIT_MAX);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     return this.all(
       `SELECT id, at, kind, actor, device_id, detail FROM audit_log ${where} ORDER BY at DESC, rowid DESC LIMIT ?`,
@@ -1633,7 +1788,8 @@ class SqliteStore implements V13Store {
 
   // v13 extras
   listWolHistory(deviceId: string, limit = 100): WolHistoryEntry[] {
-    const lim = Math.min(Math.max(limit, 1), 1000);
+    if (typeof deviceId !== "string") return [];
+    const lim = Math.min(Math.max(isFinNum(limit) ? limit : 100, 1), 1000);
     return this.all("SELECT id, device_id, at, actor FROM wol_history WHERE device_id = ? ORDER BY at DESC, rowid DESC LIMIT ?", deviceId, lim)
       .map((r) => ({ id: str(r, "id"), deviceId: str(r, "device_id"), at: num(r, "at"), actor: str(r, "actor") }));
   }
@@ -1655,17 +1811,22 @@ class SqliteStore implements V13Store {
   }
 
   putShareGrant(grant: DeviceShareGrant): DeviceShareGrant {
+    if (!isObj(grant) || typeof grant.shareId !== "string" || typeof grant.deviceId !== "string" || typeof grant.ownerId !== "string" || typeof grant.targetUser !== "string" || typeof grant.role !== "string" || !isFinNum(grant.createdAtMs) || (grant.expiresAtMs !== undefined && grant.expiresAtMs !== null && !isFinNum(grant.expiresAtMs)) || (grant.note !== undefined && typeof grant.note !== "string")) {
+      return clone(grant);
+    }
+    if (!this.deviceExists(grant.deviceId)) throw new Error("[v13-store] putShareGrant requires an existing device");
     this.run(
       "INSERT INTO share_grants (share_id, device_id, owner_id, target_user, role, permissions_json, created_at_ms, expires_at_ms, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT(share_id) DO UPDATE SET device_id=excluded.device_id, owner_id=excluded.owner_id, target_user=excluded.target_user, role=excluded.role, " +
         "permissions_json=excluded.permissions_json, created_at_ms=excluded.created_at_ms, expires_at_ms=excluded.expires_at_ms, note=excluded.note",
       grant.shareId, grant.deviceId, grant.ownerId, grant.targetUser, grant.role,
-      JSON.stringify(grant.permissions ?? {}), grant.createdAtMs, grant.expiresAtMs ?? null, grant.note ?? null,
+      JSON.stringify(isObj(grant.permissions) ? grant.permissions : {}), grant.createdAtMs, isFinNum(grant.expiresAtMs) ? grant.expiresAtMs : null, typeof grant.note === "string" ? grant.note : null,
     );
     return clone(grant);
   }
 
   getShareGrant(shareId: string): DeviceShareGrant | null {
+    if (typeof shareId !== "string") return null;
     const row = this.get(
       "SELECT share_id, device_id, owner_id, target_user, role, permissions_json, created_at_ms, expires_at_ms, note FROM share_grants WHERE share_id = ?",
       shareId,
@@ -1674,11 +1835,14 @@ class SqliteStore implements V13Store {
   }
 
   listShareGrants(filter: ShareGrantFilter = {}): DeviceShareGrant[] {
+    const safeFilter: ShareGrantFilter = isObj(filter)
+      ? { ...(typeof filter.deviceId === "string" ? { deviceId: filter.deviceId } : {}), ...(typeof filter.ownerId === "string" ? { ownerId: filter.ownerId } : {}), ...(typeof filter.targetUser === "string" ? { targetUser: filter.targetUser } : {}) }
+      : {};
     const clauses: string[] = [];
     const args: unknown[] = [];
-    if (filter.deviceId) { clauses.push("device_id = ?"); args.push(filter.deviceId); }
-    if (filter.ownerId) { clauses.push("owner_id = ?"); args.push(filter.ownerId); }
-    if (filter.targetUser) { clauses.push("target_user = ?"); args.push(filter.targetUser); }
+    if (safeFilter.deviceId) { clauses.push("device_id = ?"); args.push(safeFilter.deviceId); }
+    if (safeFilter.ownerId) { clauses.push("owner_id = ?"); args.push(safeFilter.ownerId); }
+    if (safeFilter.targetUser) { clauses.push("target_user = ?"); args.push(safeFilter.targetUser); }
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     return this.all(
       `SELECT share_id, device_id, owner_id, target_user, role, permissions_json, created_at_ms, expires_at_ms, note FROM share_grants ${where} ORDER BY rowid`,
@@ -1687,11 +1851,16 @@ class SqliteStore implements V13Store {
   }
 
   deleteShareGrant(shareId: string): boolean {
+    if (typeof shareId !== "string") return false;
     return this.run("DELETE FROM share_grants WHERE share_id = ?", shareId).changes > 0;
   }
 
   putThumbnail(deviceId: string, thumb: DeviceThumbnailRecord): DeviceThumbnailRecord {
+    if (typeof deviceId !== "string" || !isObj(thumb) || typeof thumb.dataUrl !== "string" || !isFinNum(thumb.width) || !isFinNum(thumb.height) || typeof thumb.sha256 !== "string" || !isFinNum(thumb.updatedAt)) {
+      throw new Error("[v13-store] thumbnail requires string deviceId/dataUrl/sha256 and finite numeric width/height/updatedAt");
+    }
     assertThumbnailSize(thumb);
+    if (!this.deviceExists(deviceId)) throw new Error("[v13-store] putThumbnail requires an existing device");
     this.run(
       "INSERT INTO thumbnails (device_id, data_url, width, height, sha256, updated_at) VALUES (?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT(device_id) DO UPDATE SET data_url=excluded.data_url, width=excluded.width, height=excluded.height, sha256=excluded.sha256, updated_at=excluded.updated_at",
@@ -1701,12 +1870,14 @@ class SqliteStore implements V13Store {
   }
 
   getThumbnail(deviceId: string): DeviceThumbnailRecord | null {
+    if (typeof deviceId !== "string") return null;
     const row = this.get("SELECT data_url, width, height, sha256, updated_at FROM thumbnails WHERE device_id = ?", deviceId);
     if (!row) return null;
     return { dataUrl: str(row, "data_url"), width: num(row, "width"), height: num(row, "height"), sha256: str(row, "sha256"), updatedAt: num(row, "updated_at") };
   }
 
   deleteThumbnail(deviceId: string): boolean {
+    if (typeof deviceId !== "string") return false;
     return this.run("DELETE FROM thumbnails WHERE device_id = ?", deviceId).changes > 0;
   }
 
@@ -1729,7 +1900,7 @@ export interface ResolvedStoreUrl {
 
 /** Resolve a store URL (see `openStore`) to its backend kind and filesystem path. */
 export function resolveStoreUrl(url?: string): ResolvedStoreUrl {
-  if (url === undefined || url === "") {
+  if (typeof url !== "string" || url === "") {
     const envDir = process.env.YOYO_DATA_DIR;
     if (envDir && envDir !== "memory") return { kind: "json", path: join(envDir, "store.json") };
     return { kind: "memory", path: null };
@@ -1763,11 +1934,12 @@ export function resolveStoreUrl(url?: string): ResolvedStoreUrl {
  * JSON backend at `<path>.json` (documented in DATA-MODEL.md).
  */
 export function openStore(opts: OpenStoreOptions | string = {}): V13Store {
-  const options: OpenStoreOptions = typeof opts === "string" ? { url: opts } : opts;
+  const options: OpenStoreOptions = typeof opts === "string" ? { url: opts } : isObj(opts) ? opts : {};
+  const busyTimeoutMs = isFinNum(options.busyTimeoutMs) ? options.busyTimeoutMs : undefined;
   const resolved = resolveStoreUrl(options.url);
   if (resolved.kind === "sqlite" && resolved.path) {
     if (isSqliteAvailable()) {
-      return new SqliteStore(resolved.path, options.busyTimeoutMs);
+      return new SqliteStore(resolved.path, busyTimeoutMs);
     }
     const fallbackPath = resolved.path === ":memory:" ? null : resolved.path.endsWith(".json") ? resolved.path : `${resolved.path}.json`;
     return new JsonFileStore(fallbackPath);
@@ -1786,6 +1958,7 @@ export function importLegacyJson(
   dir: string,
   opts: { url: string; busyTimeoutMs?: number },
 ): LegacyImportResult & { store: V13Store } {
+  if (!isObj(opts) || typeof opts.url !== "string") throw new Error("[v13-store] importLegacyJson requires options with a url string");
   const sourceFile = resolveLegacySourceFile(dir);
   if (!existsSync(sourceFile)) throw new Error(`[v13-store] legacy store not found: ${sourceFile}`);
   const backupPath = backupLegacySource(sourceFile);

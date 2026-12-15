@@ -2130,7 +2130,6 @@ export interface VkPlanV11 {
   virtualKeys: VkKeyV11[];
 }
 
-export type VKPlanV11 = VkPlanV11;
 
 const VK_TYPE_ALIASES: Record<string, VkType> = {
   single_key: "single_key", direction_swipehold: "direction_swipehold",

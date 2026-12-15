@@ -69,9 +69,6 @@ export function ensureNativeCoreLoaded(): Promise<NativeCoreApi | null> {
 void ensureNativeCoreLoaded();
 
 /** Synchronous peek: the loaded native API, or null while/never loaded. */
-export function getLoadedNativeCore(): NativeCoreApi | null {
-  return nativeCoreSync;
-}
 
 /** True once the compiled `.node` addon (not the JS fallback) is active. */
 export function isNativeEncoderLoaded(): boolean {

@@ -516,7 +516,6 @@ export class CodecNegotiator {
 
 export type ProbeKind = "encoder" | "decoder";
 export type ProbeCodec = "h264" | "h265" | "av1";
-export type ProbeStage = "d3d11_init" | "init" | "codec_query" | "create" | "submit" | "drain";
 
 /** One (impl x codec x chroma x depth x size) probe combination. */
 export interface ProbeCombo {

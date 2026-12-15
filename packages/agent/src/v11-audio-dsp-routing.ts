@@ -39,7 +39,6 @@
 // ===========================================================================
 
 export const V11_AUDIO_SAMPLE_RATE_HZ = 48000;
-export const V11_AUDIO_FRAME_MS = 20;
 /** Samples per channel in one 20 ms frame at 48 kHz. */
 export const V11_AUDIO_FRAME_SAMPLES = 960;
 
@@ -123,9 +122,6 @@ export function framePeak(samples: Float32Array): number {
 }
 
 /** RMS level of a frame in dBFS. */
-export function rmsLevelDbfs(samples: Float32Array): number {
-  return linearToDb(frameRms(samples));
-}
 
 /** Deterministic PRNG (mulberry32) — comfort noise must be reproducible in tests. */
 function mulberry32(seed: number): () => number {
@@ -1407,7 +1403,6 @@ export interface AppAudioChannel {
   rightVolume?: number;
 }
 
-export type PerAppMixerChannel = AppAudioChannel;
 
 export interface AudioRoutingManagerOptions {
   backend?: AudioRoutingBackend;

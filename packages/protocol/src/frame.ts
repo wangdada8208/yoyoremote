@@ -274,7 +274,8 @@ export function encodeMediaFrame(input: MediaFrameInput): Buffer {
   buf.writeUInt32BE(width >>> 0, 20);
   buf.writeUInt32BE(height >>> 0, 24);
   buf.writeUInt32BE(payload.length, 28);
-  Buffer.from(payload.buffer ?? payload, payload.byteOffset, payload.length).copy(buf, HEADER_SIZE);
+  if (Buffer.isBuffer(payload)) payload.copy(buf, HEADER_SIZE);
+  else Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).copy(buf, HEADER_SIZE);
   return buf;
 }
 
@@ -353,7 +354,11 @@ export function encodeTileDiffPayload(input: TileDiffPayload): Buffer {
     buf.writeUInt8(t.codec, off + 8);
     buf.writeUInt32BE(t.data.length, off + 9);
     off += 13;
-    Buffer.from(t.data.buffer ?? t.data, t.data.byteOffset, t.data.length).copy(buf, off);
+    if (Buffer.isBuffer(t.data)) {
+      t.data.copy(buf, off);
+    } else {
+      Buffer.from(t.data.buffer, t.data.byteOffset, t.data.byteLength).copy(buf, off);
+    }
     off += t.data.length;
   }
   return buf;
@@ -362,18 +367,17 @@ export function encodeTileDiffPayload(input: TileDiffPayload): Buffer {
 /** Decode a VIDEO_TILE_DIFF payload; null when malformed or truncated. */
 export function decodeTileDiffPayload(buf: Uint8Array): TileDiffPayload | null {
   if (buf.length < 2) return null;
-  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  const tileCount = view.getUint16(0, false);
+  const tileCount = (buf[0]! << 8) | buf[1]!;
   let off = 2;
   const tiles: Tile[] = [];
   for (let i = 0; i < tileCount; i++) {
     if (buf.length < off + 13) return null;
-    const x = view.getUint16(off, false);
-    const y = view.getUint16(off + 2, false);
-    const w = view.getUint16(off + 4, false);
-    const h = view.getUint16(off + 6, false);
-    const codec = view.getUint8(off + 8);
-    const dataLen = view.getUint32(off + 9, false);
+    const x = (buf[off]! << 8) | buf[off + 1]!;
+    const y = (buf[off + 2]! << 8) | buf[off + 3]!;
+    const w = (buf[off + 4]! << 8) | buf[off + 5]!;
+    const h = (buf[off + 6]! << 8) | buf[off + 7]!;
+    const codec = buf[off + 8]!;
+    const dataLen = ((buf[off + 9]! << 24) | (buf[off + 10]! << 16) | (buf[off + 11]! << 8) | buf[off + 12]!) >>> 0;
     if (codec !== TileCodec.RAW && codec !== TileCodec.DEFLATE) return null;
     off += 13;
     if (buf.length < off + dataLen) return null;
@@ -411,10 +415,10 @@ export function encodeTileDiff(
     });
   }
 
-  const curBuf = Buffer.from(cur.buffer, cur.byteOffset, cur.byteLength);
-  const prevBuf = Buffer.from(prev.buffer, prev.byteOffset, prev.byteLength);
+  const curBuf = Buffer.isBuffer(cur) ? cur : Buffer.from(cur.buffer, cur.byteOffset, cur.byteLength);
+  const prevBuf = Buffer.isBuffer(prev) ? prev : Buffer.from(prev!.buffer, prev!.byteOffset, prev!.byteLength);
 
-  // Fast-path: native C++ SIMD memcmp for completely identical frames (~0.3ms at 1080p).
+  // Fast-path: native memcmp for completely identical frames (~0.3ms at 1080p).
   if (curBuf.equals(prevBuf)) {
     return encodeTileDiffPayload({ tiles: [] });
   }
@@ -422,7 +426,21 @@ export function encodeTileDiff(
   const tilesX = Math.ceil(width / tileSize);
   const tilesY = Math.ceil(height / tileSize);
   const stride = width * 4;
-  const tiles: Tile[] = [];
+
+  // Pass 1 — collect dirty rects only (flat number lists, ZERO per-tile
+  // buffer allocations). Band-level memcmp skips clean horizontal bands.
+  // Inside a dirty band, tiles are scanned segment-by-segment in frame
+  // order (cache-friendly): a Uint32 word-OR scan when both frames are
+  // 4-byte aligned, else native per-row memcmp. Both flag exactly the
+  // tiles whose pixels differ, so the emitted rects are identical either way.
+  const useU32 = cur.byteOffset % 4 === 0 && prev!.byteOffset % 4 === 0;
+  const cur32 = useU32 ? new Uint32Array(cur.buffer, cur.byteOffset, cur.byteLength / 4) : null;
+  const prev32 = useU32 ? new Uint32Array(prev!.buffer, prev!.byteOffset, prev!.byteLength / 4) : null;
+  const bandDirty = new Uint8Array(Math.max(0, tilesX));
+  const rx: number[] = [];
+  const ry: number[] = [];
+  const rw: number[] = [];
+  const rh: number[] = [];
   let dirtyPixels = 0;
 
   for (let ty = 0; ty < tilesY; ty++) {
@@ -430,10 +448,56 @@ export function encodeTileDiff(
     const y1 = Math.min(height, y0 + tileSize);
     const th = y1 - y0;
 
-    // Skip entire clean horizontal band using native C++ memcmp.
     const bandStart = y0 * stride;
     const bandEnd = y1 * stride;
     if (curBuf.compare(prevBuf, bandStart, bandEnd, bandStart, bandEnd) === 0) {
+      continue;
+    }
+
+    if (cur32 && prev32) {
+      bandDirty.fill(0);
+      let remaining = tilesX;
+      for (let y = y0; y < y1; y++) {
+        const rowBase = y * width;
+        for (let tx = 0; tx < tilesX; tx++) {
+          if (bandDirty[tx]) continue;
+          const x0 = tx * tileSize;
+          const tw = Math.min(tileSize, width - x0);
+          let i = rowBase + x0;
+          const end = i + tw;
+          let acc = 0;
+          while (i + 8 <= end) {
+            acc |= cur32[i] ^ prev32[i];
+            acc |= cur32[i + 1] ^ prev32[i + 1];
+            acc |= cur32[i + 2] ^ prev32[i + 2];
+            acc |= cur32[i + 3] ^ prev32[i + 3];
+            acc |= cur32[i + 4] ^ prev32[i + 4];
+            acc |= cur32[i + 5] ^ prev32[i + 5];
+            acc |= cur32[i + 6] ^ prev32[i + 6];
+            acc |= cur32[i + 7] ^ prev32[i + 7];
+            i += 8;
+          }
+          while (i < end) {
+            acc |= cur32[i] ^ prev32[i];
+            i++;
+          }
+          if (acc !== 0) {
+            bandDirty[tx] = 1;
+            remaining--;
+          }
+        }
+        if (remaining === 0) break;
+      }
+      for (let tx = 0; tx < tilesX; tx++) {
+        if (!bandDirty[tx]) continue;
+        const x0 = tx * tileSize;
+        const tw = Math.min(width, x0 + tileSize) - x0;
+        dirtyPixels += tw * th;
+        rx.push(x0);
+        ry.push(y0);
+        rw.push(tw);
+        rh.push(th);
+      }
       continue;
     }
 
@@ -453,23 +517,16 @@ export function encodeTileDiff(
       }
       if (!dirty) continue;
       dirtyPixels += tw * th;
-
-      const region = new Uint8Array(tw * th * 4);
-      for (let y = y0; y < y1; y++) {
-        const srcOff = y * stride + x0 * 4;
-        region.set(cur.subarray(srcOff, srcOff + rowBytes), (y - y0) * rowBytes);
-      }
-      if (useDeflate) {
-        const z = deflateRawSync(region, { level: 1 });
-        if (z.length < region.length) {
-          tiles.push({ x: x0, y: y0, w: tw, h: th, codec: TileCodec.DEFLATE, data: z });
-        } else {
-          tiles.push({ x: x0, y: y0, w: tw, h: th, codec: TileCodec.RAW, data: region });
-        }
-      } else {
-        tiles.push({ x: x0, y: y0, w: tw, h: th, codec: TileCodec.RAW, data: region });
-      }
+      rx.push(x0);
+      ry.push(y0);
+      rw.push(tw);
+      rh.push(th);
     }
+  }
+
+  const tileCount = rx.length;
+  if (tileCount === 0) {
+    return encodeTileDiffPayload({ tiles: [] });
   }
 
   // If >70% of the frame changed, a single full-frame tile avoids per-tile header overhead.
@@ -481,7 +538,85 @@ export function encodeTileDiff(
     return encodeTileDiffPayload({ tiles: [{ x: 0, y: 0, w: width, h: height, codec: TileCodec.RAW, data: cur }] });
   }
 
-  return encodeTileDiffPayload({ tiles });
+  // Pass 2 (deflate only) — decide raw-vs-deflate per tile reusing ONE
+  // scratch region buffer instead of allocating a fresh region per tile.
+  // Raw tiles keep codec=RAW and are copied straight from `cur` in pass 3,
+  // so no intermediate tile bytes are ever materialized for them.
+  let codecs: Uint8Array | null = null;
+  let compressed: (Buffer | null)[] | null = null;
+  let total = 2;
+  if (useDeflate) {
+    codecs = new Uint8Array(tileCount);
+    compressed = new Array<Buffer | null>(tileCount).fill(null);
+    const maxTileBytes = Math.min(tileSize, width) * Math.min(tileSize, height) * 4;
+    const scratch = Buffer.allocUnsafe(maxTileBytes);
+    for (let i = 0; i < tileCount; i++) {
+      const x0 = rx[i]!;
+      const y0 = ry[i]!;
+      const tw = rw[i]!;
+      const th = rh[i]!;
+      const rowBytes = tw * 4;
+      const rawLen = rowBytes * th;
+      if (tw === width) {
+        curBuf.copy(scratch, 0, y0 * stride, (y0 + th) * stride);
+      } else {
+        for (let y = y0; y < y0 + th; y++) {
+          const srcOff = y * stride + x0 * 4;
+          curBuf.copy(scratch, (y - y0) * rowBytes, srcOff, srcOff + rowBytes);
+        }
+      }
+      const z = deflateRawSync(scratch.subarray(0, rawLen), { level: 1 });
+      if (z.length < rawLen) {
+        codecs[i] = TileCodec.DEFLATE;
+        compressed[i] = z;
+        total += 13 + z.length;
+      } else {
+        total += 13 + rawLen;
+      }
+    }
+  } else {
+    for (let i = 0; i < tileCount; i++) {
+      total += 13 + rw[i]! * rh[i]! * 4;
+    }
+  }
+
+  // Pass 3 — ONE output allocation (headerSize 2 + sum(13 + dataLen));
+  // tile rows are copied directly from `cur` (one copy when the tile spans
+  // the full frame width), never via an intermediate per-tile region.
+  const buf = Buffer.allocUnsafe(total);
+  buf.writeUInt16BE(tileCount, 0);
+  let off = 2;
+  for (let i = 0; i < tileCount; i++) {
+    const x0 = rx[i]!;
+    const y0 = ry[i]!;
+    const tw = rw[i]!;
+    const th = rh[i]!;
+    const rowBytes = tw * 4;
+    const rawLen = rowBytes * th;
+    const z = compressed ? compressed[i]! : null;
+    const dataLen = z ? z.length : rawLen;
+    buf.writeUInt16BE(x0, off);
+    buf.writeUInt16BE(y0, off + 2);
+    buf.writeUInt16BE(tw, off + 4);
+    buf.writeUInt16BE(th, off + 6);
+    buf.writeUInt8(codecs ? codecs[i]! : TileCodec.RAW, off + 8);
+    buf.writeUInt32BE(dataLen, off + 9);
+    off += 13;
+    if (z) {
+      z.copy(buf, off);
+      off += dataLen;
+    } else if (tw === width) {
+      curBuf.copy(buf, off, y0 * stride, (y0 + th) * stride);
+      off += rawLen;
+    } else {
+      for (let y = y0; y < y0 + th; y++) {
+        const srcOff = y * stride + x0 * 4;
+        curBuf.copy(buf, off, srcOff, srcOff + rowBytes);
+        off += rowBytes;
+      }
+    }
+  }
+  return buf;
 }
 
 /**
@@ -498,23 +633,45 @@ export function decodeTileDiff(
   if (!parsed) return null;
   const expected = width * height * 4;
   const out = surface && surface.length === expected ? surface : new Uint8Array(expected);
+  const outBuf = Buffer.isBuffer(out) ? out : Buffer.from(out.buffer, out.byteOffset, out.byteLength);
+  const stride = width * 4;
 
   for (const t of parsed.tiles) {
-    const raw = t.codec === TileCodec.DEFLATE ? new Uint8Array(inflateRawSync(t.data)) : t.data;
-    if (raw.length !== t.w * t.h * 4) return null;
-    if (t.x === 0 && t.y === 0 && t.w === width && t.h === height) {
-      out.set(raw);
+    const rawLen = t.w * t.h * 4;
+    let srcBuf: Buffer;
+    if (t.codec === TileCodec.DEFLATE) {
+      // inflateRawSync already returns a Buffer — use it directly instead
+      // of wrapping it in `new Uint8Array(...)`, which would copy it again.
+      let inflated: Buffer;
+      try {
+        inflated = inflateRawSync(t.data);
+      } catch {
+        return null;
+      }
+      if (inflated.length !== rawLen) return null;
+      srcBuf = inflated;
+    } else {
+      if (t.data.length !== rawLen) return null;
+      srcBuf = Buffer.isBuffer(t.data) ? t.data : Buffer.from(t.data.buffer, t.data.byteOffset, t.data.byteLength);
+    }
+
+    const copyW = Math.min(t.w, width - t.x);
+    if (copyW <= 0) continue;
+    const rows = Math.min(t.h, height - t.y);
+    if (rows <= 0) continue;
+    const rowBytes = t.w * 4;
+    const copyBytes = copyW * 4;
+
+    // Full-width tile rows are contiguous in both source and surface:
+    // patch them with ONE copy (also covers the exact full-frame tile).
+    if (t.x === 0 && t.w === width) {
+      srcBuf.copy(outBuf, t.y * stride, 0, rows * rowBytes);
       continue;
     }
-    const rowBytes = t.w * 4;
-    for (let row = 0; row < t.h; row++) {
-      const dstY = t.y + row;
-      if (dstY >= height) break;
-      const copyW = Math.min(t.w, width - t.x);
-      if (copyW <= 0) continue;
+    for (let row = 0; row < rows; row++) {
       const srcOff = row * rowBytes;
-      const dstOff = (dstY * width + t.x) * 4;
-      out.set(raw.subarray(srcOff, srcOff + copyW * 4), dstOff);
+      const dstOff = (t.y + row) * stride + t.x * 4;
+      srcBuf.copy(outBuf, dstOff, srcOff, srcOff + copyBytes);
     }
   }
   return out;

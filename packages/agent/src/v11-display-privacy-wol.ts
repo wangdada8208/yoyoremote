@@ -36,7 +36,6 @@ export interface Rect {
 export type ScreenOrientation = "landscape" | "portrait";
 export type ScreenType = "physical" | "virtual";
 export type TopologyMode = "single" | "multi" | "super_screen";
-export type PresentationMode = TopologyMode;
 
 export interface DisplayMode {
   width: number;
@@ -119,9 +118,7 @@ export const CaptureMode = {
   GLOBAL: "GLOBAL",
 } as const;
 export type CaptureModeValue = (typeof CaptureMode)[keyof typeof CaptureMode];
-export const CaptureMode_DESKTOP: CaptureModeValue = "DESKTOP";
 export const CaptureMode_WINDOW: CaptureModeValue = "WINDOW";
-export const CaptureMode_NONE: CaptureModeValue = "NONE";
 
 export interface X11Window {
   /** X11 window id string, e.g. "0x3c00007". */
@@ -214,7 +211,6 @@ export const EDID_PRESETS: Readonly<Record<string, EdidPreset>> = {
   "3840x2160@120": { name: "4k120", width: 3840, height: 2160, refreshHz: 120 },
 };
 /** Alias. */
-export const DISPLAY_EDID_PRESETS = EDID_PRESETS;
 
 export function edidPreset(name: string): EdidPreset {
   const key = name.toLowerCase().replace(/\s+/g, "").replace("hz", "");
@@ -290,7 +286,6 @@ export function calculateCvtRbTiming(width: number, height: number, refreshHz: n
   };
 }
 export const calculateCvtRbModeline = calculateCvtRbTiming;
-export const computeCvtRbTiming = calculateCvtRbTiming;
 
 /** Checksum byte making a 128-byte block sum to 0 mod 256. */
 export function computeEdidChecksum(block: Uint8Array): number {
@@ -306,8 +301,6 @@ export function edidChecksumValid(block: Uint8Array): boolean {
   for (let i = 0; i < 128; i++) sum += block[i]!;
   return sum % 256 === 0;
 }
-export const verifyEdidChecksum = edidChecksumValid;
-export const isValidEdid = edidChecksumValid;
 
 const EDID_HEADER = [0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
 
@@ -380,7 +373,6 @@ export function decodeEdidDetailedTiming(block: Uint8Array): DecodedEdidTiming {
   const refreshHz = hTotal > 0 && vTotal > 0 ? pixelClockHz / (hTotal * vTotal) : 0;
   return { width: hActive, height: vActive, refreshHz, pixelClockHz, hTotal, vTotal };
 }
-export const parseEdidDetailedTiming = decodeEdidDetailedTiming;
 
 function writeTextDescriptor(out: Uint8Array, offset: number, tag: number, text: string): void {
   out[offset] = 0; out[offset + 1] = 0; out[offset + 2] = 0;
@@ -555,7 +547,6 @@ export function buildXrandrCreateVirtualCommands(
     { command: "xrandr", args: ["--output", output, "--mode", name, "--refresh", String(mode.refreshHz), "--pos", `${pos.x}x${pos.y}`, "--scale", "1"] },
   ];
 }
-export const buildXrandrVirtualCommands = buildXrandrCreateVirtualCommands;
 
 /** xrandr argv to switch an existing output to a mode. */
 export function buildXrandrSetModeCommands(
@@ -809,7 +800,6 @@ export class LinuxXrandrBackend implements OsDisplayBackend {
   }
 }
 /** Alias. */
-export const LinuxX11Backend = LinuxXrandrBackend;
 
 // ===========================================================================
 // 3. Resolution policy (ChooseType) — same-rate -> 16:9 -> tier fallback
@@ -936,9 +926,6 @@ export function selectDisplayMode(
   const sorted = [...available].sort((a, b) => b.width * b.height - a.width * a.height);
   return { ...sorted[0]! };
 }
-export const selectMode = selectDisplayMode;
-export const chooseDisplayMode = selectDisplayMode;
-export const chooseMode = selectDisplayMode;
 
 // ===========================================================================
 // 4. DisplayTopologyManager
@@ -965,7 +952,6 @@ export interface TopologySnapshot {
   paths: TopologySnapshotPath[];
 }
 /** Alias (CCD vocabulary). */
-export type CcdSnapshot = TopologySnapshot;
 
 export interface RestoreLogEntry {
   step: RestoreStepName;
@@ -1057,8 +1043,6 @@ export function stitchedRect(screens: Screen[]): Rect {
   }
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
-export const unionRect = stitchedRect;
-export const computeSuperScreenRect = stitchedRect;
 
 export class DisplayTopologyManager {
   private screens_ = new Map<string, Screen>();
@@ -1728,8 +1712,6 @@ function structuredCloneSnapshot(snap: TopologySnapshot): TopologySnapshot {
 // ===========================================================================
 
 export type PrivacyType = "off" | "normal" | "enhanced";
-export type PrivacyMode = PrivacyType;
-export type PrivateScreenType = PrivacyType;
 
 export const PrivacyScreenType = {
   PS_UNSPECIFIED: 0,
@@ -2094,8 +2076,6 @@ export class PrivacyCurtainController {
   }
 }
 /** Aliases. */
-export const PrivacyScreenController = PrivacyCurtainController;
-export const PrivacyController = PrivacyCurtainController;
 
 // ===========================================================================
 // 6. HealthdWatchdog — heartbeats + guaranteed teardown (surpasses UU)
@@ -2475,8 +2455,6 @@ export class HealthdWatchdog {
   }
 }
 /** Aliases. */
-export const HealthdWatcher = HealthdWatchdog;
-export const HealthWatcher = HealthdWatchdog;
 
 // ===========================================================================
 // 7. Wake-on-LAN — real 102-byte UDP magic packets
@@ -2551,7 +2529,6 @@ export function validateMacAddress(mac: string): boolean {
   }
 }
 export const isValidMac = validateMacAddress;
-export const validateMac = validateMacAddress;
 
 export function normalizeMacAddress(mac: string): string {
   const b = parseMacAddress(mac);
@@ -2569,9 +2546,6 @@ export function buildMagicPacket(mac: string | Uint8Array): Buffer {
   }
   return packet;
 }
-export const createMagicPacket = buildMagicPacket;
-export const buildWolPacket = buildMagicPacket;
-export const buildWakePacket = buildMagicPacket;
 
 type UdpSocketLike = {
   bind?: (port: number, address?: string, cb?: () => void) => void;
@@ -2664,8 +2638,6 @@ export class WakeOnLanSender {
   }
 }
 /** Aliases. */
-export const WolSender = WakeOnLanSender;
-export const WakeOnLan = WakeOnLanSender;
 
 /** Functional form: send to a {mac, innerIp?} target (real UDP by default). */
 export async function sendMagicPacket(
@@ -2680,7 +2652,6 @@ export async function sendMagicPacket(
     broadcast: opts.broadcast ?? opts.address ?? (typeof target === "object" ? target.broadcast : undefined),
   });
 }
-export const sendWakeOnLan = sendMagicPacket;
 export const wakeOnLan = sendMagicPacket;
 
 // ===========================================================================
@@ -2902,5 +2873,3 @@ export class PowerActionController {
   }
 }
 /** Aliases. */
-export const PowerController = PowerActionController;
-export const SystemPowerController = PowerActionController;

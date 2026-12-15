@@ -1,0 +1,21 @@
+{
+  "bug": "v14-chaos-bug-3-rehello-orphan",
+  "title": "Same agent socket sending hello for device A then device B orphaned device A's entry in hub.agents (onlineAgents never drained to baseline)",
+  "suite": "test/v14-property-invariants.test.ts",
+  "property": "Property 4(c) Live Server Chaos Regression — re-hello orphan leak",
+  "seed": 14004,
+  "attribution": "Caught by scripts/v14-chaos-10k.mjs (variant state:doubleHello) and independently by formal/v14-invariants.ts Model 2 orphan-room checks; hub.ts hello handler overwrote ws.__device without removing the previous id from this.agents.",
+  "inputs": [
+    { "transport": "ws", "endpoint": "/ws/agent", "step": "send hello (valid account) -> auth.ok with deviceId A; metrics onlineAgents == baseline+1" },
+    { "transport": "ws", "endpoint": "/ws/agent", "sameSocket": true, "step": "send hello again with a different deviceName -> auth.ok with deviceId B != A" },
+    { "transport": "ws", "endpoint": "/ws/agent", "sameSocket": true, "step": "close the socket" }
+  ],
+  "expected": {
+    "afterFirstHello": "onlineAgents == baseline + 1 (only A)",
+    "afterSecondHello": "onlineAgents == baseline + 1 (only B; A removed when B bound)",
+    "afterClose": "onlineAgents == baseline (0 leak)"
+  },
+  "buggyEvidence": "After close, /api/metrics onlineAgents stayed at baseline+1: device A's id remained in hub.agents forever (socket gone, entry orphaned).",
+  "fix": "hub.ts agent hello handler: if ws.__device is already attached and its id differs from the new device id, delete the previous id from this.agents (closing/notifying rooms attached to the old device) BEFORE binding ws.__device = newDevice.",
+  "replay": "Property 4(c): one agent socket, two hellos (distinct deviceNames), close; poll /api/metrics until onlineAgents returns to the pre-test baseline (bounded wait), assert exact drain."
+}

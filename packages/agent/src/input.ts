@@ -462,10 +462,6 @@ function loadNativeWin32InputCtor(): (new () => NativeWin32InputLike) | null {
 }
 
 /** True when the native Win32 input class can be loaded (win32 + built addon). */
-export function isNativeWin32InputAvailable(): boolean {
-  if (process.platform !== "win32") return false;
-  return loadNativeWin32InputCtor() !== null;
-}
 
 /**
  * InputAdapter backed by `NativeWin32Input` (SendInput). Maintains the same
@@ -646,10 +642,6 @@ function loadNativeMacOsInputCtor(): (new () => NativeMacOsInputLike) | null {
 }
 
 /** True when the native macOS input class can be loaded (darwin + built addon). */
-export function isNativeMacOsInputAvailable(): boolean {
-  if (process.platform !== "darwin") return false;
-  return loadNativeMacOsInputCtor() !== null;
-}
 
 /**
  * InputAdapter backed by `NativeMacOsInput` (CGEvent). Same observable-state

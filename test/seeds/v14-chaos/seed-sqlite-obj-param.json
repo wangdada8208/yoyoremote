@@ -1,0 +1,24 @@
+{
+  "bug": "v14-chaos-bug-2-sqlite-obj-param",
+  "title": "Non-string (object/array) parameters reached node:sqlite named-parameter binding (TypeError instead of a clean auth/store failure)",
+  "suite": "test/v14-property-invariants.test.ts",
+  "property": "Property 2 (Store Boundary Total-Function Safety) + Property 4(b) (type-confused WS fields)",
+  "seed": 14002,
+  "attribution": "Caught by scripts/v14-chaos-10k.mjs (variant JSON:typeConfusion) and reproduced directly: openStore sqlite://:memory: verifyAccount({nested:1},...) -> TypeError: Unknown named parameter 'nested'; verifyAccount(['arr'],...) -> Unknown named parameter '0'.",
+  "inputs": [
+    { "call": "verifyAccount({ nested: 1 }, \"password123\")", "note": "object username bound as SQLite named params" },
+    { "call": "verifyAccount([\"arr\"], \"password123\")", "note": "array username bound as SQLite named params (index '0')" },
+    { "call": "createAccount({ nested: 1 }, { nested: 1 })", "note": "object credentials into account creation" },
+    { "transport": "ws", "endpoint": "/ws/agent", "role": "agent", "payload": { "v": 1, "type": "hello", "username": { "nested": 1 }, "password": ["x"], "deviceName": "chaos", "os": "linux" }, "note": "non-string deviceId/username/password over WS" },
+    { "transport": "ws", "endpoint": "/ws/controller", "role": "controller", "payload": { "v": 1, "type": "room.join", "deviceId": { "nested": 1 } }, "note": "non-string deviceId must not reach store/rooms" }
+  ],
+  "expected": {
+    "throwsTypeError": false,
+    "sqliteBindingErrors": 0,
+    "cleanOutcome": "null / { ok:false } / auth.fail or error BAD_FIELD — never an exception",
+    "prototypePollution": false
+  },
+  "buggyEvidence": "TypeError: Unknown named parameter 'nested' (objects) / '0' (arrays); over WS the same values surfaced as '[hub] handler error' lines.",
+  "fix": "Defense in depth: (1) hub.ts asStr() guard on every string field before store/auth calls; (2) packages/server/src/v13-store.ts + store.ts typeof guards at the entry of every public method returning the clean typed failure instead of binding non-scalars to SQLite.",
+  "replay": "Property 2 hammers the real store with the type-confused matrix; Property 4(b) repeats the two WS payloads above against the live server and asserts zero SQLite/scrypt stderr lines."
+}

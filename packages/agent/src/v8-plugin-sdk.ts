@@ -40,7 +40,6 @@ export const PLUGIN_PERMISSIONS = [
 export type PluginPermission = (typeof PLUGIN_PERMISSIONS)[number];
 
 /** Alias kept for discoverability. */
-export const ALL_PLUGIN_PERMISSIONS = PLUGIN_PERMISSIONS;
 
 const PERMISSION_SET: ReadonlySet<string> = new Set<string>(PLUGIN_PERMISSIONS);
 

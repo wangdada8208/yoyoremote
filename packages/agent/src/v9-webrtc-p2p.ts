@@ -27,7 +27,6 @@ import type {
 export const STUN_MAGIC_COOKIE = 0x2112a442;
 export const STUN_BINDING_REQUEST = 0x0001;
 export const STUN_BINDING_SUCCESS = 0x0101;
-export const STUN_BINDING_ERROR = 0x0111;
 export const STUN_ATTR_MAPPED_ADDRESS = 0x0001;
 export const STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020;
 export const STUN_ATTR_SOFTWARE = 0x8022;

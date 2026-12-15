@@ -264,7 +264,25 @@ export const QR_TICKET_TTL_MS = 5 * 60 * 1000;
 const KEYMAP_MAX_PER_OWNER = 100;
 
 function hashPassword(password: string, salt: string): string {
+  if (typeof password !== "string" || typeof salt !== "string") return "";
   return scryptSync(password, salt, 32).toString("hex");
+}
+
+// --- boundary type guards -----------------------------------------------------
+// Defense-in-depth: type-confused callers must never push non-string values
+// into scrypt or `.length`/regex checks. Public methods sanitize at entry
+// and return their clean typed failure instead of throwing a TypeError.
+const isFinNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function sanitizeAuditQuery(q: unknown): AuditQuery {
+  if (!isObj(q)) return {};
+  const out: AuditQuery = {};
+  if (typeof q.kind === "string") out.kind = q.kind;
+  if (typeof q.deviceId === "string") out.deviceId = q.deviceId;
+  if (isFinNum(q.before)) out.before = q.before;
+  if (isFinNum(q.limit)) out.limit = q.limit;
+  return out;
 }
 
 export class Store {
@@ -276,7 +294,8 @@ export class Store {
   private closed = false;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
-    const dir = env.YOYO_DATA_DIR;
+    const safeEnv: NodeJS.ProcessEnv = isObj(env) ? env : process.env;
+    const dir = safeEnv.YOYO_DATA_DIR;
     if (dir && dir !== "memory") {
       this.file = join(dir, "store.json");
       if (existsSync(this.file)) {
@@ -322,6 +341,7 @@ export class Store {
   // --- accounts -----------------------------------------------------------
 
   createAccount(username: string, password: string): { ok: true; account: Account } | { ok: false; error: string } {
+    if (typeof username !== "string" || typeof password !== "string") return { ok: false, error: "invalid account input" };
     if (!/^[a-zA-Z0-9_\u4e00-\u9fa5]{2,24}$/.test(username)) {
       return { ok: false, error: "用户名需为 2-24 位字母/数字/下划线/中文" };
     }
@@ -337,8 +357,9 @@ export class Store {
   }
 
   verifyAccount(username: string, password: string): Account | null {
+    if (typeof username !== "string" || typeof password !== "string") return null;
     const acc = this.data.accounts.find((a) => a.username === username);
-    if (!acc) return null;
+    if (!acc || typeof acc.salt !== "string" || typeof acc.hash !== "string") return null;
     const candidate = Buffer.from(hashPassword(password, acc.salt), "hex");
     const stored = Buffer.from(acc.hash, "hex");
     if (candidate.length !== stored.length) return null;
@@ -353,13 +374,16 @@ export class Store {
   // --- devices ------------------------------------------------------------
 
   registerDevice(owner: string, name: string, os: string, extra?: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord {
-    let device = this.data.devices.find((d) => d.ownerId === owner && d.name === name);
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeName = typeof name === "string" ? name : "";
+    const safeOs = typeof os === "string" ? os : "";
+    let device = this.data.devices.find((d) => d.ownerId === safeOwner && d.name === safeName);
     if (!device) {
       device = {
         id: randomUUID(),
-        ownerId: owner,
-        name,
-        os,
+        ownerId: safeOwner,
+        name: safeName,
+        os: safeOs,
         notes: "",
         tags: [],
         mac: "",
@@ -372,7 +396,7 @@ export class Store {
       };
       this.data.devices.push(device);
     }
-    if (extra) {
+    if (extra && typeof extra === "object") {
       if (typeof extra.notes === "string") device.notes = extra.notes;
       if (Array.isArray(extra.tags)) device.tags = extra.tags.filter((t) => typeof t === "string").slice(0, 32);
       if (typeof extra.mac === "string" && extra.mac.trim()) {
@@ -389,22 +413,27 @@ export class Store {
   }
 
   getDeviceByToken(token: string): DeviceRecord | null {
+    if (typeof token !== "string") return null;
     return this.data.devices.find((d) => d.token === token) ?? null;
   }
 
   getDeviceById(id: string): DeviceRecord | null {
+    if (typeof id !== "string") return null;
     return this.data.devices.find((d) => d.id === id) ?? null;
   }
 
   findDeviceByCode(code: string): DeviceRecord | null {
+    if (typeof code !== "string") return null;
     return this.data.devices.find((d) => d.pairingCode === code && d.online) ?? null;
   }
 
   listDevices(owner: string): DeviceRecord[] {
+    if (typeof owner !== "string") return [];
     return this.data.devices.filter((d) => d.ownerId === owner);
   }
 
   markOffline(id: string) {
+    if (typeof id !== "string") return;
     const d = this.getDeviceById(id);
     if (d) {
       d.online = false;
@@ -413,6 +442,7 @@ export class Store {
   }
 
   touch(id: string) {
+    if (typeof id !== "string") return;
     const d = this.getDeviceById(id);
     if (d) {
       d.online = true;
@@ -422,6 +452,7 @@ export class Store {
   }
 
   recordWol(id: string) {
+    if (typeof id !== "string") return;
     const d = this.getDeviceById(id);
     if (d) {
       d.lastWol = Date.now();
@@ -430,12 +461,14 @@ export class Store {
   }
 
   updateDevice(id: string, patch: { notes?: string; tags?: string[]; mac?: string }): DeviceRecord | null {
+    if (typeof id !== "string") return null;
+    const safePatch: { notes?: string; tags?: string[]; mac?: string } = isObj(patch) ? (patch as { notes?: string; tags?: string[]; mac?: string }) : {};
     const d = this.getDeviceById(id);
     if (!d) return null;
-    if (typeof patch.notes === "string") d.notes = patch.notes.slice(0, 1024);
-    if (Array.isArray(patch.tags)) d.tags = patch.tags.filter((t) => typeof t === "string").slice(0, 32);
-    if (typeof patch.mac === "string") {
-      d.mac = patch.mac.trim() ? normalizeMac(patch.mac) : "";
+    if (typeof safePatch.notes === "string") d.notes = safePatch.notes.slice(0, 1024);
+    if (Array.isArray(safePatch.tags)) d.tags = safePatch.tags.filter((t) => typeof t === "string").slice(0, 32);
+    if (typeof safePatch.mac === "string") {
+      d.mac = safePatch.mac.trim() ? normalizeMac(safePatch.mac) : "";
     }
     this.scheduleSave();
     return d;
@@ -449,26 +482,29 @@ export class Store {
 
   /** Read a device's preferences (owner check is the caller's job). */
   getDevicePreferences(id: string): DevicePreferences | null {
+    if (typeof id !== "string") return null;
     const d = this.getDeviceById(id);
     return d ? d.preferences : null;
   }
 
   /** Merge-patch device preferences; invalid/unknown fields are ignored. */
   updateDevicePreferences(id: string, patch: Partial<DevicePreferences>): DevicePreferences | null {
+    if (typeof id !== "string") return null;
+    const safePatch: Partial<DevicePreferences> = isObj(patch) ? (patch as Partial<DevicePreferences>) : {};
     const d = this.getDeviceById(id);
     if (!d) return null;
     const p = d.preferences;
-    if (typeof patch.disconnectLock === "boolean") p.disconnectLock = patch.disconnectLock;
-    if (typeof patch.autoUnlock === "boolean") p.autoUnlock = patch.autoUnlock;
-    if (typeof patch.privacyEnhanced === "boolean") p.privacyEnhanced = patch.privacyEnhanced;
-    const q = patch.defaultQuality;
+    if (typeof safePatch.disconnectLock === "boolean") p.disconnectLock = safePatch.disconnectLock;
+    if (typeof safePatch.autoUnlock === "boolean") p.autoUnlock = safePatch.autoUnlock;
+    if (typeof safePatch.privacyEnhanced === "boolean") p.privacyEnhanced = safePatch.privacyEnhanced;
+    const q = safePatch.defaultQuality;
     if (q === "auto" || q === "saver" || q === "hd" || q === "uhd" || q === "master") p.defaultQuality = q;
-    if (typeof patch.defaultCodec === "string" && patch.defaultCodec.trim()) p.defaultCodec = patch.defaultCodec.trim().slice(0, 32);
-    if (typeof patch.customFps === "number" && Number.isFinite(patch.customFps) && patch.customFps >= 0 && patch.customFps <= 240) {
-      p.customFps = Math.floor(patch.customFps);
+    if (typeof safePatch.defaultCodec === "string" && safePatch.defaultCodec.trim()) p.defaultCodec = safePatch.defaultCodec.trim().slice(0, 32);
+    if (typeof safePatch.customFps === "number" && Number.isFinite(safePatch.customFps) && safePatch.customFps >= 0 && safePatch.customFps <= 240) {
+      p.customFps = Math.floor(safePatch.customFps);
     }
-    if (typeof patch.customBitrateKbps === "number" && Number.isFinite(patch.customBitrateKbps) && patch.customBitrateKbps >= 0 && patch.customBitrateKbps <= 500_000) {
-      p.customBitrateKbps = Math.floor(patch.customBitrateKbps);
+    if (typeof safePatch.customBitrateKbps === "number" && Number.isFinite(safePatch.customBitrateKbps) && safePatch.customBitrateKbps >= 0 && safePatch.customBitrateKbps <= 500_000) {
+      p.customBitrateKbps = Math.floor(safePatch.customBitrateKbps);
     }
     this.scheduleSave();
     return d.preferences;
@@ -478,16 +514,19 @@ export class Store {
 
   /** List all groups owned by `owner` (newest first). */
   listGroups(owner: string): DeviceGroup[] {
+    if (typeof owner !== "string") return [];
     return this.data.deviceGroups.filter((g) => g.ownerId === owner).slice().reverse();
   }
 
   /** Create a group; deviceIds are filtered to devices owned by `owner`. */
   createGroup(owner: string, name: string, deviceIds: string[]): DeviceGroup {
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeName = typeof name === "string" ? name : "";
     const group: DeviceGroup = {
       id: randomUUID(),
-      name: typeof name === "string" && name.trim() ? name.trim().slice(0, 64) : "未命名分组",
-      ownerId: owner,
-      deviceIds: this.ownedDeviceIds(owner, deviceIds),
+      name: typeof safeName === "string" && safeName.trim() ? safeName.trim().slice(0, 64) : "未命名分组",
+      ownerId: safeOwner,
+      deviceIds: this.ownedDeviceIds(safeOwner, Array.isArray(deviceIds) ? deviceIds : []),
       createdAt: Date.now(),
     };
     this.data.deviceGroups.push(group);
@@ -497,16 +536,19 @@ export class Store {
 
   /** Patch name and/or deviceIds of a group owned by `owner`. Null when not found. */
   updateGroup(owner: string, id: string, patch: { name?: string; deviceIds?: string[] }): DeviceGroup | null {
+    if (typeof owner !== "string" || typeof id !== "string") return null;
+    const safePatch: { name?: string; deviceIds?: string[] } = isObj(patch) ? (patch as { name?: string; deviceIds?: string[] }) : {};
     const g = this.data.deviceGroups.find((x) => x.id === id && x.ownerId === owner);
     if (!g) return null;
-    if (typeof patch.name === "string" && patch.name.trim()) g.name = patch.name.trim().slice(0, 64);
-    if (Array.isArray(patch.deviceIds)) g.deviceIds = this.ownedDeviceIds(owner, patch.deviceIds);
+    if (typeof safePatch.name === "string" && safePatch.name.trim()) g.name = safePatch.name.trim().slice(0, 64);
+    if (Array.isArray(safePatch.deviceIds)) g.deviceIds = this.ownedDeviceIds(owner, safePatch.deviceIds);
     this.scheduleSave();
     return g;
   }
 
   /** Delete a group owned by `owner`. True when one was removed. */
   deleteGroup(owner: string, id: string): boolean {
+    if (typeof owner !== "string" || typeof id !== "string") return false;
     const idx = this.data.deviceGroups.findIndex((x) => x.id === id && x.ownerId === owner);
     if (idx < 0) return false;
     this.data.deviceGroups.splice(idx, 1);
@@ -516,6 +558,7 @@ export class Store {
 
   private ownedDeviceIds(owner: string, deviceIds: unknown): string[] {
     if (!Array.isArray(deviceIds)) return [];
+    if (typeof owner !== "string") return [];
     const owned = new Set(this.data.devices.filter((d) => d.ownerId === owner).map((d) => d.id));
     const seen = new Set<string>();
     const out: string[] = [];
@@ -532,14 +575,17 @@ export class Store {
 
   /** List keymapping profiles owned by `owner` (most recently updated first). */
   listKeymaps(owner: string): KeymapProfile[] {
+    if (typeof owner !== "string") return [];
     return this.data.keymaps.filter((k) => k.ownerId === owner).slice().sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
   /** Insert or update a keymapping profile (upsert by id when present and owned). */
   saveKeymap(owner: string, profile: { id?: string; name: string; bindings?: unknown }): KeymapProfile {
-    const name = typeof profile.name === "string" && profile.name.trim() ? profile.name.trim().slice(0, 64) : "未命名映射";
-    const bindings = profile.bindings ?? {};
-    const existing = typeof profile.id === "string" ? this.data.keymaps.find((k) => k.id === profile.id && k.ownerId === owner) : undefined;
+    const safeOwner = typeof owner === "string" ? owner : "";
+    const safeProfile: { id?: string; name: string; bindings?: unknown } = isObj(profile) ? (profile as { id?: string; name: string; bindings?: unknown }) : { name: "" };
+    const name = typeof safeProfile.name === "string" && safeProfile.name.trim() ? safeProfile.name.trim().slice(0, 64) : "未命名映射";
+    const bindings = safeProfile.bindings ?? {};
+    const existing = typeof safeProfile.id === "string" ? this.data.keymaps.find((k) => k.id === safeProfile.id && k.ownerId === safeOwner) : undefined;
     if (existing) {
       existing.name = name;
       existing.bindings = bindings;
@@ -547,13 +593,13 @@ export class Store {
       this.scheduleSave();
       return existing;
     }
-    const created: KeymapProfile = { id: randomUUID(), ownerId: owner, name, bindings, updatedAt: Date.now() };
+    const created: KeymapProfile = { id: randomUUID(), ownerId: safeOwner, name, bindings, updatedAt: Date.now() };
     this.data.keymaps.push(created);
     // cap profiles per owner (keep the most recently updated)
-    const mine = this.data.keymaps.filter((k) => k.ownerId === owner);
+    const mine = this.data.keymaps.filter((k) => k.ownerId === safeOwner);
     if (mine.length > KEYMAP_MAX_PER_OWNER) {
       const keep = new Set(mine.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, KEYMAP_MAX_PER_OWNER).map((k) => k.id));
-      this.data.keymaps = this.data.keymaps.filter((k) => k.ownerId !== owner || keep.has(k.id));
+      this.data.keymaps = this.data.keymaps.filter((k) => k.ownerId !== safeOwner || keep.has(k.id));
     }
     this.scheduleSave();
     return created;
@@ -561,6 +607,7 @@ export class Store {
 
   /** Delete a keymapping profile owned by `owner`. True when one was removed. */
   deleteKeymap(owner: string, id: string): boolean {
+    if (typeof owner !== "string" || typeof id !== "string") return false;
     const idx = this.data.keymaps.findIndex((k) => k.id === id && k.ownerId === owner);
     if (idx < 0) return false;
     this.data.keymaps.splice(idx, 1);
@@ -571,20 +618,25 @@ export class Store {
   // --- guest invites ------------------------------------------------------
 
   createGuestInvite(deviceId: string, ownerId: string, opts?: { requiresConfirmation?: boolean; ttlMs?: number }): GuestInvite {
+    const safeDeviceId = typeof deviceId === "string" ? deviceId : "";
+    const safeOwnerId = typeof ownerId === "string" ? ownerId : "";
+    const safeOpts: { requiresConfirmation?: boolean; ttlMs?: number } = isObj(opts)
+      ? { ...(typeof opts.requiresConfirmation === "boolean" ? { requiresConfirmation: opts.requiresConfirmation } : {}), ...(isFinNum(opts.ttlMs) ? { ttlMs: opts.ttlMs } : {}) }
+      : {};
     let code = "";
     do {
       code = String(randomInt(100000, 1000000));
     } while (this.data.guestInvites.some((g) => g.code === code && g.expiresAt > Date.now()));
-    const ttl = opts?.ttlMs ?? GUEST_TTL_MS;
+    const ttl = safeOpts.ttlMs ?? GUEST_TTL_MS;
     const invite: GuestInvite = {
       token: randomBytes(16).toString("hex"),
       code,
-      deviceId,
-      ownerId,
+      deviceId: safeDeviceId,
+      ownerId: safeOwnerId,
       createdAt: Date.now(),
       expiresAt: Date.now() + ttl,
       used: false,
-      requiresConfirmation: opts?.requiresConfirmation ?? false,
+      requiresConfirmation: safeOpts.requiresConfirmation ?? false,
     };
     this.data.guestInvites.push(invite);
     // prune dead invites
@@ -594,7 +646,7 @@ export class Store {
   }
 
   getGuestInvite(codeOrToken: string): GuestInvite | null {
-    if (!codeOrToken) return null;
+    if (typeof codeOrToken !== "string" || !codeOrToken) return null;
     const inv = this.data.guestInvites.find((g) => g.code === codeOrToken || g.token === codeOrToken);
     if (!inv) return null;
     if (inv.expiresAt < Date.now() || inv.used) return null;
@@ -602,6 +654,7 @@ export class Store {
   }
 
   markGuestInviteUsed(codeOrToken: string) {
+    if (typeof codeOrToken !== "string") return;
     const inv = this.data.guestInvites.find((g) => g.code === codeOrToken || g.token === codeOrToken);
     if (inv) {
       inv.used = true;
@@ -627,7 +680,7 @@ export class Store {
 
   /** Look up a ticket; lazily marks it expired. Null for unknown tickets. */
   getQrTicket(ticket: string): QrTicket | null {
-    if (!ticket) return null;
+    if (typeof ticket !== "string" || !ticket) return null;
     const t = this.qrTickets.get(ticket);
     if (!t) return null;
     if (t.status === "pending" && t.expiresAt < Date.now()) t.status = "expired";
@@ -639,6 +692,7 @@ export class Store {
    * login token. Null when the ticket is unknown, already consumed, or expired.
    */
   confirmQrTicket(ticket: string, username: string, token: string): QrTicket | null {
+    if (typeof ticket !== "string" || typeof username !== "string" || typeof token !== "string") return null;
     const t = this.getQrTicket(ticket);
     if (!t || t.status !== "pending" || !username || !token) return null;
     t.status = "confirmed";
@@ -657,7 +711,10 @@ export class Store {
   // --- audit logs ---------------------------------------------------------
 
   audit(kind: string, actor: string, opts?: { deviceId?: string; detail?: string }): AuditEvent {
-    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind, actor, ...opts };
+    const safeOpts: { deviceId?: string; detail?: string } = isObj(opts)
+      ? { ...(typeof opts.deviceId === "string" ? { deviceId: opts.deviceId } : {}), ...(typeof opts.detail === "string" ? { detail: opts.detail } : {}) }
+      : {};
+    const ev: AuditEvent = { id: randomUUID(), at: Date.now(), kind: typeof kind === "string" ? kind : "", actor: typeof actor === "string" ? actor : "-", ...safeOpts };
     this.data.audit.push(ev);
     if (this.data.audit.length > AUDIT_MAX) this.data.audit.splice(0, this.data.audit.length - AUDIT_MAX);
     this.scheduleSave();
@@ -665,11 +722,12 @@ export class Store {
   }
 
   queryAudit(q: AuditQuery): AuditEvent[] {
+    const safeQ = sanitizeAuditQuery(q);
     let rows = this.data.audit;
-    if (q.kind) rows = rows.filter((e) => e.kind === q.kind);
-    if (q.deviceId) rows = rows.filter((e) => e.deviceId === q.deviceId);
-    if (q.before !== undefined) rows = rows.filter((e) => e.at < q.before!);
-    const limit = Math.min(Math.max(q.limit ?? 100, 1), AUDIT_MAX);
+    if (safeQ.kind) rows = rows.filter((e) => e.kind === safeQ.kind);
+    if (safeQ.deviceId) rows = rows.filter((e) => e.deviceId === safeQ.deviceId);
+    if (safeQ.before !== undefined) rows = rows.filter((e) => e.at < safeQ.before!);
+    const limit = Math.min(Math.max(safeQ.limit ?? 100, 1), AUDIT_MAX);
     return rows.slice(-limit).reverse(); // newest first
   }
 
@@ -850,7 +908,7 @@ function wrapV13Store(base: V13Store, seedFirstUsername: string | null = null): 
     pruneRetention: (opts) => base.pruneRetention(opts),
     getSchemaVersion: () => base.getSchemaVersion(),
     importLegacyJson: (dir) => {
-      if (firstUsername === null) {
+      if (firstUsername === null && typeof dir === "string") {
         const file = dir.endsWith(".json") ? dir : join(dir, "store.json");
         noteAccount(readFirstLegacyUsername(file) ?? "");
       }
@@ -865,12 +923,13 @@ function wrapV13Store(base: V13Store, seedFirstUsername: string | null = null): 
  * existing index.ts/hub.ts callers keep working unchanged.
  */
 export function createStoreFromEnv(env: NodeJS.ProcessEnv = process.env): StoreLike {
-  const storeUrl = (env.YOYO_STORE_URL ?? "").trim();
-  const storeMode = (env.YOYO_STORE ?? "").trim().toLowerCase();
+  const safeEnv: NodeJS.ProcessEnv = isObj(env) ? env : process.env;
+  const storeUrl = (safeEnv.YOYO_STORE_URL ?? "").trim();
+  const storeMode = (safeEnv.YOYO_STORE ?? "").trim().toLowerCase();
   if (!storeUrl && storeMode !== "sqlite") {
-    return new Store(env);
+    return new Store(safeEnv);
   }
-  const dataDirRaw = (env.YOYO_DATA_DIR ?? "").trim();
+  const dataDirRaw = (safeEnv.YOYO_DATA_DIR ?? "").trim();
   const dataDir = dataDirRaw && dataDirRaw !== "memory" ? dataDirRaw : null;
   const url = storeUrl || (dataDir ? `sqlite://${join(dataDir, "yoyoremote.db")}` : "sqlite://:memory:");
   const base = openStore({ url });

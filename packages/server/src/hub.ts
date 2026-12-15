@@ -78,6 +78,7 @@ import {
 import { TurnCredentialBroker, IceTopologyRouter } from "./v9-ice-turn.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { LoginLockout, WsRateGuard } from "./v13-security.ts";
+import { createRelayEngine, validateYrm1Frame, type RelayEngine } from "./v14-relay-engine.ts";
 
 interface ControllerState {
   username: string;
@@ -85,6 +86,8 @@ interface ControllerState {
   roomId: string | null;
   memberId: string | null;
   memberName: string;
+  /** Bearer token this socket authenticated with (WS `login` or `?token=` query), for revocation re-resolve/eviction (I4a). */
+  token?: string;
 }
 
 type RoleSocket = WebSocket & {
@@ -97,6 +100,8 @@ type RoleSocket = WebSocket & {
   __opsTracked?: boolean;
   __guardTripped?: boolean;
   __closeHandled?: boolean;
+  /** Bearer token presented as `?token=` on the WS upgrade (controller sockets). */
+  __authToken?: string;
 };
 
 const BACKPRESSURE_BYTES = 2 * 1024 * 1024; // 2 MiB bufferedAmount threshold
@@ -166,6 +171,60 @@ function frameByteLength(data: unknown): number {
   return 0;
 }
 
+/**
+ * Chaos-hardening: a protocol field that must be a string when present.
+ * `asStr` is the single coercion gate before any value reaches
+ * store/auth/rooms — a non-string (object/array/number from a malformed
+ * or hostile client) must never reach SQLite binds or scrypt, where it
+ * throws `TypeError` / `ERR_INVALID_ARG_TYPE` and spams `[hub] handler
+ * error:`. Returns the string unchanged, or null for any non-string.
+ */
+function asStr(v: unknown): string | null {
+  return typeof v === "string" ? v : null;
+}
+
+/**
+ * First field in `fields` that is present (non-null/undefined) but not a
+ * string, or null when all present fields are strings. Null/undefined are
+ * treated as absent (handlers already fall back for those), so legitimate
+ * clients that send explicit nulls keep working.
+ */
+function badStringField(msg: Record<string, unknown>, fields: readonly string[]): string | null {
+  for (const field of fields) {
+    const v = msg[field];
+    if (v !== undefined && v !== null && typeof v !== "string") return field;
+  }
+  return null;
+}
+
+/**
+ * String-typed protocol fields validated centrally at dispatch (agent +
+ * controller) before any handler passes them to store/auth/rooms.
+ * Credential fields (`username`/`password`/`token`) are deliberately
+ * excluded: their handlers validate via `asStr` and answer `auth.fail`.
+ */
+const COMMON_STRING_FIELDS: readonly string[] = [
+  "roomId",
+  "deviceId",
+  "deviceName",
+  "os",
+  "mac",
+  "code",
+  "deviceCode",
+  "guestId",
+  "guestName",
+  "name",
+  "invite",
+  "pin",
+  "requestId",
+  "targetNodeId",
+  "targetVersion",
+  "credential",
+  "appId",
+  "reason",
+  "mode",
+];
+
 function wsMaxConnectionsPerIp(): number {
   const raw = process.env.YOYO_WS_MAX_CONNECTIONS_PER_IP?.trim();
   const n = raw ? Number(raw) : NaN;
@@ -210,6 +269,7 @@ const CONTROLLER_ONLY_V2 = new Set<string>([
   "share.grant",
   "share.revoke",
   "agent.update.apply",
+  "update",
 ]);
 
 /** Optional v8 engines accepted by the hub (all default-constructed). */
@@ -422,6 +482,15 @@ export class RelayHub {
     maxBinaryBytes: WS_MAX_BINARY_BYTES,
     maxMessagesPerWindow: 20_000,
   });
+  /**
+   * v14 relay engine (Arena #2 winner, `v14-relay-engine.ts`): zero-copy
+   * shared-buffer fanout with two-tier watermark backpressure for the
+   * droppable (non-keyframe, non-never-drop) agent->controller media path.
+   * Never-drop frame types keep the legacy direct fanout below.
+   */
+  readonly relayEngine: RelayEngine = createRelayEngine();
+  /** roomId -> engine viewer ids currently registered (lazily synced per frame). */
+  private relayEngineViewers = new Map<string, Set<string>>();
   /** v13 ops handle attached via attachOps() (null until attached). */
   private opsHandle: HubOps | null = null;
   /** v9 latest host.* telemetry per deviceId (agent-originated). */
@@ -535,7 +604,7 @@ export class RelayHub {
     this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
 
     server.on("upgrade", (req, socket, head) => {
-      const { pathname } = new URL(req.url ?? "/", "http://localhost");
+      const { pathname, searchParams } = new URL(req.url ?? "/", "http://localhost");
       if (pathname !== "/ws/agent" && pathname !== "/ws/controller") {
         socket.destroy();
         return;
@@ -543,6 +612,7 @@ export class RelayHub {
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         (ws as RoleSocket).__role = pathname === "/ws/agent" ? "agent" : "controller";
         (ws as RoleSocket).__socketId = Math.random().toString(36).slice(2, 10);
+        (ws as RoleSocket).__authToken = searchParams.get("token") ?? undefined;
         this.wss.emit("connection", ws, req);
       });
     });
@@ -562,6 +632,25 @@ export class RelayHub {
         return;
       }
       sock.__trackedIp = ip;
+      // I4a: a controller that presented `?token=` on the upgrade is bound
+      // immediately (the web controller does this and also sends `login`).
+      // The token is stored on ControllerState so later revocation can be
+      // re-resolved per message and evicted (see evictToken/onControllerMessage).
+      if (sock.__role === "controller" && sock.__authToken) {
+        try {
+          const queryUsername = this.auth.resolve(sock.__authToken);
+          if (queryUsername) {
+            this.controllers.set(sock, {
+              username: queryUsername,
+              socketId: sock.__socketId ?? "",
+              roomId: null,
+              memberId: null,
+              memberName: queryUsername,
+              token: sock.__authToken,
+            });
+          }
+        } catch {}
+      }
       // Ops graceful-shutdown tracking (1012 drain). trackSocket also fires
       // wsOpened metrics, so skip noteWsOpened when it took over.
       this.trackOpsSocket(sock);
@@ -598,7 +687,28 @@ export class RelayHub {
             this.onBinaryFrame(sock, data as Buffer);
             return;
           }
-          const msg = JSON.parse(data.toString());
+          // Chaos-hardening #1: malformed JSON gets a clean BAD_JSON reply
+          // (its own try/catch — never routed to the `[hub] handler error` log).
+          let msg: unknown;
+          try {
+            msg = JSON.parse(data.toString());
+          } catch {
+            this.send(sock, { v: 1, type: "error", code: "BAD_JSON", message: "invalid JSON" });
+            return;
+          }
+          // Non-object JSON (`null`, arrays, scalars, missing/non-string
+          // `type`) gets a clean BAD_MESSAGE reply — this eliminates the
+          // `Cannot read properties of null (reading 'type')` handler spew.
+          if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof (msg as { type?: unknown }).type !== "string") {
+            this.send(sock, { v: 1, type: "error", code: "BAD_MESSAGE", message: "message must be an object with string type" });
+            return;
+          }
+          // Strip dangerous prototype keys if present as own properties, so
+          // later `{ ...msg }` relays can never smuggle them downstream.
+          const msgRecord = msg as Record<string, unknown>;
+          for (const dangerousKey of ["__proto__", "constructor", "prototype"]) {
+            if (Object.prototype.hasOwnProperty.call(msgRecord, dangerousKey)) delete msgRecord[dangerousKey];
+          }
           if (sock.__role === "agent") this.onAgentMessage(sock, msg as AgentMessage);
           else this.onControllerMessage(sock, msg as ControllerMessage);
         } catch (err) {
@@ -715,6 +825,26 @@ export class RelayHub {
     return !this.hasShareActionPermission(room.deviceId, state.username, "canInput");
   }
 
+  /** Send the canonical view-only rejection (mirrors the v11 gate shape). */
+  private sendViewOnly(ws: RoleSocket): void {
+    this.send(ws, { v: 1, type: "error", code: "VIEW_ONLY", error: "VIEW_ONLY", message: "当前为观看模式，无法执行该操作" });
+  }
+
+  /**
+   * Viewer-escalation gate: when `ws` is a room MEMBER but not the active
+   * controller, it is read-only in this session — privileged/mutating
+   * actions must be rejected with VIEW_ONLY and never forwarded to the
+   * agent. Non-members and room-less (device-scoped) senders are unaffected:
+   * their own owner/share checks apply. Returns true when blocked.
+   */
+  private blockViewerIfMember(ws: RoleSocket, room: Room | null | undefined): boolean {
+    if (!room) return false;
+    if (!this.rooms.memberOf(room, ws)) return false;
+    if (this.rooms.isController(room, ws)) return false;
+    this.sendViewOnly(ws);
+    return true;
+  }
+
   // --- agent side ---------------------------------------------------------
 
   private onAgentMessage(ws: RoleSocket, msg: AgentMessage) {
@@ -725,14 +855,32 @@ export class RelayHub {
       this.send(ws, { v: 1, type: "pong" });
       return;
     }
+    // Chaos-hardening #2: string fields must be strings before any handler
+    // passes them to store/auth/rooms (credential fields are exempt here
+    // and validated with `auth.fail` semantics in the hello case below).
+    const badAgentField = badStringField(msg as unknown as Record<string, unknown>, COMMON_STRING_FIELDS);
+    if (badAgentField) {
+      this.send(ws, { v: 1, type: "error", code: "BAD_FIELD", message: `field must be a string: ${badAgentField}` });
+      return;
+    }
     if (agentMsgType !== "hello" && !ws.__device) {
       this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
       return;
     }
     switch (msg.type) {
       case "hello": {
-        const helloUsername = typeof msg.username === "string" ? msg.username : "";
+        const helloUsername = asStr(msg.username) ?? "";
+        const helloPassword = asStr(msg.password);
         const helloIp = ws.__ip ?? "unknown";
+        // Non-string password must never reach scrypt (ERR_INVALID_ARG_TYPE).
+        if (helloPassword === null) {
+          this.loginLockout.recordFailure(helloUsername, helloIp);
+          this.noteAuthFailure("agent");
+          this.logOps("warn", "agent hello failed", { username: helloUsername, ip: helloIp });
+          this.send(ws, { v: 1, type: "auth.fail", reason: "用户名或密码错误" });
+          ws.close(4001, "auth failed");
+          return;
+        }
         // V13-06: per-user + per-IP brute-force lockout on agent hello.
         const lockCheck = this.loginLockout.check(helloUsername, helloIp);
         if (!lockCheck.allowed) {
@@ -744,7 +892,7 @@ export class RelayHub {
         }
         // V13-06: demo/default agent credentials (agent CLI defaults alice/secret)
         // are refused unless the operator explicitly opts in.
-        if (helloUsername === "alice" && msg.password === "secret" && process.env.YOYO_ALLOW_DEFAULT_AGENT !== "1") {
+        if (helloUsername === "alice" && helloPassword === "secret" && process.env.YOYO_ALLOW_DEFAULT_AGENT !== "1") {
           this.loginLockout.recordFailure(helloUsername, helloIp);
           this.noteAuthFailure("default_agent");
           this.logOps("warn", "agent hello rejected default credentials", { username: helloUsername, ip: helloIp });
@@ -752,7 +900,7 @@ export class RelayHub {
           ws.close(4001, "auth failed");
           return;
         }
-        const account = this.store.verifyAccount(msg.username, msg.password);
+        const account = this.store.verifyAccount(helloUsername, helloPassword);
         if (!account) {
           this.loginLockout.recordFailure(helloUsername, helloIp);
           this.noteAuthFailure("agent");
@@ -762,9 +910,34 @@ export class RelayHub {
           return;
         }
         this.loginLockout.recordSuccess(helloUsername, helloIp);
-        const device = this.store.registerDevice(account.username, msg.deviceName, msg.os, {
-          mac: typeof msg.mac === "string" ? msg.mac : undefined,
+        const device = this.store.registerDevice(account.username, asStr(msg.deviceName) ?? "", asStr(msg.os) ?? "", {
+          mac: asStr(msg.mac) ?? undefined,
         });
+        // Chaos bug #3: re-hello on the SAME socket under a different
+        // device must not orphan the previous agents-map entry (onlineAgents
+        // would never drain to baseline on close). Detach the old device,
+        // end its rooms, and drop its cached telemetry before rebinding.
+        const prevDevice = ws.__device;
+        if (prevDevice && prevDevice.id !== device.id) {
+          if (this.agents.get(prevDevice.id) === ws) this.agents.delete(prevDevice.id);
+          this.fleetWall.noteDeviceSeen(prevDevice.id, false);
+          try {
+            this.store.markOffline(prevDevice.id);
+          } catch {}
+          for (const oldRoom of this.rooms.roomsOfAgent(ws)) {
+            if (oldRoom.deviceId !== device.id) this.rooms.end(oldRoom.id, "agent re-hello: previous device session replaced");
+          }
+          const prevRoomByDevice = this.rooms.getByDevice(prevDevice.id);
+          if (prevRoomByDevice) this.rooms.end(prevRoomByDevice.id, "agent re-hello: previous device session replaced");
+          this.agentHealth.delete(prevDevice.id);
+          this.agentUpdateStatus.delete(prevDevice.id);
+          this.hostServiceStatus.delete(prevDevice.id);
+          this.hostDriverStatus.delete(prevDevice.id);
+          this.hostPermissionsReport.delete(prevDevice.id);
+          this.deviceThumbnails.delete(prevDevice.id);
+          const freshPrev = this.store.getDeviceById(prevDevice.id);
+          if (freshPrev) this.broadcastDeviceStatus(freshPrev);
+        }
         const stale = this.agents.get(device.id);
         if (stale && stale !== ws) {
           try {
@@ -832,7 +1005,8 @@ export class RelayHub {
         break;
       }
       case "room.ended": {
-        this.rooms.end(msg.roomId, msg.reason);
+        const endedRoomId = asStr(msg.roomId);
+        if (endedRoomId) this.rooms.end(endedRoomId, asStr(msg.reason) ?? "");
         break;
       }
       case "room.command.ack": {
@@ -879,6 +1053,17 @@ export class RelayHub {
       this.send(ws, { v: 1, type: "pong" });
       return;
     }
+    // I4a: a token-bound socket whose bearer was revoked (logout,
+    // logout-all, or direct auth.revoke) must not deliver anything else.
+    if (state?.token && controllerMsgType !== "login" && this.evictIfTokenRevoked(ws, state)) return;
+    // Chaos-hardening #2: string fields must be strings before dispatch
+    // (the `token` credential field is exempt here and validated with
+    // `auth.fail` semantics in the login case below).
+    const badControllerField = badStringField(msg as unknown as Record<string, unknown>, COMMON_STRING_FIELDS);
+    if (badControllerField) {
+      this.send(ws, { v: 1, type: "error", code: "BAD_FIELD", message: `field must be a string: ${badControllerField}` });
+      return;
+    }
     const isAuthEntryPoint =
       controllerMsgType === "login" || controllerMsgType === "guest.join" || controllerMsgType === "assist.join";
     if (!isAuthEntryPoint && !state && !this.assistGuestTickets.has(ws)) {
@@ -887,7 +1072,15 @@ export class RelayHub {
     }
     switch (msg.type) {
       case "login": {
-        const username = this.auth.resolve(msg.token);
+        const token = asStr((msg as { token?: unknown }).token);
+        if (token === null) {
+          this.noteAuthFailure("login");
+          this.logOps("warn", "controller login failed", { ip: ws.__ip ?? "unknown" });
+          this.send(ws, { v: 1, type: "auth.fail", reason: "token 无效或已过期" });
+          ws.close(4001, "auth failed");
+          return;
+        }
+        const username = this.auth.resolve(token);
         if (!username) {
           this.noteAuthFailure("login");
           this.logOps("warn", "controller login failed", { ip: ws.__ip ?? "unknown" });
@@ -895,7 +1088,7 @@ export class RelayHub {
           ws.close(4001, "auth failed");
           return;
         }
-        this.controllers.set(ws, { username, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: username });
+        this.controllers.set(ws, { username, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: username, token });
         this.store.audit("controller.login", username);
         this.send(ws, { v: 1, type: "auth.ok", user: { username } });
         this.sendDevices(ws, username);
@@ -908,6 +1101,10 @@ export class RelayHub {
       case "room.join": {
         if (!state) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+        }
+        const badJoinField = badStringField(msg as unknown as Record<string, unknown>, ["deviceId", "code"]);
+        if (badJoinField) {
+          return this.send(ws, { v: 1, type: "error", code: "BAD_FIELD", message: `field must be a string: ${badJoinField}` });
         }
         const device = this.resolveDevice(state.username, msg);
         if (!device) {
@@ -1059,7 +1256,8 @@ export class RelayHub {
         if (!state) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
-        const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room?.deviceId;
+        if (this.blockViewerIfMember(ws, room)) return;
+        const deviceId = asStr(msg.deviceId) || room?.deviceId;
         if (!deviceId) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "缺少目标设备" });
         }
@@ -1090,7 +1288,7 @@ export class RelayHub {
       }
 
       case "guest.join": {
-        const key = String(msg.token ?? msg.code ?? "");
+        const key = asStr(msg.token) ?? asStr(msg.code) ?? "";
         const inv = this.store.getGuestInvite(key);
         if (!inv) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_NOT_FOUND, message: "邀请码无效或已过期" });
@@ -1100,7 +1298,7 @@ export class RelayHub {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
         }
         let targetRoom = this.rooms.getByDevice(inv.deviceId);
-        const guestName = String(msg.name ?? state?.username ?? "guest");
+        const guestName = asStr(msg.name) ?? state?.username ?? "guest";
         if (!targetRoom) {
           const dev = this.store.getDeviceById(inv.deviceId);
           targetRoom = this.rooms.create(inv.deviceId, dev?.name ?? "remote", inv.ownerId, "hd");
@@ -1131,7 +1329,7 @@ export class RelayHub {
       }
 
       case "room.confirm.reply": {
-        this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined, ws);
+        this.handleConfirmReply(asStr(msg.guestId) ?? "", Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined, ws);
         return;
       }
 
@@ -1167,6 +1365,13 @@ export class RelayHub {
 
       case "host.unlock": {
         if (!room) return;
+        // Viewer gate: read-only members (and non-member controllers) may
+        // never unlock the host — mirrors the v11 VIEW_ONLY gate.
+        if (this.blockViewerIfMember(ws, room)) return;
+        if (!this.rooms.memberOf(room, ws)) {
+          this.sendViewOnly(ws);
+          return;
+        }
         const devPolicy = this.policy.getPolicy(room.deviceId);
         const credential = typeof msg.credential === "string" ? msg.credential : "";
         const verifyOnly = Boolean(msg.verifyOnly);
@@ -1239,10 +1444,24 @@ export class RelayHub {
         return;
       }
 
+      case "clipboard.history.sync": {
+        if (!room) return;
+        if (this.blockViewerIfMember(ws, room)) return;
+        const payload = { ...msg, v: 1, roomId: room.id };
+        if (room.agent && this.isOpen(room.agent)) {
+          this.send(room.agent, payload);
+        }
+        for (const m of room.members.values()) {
+          if (m.ws !== ws && this.isOpen(m.ws as RoleSocket)) {
+            this.send(m.ws as RoleSocket, payload);
+          }
+        }
+        return;
+      }
+
       case "chat.message":
       case "chat.ack":
-      case "chat.typing":
-      case "clipboard.history.sync": {
+      case "chat.typing": {
         if (!room) return;
         const payload = { ...msg, v: 1, roomId: room.id };
         if (room.agent && this.isOpen(room.agent)) {
@@ -1299,11 +1518,15 @@ export class RelayHub {
       }
 
       case "agent.update.apply":
-      case "agent.update.check": {
+      case "agent.update.check":
+      case "update": {
         if (!state) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
-        const targetDeviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room?.deviceId ?? "";
+        const updateDeviceId = asStr(msg.deviceId);
+        const updateRoom = room ?? (updateDeviceId ? this.rooms.getByDevice(updateDeviceId) : null) ?? (state.roomId ? this.rooms.get(state.roomId) : null);
+        if (this.blockViewerIfMember(ws, updateRoom)) return;
+        const targetDeviceId = updateDeviceId || room?.deviceId || "";
         const dev = targetDeviceId ? this.store.getDeviceById(targetDeviceId) : null;
         if (!dev || dev.ownerId !== state.username) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "仅设备所有者可触发远程更新" });
@@ -1331,6 +1554,9 @@ export class RelayHub {
             return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不足" });
           }
         }
+        // Viewer gate (audit): no remaining default-relayed type may reach
+        // the agent from a read-only room member.
+        if (this.blockViewerIfMember(ws, room)) return;
         const tunnelId = typeof msg.tunnelId === "string" ? msg.tunnelId : "";
         if (type === "tunnel.open" && tunnelId) {
           this.activeTunnels.set(`${room.id}:${tunnelId}`, { roomId: room.id, tunnelId, openedAt: Date.now() });
@@ -1380,7 +1606,7 @@ export class RelayHub {
       return;
     }
     if (type === "room.confirm.reply") {
-      this.handleConfirmReply(String(msg.guestId ?? ""), Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined, ws);
+      this.handleConfirmReply(asStr(msg.guestId) ?? "", Boolean(msg.approved), typeof msg.reason === "string" ? msg.reason : undefined, ws);
       return;
     }
     // v7 device-scoped telemetry & update status (works even when no room is active)
@@ -1421,6 +1647,13 @@ export class RelayHub {
     const peek = this.rooms.getConfirm(guestId);
     if (!peek) return;
     const peekRoom = this.rooms.get(peek.roomId);
+    // Viewer gate: a read-only room member may not approve guests, even
+    // when it happens to be the device owner's second socket.
+    if (sender && sender.__role === "controller" && peekRoom && this.rooms.memberOf(peekRoom, sender) && !this.rooms.isController(peekRoom, sender)) {
+      this.sendViewOnly(sender);
+      this.logOps("warn", "room.confirm.reply denied for viewer", { guestId, roomId: peek.roomId });
+      return;
+    }
     const parkedPeek = this.pendingGuestSockets.get(guestId);
     const peekDevice = peekRoom ? this.store.getDeviceById(peekRoom.deviceId) : null;
     const ownerName = peekDevice?.ownerId ?? peekRoom?.owner ?? "";
@@ -1487,6 +1720,9 @@ export class RelayHub {
   private onBinaryFrame(ws: RoleSocket, buf: Buffer) {
     const header = decodeHeader(buf);
     if (!header) return;
+    // v14 graft: fast zero-copy YRM1 validation (magic + bounds + room hash)
+    // before any routing work; decodeHeader above already parsed the fields.
+    if (!validateYrm1Frame(buf, header.roomId)) return;
 
     // v8 binary types routed by direction (FrameType 9..13).
     const isV8AgentToController =
@@ -1506,6 +1742,8 @@ export class RelayHub {
       // V13-10: unauthenticated controller sockets must not relay binary either.
       if (!this.isControllerAuthenticated(ws)) return;
       const state = this.controllers.get(ws);
+      // I4a (binary twin): a revoked-token socket must not relay binary either.
+      if (state?.token && this.evictIfTokenRevoked(ws, state)) return;
       const keyed = this.roomByFrameHash(header.roomId);
       const room = keyed ?? (state?.roomId ? this.rooms.get(state.roomId) : null);
       if (!room || !room.agent || !this.isOpen(room.agent)) return;
@@ -1520,6 +1758,7 @@ export class RelayHub {
         // Mic needs input-capable controller (or a live control guest ticket).
         const ticketId = this.assistGuestTickets.get(ws);
         const guestCan = ticketId ? this.guestAssist.canGuestInput(ticketId) : false;
+        if (!guestCan && !ticketId && this.rooms.memberOf(room, ws) && !this.rooms.isController(room, ws)) return;
         const shareOk = state ? this.hasShareActionPermission(room.deviceId, state.username, "canInput") : false;
         if (!guestCan && !shareOk && !this.rooms.isController(room, ws)) return;
         if (!this.rooms.isController(room, ws) && !guestCan && state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) return;
@@ -1550,15 +1789,42 @@ export class RelayHub {
     const neverDrop = isKeyframe || isTunnel || header.type === FrameType.FILE_CHUNK || header.type === FrameType.AUDIO_OPUS || header.type === FrameType.E2EE_WRAPPED || header.type === FrameType.CURSOR_SHAPE || header.type === FrameType.MEDIA_FEEDBACK;
     let delivered = 0;
 
-    for (const m of room.members.values()) {
-      const sock = m.ws as RoleSocket;
-      if (sock.readyState !== sock.OPEN) continue;
-      if (sock.bufferedAmount > BACKPRESSURE_BYTES && !neverDrop) {
-        this.stats.dropped++;
-        continue;
+    // Legacy-compatible fanout (never-drop types + engine-invalid fallback).
+    const fanoutLegacy = (): number => {
+      let n = 0;
+      for (const m of room.members.values()) {
+        const sock = m.ws as RoleSocket;
+        if (sock.readyState !== sock.OPEN) continue;
+        if (sock.bufferedAmount > BACKPRESSURE_BYTES && !neverDrop) {
+          this.stats.dropped++;
+          continue;
+        }
+        try {
+          sock.send(buf, { binary: true });
+        } catch {
+          continue;
+        }
+        n++;
       }
-      sock.send(buf, { binary: true });
-      delivered++;
+      return n;
+    };
+
+    if (!neverDrop) {
+      // v14 relay engine (Arena #2): zero-copy shared-buffer fanout with
+      // two-tier watermark backpressure. Over-hard slow readers are evicted
+      // (close 1013) by the engine after consecutive over-hard frames.
+      this.syncRelayEngineViewers(room);
+      const routed = this.relayEngine.routeBinaryFrame(room.id, buf);
+      if (!routed.invalid) {
+        delivered = routed.delivered;
+        if (routed.dropped > 0) this.stats.dropped += routed.dropped;
+      } else {
+        // Engine exact-length contract rejected (e.g. trailing bytes):
+        // preserve decodeHeader-compatible routing via the legacy loop.
+        delivered = fanoutLegacy();
+      }
+    } else {
+      delivered = fanoutLegacy();
     }
 
     this.stats.bytes += buf.length;
@@ -1597,7 +1863,104 @@ export class RelayHub {
     };
   }
 
+  /**
+   * I4a eviction: close every controller socket bound to `token` with
+   * code 4001 (`session_revoked`), cleaning up room memberships. Returns
+   * the number of sockets evicted. Called from REST logout.
+   */
+  evictToken(token: string): number {
+    if (typeof token !== "string" || !token) return 0;
+    let evicted = 0;
+    for (const [ws, state] of [...this.controllers]) {
+      if (state.token !== token) continue;
+      evicted++;
+      this.evictControllerSocket(ws, state);
+    }
+    return evicted;
+  }
+
+  /**
+   * I4a eviction by user: close every token-bound controller socket for
+   * `username` with code 4001 (`session_revoked`). Called from REST
+   * logout-all. Returns the number of sockets evicted.
+   */
+  evictUser(username: string): number {
+    if (typeof username !== "string" || !username) return 0;
+    let evicted = 0;
+    for (const [ws, state] of [...this.controllers]) {
+      if (state.username !== username || !state.token) continue;
+      evicted++;
+      this.evictControllerSocket(ws, state);
+    }
+    return evicted;
+  }
+
+  /** True (and evicts) when the socket's stored bearer no longer resolves. */
+  private evictIfTokenRevoked(ws: RoleSocket, state: ControllerState): boolean {
+    if (!state.token) return false;
+    let valid = false;
+    try {
+      valid = !!this.auth.resolve(state.token);
+    } catch {
+      valid = false;
+    }
+    if (valid) return false;
+    this.evictControllerSocket(ws, state);
+    return true;
+  }
+
+  /** Notify + detach + close (4001) one bound controller socket. */
+  private evictControllerSocket(ws: RoleSocket, state: ControllerState): void {
+    try {
+      this.send(ws, { v: 1, type: "auth.fail", reason: "token_revoked" });
+    } catch {}
+    const affected = this.rooms.roomsOfController(ws);
+    for (const r of affected) {
+      const member = this.rooms.memberOf(r, ws);
+      if (member?.wsId) {
+        try {
+          this.relayEngine.removeViewer(r.id, member.wsId);
+        } catch {}
+        this.relayEngineViewers.get(r.id)?.delete(member.wsId);
+      }
+    }
+    for (const [gid, entry] of [...this.pendingGuestSockets]) {
+      if (entry.ws === ws) this.pendingGuestSockets.delete(gid);
+    }
+    for (const [rid, entry] of [...this.pendingAssistSockets]) {
+      if (entry.ws === ws) this.pendingAssistSockets.delete(rid);
+    }
+    const ticketId = this.assistGuestTickets.get(ws);
+    if (ticketId) {
+      this.assistGuestTickets.delete(ws);
+      try {
+        this.guestAssist.revokeTicket(ticketId, "session_revoked");
+      } catch {}
+    }
+    this.controllers.delete(ws);
+    for (const r of affected) {
+      if (r.members.size <= 1) this.maybeLockOnDisconnect(r, state.username);
+    }
+    this.rooms.detachController(ws);
+    for (const r of affected) {
+      if (this.rooms.get(r.id)) this.broadcastMembers(r);
+    }
+    try {
+      ws.close(4001, "session_revoked");
+    } catch {}
+    this.syncOpsGauges();
+  }
+
   private flushStats() {
+    // Prune relay-engine rooms whose hub room has ended.
+    for (const relayRoomId of [...this.relayEngineViewers.keys()]) {
+      if (!this.rooms.get(relayRoomId)) {
+        try {
+          this.relayEngine.unregisterRoom(relayRoomId);
+        } catch {}
+        this.relayEngineViewers.delete(relayRoomId);
+      }
+    }
     this.stats.lastBytesPerSec = this.stats.bytes;
     this.stats.lastFramesPerSec = this.stats.frames;
     this.stats.totalBytes += this.stats.bytes;
@@ -1772,15 +2135,17 @@ export class RelayHub {
   // --- helpers ------------------------------------------------------------
 
   private resolveDevice(username: string, msg: { deviceId?: string; code?: string }): DeviceRecord | null {
-    if (msg.deviceId) {
-      const d = this.store.getDeviceById(msg.deviceId);
+    const deviceIdStr = asStr(msg.deviceId);
+    const codeStr = asStr(msg.code);
+    if (deviceIdStr) {
+      const d = this.store.getDeviceById(deviceIdStr);
       if (!d) return null;
       if (d.ownerId === username) return d;
       if (this.shares.getEffectiveAccess(d.id, username, d.ownerId).allowed) return d;
       return null;
     }
-    if (msg.code) {
-      return this.store.findDeviceByCode(msg.code);
+    if (codeStr) {
+      return this.store.findDeviceByCode(codeStr);
     }
     return null;
   }
@@ -1902,6 +2267,15 @@ export class RelayHub {
       for (const r of affected) {
         if (r.members.size <= 1) {
           this.maybeLockOnDisconnect(r, cState.username);
+        }
+      }
+      for (const r of affected) {
+        const member = this.rooms.memberOf(r, sock);
+        if (member?.wsId) {
+          try {
+            this.relayEngine.removeViewer(r.id, member.wsId);
+          } catch {}
+          this.relayEngineViewers.get(r.id)?.delete(member.wsId);
         }
       }
       this.rooms.detachController(sock);
@@ -2145,6 +2519,7 @@ export class RelayHub {
       if (!this.rooms.memberOf(room, ws)) {
         return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
       }
+      if (this.blockViewerIfMember(ws, room)) return;
       if (!this.requireV9DeviceAccess(ws, state, deviceId)) return;
       if (room.agent && this.isOpen(room.agent)) {
         this.send(room.agent as RoleSocket, { ...msg, v: 1, deviceId });
@@ -2417,6 +2792,11 @@ export class RelayHub {
   }
 
   private handleAssistJoin(ws: RoleSocket, msg: Record<string, unknown>) {
+    const badAssistJoinField = badStringField(msg, ["deviceCode", "code", "guestId", "guestName", "invite", "token", "pin"]);
+    if (badAssistJoinField) {
+      this.v8Error(ws, "BAD_FIELD", `field must be a string: ${badAssistJoinField}`);
+      return;
+    }
     const code = typeof msg.deviceCode === "string" ? msg.deviceCode : typeof msg.code === "string" ? msg.code : "";
     const guestId = typeof msg.guestId === "string" && msg.guestId ? msg.guestId : `guest-${ws.__socketId ?? Math.random().toString(36).slice(2, 10)}`;
     const guestName = typeof msg.guestName === "string" && msg.guestName ? msg.guestName : "guest";
@@ -2498,6 +2878,7 @@ export class RelayHub {
     if (!room) return;
     // V13-08 (assist twin): only the room's agent socket or the device owner
     // may confirm/deny a pending assist guest — never the guest itself.
+    if (ws.__role === "controller" && this.blockViewerIfMember(ws, room)) return;
     const isAgentSender = ws.__role === "agent" && room.agent === ws;
     let isOwnerSender = false;
     if (ws.__role !== "agent") {
@@ -2610,6 +2991,8 @@ export class RelayHub {
   private handleAssistCancel(ws: RoleSocket, msg: Record<string, unknown>, fromAgent: Room | null) {
     const roomId = typeof msg.roomId === "string" ? msg.roomId : fromAgent?.id;
     const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : roomId ? this.rooms.get(roomId)?.deviceId : undefined;
+    const cancelRoom = (roomId ? this.rooms.get(roomId) : null) ?? fromAgent;
+    if (ws.__role === "controller" && this.blockViewerIfMember(ws, cancelRoom)) return;
     const res = this.guestAssist.cancelRemoteAssist({
       roomId,
       deviceId,
@@ -2640,7 +3023,10 @@ export class RelayHub {
   private handleAssistRefresh(ws: RoleSocket, msg: Record<string, unknown>) {
     const state = this.controllers.get(ws) ?? null;
     const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : this.v8RoomFor(msg, state)?.deviceId ?? "";
-    if (!deviceId || !this.requireV8DeviceAccess(ws, state, deviceId)) return;
+    if (!deviceId) return;
+    const refreshRoom = this.v8RoomFor(msg, state) ?? this.rooms.getByDevice(deviceId);
+    if (this.blockViewerIfMember(ws, refreshRoom)) return;
+    if (!this.requireV8DeviceAccess(ws, state, deviceId)) return;
     // pinMode toggle (UI) vs plain code rotation (button).
     const pinModeRaw = typeof msg.pinMode === "string" ? msg.pinMode : undefined;
     if (pinModeRaw !== undefined && pinModeRaw !== "") {
@@ -2702,8 +3088,61 @@ export class RelayHub {
     });
   }
 
+  /**
+   * Lazily sync relay-engine viewers to the room's current membership
+   * (add new members, drop departed ones), registering the room hash so
+   * the engine's zero-copy header validation rejects cross-room spoofs.
+   * Existing viewers are NOT re-added: the engine would reset their
+   * over-hard streak on re-registration, defeating slow-reader eviction.
+   */
+  private syncRelayEngineViewers(room: Room): void {
+    try {
+      this.relayEngine.registerRoom(room.id, roomIdHash(room.id));
+      let tracked = this.relayEngineViewers.get(room.id);
+      if (!tracked) {
+        tracked = new Set<string>();
+        this.relayEngineViewers.set(room.id, tracked);
+      }
+      for (const [viewerId, member] of room.members) {
+        if (tracked.has(viewerId)) continue;
+        const sock = member.ws as RoleSocket;
+        this.relayEngine.addViewer(room.id, {
+          id: viewerId,
+          send: (b) => {
+            try {
+              sock.send(b as Buffer, { binary: true });
+            } catch {}
+          },
+          getBufferedAmount: () => {
+            try {
+              return sock.bufferedAmount ?? 0;
+            } catch {
+              return 0;
+            }
+          },
+          isOpen: () => this.isOpen(sock),
+          close: (code, reason) => {
+            try {
+              sock.close(code, reason);
+            } catch {}
+          },
+        });
+        tracked.add(viewerId);
+      }
+      for (const viewerId of [...tracked]) {
+        if (!room.members.has(viewerId)) {
+          this.relayEngine.removeViewer(room.id, viewerId);
+          tracked.delete(viewerId);
+        }
+      }
+    } catch {}
+  }
+
   private registerRoomHash(room: Room) {
     this.roomIdByHash.set(roomIdHash(room.id), room.id);
+    try {
+      this.relayEngine.registerRoom(room.id, roomIdHash(room.id));
+    } catch {}
   }
 
   private roomByFrameHash(hash: number): Room | null {
@@ -2729,6 +3168,8 @@ export class RelayHub {
 
     if (type === "assist.info") {
       const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : this.v8RoomFor(msg, state)?.deviceId ?? "";
+      const infoRoom = this.v8RoomFor(msg, state) ?? (deviceId ? this.rooms.getByDevice(deviceId) : null);
+      if (this.blockViewerIfMember(ws, infoRoom)) return true;
       if (!deviceId || !this.requireV8DeviceAccess(ws, state, deviceId)) return true;
       this.sendAssistInfo(ws, deviceId);
       return true;
@@ -2766,7 +3207,9 @@ export class RelayHub {
 
     if (type === "app.pin") {
       if (!isAppPinMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid app.pin"), true;
-      const deviceId = String(msg.deviceId);
+      const deviceId = asStr(msg.deviceId) ?? "";
+      const pinRoom = this.v8RoomFor(msg, state) ?? (deviceId ? this.rooms.getByDevice(deviceId) : null);
+      if (this.blockViewerIfMember(ws, pinRoom)) return true;
       if (!this.requireV8DeviceAccess(ws, state, deviceId)) return true;
       try {
         const pins = this.remoteApps.handlePin(msg as never, state?.username ?? "");
@@ -2789,6 +3232,7 @@ export class RelayHub {
       const room = this.v8RoomFor(msg, state);
       if (!room) return this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在"), true;
       const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : room.deviceId;
+      if (this.blockViewerIfMember(ws, room)) return true;
       if (room.deviceId !== deviceId) {
         return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "device mismatch for room"), true;
       }
@@ -2814,6 +3258,8 @@ export class RelayHub {
       if (!isFleetBroadcastInputMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid fleet.broadcast.input"), true;
       if (!state) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
       try {
+        const broadcastRoom = this.v8RoomFor(msg, state);
+        if (this.blockViewerIfMember(ws, broadcastRoom)) return true;
         const result = this.fleetWall.broadcastInput(msg as never, state.username);
         for (const deliveredId of result.delivered) this.forwardFleetBroadcast(deliveredId, msg);
         const out = { v: 1, type: "fleet.broadcast.result", fleetId: result.fleetId, accepted: result.accepted, rejected: result.rejected, delivered: result.delivered };
@@ -2832,6 +3278,8 @@ export class RelayHub {
       if (!isFleetJobDispatchMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid fleet.job.dispatch"), true;
       if (!state) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
       try {
+        const jobRoom = this.v8RoomFor(msg, state);
+        if (this.blockViewerIfMember(ws, jobRoom)) return true;
         const leg = this.fleetWall.dispatchJobFromMsg(msg as never, state.username);
         const statusMsg = {
           v: 1,
@@ -2859,6 +3307,7 @@ export class RelayHub {
     if (type === "e2ee.rekey" || type === "e2ee.rekey.ack" || type === "security.watermark.config") {
       const room = this.v8RoomFor(msg, state);
       if (!room) return this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在"), true;
+      if (this.blockViewerIfMember(ws, room)) return true;
       if (type === "e2ee.rekey") {
         if (!isE2eeRekeyMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid e2ee.rekey"), true;
         if (!this.rooms.isController(room, ws)) return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权执行此操作"), true;

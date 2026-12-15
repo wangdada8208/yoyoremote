@@ -16,7 +16,6 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 
-export type ClipboardDirection = "controller→agent" | "agent→controller" | "to_agent" | "to_controller";
 
 /** Largest image payload (bytes) accepted for clipboard sync. */
 export const MAX_CLIPBOARD_IMAGE_BYTES = 10 * 1024 * 1024;

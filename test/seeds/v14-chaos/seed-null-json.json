@@ -1,0 +1,25 @@
+{
+  "bug": "v14-chaos-bug-1-null-json",
+  "title": "Literal null / malformed / primitive WS JSON frames crashed the hub handler (logged '[hub] handler error')",
+  "suite": "test/v14-property-invariants.test.ts",
+  "property": "Property 4(a) Live Server Chaos Regression — null/malformed JSON",
+  "seed": 14001,
+  "attribution": "Caught by scripts/v14-chaos-10k.mjs (variant JSON:nullMessage + invalidJson). 795x TypeError: Cannot read properties of null (reading 'type') in the 10,000-seed gauntlet.",
+  "inputs": [
+    { "transport": "ws", "endpoint": "/ws/controller", "role": "controller", "payloadText": "null", "note": "JSON.parse succeeds -> null; hub then reads msg.type" },
+    { "transport": "ws", "endpoint": "/ws/controller", "role": "controller", "payloadText": "{not json", "note": "JSON.parse throws SyntaxError in hub" },
+    { "transport": "ws", "endpoint": "/ws/agent", "role": "agent", "payloadText": "123", "note": "primitive number message" },
+    { "transport": "ws", "endpoint": "/ws/agent", "role": "agent", "payloadText": "\"hello\"", "note": "primitive string message" },
+    { "transport": "ws", "endpoint": "/ws/controller", "role": "controller", "payloadText": "[1,2]", "note": "array message (no string .type)" }
+  ],
+  "expected": {
+    "hubHandlerErrorLines": 0,
+    "replyType": "error",
+    "replyCodes": ["BAD_JSON", "BAD_MESSAGE"],
+    "socketClosedByServer": false,
+    "serverCrash": false
+  },
+  "buggyEvidence": "stderr contains '[hub] handler error: TypeError: Cannot read properties of null (reading 'type')' (and SyntaxError lines for invalid JSON).",
+  "fix": "packages/server/src/hub.ts incoming-text handling: own try/catch around JSON.parse -> {type:'error',code:'BAD_JSON'}; guard `!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.type !== 'string'` -> BAD_MESSAGE; strip __proto__/constructor/prototype keys. Neither path may log '[hub] handler error'.",
+  "replay": "Literal frames above against a spawned server (see Property 4(a)); assert zero handler-error lines and a clean error reply per frame."
+}

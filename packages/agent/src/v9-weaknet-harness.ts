@@ -428,4 +428,3 @@ export function runFullWeakNetSuite(opts: WeakNetRunOpts = {}): WeakNetSuiteResu
   gates.push({ id: "failover_all", profile: "ALL", metric: "Hot failover p95 ms (max profile)", threshold: "<=50", measured: foMax, pass: foMax <= 50 });
   return { profiles, verdict: gates.every(g => g.pass) ? "PASS" : "FAIL", gates };
 }
-export function evaluateWeakNetGates(r: ProfileRunResult): GateResult[] { return r.gates; }

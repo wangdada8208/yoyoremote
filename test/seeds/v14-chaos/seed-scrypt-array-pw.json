@@ -1,0 +1,25 @@
+{
+  "bug": "v14-chaos-bug-2b-scrypt-array-pw",
+  "title": "Non-string password (array/object/number) crashed crypto.scryptSync (ERR_INVALID_ARG_TYPE) in account verification/creation",
+  "suite": "test/v14-property-invariants.test.ts",
+  "property": "Property 2 (Store Boundary Total-Function Safety) + Property 4(b) (type-confused WS fields)",
+  "seed": 14003,
+  "attribution": "Caught by scripts/v14-chaos-10k.mjs (variant JSON:typeConfusion with field=password); reproduced directly: createAccount('validuser', 123) -> TypeError ERR_INVALID_ARG_TYPE (scrypt password argument); createAccount(null,null) -> Cannot read properties of null (reading 'length').",
+  "inputs": [
+    { "call": "verifyAccount(\"validuser\", [\"arr\"])", "note": "array password into scryptSync" },
+    { "call": "verifyAccount(\"validuser\", { nested: 1 })", "note": "object password into scryptSync" },
+    { "call": "createAccount(\"validuser\", 12345)", "note": "numeric password (ERR_INVALID_ARG_TYPE reproduced)" },
+    { "call": "createAccount(null, null)", "note": "null username/password (.length read reproduced)" },
+    { "call": "verifyAccount(undefined, undefined)", "note": "undefined credentials" },
+    { "transport": "ws", "endpoint": "/ws/agent", "role": "agent", "payload": { "v": 1, "type": "hello", "username": "validuser", "password": ["arr"] }, "note": "array password over WS must fail cleanly as auth.fail" }
+  ],
+  "expected": {
+    "throws": false,
+    "scryptErrors": 0,
+    "cleanOutcome": "verifyAccount -> null; createAccount -> { ok:false, error }; WS hello -> auth.fail / error BAD_FIELD",
+    "prototypePollution": false
+  },
+  "buggyEvidence": "TypeError [ERR_INVALID_ARG_TYPE]: The \"password\" argument must be of type string ... Received type number (123); TypeError: Cannot read properties of null (reading 'length').",
+  "fix": "typeof guards before any scrypt/validation use in v13-store.ts + store.ts (createAccount/verifyAccount return the clean typed failure for non-strings); hub.ts asStr() guard so non-string WS passwords never reach the store.",
+  "replay": "Property 2 type-confused matrix against sqlite://:memory:; Property 4(b) sends the WS hello above and asserts a clean auth.fail with zero scrypt/SQLite stderr lines."
+}

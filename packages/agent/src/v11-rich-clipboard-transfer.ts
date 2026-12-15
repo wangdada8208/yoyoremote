@@ -51,7 +51,6 @@ export const RICH_CLIPBOARD_FORMATS = [
   "image/webp",
   "file-list",
 ] as const;
-export type RichClipboardFormat = (typeof RICH_CLIPBOARD_FORMATS)[number];
 
 /** Default parallel-transfer chunk size (256 KiB). */
 export const V11_CHUNK_SIZE = 256 * 1024;

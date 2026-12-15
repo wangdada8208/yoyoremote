@@ -347,9 +347,6 @@ export function findToolOnPath(cmd: string): string | null {
 }
 
 /** Quick single-tool probe used elsewhere in the agent. */
-export function hasTool(cmd: string): boolean {
-  return findToolOnPath(cmd) !== null;
-}
 
 /** Compact one-line digest for logs (avoid dumping the whole abilities map). */
 export function capabilitiesDigest(c: HostCapabilities): string {

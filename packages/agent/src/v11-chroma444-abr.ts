@@ -1233,8 +1233,6 @@ export const BITRATE_TIERS: Record<BitrateTierName, BitrateTierPreset> = {
   bluray: { tier: "bluray", startBps: 40_000_000, minBps: 20_000_000, maxBps: 40_000_000, maxProbeBps: 60_000_000, adaptiveBitrate: true },
 };
 
-export const SetBitRatePresets = BITRATE_TIERS;
-export const TIER_PRESETS = BITRATE_TIERS;
 
 /** UU factory envelope: PcFactoryDefaultBitrates min:300,start:8100,max:8100 kbps. */
 export const FACTORY_DEFAULT_BITRATES = { minBps: 300_000, startBps: 8_100_000, maxBps: 8_100_000 } as const;

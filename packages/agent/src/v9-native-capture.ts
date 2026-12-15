@@ -1280,10 +1280,6 @@ export class NativeCaptureManager {
   }
 }
 
-export function createNativeCaptureManager(opts: NativeCaptureManagerOptions = {}): NativeCaptureManager {
-  return new NativeCaptureManager(opts);
-}
-
 export interface NativeCaptureCreation {
   manager: NativeCaptureManager;
   report: CaptureDetectionReport;

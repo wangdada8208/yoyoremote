@@ -32,6 +32,7 @@
  *    caps and an audit event log.
  */
 
+import { spawnSync } from "node:child_process";
 import {
   FrameType,
   decodeAudioOpusFrame,
@@ -43,6 +44,7 @@ import {
   type AudioMixerSetMsg,
   type DecodedMediaFrame,
 } from "@yoyoremote/protocol";
+import { isOsExecEnabled } from "./platform-os.ts";
 
 // ===========================================================================
 // Shared helpers
@@ -1256,7 +1258,22 @@ export function validateEdid(block: Uint8Array): EdidValidation {
 // ---------------------------------------------------------------------------
 
 export type EdidManagerStatus = "idle" | "applying" | "active" | "failed" | "reverting";
-export type EdidBackend = "synthetic" | "xrandr";
+export type EdidBackend = "synthetic" | "xrandr" | "win32" | "darwin";
+
+/**
+ * Select the EDID display profile backend for the current host.
+ * Returns `"synthetic"` when live OS execution is disabled (`!isOsExecEnabled()`),
+ * and otherwise maps the platform to `"xrandr"` (Linux), `"win32"` (Windows),
+ * or `"darwin"` (macOS).
+ */
+export function selectEdidBackend(opts: { osExecEnabled?: boolean; platform?: NodeJS.Platform } = {}): EdidBackend {
+  const enabled = opts.osExecEnabled ?? isOsExecEnabled();
+  if (!enabled) return "synthetic";
+  const plat = opts.platform ?? process.platform;
+  if (plat === "win32") return "win32";
+  if (plat === "darwin") return "darwin";
+  return "xrandr";
+}
 
 export interface EdidCommandRunner {
   (cmd: string, args: string[]): { ok: boolean; stdout?: string };
@@ -1286,23 +1303,32 @@ export interface EdidDisplayProfileManagerOptions {
   initialProfileId?: string;
   backend?: EdidBackend;
   commandRunner?: EdidCommandRunner;
+  outputName?: string;
+  powershellPath?: string;
+  macosHelperPath?: string;
   now?: () => number;
 }
 
 const MAX_EDID_HISTORY = 100;
 
 function defaultCommandRunner(cmd: string, args: string[]): { ok: boolean; stdout: string } {
-  // Tests always inject a runner; the default stays inert (synthetic backend
-  // never calls it).
-  void cmd;
-  void args;
-  return { ok: true, stdout: "" };
+  // Synthetic backend never invokes the runner; OS backends execute argv-only
+  // commands without shell interpolation.
+  try {
+    const r = spawnSync(cmd, args, { shell: false, encoding: "utf8", timeout: 5000 });
+    return { ok: r.status === 0, stdout: String(r.stdout ?? "") };
+  } catch {
+    return { ok: false, stdout: "" };
+  }
 }
 
 export class EdidDisplayProfileManager {
   private readonly profiles = new Map<string, DisplayProfile>();
   private readonly backend: EdidBackend;
   private readonly run: EdidCommandRunner;
+  private readonly outputName: string;
+  private readonly powershellPath: string;
+  private readonly macosHelperPath: string;
   private readonly nowFn: () => number;
   private readonly initialId: string;
   private current_: DisplayProfile;
@@ -1316,6 +1342,9 @@ export class EdidDisplayProfileManager {
     }
     this.backend = opts.backend ?? "synthetic";
     this.run = opts.commandRunner ?? defaultCommandRunner;
+    this.outputName = opts.outputName ?? "VIRTUAL1";
+    this.powershellPath = opts.powershellPath ?? "powershell.exe";
+    this.macosHelperPath = opts.macosHelperPath ?? "displayplacer";
     this.nowFn = opts.now ?? (() => Date.now());
     this.initialId = opts.initialProfileId ?? "1080p60";
     const initial = this.profiles.get(this.initialId);
@@ -1385,9 +1414,56 @@ export class EdidDisplayProfileManager {
     const modeName = m.name;
     return [
       { cmd: "xrandr", args: ["--newmode", modeName, String(m.pixelClockMHz.toFixed(2)), String(m.hActive), String(m.hSyncStart), String(m.hSyncEnd), String(m.hTotal), String(m.vActive), String(m.vSyncStart), String(m.vSyncEnd), String(m.vTotal), `${m.hsyncPolarity}hsync`, `${m.vsyncPolarity}vsync`] },
-      { cmd: "xrandr", args: ["--addmode", "VIRTUAL1", modeName] },
-      { cmd: "xrandr", args: ["--output", "VIRTUAL1", "--mode", modeName, "--rate", String(profile.refreshHz)] },
+      { cmd: "xrandr", args: ["--addmode", this.outputName, modeName] },
+      { cmd: "xrandr", args: ["--output", this.outputName, "--mode", modeName, "--rate", String(profile.refreshHz)] },
     ];
+  }
+
+  /** Windows mode-switch command sequence via ChangeDisplaySettingsEx (PowerShell). */
+  buildWin32Commands(profile: DisplayProfile): Array<{ cmd: string; args: string[] }> {
+    calculateCvtRbModeline(profile.width, profile.height, profile.refreshHz);
+    const fields = 0x80000 | 0x100000 | 0x400000; // DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+    const defs =
+      "using System;using System.Runtime.InteropServices;" +
+      "[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Ansi)]public struct DEVMODE{" +
+      "[MarshalAs(UnmanagedType.ByValArray,SizeConst=32)]public byte[] dmDeviceName;public short dmSpecVersion;public short dmDriverVersion;public short dmSize;public short dmDriverExtra;public int dmFields;" +
+      "public int dmPositionX;public int dmPositionY;public int dmDisplayOrientation;public int dmDisplayFixedOutput;public short dmColor;public short dmDuplex;public short dmYResolution;public short dmTTOption;public short dmCollate;" +
+      "[MarshalAs(UnmanagedType.ByValArray,SizeConst=32)]public byte[] dmFormName;public short dmLogPixels;public int dmBitsPerPel;public int dmPelsWidth;public int dmPelsHeight;" +
+      "public int dmDisplayFlags;public int dmDisplayFrequency;public int dmICMMethod;public int dmICMIntent;public int dmMediaType;public int dmDitherType;public int dmReserved1;public int dmReserved2;public int dmPanningWidth;public int dmPanningHeight;}" +
+      "public class Disp{[DllImport(\"user32.dll\",CharSet=CharSet.Ansi)]public static extern int ChangeDisplaySettingsEx(string lpszDeviceName,ref DEVMODE lpDevMode,IntPtr hwnd,int dwFlags,IntPtr lParam);}";
+    const script =
+      `Add-Type -TypeDefinition "${defs}";` +
+      `$dm=New-Object DEVMODE;$dm.dmDeviceName=New-Object byte[] 32;$dm.dmFormName=New-Object byte[] 32;` +
+      `$dm.dmSize=[Runtime.InteropServices.Marshal]::SizeOf($dm);$dm.dmFields=${fields};` +
+      `$dm.dmPelsWidth=${Math.round(profile.width)};$dm.dmPelsHeight=${Math.round(profile.height)};$dm.dmDisplayFrequency=${Math.round(profile.refreshHz)};` +
+      `$dm.dmBitsPerPel=32;$rc=[Disp]::ChangeDisplaySettingsEx($null,[ref]$dm,[IntPtr]::Zero,9,[IntPtr]::Zero);if($rc -ne 0){exit $rc}`;
+    return [
+      { cmd: this.powershellPath, args: ["-NoProfile", "-NonInteractive", "-Command", script] },
+    ];
+  }
+
+  /** macOS mode-switch command sequence via displayplacer or CoreGraphics helper. */
+  buildDarwinCommands(profile: DisplayProfile): Array<{ cmd: string; args: string[] }> {
+    calculateCvtRbModeline(profile.width, profile.height, profile.refreshHz);
+    const w = Math.round(profile.width);
+    const h = Math.round(profile.height);
+    const hz = Math.round(profile.refreshHz);
+    if (this.macosHelperPath === "displayplacer" || this.macosHelperPath.endsWith("/displayplacer")) {
+      return [
+        { cmd: this.macosHelperPath, args: [`id:1 res:${w}x${h} hz:${hz} scaling:on`] },
+      ];
+    }
+    return [
+      { cmd: this.macosHelperPath, args: ["--set-mode", `${w}x${h}@${hz}`] },
+    ];
+  }
+
+  /** Backend-specific command sequence for the configured EdidBackend. */
+  buildBackendCommands(profile: DisplayProfile): Array<{ cmd: string; args: string[] }> {
+    if (this.backend === "xrandr") return this.buildXrandrCommands(profile);
+    if (this.backend === "win32") return this.buildWin32Commands(profile);
+    if (this.backend === "darwin") return this.buildDarwinCommands(profile);
+    return [];
   }
 
   // -- apply / revert ---------------------------------------------------------
@@ -1434,13 +1510,13 @@ export class EdidDisplayProfileManager {
       return { ok: false, status: this.status_, profile: { ...profile }, previousProfileId: this.previous_?.id ?? null, edid, modeline, commands: [], error };
     }
 
-    const commands = this.backend === "xrandr" ? this.buildXrandrCommands(profile) : [];
+    const commands = this.buildBackendCommands(profile);
     for (const c of commands) {
       const r = this.run(c.cmd, c.args);
       if (!r.ok) {
         const error = `backend command failed: ${c.cmd} ${c.args.join(" ")}`;
         // Best-effort rollback to the previous mode; current stays untouched.
-        for (const rb of this.buildXrandrCommands(from)) {
+        for (const rb of this.buildBackendCommands(from)) {
           try {
             this.run(rb.cmd, rb.args);
           } catch {

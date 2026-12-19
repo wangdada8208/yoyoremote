@@ -705,6 +705,9 @@ export class RemoteAppDockUI {
 
     this.catalog = new Map(); // appId -> normalized entry (current device)
     this.pinsByDevice = new Map(); // deviceId -> Set<appId> (server truth mirrored locally)
+    this.statusByApp = new Map(); // appId -> { appId, status, pid, lastAction, error, updatedAt }
+    this.lastAck = null;
+    this.onAck = typeof opts.onAck === "function" ? opts.onAck : null;
     this.query = "";
 
     if (Array.isArray(opts.apps)) this.setCatalog(opts.apps, this.deviceId);
@@ -761,10 +764,29 @@ export class RemoteAppDockUI {
       if (!app || this.catalog.has(app.appId)) continue;
       if (app.pinned) pins.add(app.appId);
       app.pinned = pins.has(app.appId);
+      const prevStatus = this.statusByApp.get(app.appId);
+      if (prevStatus) {
+        if (app.running && prevStatus.status === "closed") {
+          this.statusByApp.set(app.appId, { ...prevStatus, status: "running", error: null });
+        } else if (!app.running && prevStatus.status === "running") {
+          this.statusByApp.set(app.appId, { ...prevStatus, status: "closed", pid: null });
+        }
+      }
       this.catalog.set(app.appId, app);
     }
     this._render();
     return this.getApps();
+  }
+
+  getAppStatus(appId) {
+    const rec = this.statusByApp.get(String(appId || ""));
+    return rec ? { ...rec } : null;
+  }
+
+  getAllAppStatuses() {
+    const out = {};
+    for (const [id, rec] of this.statusByApp.entries()) out[id] = { ...rec };
+    return out;
   }
 
   getApps() {
@@ -864,7 +886,7 @@ export class RemoteAppDockUI {
     return { ok: true, msg };
   }
 
-  /** Route inbound app.catalog.report / app.pin messages into the dock. */
+  /** Route inbound app.catalog.report / app.pin / app.launch.ack / app.action.ack messages into the dock. */
   handleMessage(msg) {
     if (!isPlainObject(msg)) return false;
     if (msg.type === "app.catalog.report") {
@@ -882,6 +904,60 @@ export class RemoteAppDockUI {
       this._render();
       return true;
     }
+    if (msg.type === "app.launch.ack" || msg.type === "app.action.ack") {
+      const appId = String(msg.appId || "");
+      if (!appId) return false;
+      const isLaunch = msg.type === "app.launch.ack";
+      const lastAction = isLaunch ? "launch" : String(msg.action || "action");
+      const rawState = typeof msg.state === "string" ? msg.state.trim().toLowerCase() : "";
+      const errText = msg.error != null && String(msg.error).trim() ? String(msg.error).trim() : null;
+      const ok = msg.ok !== false && rawState !== "failed" && rawState !== "error" && !errText;
+      const prev = this.statusByApp.get(appId) || null;
+
+      let status = "running";
+      if (!ok) {
+        status = "error";
+      } else if (!isLaunch && (lastAction === "close" || rawState === "closed" || rawState === "stopped")) {
+        status = "closed";
+      } else if (rawState === "closed" || rawState === "stopped") {
+        status = "closed";
+      }
+
+      let pid = null;
+      if (typeof msg.pid === "number" && Number.isFinite(msg.pid) && msg.pid > 0) {
+        pid = msg.pid;
+      } else if (status === "running" && msg.pid === undefined && prev && typeof prev.pid === "number") {
+        pid = prev.pid;
+      }
+
+      const updatedAt = typeof msg.updatedAt === "number" && Number.isFinite(msg.updatedAt) ? msg.updatedAt : Date.now();
+      const record = {
+        appId,
+        type: msg.type,
+        ok,
+        status,
+        pid,
+        lastAction,
+        error: ok ? null : (errText || rawState || "failed"),
+        updatedAt,
+      };
+      this.statusByApp.set(appId, record);
+      this.lastAck = { ...record };
+
+      const app = this.catalog.get(appId);
+      if (app) {
+        if (status === "running") app.running = true;
+        else if (status === "closed") app.running = false;
+        else if (isLaunch) app.running = false;
+      }
+
+      if (this.onAck) {
+        try { this.onAck({ ...record }, msg); } catch { /* ignore */ }
+      }
+      this._hook("onAck")({ ...record }, msg);
+      this._render();
+      return true;
+    }
     return false;
   }
 
@@ -893,6 +969,8 @@ export class RemoteAppDockUI {
       appIds: [...this.catalog.keys()],
       visibleAppIds: this.filterApps().map((a) => a.appId),
       pinnedAppIds: this.getPinnedAppIds(),
+      appStatuses: this.getAllAppStatuses(),
+      lastAck: this.lastAck ? { ...this.lastAck } : null,
     };
   }
 
@@ -915,6 +993,13 @@ export class RemoteAppDockUI {
       host.appendChild(this.searchEl);
     }
 
+    this.feedbackEl = elOf(doc, "div", "remoteapp-feedback");
+    if (this.feedbackEl) {
+      this.feedbackEl.hidden = true;
+      this.feedbackEl.setAttribute("role", "status");
+      host.appendChild(this.feedbackEl);
+    }
+
     this.pinnedEl = elOf(doc, "div", "remoteapp-pinned");
     if (this.pinnedEl) {
       this.pinnedEl.setAttribute("aria-label", "已固定应用");
@@ -925,17 +1010,53 @@ export class RemoteAppDockUI {
     if (this.listEl) host.appendChild(this.listEl);
   }
 
+  _formatStatusLabel(statusRec) {
+    if (!statusRec) return "";
+    if (statusRec.status === "running") {
+      return statusRec.pid ? `运行中 · PID ${statusRec.pid}` : "运行中";
+    }
+    if (statusRec.status === "closed") return "已关闭";
+    return statusRec.error ? `错误: ${statusRec.error}` : "失败";
+  }
+
+  _formatFeedbackText(ack) {
+    if (!ack) return "";
+    const app = this.catalog.get(ack.appId);
+    const label = app ? app.name : ack.appId;
+    if (ack.ok) {
+      if (ack.lastAction === "launch") {
+        return ack.pid ? `${label} 已启动 (PID ${ack.pid})` : `${label} 已启动`;
+      }
+      if (ack.status === "closed") return `${label} 已关闭`;
+      return `${label} (${ack.lastAction}) 成功`;
+    }
+    return `${label} (${ack.lastAction}) 失败: ${ack.error || "error"}`;
+  }
+
   _appRow(doc, app) {
     const row = elOf(doc, "div", "remoteapp-item");
     if (!row) return null;
+    const statusRec = this.statusByApp.get(app.appId) || null;
     setAttr(row, "data-app-id", app.appId);
     setAttr(row, "data-pinned", app.pinned ? "true" : "false");
     setAttr(row, "data-running", app.running ? "true" : "false");
+    if (statusRec) {
+      setAttr(row, "data-status", statusRec.status);
+      if (statusRec.pid != null) setAttr(row, "data-pid", String(statusRec.pid));
+    }
 
     const nameEl = elOf(doc, "span", "remoteapp-name", app.name);
     if (nameEl) row.appendChild(nameEl);
 
-    if (app.running) {
+    if (statusRec) {
+      const pill = elOf(doc, "span", `remoteapp-status-pill is-${statusRec.status}`, this._formatStatusLabel(statusRec));
+      if (pill) {
+        setAttr(pill, "data-app-id", app.appId);
+        setAttr(pill, "data-status", statusRec.status);
+        if (statusRec.pid != null) setAttr(pill, "data-pid", String(statusRec.pid));
+        row.appendChild(pill);
+      }
+    } else if (app.running) {
       const badge = elOf(doc, "span", "remoteapp-running-badge", "运行中");
       if (badge) row.appendChild(badge);
     }
@@ -973,6 +1094,19 @@ export class RemoteAppDockUI {
     if (!this.doc) return;
     if (this.containerEl) setAttr(this.containerEl, "data-device-id", this.deviceId);
     const doc = this.doc;
+
+    if (this.feedbackEl) {
+      if (this.lastAck) {
+        this.feedbackEl.hidden = false;
+        setAttr(this.feedbackEl, "data-status", this.lastAck.ok ? "ok" : "error");
+        setAttr(this.feedbackEl, "data-app-id", this.lastAck.appId);
+        this.feedbackEl.className = `remoteapp-feedback ${this.lastAck.ok ? "is-ok" : "is-error"}`;
+        this.feedbackEl.textContent = this._formatFeedbackText(this.lastAck);
+      } else {
+        this.feedbackEl.hidden = true;
+        this.feedbackEl.textContent = "";
+      }
+    }
 
     if (this.pinnedEl) {
       clearChildren(this.pinnedEl);

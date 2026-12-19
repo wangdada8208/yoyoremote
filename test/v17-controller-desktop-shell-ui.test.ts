@@ -380,4 +380,132 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
       await win.happyDOM.close();
     }
   });
+
+  it("treats not_required as non-applicable (skipped from chips) and shows All permissions granted when remaining checks are granted", async () => {
+    const mock = makeMockDesktopShell({
+      autostart: { enabled: true, platform: "linux", mechanism: "xdg-autostart", supported: true },
+      permissions: {
+        platform: "linux",
+        sessionKind: "x11",
+        screenRecording: "granted",
+        accessibility: "not_required",
+        uinput: "granted",
+        captureReady: true,
+        inputReady: true,
+        remediation: [],
+      },
+      hostdStatus: {
+        running: true,
+        reachable: true,
+        hostd: { ok: true, pid: 5150, uptimeSec: 120 },
+        url: "http://127.0.0.1:8789",
+        error: null,
+      },
+    });
+    const win = bootController({ desktopShell: mock.bridge });
+    try {
+      await waitFor(
+        () =>
+          win.__yoyoDesktopShellState?.permissions?.accessibility === "not_required" &&
+          Boolean(win.document.querySelector('#desktop-permissions-summary [data-status="healthy"]')),
+        5000,
+        10,
+        "not_required permission hydration",
+      );
+      const summary = win.document.getElementById("desktop-permissions-summary");
+      const chips = Array.from(summary.querySelectorAll(".desktop-perm-chip")) as AnyObj[];
+      assert.equal(
+        chips.some((c) => c.dataset?.permission === "accessibility"),
+        false,
+        "not_required permission is skipped from chips",
+      );
+      assert.equal(
+        chips.some((c) => c.dataset?.permission === "screenRecording" && c.classList.contains("is-ok")),
+        true,
+      );
+      assert.equal(
+        chips.some((c) => c.dataset?.permission === "uinput" && c.classList.contains("is-ok")),
+        true,
+      );
+      const healthyChip = summary.querySelector('[data-status="healthy"]');
+      assert.ok(healthyChip, "healthy chip is rendered");
+      assert.equal(healthyChip.classList.contains("is-ok"), true);
+      assert.match(healthyChip.textContent, /All permissions granted/);
+      assert.equal(win.document.getElementById("desktop-permissions-remediation").hidden, true);
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
+  it("localizes unknown permissions as 未知 and shows neutral unavailable/unconfirmed chip instead of All permissions granted on fallback/error payloads", async () => {
+    const mock = makeMockDesktopShell({
+      permissions: {
+        platform: "darwin",
+        sessionKind: "unknown",
+        screenRecording: "unknown",
+        accessibility: "unknown",
+        uinput: "unknown",
+        captureReady: false,
+        inputReady: false,
+        remediation: [],
+        error: "permission probe unavailable",
+      },
+    });
+    const win = bootController({ desktopShell: mock.bridge });
+    try {
+      await waitFor(
+        () =>
+          win.__yoyoDesktopShellState?.permissions?.error === "permission probe unavailable" &&
+          Boolean(win.document.querySelector('#desktop-permissions-summary [data-status="unavailable"]')),
+        5000,
+        10,
+        "unknown/error fallback permission hydration",
+      );
+      const summary = win.document.getElementById("desktop-permissions-summary");
+      assert.doesNotMatch(summary.textContent, /All permissions granted/);
+      const statusChip = summary.querySelector('[data-status="unavailable"]');
+      assert.ok(statusChip, "neutral unavailable chip is rendered");
+      assert.equal(statusChip.classList.contains("is-ok"), false, "fallback chip must not be green is-ok");
+      assert.match(statusChip.textContent, /暂不可用/);
+      assert.match(statusChip.textContent, /permission probe unavailable/);
+
+      const screenChip = summary.querySelector('[data-permission="screenRecording"]');
+      const accChip = summary.querySelector('[data-permission="accessibility"]');
+      const uinputChip = summary.querySelector('[data-permission="uinput"]');
+      assert.ok(screenChip && accChip && uinputChip, "unknown permission chips are rendered");
+      assert.match(screenChip.textContent, /未知/);
+      assert.match(accChip.textContent, /未知/);
+      assert.match(uinputChip.textContent, /未知/);
+
+      // Also verify unknown without error string shows neutral unconfirmed chip (never green All permissions granted)
+      mock.setPermissionsState({
+        platform: "darwin",
+        sessionKind: "unknown",
+        screenRecording: "unknown",
+        accessibility: "unknown",
+        uinput: "not_applicable",
+        captureReady: false,
+        inputReady: false,
+        remediation: [],
+      });
+      win.document.getElementById("btn-desktop-host-refresh").click();
+      await waitFor(
+        () => Boolean(win.document.querySelector('#desktop-permissions-summary [data-status="unconfirmed"]')),
+        5000,
+        10,
+        "unconfirmed unknown permission refresh",
+      );
+      const unconfirmedChip = summary.querySelector('[data-status="unconfirmed"]');
+      assert.ok(unconfirmedChip, "neutral unconfirmed chip is rendered when statuses are unknown");
+      assert.equal(unconfirmedChip.classList.contains("is-ok"), false);
+      assert.doesNotMatch(summary.textContent, /All permissions granted/);
+      assert.equal(
+        Boolean(summary.querySelector('[data-permission="uinput"]')),
+        false,
+        "not_applicable permission is skipped from chips",
+      );
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
 });

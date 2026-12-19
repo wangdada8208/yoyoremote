@@ -353,6 +353,7 @@
         <button type="button" class="drawer-tab-btn" data-drawer="assist-v8" title="访客快速协助 (v8)">🛟</button>
         <button type="button" class="drawer-tab-btn" data-drawer="keymap-v8" title="键位工作室 v2 (v8)">⌘</button>
         <button type="button" class="drawer-tab-btn" data-drawer="pro-v8" title="Pro 控制 / 任务管理 / 麦克风 / 零信任 (v8)">⚙</button>
+        <button type="button" class="drawer-tab-btn" id="btn-drawer-plugins-v8" data-drawer="plugins-v8" title="运行时插件检查器 (Plugins)">📦</button>
         <button type="button" class="drawer-tab-btn" data-drawer="p2p-v9" title="P2P / GPU 硬解 / 端到端延迟">🔗</button>
       </div>
       <div class="drawer-panel" id="drawer-monitor" hidden>
@@ -443,6 +444,10 @@
       <div class="drawer-panel drawer-pro-v8" id="drawer-pro-v8" hidden>
         <div class="drawer-title">Pro 控制 · 任务管理 · 麦克风 · 零信任 (v8)</div>
         <div id="v8-pro-controls-root"></div>
+      </div>
+      <div class="drawer-panel drawer-plugins-v8" id="drawer-plugins-v8" hidden>
+        <div class="drawer-title">运行时插件检查器 (Plugins)</div>
+        <div id="v8-plugin-inspector-root"></div>
       </div>
       <div class="drawer-panel" id="drawer-p2p-v9" hidden><div id="v9-media-p2p-root"></div></div>
     </div>
@@ -588,6 +593,7 @@
       <div class="pop-item" id="item-open-monitor">多显示器切换</div>
       <div class="pop-item" id="item-open-tunnel">端口映射</div>
       <div class="pop-item" id="item-open-keymap">键位映射工作室</div>
+      <div class="pop-item" id="item-open-plugins">运行时插件</div>
       <div class="pop-item" id="item-network-speed">网络测速</div>
       <div class="pop-divider" aria-hidden="true"></div>
       <div class="pop-item with-check" id="item-view-only" title="观看模式：只收画面，不向远端发送键鼠输入">观看模式<span class="pop-check" aria-hidden="true">✓</span></div>

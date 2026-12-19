@@ -21,6 +21,8 @@ const els = {
   loginServerUrl: $("#login-server-url"),
   loginUsername: $("#login-username"),
   loginPassword: $("#login-password"),
+  loginTotpWrap: $("#login-totp-wrap"),
+  loginTotp: $("#login-totp"),
   loginError: $("#login-error"),
   whoami: $("#whoami"),
   meAvatar: $("#me-avatar"),
@@ -326,6 +328,8 @@ function forceLogin(message) {
   try { if (state.ws) state.ws.close(); } catch {}
   state.ws = null;
   showView("login");
+  if (els.loginTotp) els.loginTotp.value = "";
+  if (els.loginTotpWrap) els.loginTotpWrap.hidden = true;
   if (els.loginError) {
     els.loginError.textContent = message || "登录失效，请重新登录";
     els.loginError.hidden = false;
@@ -421,7 +425,12 @@ async function api(path, body) {
   });
   const data = await res.json().catch(() => ({}));
   if (res.status === 429) throw new Error(rateLimitMessage(res, data));
-  if (!res.ok || data.ok === false) throw new Error(data.error || `请求失败 (${res.status})`);
+  if (!res.ok || data.ok === false) {
+    const err = new Error(data.error || `请求失败 (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -452,14 +461,32 @@ async function doLogin(register) {
     return;
   }
   try {
-    if (register) await api("/api/register", { username, password });
-    const data = await api("/api/login", { username, password });
+    if (register) {
+      if (els.loginTotp) els.loginTotp.value = "";
+      if (els.loginTotpWrap) els.loginTotpWrap.hidden = true;
+      await api("/api/register", { username, password });
+    }
+    const loginPayload = { username, password };
+    if (els.loginTotp && !els.loginTotpWrap?.hidden) {
+      const totp = els.loginTotp.value.trim();
+      if (totp) loginPayload.totp = totp;
+    }
+    const data = await api("/api/login", loginPayload);
+    if (els.loginTotp) els.loginTotp.value = "";
+    if (els.loginTotpWrap) els.loginTotpWrap.hidden = true;
     state.token = data.token;
     state.username = data.username;
     localStorage.setItem("yoyo_token", data.token);
     localStorage.setItem("yoyo_user", data.username);
     enterApp();
   } catch (err) {
+    if (err && err.data && err.data.totpRequired) {
+      if (els.loginTotpWrap) els.loginTotpWrap.hidden = false;
+      if (els.loginTotp) {
+        els.loginTotp.focus();
+        if (typeof els.loginTotp.select === "function") els.loginTotp.select();
+      }
+    }
     els.loginError.textContent = err.message;
     els.loginError.hidden = false;
   }

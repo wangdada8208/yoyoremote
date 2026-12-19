@@ -611,6 +611,37 @@ export class RelayHub {
         socket.destroy();
         return;
       }
+      const ip = this.zeroTrust.clientIp(req);
+      const hasCidrRules =
+        this.zeroTrust.cidr.getAllowlist().length > 0 ||
+        this.zeroTrust.cidr.getDenylist().length > 0;
+      if (hasCidrRules || ip !== "unknown") {
+        const cidrResult = this.zeroTrust.cidr.evaluate(ip);
+        if (!cidrResult.allowed) {
+          this.zeroTrust.auditEvent("security.cidr.denied", "-", {
+            ip: cidrResult.ip,
+            result: cidrResult.reason,
+            detail: `ws ${pathname}${cidrResult.matchedCidr ? ` matched=${cidrResult.matchedCidr}` : ""}`,
+          });
+          this.logOps("warn", "ws upgrade denied by CIDR policy", {
+            ip: cidrResult.ip,
+            pathname,
+            reason: cidrResult.reason,
+          });
+          try {
+            const body = JSON.stringify({ ok: false, error: "IP_DENIED", reason: cidrResult.reason });
+            socket.write(
+              `HTTP/1.1 403 Forbidden\r\n` +
+                `Content-Type: application/json; charset=utf-8\r\n` +
+                `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+                `Connection: close\r\n\r\n` +
+                body,
+            );
+          } catch {}
+          socket.destroy();
+          return;
+        }
+      }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         (ws as RoleSocket).__role = pathname === "/ws/agent" ? "agent" : "controller";
         (ws as RoleSocket).__socketId = Math.random().toString(36).slice(2, 10);

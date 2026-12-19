@@ -177,7 +177,7 @@ export interface HealthdConfigPayload {
 }
 
 export interface HealthdClientOptions {
-  /** Base loopback URL, e.g. `http://127.0.0.1:19876`. */
+  /** Base loopback URL, e.g. `http://127.0.0.1:19876`. Falls back to `YOYO_HEALTHD_URL || YOYO_HOSTD_URL`. */
   baseUrl?: string;
   /** Shared per-boot HMAC-SHA256 secret (never logged). */
   secret?: string | Uint8Array;
@@ -187,6 +187,30 @@ export interface HealthdClientOptions {
   peerImagePath?: string;
   /** Request timeout in ms (default 1500). */
   timeoutMs?: number;
+  /** Optional environment source for URL/secret resolution (defaults to `process.env`). */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface HealthdHeartbeatOptions {
+  /** Heartbeat interval in ms (default 2000, minimum 50). */
+  intervalMs?: number;
+  /** Optional dynamic payload builder invoked on every heartbeat tick. */
+  getPayload?: () => HealthdReportPayload;
+  /** Send an initial heartbeat immediately when starting (default true). */
+  immediate?: boolean;
+  /** Optional callback invoked with each heartbeat response. */
+  onResponse?: (res: HealthdRpcResponse) => void;
+}
+
+/**
+ * Resolve the loopback supervisor URL for `HealthdClient`:
+ * prefers `YOYO_HEALTHD_URL`, falling back to `YOYO_HOSTD_URL` when supervised
+ * by `yoyo-hostd`.
+ */
+export function resolveHealthdBaseUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = env.YOYO_HEALTHD_URL || env.YOYO_HOSTD_URL;
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed.replace(/\/+$/, "") : undefined;
 }
 
 export interface HealthdRpcResponse {
@@ -203,14 +227,72 @@ export class HealthdClient {
   private readonly peerImagePath?: string;
   private readonly timeoutMs: number;
   private currentState: HealthdRecoveryState;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTick = 0;
 
   constructor(opts: HealthdClientOptions = {}) {
-    this.baseUrl = opts.baseUrl ? opts.baseUrl.replace(/\/+$/, "") : null;
+    const env = opts.env ?? process.env;
+    const rawBaseUrl =
+      opts.baseUrl !== undefined ? opts.baseUrl.trim() : resolveHealthdBaseUrl(env);
+    const rawSecret =
+      opts.secret !== undefined
+        ? opts.secret
+        : opts.baseUrl === undefined
+          ? env.YOYO_HEALTHD_SECRET?.trim() || undefined
+          : undefined;
+    this.baseUrl = rawBaseUrl ? rawBaseUrl.replace(/\/+$/, "") : null;
     this.stateFile = opts.stateFile ?? null;
-    this.auth = opts.secret ? new HealthdRpcAuth({ secret: opts.secret }) : null;
+    this.auth = rawSecret ? new HealthdRpcAuth({ secret: rawSecret }) : null;
     this.peerImagePath = opts.peerImagePath;
     this.timeoutMs = opts.timeoutMs ?? 1500;
     this.currentState = createEmptyRecoveryState({ agentPid: process.pid });
+  }
+
+  /** True when both supervisor base URL and HMAC secret are configured. */
+  isConfigured(): boolean {
+    return Boolean(this.baseUrl && this.auth);
+  }
+
+  /** True while the periodic `/healthd/report` heartbeat timer is active. */
+  isHeartbeatRunning(): boolean {
+    return this.heartbeatTimer !== null;
+  }
+
+  /**
+   * Start periodically posting signed `/healthd/report` heartbeats to the
+   * configured supervisor (`yoyo-healthd` or `yoyo-hostd`). Returns `false`
+   * without starting a timer if URL or HMAC secret is not configured.
+   */
+  startHeartbeat(opts: HealthdHeartbeatOptions = {}): boolean {
+    if (!this.baseUrl || !this.auth) return false;
+    this.stopHeartbeat();
+    const intervalMs = Math.max(50, Math.floor(opts.intervalMs ?? 2_000));
+    const emit = (): void => {
+      const tick = ++this.heartbeatTick;
+      const dynamic = opts.getPayload ? opts.getPayload() : {};
+      void this.persistAndReport({
+        agentPid: process.pid,
+        source: "main_loop",
+        ...dynamic,
+        tick,
+      }).then((res) => {
+        opts.onResponse?.(res);
+      });
+    };
+    if (opts.immediate !== false) {
+      emit();
+    }
+    this.heartbeatTimer = setInterval(emit, intervalMs);
+    this.heartbeatTimer.unref?.();
+    return true;
+  }
+
+  /** Stop the periodic heartbeat timer cleanly (idempotent). */
+  stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 
   getState(): HealthdRecoveryState {

@@ -81,7 +81,12 @@ import { renderPrivacyCurtain } from "./privacy-renderer.ts";
 import { VirtualDisplayManager } from "./virtual-display.ts";
 import { PlatformOsController, createArgvCommandRunner, isOsExecEnabled } from "./platform-os.ts";
 import { RemoteAppRunner } from "./remoteapp-runner.ts";
-import { HealthdClient, createGracefulShutdownCoordinator, defaultHealthdStateFile } from "./healthd.ts";
+import {
+  HealthdClient,
+  createGracefulShutdownCoordinator,
+  defaultHealthdStateFile,
+  type HealthdReportPayload,
+} from "./healthd.ts";
 import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
 import {
   buildControlledAbilityMap,
@@ -1239,8 +1244,8 @@ let v9FecAdaptiveK = true;
 
 /** v9 native input bridge: dry-run unless `--native-io` / YOYO_NATIVE_IO=1. */
 const v9NativeInput = new NativeInputBridge({ dryRun: !NATIVE_IO_ENABLED });
-/** v9 native audio bridge: dry-run; display bridge gated on isOsExecEnabled(). */
-const v9NativeAudio = new NativeAudioBridge({ dryRun: true });
+/** v9 native audio and display bridges: gated on isOsExecEnabled(). */
+const v9NativeAudio = new NativeAudioBridge({ dryRun: !isOsExecEnabled() });
 const v9NativeDisplay = new NativeDisplayBridge({ dryRun: !isOsExecEnabled() });
 
 /** v9 native capture manager: detected lazily (see ensureV9CaptureDetected). */
@@ -1374,12 +1379,13 @@ function v11ScheduleFpsFlush(): void {
 /** Live-power gate: power actions stay dry-run unless explicitly enabled. */
 const V11_ALLOW_LIVE_POWER = process.env.YOYO_ALLOW_LIVE_POWER === "1";
 
+const healthdUrl = process.env.YOYO_HEALTHD_URL || process.env.YOYO_HOSTD_URL;
 const healthdClient = new HealthdClient({
-  baseUrl: process.env.YOYO_HEALTHD_URL,
+  baseUrl: healthdUrl,
   secret: process.env.YOYO_HEALTHD_SECRET,
   stateFile:
     process.env.YOYO_HEALTHD_STATE_FILE ||
-    (isOsExecEnabled() || process.env.YOYO_HEALTHD_URL ? defaultHealthdStateFile() : undefined),
+    (isOsExecEnabled() || healthdUrl ? defaultHealthdStateFile() : undefined),
 });
 
 function v11RoomIdOf(msg: Record<string, unknown>): string {
@@ -6428,6 +6434,7 @@ function startSession(roomId: string, quality: Quality) {
   };
   healthTelemetry?.setRoomId(roomId);
   healthTelemetry?.recordHeartbeat();
+  void healthdClient.persistAndReport(buildHealthdReportPayload("lifecycle", { roomId }));
   try {
     v9EnsureCaptureDetected();
   } catch {
@@ -6630,7 +6637,19 @@ function stopSession(reason: string) {
   // v11: stop QoS timer, release held keys/touch, exit privacy curtain,
   // restore display topology, unmute host audio, close parallel transfers
   // (zero leaked timers/handles/state into the next session).
+  const hadV11 = v11 !== null;
   v11TeardownSessionEngines(reason);
+  if (!hadV11) {
+    void healthdClient.persistAndReport({
+      agentPid: process.pid,
+      roomId: null,
+      source: "lifecycle",
+      privacyActive: false,
+      privacyMode: "off",
+      hostMuted: false,
+      preConnectSnapshot: null,
+    });
+  }
   // v8: drop room-scoped engine state (cursor cache, FEC grouping, mux
   // windows). Persistent v1 PTY sessions stay detached/alive as before;
   // v8 mux panes are session-scoped and closed with the room.
@@ -7070,6 +7089,14 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
         lastPrivacyCurtain = null;
         osController.restoreHostAudio();
       }
+      void healthdClient.persistAndReport(
+        buildHealthdReportPayload("lifecycle", {
+          roomId: session.id,
+          privacyActive: command.on,
+          privacyMode: command.on ? "normal" : "off",
+          hostMuted: command.on ? Boolean(osController.hostMutedBySession) : false,
+        }),
+      );
       console.log(`[agent] privacy screen ${command.on ? "on" : "off"} (curtain=${lastPrivacyCurtain ? lastPrivacyCurtain.byteLength : 0}B)`);
       ack(true);
       break;
@@ -7107,6 +7134,44 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
 // ---------------------------------------------------------------------------
 // Heartbeat + stats
 // ---------------------------------------------------------------------------
+
+const HEALTHD_HEARTBEAT_MS = (() => {
+  const raw = Number(process.env.YOYO_HEALTHD_HEARTBEAT_MS);
+  return Number.isFinite(raw) && raw >= 100 ? Math.floor(raw) : 2_000;
+})();
+
+function buildHealthdReportPayload(
+  source: "main_loop" | "streamer" | "lifecycle",
+  extra: Partial<HealthdReportPayload> = {},
+): HealthdReportPayload {
+  const v11Privacy = v11?.privacy.getState();
+  const privacyActive = Boolean(
+    session?.privacyScreen || privacyConfig.enabled || v11Privacy?.active,
+  );
+  const privacyMode: PrivacyType = v11Privacy?.active
+    ? v11Privacy.effectiveType
+    : privacyActive
+      ? "normal"
+      : "off";
+  return {
+    agentPid: process.pid,
+    roomId: session?.id ?? v11?.roomId ?? null,
+    source,
+    ...(session ? { frameSeq: session.seq } : {}),
+    privacyActive,
+    privacyMode,
+    hostMuted: Boolean(
+      osController.hostMutedBySession || (privacyActive && privacyConfig.muteHostAudio),
+    ),
+    preConnectSnapshot: v11?.topology.getSnapshot() ?? null,
+    ...extra,
+  };
+}
+
+healthdClient.startHeartbeat({
+  intervalMs: HEALTHD_HEARTBEAT_MS,
+  getPayload: () => buildHealthdReportPayload("main_loop"),
+});
 
 setInterval(() => {
   send({ v: PROTOCOL_VERSION, type: "heartbeat" });
@@ -7188,6 +7253,7 @@ let shutdownPromise: Promise<void> | null = null;
 function shutdownAgent(): Promise<void> {
   if (shutdownPromise) return shutdownPromise;
   shuttingDown = true;
+  healthdClient.stopHeartbeat();
   if (reconnectTimer) clearTimeout(reconnectTimer);
   releaseAllHeldInput("shutdown");
   stopSession("shutdown");

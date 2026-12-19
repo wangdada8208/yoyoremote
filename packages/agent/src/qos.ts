@@ -24,6 +24,19 @@ export interface QosSample {
   lossRate?: number;
   fps?: number;
   bytesSent?: number;
+  packetsLost?: number;
+  packetsReceived?: number;
+  totalPackets?: number;
+}
+
+export interface QosIntervalSnapshot {
+  sentBps: number;
+  packetsLost: number;
+  packetsReceived: number;
+  totalPackets: number;
+  rttMs: number;
+  lossRate: number;
+  elapsedMs: number;
 }
 
 export interface QosReport {
@@ -34,6 +47,10 @@ export interface QosReport {
   lossRate: number;
   fps: number;
   bytesSent: number;
+  sentBps: number;
+  packetsLost: number;
+  packetsReceived: number;
+  totalPackets: number;
   uptimeMs: number;
   /** EWMA-smoothed values actually used for classification */
   smoothed: { encodeMs: number; rttMs: number; decodeMs: number; lossRate: number };
@@ -49,6 +66,15 @@ export class QosEngine {
   private lossWindow: number[] = [];
   private fpsWindow: number[] = [];
   private bytesSent = 0;
+  private intervalBytesSent = 0;
+  private intervalPacketsLost = 0;
+  private intervalPacketsReceived = 0;
+  private intervalTotalPackets = 0;
+  private lastIntervalAt = Date.now();
+  private lastSentBps = 0;
+  private lastIntervalPacketsLost = 0;
+  private lastIntervalPacketsReceived = 0;
+  private lastIntervalTotalPackets = 0;
   private startedAt = Date.now();
   private lastEmitAt = 0;
   private lastReason: DelayReason = "healthy";
@@ -60,23 +86,101 @@ export class QosEngine {
     if (typeof sample.decodeMs === "number") push(this.decodeWindow, sample.decodeMs);
     if (typeof sample.lossRate === "number") push(this.lossWindow, sample.lossRate);
     if (typeof sample.fps === "number") push(this.fpsWindow, sample.fps);
-    if (typeof sample.bytesSent === "number") this.bytesSent += sample.bytesSent;
+    if (typeof sample.bytesSent === "number" && Number.isFinite(sample.bytesSent) && sample.bytesSent > 0) {
+      this.bytesSent += sample.bytesSent;
+      this.intervalBytesSent += sample.bytesSent;
+    }
+    const hasExplicitCounts =
+      (typeof sample.packetsLost === "number" && Number.isFinite(sample.packetsLost)) ||
+      (typeof sample.packetsReceived === "number" && Number.isFinite(sample.packetsReceived)) ||
+      (typeof sample.totalPackets === "number" && Number.isFinite(sample.totalPackets));
+    if (hasExplicitCounts) {
+      const lost = typeof sample.packetsLost === "number" && Number.isFinite(sample.packetsLost) && sample.packetsLost >= 0
+        ? Math.round(sample.packetsLost)
+        : 0;
+      const total = typeof sample.totalPackets === "number" && Number.isFinite(sample.totalPackets) && sample.totalPackets >= 0
+        ? Math.round(sample.totalPackets)
+        : typeof sample.packetsReceived === "number" && Number.isFinite(sample.packetsReceived) && sample.packetsReceived >= 0
+          ? Math.round(sample.packetsReceived) + lost
+          : lost;
+      const received = typeof sample.packetsReceived === "number" && Number.isFinite(sample.packetsReceived) && sample.packetsReceived >= 0
+        ? Math.round(sample.packetsReceived)
+        : Math.max(0, total - lost);
+      this.intervalPacketsLost += lost;
+      this.intervalPacketsReceived += received;
+      this.intervalTotalPackets += Math.max(total, lost + received);
+    } else if (typeof sample.lossRate === "number" && Number.isFinite(sample.lossRate) && sample.lossRate >= 0) {
+      // Fallback for legacy controllers that only send lossRate + fps (500ms cadence).
+      const estTotal = typeof sample.fps === "number" && Number.isFinite(sample.fps) && sample.fps > 0
+        ? Math.max(1, Math.round(sample.fps * 0.5))
+        : 10;
+      const estLost = Math.min(estTotal, Math.round(estTotal * Math.min(1, sample.lossRate)));
+      const estRecv = Math.max(0, estTotal - estLost);
+      this.intervalPacketsLost += estLost;
+      this.intervalPacketsReceived += estRecv;
+      this.intervalTotalPackets += estTotal;
+    }
   }
 
   /** Mark bytes written to the socket (for bytesSent tracking). */
   recordBytes(n: number): void {
+    if (!Number.isFinite(n) || n <= 0) return;
     this.bytesSent += n;
+    this.intervalBytesSent += n;
   }
 
-  reset(): void {
+  reset(now = Date.now()): void {
     this.encodeWindow = [];
     this.rttWindow = [];
     this.decodeWindow = [];
     this.lossWindow = [];
     this.fpsWindow = [];
     this.bytesSent = 0;
-    this.startedAt = Date.now();
+    this.intervalBytesSent = 0;
+    this.intervalPacketsLost = 0;
+    this.intervalPacketsReceived = 0;
+    this.intervalTotalPackets = 0;
+    this.lastIntervalAt = now;
+    this.lastSentBps = 0;
+    this.lastIntervalPacketsLost = 0;
+    this.lastIntervalPacketsReceived = 0;
+    this.lastIntervalTotalPackets = 0;
+    this.startedAt = now;
     this.lastReason = "healthy";
+  }
+
+  /**
+   * Compute interval sentBps and packet loss/received counts since the previous
+   * consumeInterval() call (or reset()), then reset the interval accumulators.
+   */
+  consumeInterval(now = Date.now()): QosIntervalSnapshot {
+    const elapsedMs = Math.max(1, now - this.lastIntervalAt);
+    const sentBps = Math.round((this.intervalBytesSent * 8 * 1000) / elapsedMs);
+    const packetsLost = this.intervalPacketsLost;
+    const packetsReceived = this.intervalPacketsReceived;
+    const totalPackets = Math.max(this.intervalTotalPackets, packetsLost + packetsReceived);
+    const rttMs = ewma(this.rttWindow);
+    const lossRate = totalPackets > 0 ? Math.min(1, Math.max(0, packetsLost / totalPackets)) : ewma(this.lossWindow);
+
+    this.lastSentBps = sentBps;
+    this.lastIntervalPacketsLost = packetsLost;
+    this.lastIntervalPacketsReceived = packetsReceived;
+    this.lastIntervalTotalPackets = totalPackets;
+    this.intervalBytesSent = 0;
+    this.intervalPacketsLost = 0;
+    this.intervalPacketsReceived = 0;
+    this.intervalTotalPackets = 0;
+    this.lastIntervalAt = now;
+
+    return {
+      sentBps,
+      packetsLost,
+      packetsReceived,
+      totalPackets,
+      rttMs,
+      lossRate,
+      elapsedMs,
+    };
   }
 
   /** Should we emit a report this tick? (2s cadence.) */
@@ -86,7 +190,7 @@ export class QosEngine {
     return true;
   }
 
-  /** Classify + build a report. */
+  /** Classify + build a report (non-destructive). */
   report(now = Date.now()): QosReport {
     const encodeMs = ewma(this.encodeWindow);
     const rttMs = ewma(this.rttWindow);
@@ -95,6 +199,17 @@ export class QosEngine {
     const fps = avg(this.fpsWindow);
     const reason = classify(encodeMs, rttMs, decodeMs, lossRate);
     this.lastReason = reason;
+    const elapsedMs = now - this.lastIntervalAt;
+    const sentBps =
+      elapsedMs >= 50 && this.intervalBytesSent > 0
+        ? Math.round((this.intervalBytesSent * 8 * 1000) / elapsedMs)
+        : this.lastSentBps;
+    const hasCurrentCounts = this.intervalTotalPackets > 0 || this.intervalPacketsLost > 0 || this.intervalPacketsReceived > 0;
+    const packetsLost = hasCurrentCounts ? this.intervalPacketsLost : this.lastIntervalPacketsLost;
+    const packetsReceived = hasCurrentCounts ? this.intervalPacketsReceived : this.lastIntervalPacketsReceived;
+    const totalPackets = hasCurrentCounts
+      ? Math.max(this.intervalTotalPackets, packetsLost + packetsReceived)
+      : this.lastIntervalTotalPackets;
     return {
       delayReason: reason,
       encodeMs,
@@ -103,6 +218,10 @@ export class QosEngine {
       lossRate,
       fps,
       bytesSent: this.bytesSent,
+      sentBps,
+      packetsLost,
+      packetsReceived,
+      totalPackets,
       uptimeMs: now - this.startedAt,
       smoothed: { encodeMs, rttMs, decodeMs, lossRate },
     };

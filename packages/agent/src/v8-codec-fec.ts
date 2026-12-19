@@ -1587,7 +1587,7 @@ export class XorFecEngine {
   /** Serialise a repair onto the wire as a `MEDIA_FEEDBACK` FEC_REPAIR frame. */
   encodeRepairFrame(
     repair: FecRepair,
-    input: { seq: number; timestampMs: number; roomId: string },
+    input: { seq: number; timestampMs: number; roomId: string; extra?: number },
   ): Buffer {
     const blob = Buffer.allocUnsafe(4 + repair.lengths.length * 4 + repair.parity.length);
     blob.writeUInt32BE(repair.maxLen >>> 0, 0);
@@ -1599,6 +1599,7 @@ export class XorFecEngine {
       timestampMs: input.timestampMs,
       roomId: input.roomId,
       kind: MediaFeedbackKind.FEC_REPAIR,
+      extra: input.extra,
       baseSeq: repair.baseSeq,
       groupSize: repair.groupSize,
       repairIdx: repair.repairIdx,

@@ -106,9 +106,9 @@ const KEYFRAME_FLAG = 1 << 0; // FrameFlags.KEYFRAME, header u16 @6 bit0
 const ROOM_ID_HASH_OFFSET = 16;
 const PAYLOAD_LEN_OFFSET = 28;
 
-const DEFAULT_SOFT_WATER = 192 * 1024;
-const DEFAULT_HARD_WATER = 768 * 1024;
-const DEFAULT_EVICT_STREAK = 3;
+const DEFAULT_SOFT_WATER = 256 * 1024;
+const DEFAULT_HARD_WATER = 1024 * 1024;
+const DEFAULT_EVICT_STREAK = 15;
 /** Controls at or below this size always bypass the watermarks. */
 const SMALL_CONTROL_MAX_BYTES = 64 * 1024;
 const DEFAULT_MAX_CONTROL_BYTES = 1024 * 1024;

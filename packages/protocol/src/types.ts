@@ -285,6 +285,8 @@ export interface MediaFeedback {
   roomId: string;
   rttMs: number;
   lossRate: number;
+  lostPackets?: number;
+  totalPackets?: number;
   decodeMs: number;
   fps: number;
   targetFps?: number;

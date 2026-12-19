@@ -24,8 +24,14 @@
  * etc. can also lock input via `setLocked`). The agent core enforces
  * view_only before events even reach here, and this is the second gate.
  */
-import type { InputEvent } from "@yoyoremote/protocol";
+import type { InputEvent, InputShortcutKind, KeyEvent } from "@yoyoremote/protocol";
 import type { CaptureAdapter, RemoteState } from "./capture.ts";
+import {
+  createArgvCommandRunner,
+  isOsExecEnabled,
+  type CommandRunner,
+  type CommandSpec,
+} from "./platform-os.ts";
 
 export interface NativePenInput {
   x: number;
@@ -1145,3 +1151,321 @@ export function createInput(kindArg?: string, opts?: CreateInputOptions): InputA
   }
   return new SyntheticInput();
 }
+
+// ---------------------------------------------------------------------------
+// System Shortcut Dispatcher (ctrl_alt_del, lock, alt_tab, win_d, task_mgr)
+// ---------------------------------------------------------------------------
+
+export type ShortcutPlatform = "win32" | "darwin" | "linux";
+
+export interface SystemShortcutDeps {
+  /** Active input adapter for key-chord injection and Win32 SendSAS. */
+  input: InputAdapter;
+  /** Target platform override (defaults to process.platform). */
+  platform?: NodeJS.Platform | string;
+  /** Gate for OS lock command execution (defaults to isOsExecEnabled()). */
+  osExecEnabled?: boolean;
+  /** Injectable command runner for OS commands (defaults to createArgvCommandRunner()). */
+  runCommand?: CommandRunner;
+  /** Optional elevated host service SendSAS hook (defaults to input.sendSas?.()). */
+  sendSas?: () => boolean;
+  /** Hard view-only gate: refuses all shortcuts when true. */
+  viewOnly?: boolean;
+  /** Optional logger callback. */
+  log?: (msg: string) => void;
+}
+
+export interface SystemShortcutResult {
+  ok: boolean;
+  shortcut: InputShortcutKind | string;
+  platform: ShortcutPlatform;
+  method: "key_chord" | "os_command" | "send_sas" | "dry_run" | "unsupported" | "blocked";
+  dryRun: boolean;
+  message: string;
+  /** Ordered key codes pressed when method === "key_chord". */
+  chord?: string[];
+  /** Command spec executed or planned when method === "os_command" | "dry_run". */
+  command?: CommandSpec;
+}
+
+interface ChordKeySpec {
+  code: string;
+  key: string;
+  mod?: keyof KeyEvent["modifiers"];
+}
+
+function normalizeShortcutPlatform(platform?: string): ShortcutPlatform {
+  const p = String(platform ?? process.platform).toLowerCase();
+  if (p === "win32" || p === "windows" || p.startsWith("win")) return "win32";
+  if (p === "darwin" || p === "macos" || p === "mac" || p === "osx") return "darwin";
+  return "linux";
+}
+
+function buildChordSpecs(
+  shortcut: "alt_tab" | "win_d" | "task_mgr",
+  platform: ShortcutPlatform,
+): ChordKeySpec[] {
+  if (shortcut === "alt_tab") {
+    return platform === "darwin"
+      ? [
+          { code: "MetaLeft", key: "Meta", mod: "meta" },
+          { code: "Tab", key: "Tab" },
+        ]
+      : [
+          { code: "AltLeft", key: "Alt", mod: "alt" },
+          { code: "Tab", key: "Tab" },
+        ];
+  }
+  if (shortcut === "win_d") {
+    return platform === "darwin"
+      ? [{ code: "F11", key: "F11" }]
+      : [
+          { code: "MetaLeft", key: "Meta", mod: "meta" },
+          { code: "KeyD", key: "d" },
+        ];
+  }
+  // task_mgr
+  return platform === "darwin"
+    ? [
+        { code: "MetaLeft", key: "Meta", mod: "meta" },
+        { code: "AltLeft", key: "Alt", mod: "alt" },
+        { code: "Escape", key: "Escape" },
+      ]
+    : [
+        { code: "ControlLeft", key: "Control", mod: "ctrl" },
+        { code: "ShiftLeft", key: "Shift", mod: "shift" },
+        { code: "Escape", key: "Escape" },
+      ];
+}
+
+function emitKeyChord(input: InputAdapter, keys: ChordKeySpec[]): boolean {
+  const mods: KeyEvent["modifiers"] = { ctrl: false, shift: false, alt: false, meta: false };
+  const pressed: ChordKeySpec[] = [];
+  let allOk = true;
+
+  for (const k of keys) {
+    if (k.mod) mods[k.mod] = true;
+    const ok = input.apply({
+      kind: "key.down",
+      code: k.code,
+      key: k.key,
+      modifiers: { ...mods },
+    });
+    if (!ok) {
+      allOk = false;
+      break;
+    }
+    pressed.push(k);
+  }
+
+  // Always release any pressed keys in reverse order so modifiers never stick.
+  for (let i = pressed.length - 1; i >= 0; i--) {
+    const k = pressed[i];
+    if (k.mod) mods[k.mod] = false;
+    const upOk = input.apply({
+      kind: "key.up",
+      code: k.code,
+      key: k.key,
+      modifiers: { ...mods },
+    });
+    if (!upOk) allOk = false;
+  }
+
+  return allOk && pressed.length === keys.length;
+}
+
+const MACOS_CGSESSION_PATH =
+  "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
+
+function buildShortcutLockSpecs(platform: ShortcutPlatform): CommandSpec[] {
+  if (platform === "win32") {
+    return [
+      {
+        cmd: "rundll32.exe",
+        args: ["user32.dll,LockWorkStation"],
+        description: "Lock Windows workstation via LockWorkStation",
+      },
+    ];
+  }
+  if (platform === "darwin") {
+    return [
+      {
+        cmd: MACOS_CGSESSION_PATH,
+        args: ["-suspend"],
+        description: "Suspend macOS user session (CGSession -suspend)",
+      },
+      {
+        cmd: "pmset",
+        args: ["displaysleepnow"],
+        description: "Lock macOS display immediately (pmset displaysleepnow)",
+      },
+    ];
+  }
+  return [
+    {
+      cmd: "loginctl",
+      args: ["lock-session"],
+      description: "Lock Linux graphical session (loginctl lock-session)",
+    },
+  ];
+}
+
+/**
+ * Execute a remote system shortcut (`ctrl_alt_del`, `lock`, `alt_tab`, `win_d`,
+ * `task_mgr`) across Windows, macOS, and Linux.
+ *
+ * - Key-chord shortcuts (`alt_tab`, `win_d`, `task_mgr`) dispatch platform-
+ *   appropriate key press/release sequences through `deps.input`.
+ * - `lock` invokes the OS lock command gated by `isOsExecEnabled()`, returning
+ *   an honest dry-run status when OS execution is disabled.
+ * - `ctrl_alt_del` invokes Windows `SendSAS` when elevated/available, or
+ *   returns an honest error without faking success or synthesizing raw keys.
+ */
+export function executeSystemShortcut(
+  shortcut: InputShortcutKind | string,
+  deps: SystemShortcutDeps,
+): SystemShortcutResult {
+  const platform = normalizeShortcutPlatform(deps.platform);
+  const logFn = deps.log;
+
+  if (deps.viewOnly) {
+    const res: SystemShortcutResult = {
+      ok: false,
+      shortcut,
+      platform,
+      method: "blocked",
+      dryRun: false,
+      message: `shortcut ${shortcut} blocked in view-only mode`,
+    };
+    logFn?.(`[shortcut] ${res.message}`);
+    return res;
+  }
+
+  if (shortcut === "alt_tab" || shortcut === "win_d" || shortcut === "task_mgr") {
+    const keys = buildChordSpecs(shortcut, platform);
+    const chord = keys.map((k) => k.code);
+    const applied = emitKeyChord(deps.input, keys);
+    const res: SystemShortcutResult = {
+      ok: applied,
+      shortcut,
+      platform,
+      method: "key_chord",
+      dryRun: false,
+      chord,
+      message: applied
+        ? `dispatched ${shortcut} chord (${chord.join("+")}) on ${platform}`
+        : `failed to inject ${shortcut} chord (${chord.join("+")}) on ${platform}`,
+    };
+    logFn?.(`[shortcut] ${res.message}`);
+    return res;
+  }
+
+  if (shortcut === "lock") {
+    const specs = buildShortcutLockSpecs(platform);
+    const primarySpec = specs[0];
+    const osExecEnabled = deps.osExecEnabled ?? isOsExecEnabled();
+    if (!osExecEnabled) {
+      const res: SystemShortcutResult = {
+        ok: false,
+        shortcut,
+        platform,
+        method: "dry_run",
+        dryRun: true,
+        command: primarySpec,
+        message: `dry-run: OS exec disabled (set YOYO_OS_EXEC=1 to run ${primarySpec.cmd} ${primarySpec.args.join(" ")})`,
+      };
+      logFn?.(`[shortcut] ${res.message}`);
+      return res;
+    }
+
+    const runner = deps.runCommand ?? createArgvCommandRunner();
+    let lastErr = "";
+    let lastSpec = primarySpec;
+    for (const spec of specs) {
+      lastSpec = spec;
+      try {
+        const out = runner(spec);
+        if (out.ok) {
+          const res: SystemShortcutResult = {
+            ok: true,
+            shortcut,
+            platform,
+            method: "os_command",
+            dryRun: false,
+            command: spec,
+            message: `executed lock command (${spec.cmd} ${spec.args.join(" ")}) on ${platform}`,
+          };
+          logFn?.(`[shortcut] ${res.message}`);
+          return res;
+        }
+        lastErr = out.stderr || `exit ${out.exitCode ?? 1}`;
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    const res: SystemShortcutResult = {
+      ok: false,
+      shortcut,
+      platform,
+      method: "os_command",
+      dryRun: false,
+      command: lastSpec,
+      message: `lock command failed (${lastSpec.cmd} ${lastSpec.args.join(" ")}): ${lastErr}`,
+    };
+    logFn?.(`[shortcut] ${res.message}`);
+    return res;
+  }
+
+  if (shortcut === "ctrl_alt_del") {
+    if (platform !== "win32") {
+      const res: SystemShortcutResult = {
+        ok: false,
+        shortcut,
+        platform,
+        method: "unsupported",
+        dryRun: false,
+        message: `ctrl_alt_del (Windows SAS) is not supported on ${platform}; use lock or task_mgr instead`,
+      };
+      logFn?.(`[shortcut] ${res.message}`);
+      return res;
+    }
+    let sasOk = false;
+    try {
+      sasOk = deps.sendSas ? deps.sendSas() === true : deps.input.sendSas?.() === true;
+    } catch {
+      sasOk = false;
+    }
+    const res: SystemShortcutResult = sasOk
+      ? {
+          ok: true,
+          shortcut,
+          platform,
+          method: "send_sas",
+          dryRun: false,
+          message: "dispatched Windows SAS (Ctrl+Alt+Del) via SendSAS",
+        }
+      : {
+          ok: false,
+          shortcut,
+          platform,
+          method: "unsupported",
+          dryRun: false,
+          message: "Windows SendSAS unavailable (requires elevated host service / native Win32 addon)",
+        };
+    logFn?.(`[shortcut] ${res.message}`);
+    return res;
+  }
+
+  const res: SystemShortcutResult = {
+    ok: false,
+    shortcut,
+    platform,
+    method: "unsupported",
+    dryRun: false,
+    message: `unknown system shortcut: ${String(shortcut)}`,
+  };
+  logFn?.(`[shortcut] ${res.message}`);
+  return res;
+}
+

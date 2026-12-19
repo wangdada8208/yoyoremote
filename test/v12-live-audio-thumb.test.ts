@@ -42,6 +42,8 @@ import {
 import { isFfmpegAvailable, isRealOpusNativeAvailable } from "../packages/agent/src/v10-real-audio.ts";
 import {
   DeviceThumbnailPublisher,
+  IdleThumbnailScheduler,
+  isCapturePermissionError,
   encodePngRgba,
   encodeBmpRgba,
   crc32,
@@ -745,5 +747,83 @@ describe("DoctorBundleExporter — sanitized diagnostics + secret scrubbing", ()
     assert.equal(bundle.recentLogs.length, 10);
     assert.equal(bundle.recentLogs[0], "line-240");
     assert.equal(bundle.recentLogs[9], "line-249");
+  });
+});
+
+describe("IdleThumbnailScheduler — idle device-wall previews", () => {
+  it("publishes while connected & idle, pauses during active session or privacy curtain", () => {
+    let connected = false;
+    let activeSession = false;
+    let privacyOn = false;
+    let publishedCount = 0;
+    const frame = makeRgbaFrame(320, 180, 9);
+
+    const sched = new IdleThumbnailScheduler({
+      intervalMs: 1000,
+      isConnected: () => connected,
+      hasActiveSession: () => activeSession,
+      isPrivacyCurtainActive: () => privacyOn,
+      captureFrame: () => ({ rgba: frame, width: 320, height: 180 }),
+      publish: () => { publishedCount++; },
+    });
+
+    assert.equal(sched.tick().skippedReason, "not_connected");
+    connected = true;
+    const ok = sched.tick();
+    assert.equal(ok.published, true);
+    assert.equal(publishedCount, 1);
+
+    activeSession = true;
+    assert.equal(sched.tick().skippedReason, "active_session");
+    assert.equal(publishedCount, 1);
+
+    activeSession = false;
+    privacyOn = true;
+    assert.equal(sched.tick().skippedReason, "privacy_curtain");
+    assert.equal(publishedCount, 1);
+
+    privacyOn = false;
+    assert.equal(sched.tick().published, true);
+    assert.equal(publishedCount, 2);
+  });
+
+  it("cleanly skips without crashing when OS screen capture permission is denied", () => {
+    let captureCalls = 0;
+    const logs: string[] = [];
+    const sched = new IdleThumbnailScheduler({
+      intervalMs: 1000,
+      isConnected: () => true,
+      hasActiveSession: () => false,
+      isPrivacyCurtainActive: () => false,
+      captureFrame: () => {
+        captureCalls++;
+        throw new Error("macOS Screen Recording permission denied (kCGErrorNotPermitted)");
+      },
+      publish: () => { throw new Error("should not publish"); },
+      onLog: (m) => logs.push(m),
+    });
+
+    assert.equal(isCapturePermissionError(new Error("Wayland portal cancelled / permission denied")), true);
+    assert.equal(isCapturePermissionError(Object.assign(new Error("fail"), { code: "EACCES" })), true);
+
+    const first = sched.tick();
+    assert.equal(first.published, false);
+    assert.equal(first.skippedReason, "permission_denied");
+    assert.equal(sched.isPermissionDenied, true);
+    assert.equal(logs.length, 1);
+
+    const second = sched.tick();
+    assert.equal(second.attempted, false);
+    assert.equal(second.skippedReason, "permission_denied");
+    assert.equal(captureCalls, 1);
+    assert.equal(logs.length, 1);
+  });
+
+  it("agent index.ts wires IdleThumbnailScheduler on auth.ok, close, and shutdown", () => {
+    const agentSrc = readFileSync(new URL("../packages/agent/src/index.ts", import.meta.url), "utf8");
+    assert.ok(agentSrc.includes("new IdleThumbnailScheduler("));
+    assert.ok(agentSrc.includes("v12IdleThumbnails.start(true)"));
+    assert.ok(agentSrc.includes("v12IdleThumbnails.stop()"));
+    assert.ok(agentSrc.includes("v12MaybePublishThumbnail(rgba, width, height)"));
   });
 });

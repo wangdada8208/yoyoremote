@@ -366,6 +366,67 @@ describe("MultiMonitorPopoutManagerV11 popouts + BroadcastChannel", () => {
     assert.equal(mgr.getPopout("s1"), null);
     assert.ok(mgr.getPopout("s2"));
   });
+
+  it("browser mode passes a valid popout viewer URL instead of empty string", () => {
+    const winObj = makeEl("window");
+    winObj.location = { href: "http://127.0.0.1:8787/" };
+    const { mgr, opens } = makeManager({ windowObj: winObj });
+    mgr.setScreens(SCREENS);
+    const res = mgr.popoutMonitor("s2");
+    assert.equal(res.ok, true);
+    assert.equal(opens.length, 1);
+    assert.ok(opens[0].url && opens[0].url !== "" && opens[0].url !== "about:blank", `non-blank url: ${opens[0].url}`);
+    const parsed = new URL(opens[0].url);
+    assert.equal(parsed.searchParams.get("popout"), "1");
+    assert.equal(parsed.searchParams.get("screenId"), "s2");
+    assert.equal(parsed.searchParams.get("roomId"), "room-1");
+  });
+
+  it("Electron desktopShell mode uses openMonitorPopout/closeMonitorPopout and cleans up on native close", async () => {
+    const openCalls: AnyObj[] = [];
+    const closeCalls: AnyObj[] = [];
+    let closedCb: ((info: AnyObj) => void) | null = null;
+    const desktopShell = {
+      openMonitorPopout: async (payload: AnyObj) => {
+        openCalls.push(payload);
+        return { ok: true, display: { id: "2" }, popoutUrl: "http://127.0.0.1:8787/?popout=1&displayId=2&screenId=s2" };
+      },
+      closeMonitorPopout: async (payload: AnyObj) => {
+        closeCalls.push(payload);
+        return { ok: true, closed: true };
+      },
+      onMonitorPopoutClosed: (cb: (info: AnyObj) => void) => {
+        closedCb = cb;
+        return () => { closedCb = null; };
+      },
+    };
+    const { mgr, opens, events } = makeManager({ desktopShell });
+    mgr.setScreens(SCREENS);
+    const res = mgr.popoutMonitor("s2", { displayId: "2" });
+    assert.equal(res.ok, true);
+    assert.equal(res.native, true);
+    assert.equal(opens.length, 0, "window.open must not be called in Electron mode");
+    assert.equal(openCalls.length, 1);
+    assert.equal(openCalls[0].displayId, "2");
+    assert.equal(openCalls[0].screenId, "s2");
+    assert.equal(openCalls[0].roomId, "room-1");
+    await Promise.resolve();
+
+    // Explicit close calls closeMonitorPopout
+    assert.equal(mgr.closePopout("s2"), true);
+    assert.equal(closeCalls.length, 1);
+    assert.equal(closeCalls[0].displayId, "2");
+    assert.equal(mgr.getPopout("s2"), null);
+
+    // Native window close event from main process cleans up renderer popout state
+    mgr.popoutMonitor("s1", { displayId: "1" });
+    assert.ok(mgr.getPopout("s1"));
+    closedCb?.({ displayId: "1", screenId: "s1", roomId: "room-1" });
+    assert.equal(mgr.getPopout("s1"), null);
+    assert.ok(events.some((e: AnyObj) => e.type === "popout.closed" && e.screenId === "s1" && e.native === true));
+    mgr.teardown();
+    assert.equal(closedCb, null, "unsubscribed on teardown");
+  });
 });
 
 describe("MultiMonitorPopoutManagerV11 single-window capture", () => {

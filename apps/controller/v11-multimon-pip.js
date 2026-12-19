@@ -355,6 +355,11 @@
     this.isSecondary = options.isSecondary === true || options.role === "secondary" || options.secondary === true;
     this.role = this.isSecondary ? "secondary" : (typeof options.role === "string" ? options.role : "primary");
     this.popoutUrl = typeof options.popoutUrl === "string" ? options.popoutUrl : "";
+    this._desktopShell = options.desktopShell
+      || (this._windowObj && this._windowObj.yoyoDesktopShell)
+      || lookupGlobal("yoyoDesktopShell")
+      || null;
+    this._unsubDesktopPopoutClosed = null;
 
     this.screens = [];
     this._byId = new Map();
@@ -387,7 +392,57 @@
     };
     if (this._channelFactory) this._openChannel();
     this._attachCloseCleanup();
+    this._attachDesktopShellListeners();
   }
+
+  MultiMonitorPopoutManagerV11.prototype._attachDesktopShellListeners = function () {
+    var shell = this._desktopShell;
+    if (!shell || typeof shell.onMonitorPopoutClosed !== "function" || this._unsubDesktopPopoutClosed) return false;
+    var self = this;
+    try {
+      this._unsubDesktopPopoutClosed = shell.onMonitorPopoutClosed(function (info) {
+        if (!info || typeof info !== "object") return;
+        var targetKey = null;
+        if (info.screenId && self._popouts.has(String(info.screenId))) {
+          targetKey = String(info.screenId);
+        } else if (info.displayId) {
+          self._popouts.forEach(function (p, k) {
+            if (!targetKey && p && String(p.displayId) === String(info.displayId)) targetKey = k;
+          });
+        }
+        if (!targetKey) return;
+        var popout = self._popouts.get(targetKey);
+        self._popouts.delete(targetKey);
+        self.popoutsClosed++;
+        if (popout && popout.win) popout.win.closed = true;
+        self._postChannel({
+          v: 1, type: "multimon.popout_closed", roomId: self.roomId,
+          screenId: popout ? popout.screenId : targetKey, timestampMs: self._now(),
+        });
+        self._fireEvent({ type: "popout.closed", screenId: popout ? popout.screenId : targetKey, native: true });
+      });
+      return true;
+    } catch (e) {
+      return false;
+    }
+  };
+
+  MultiMonitorPopoutManagerV11.prototype._buildDefaultPopoutUrl = function (screen) {
+    var base = "/index.html";
+    try {
+      var loc = this._windowObj && this._windowObj.location;
+      if (loc && typeof loc.href === "string" && loc.href && loc.href !== "about:blank") {
+        var parsed = new URL(loc.href);
+        parsed.searchParams.set("popout", "1");
+        parsed.searchParams.set("screenId", String(screen.screenId));
+        if (this.roomId) parsed.searchParams.set("roomId", String(this.roomId));
+        return parsed.toString();
+      }
+    } catch (e) { /* fall back to relative viewer route */ }
+    var qs = "?popout=1&screenId=" + encodeURIComponent(String(screen.screenId));
+    if (this.roomId) qs += "&roomId=" + encodeURIComponent(String(this.roomId));
+    return base + qs;
+  };
 
   MultiMonitorPopoutManagerV11.prototype._channelName = function () {
     return BROADCAST_PREFIX + this.roomId;
@@ -564,7 +619,7 @@
    * `{ok:false, reason:"window_open_blocked"}`. Re-popout of an open
    * screen focuses the existing window instead of duplicating it.
    */
-  MultiMonitorPopoutManagerV11.prototype.popoutMonitor = function (screenId) {
+  MultiMonitorPopoutManagerV11.prototype.popoutMonitor = function (screenId, popoutOpts) {
     var screen = this.getScreen(screenId);
     if (!screen) {
       this._fireEvent({ type: "popout.rejected", reason: "invalid_screen", screenId: screenId });
@@ -580,13 +635,94 @@
       try { if (typeof existing.win.focus === "function") existing.win.focus(); } catch (e) { /* ignore */ }
       return { ok: true, reason: "already_open", screenId: screen.screenId, popout: existing };
     }
+    var opts = popoutOpts && typeof popoutOpts === "object" ? popoutOpts : {};
+    var width = screen.width > 0 ? screen.width : 960;
+    var height = screen.height > 0 ? screen.height : 540;
+    var shell = this._desktopShell;
+    if (shell && typeof shell.openMonitorPopout === "function") {
+      var self = this;
+      var req = {
+        screenId: String(screen.screenId),
+        roomId: this.roomId ? String(this.roomId) : undefined,
+        width: width,
+        height: height,
+      };
+      if (opts.displayId !== undefined && opts.displayId !== null) req.displayId = String(opts.displayId);
+      if (opts.displayIndex !== undefined && opts.displayIndex !== null) req.displayIndex = opts.displayIndex;
+      if (opts.mode !== undefined) req.mode = opts.mode;
+      var nativeWin = {
+        closed: false,
+        focus: function () {
+          try {
+            var focusReq = { screenId: String(screen.screenId), roomId: req.roomId };
+            if (popout.displayId) focusReq.displayId = popout.displayId;
+            shell.openMonitorPopout(focusReq);
+          } catch (e) { /* ignore */ }
+        },
+        close: function () {
+          if (nativeWin.closed) return;
+          nativeWin.closed = true;
+          if (typeof shell.closeMonitorPopout === "function") {
+            try {
+              var closeReq = { screenId: String(screen.screenId) };
+              if (popout.displayId) closeReq.displayId = popout.displayId;
+              shell.closeMonitorPopout(closeReq);
+            } catch (e) { /* ignore */ }
+          }
+        },
+      };
+      var popout = {
+        screenId: screen.screenId,
+        displayId: req.displayId || null,
+        win: nativeWin,
+        window: nativeWin,
+        url: this.popoutUrl || this._buildDefaultPopoutUrl(screen),
+        native: true,
+        openedAtMs: this._now(),
+      };
+      this._popouts.set(String(screen.screenId), popout);
+      this.popoutsOpened++;
+      try {
+        var res = shell.openMonitorPopout(req);
+        if (res && typeof res.then === "function") {
+          res.then(function (info) {
+            if (info && info.display && info.display.id !== undefined) {
+              popout.displayId = String(info.display.id);
+            }
+            if (info && typeof info.popoutUrl === "string") {
+              popout.url = info.popoutUrl;
+            }
+          }, function () {
+            if (self._popouts.get(String(screen.screenId)) === popout) {
+              self._popouts.delete(String(screen.screenId));
+            }
+            nativeWin.closed = true;
+            self.errors++;
+            self._fireEvent({ type: "popout.blocked", reason: "desktop_shell_error", screenId: screen.screenId });
+          });
+        } else if (res && res.display && res.display.id !== undefined) {
+          popout.displayId = String(res.display.id);
+        }
+      } catch (e) {
+        this._popouts.delete(String(screen.screenId));
+        nativeWin.closed = true;
+        this.errors++;
+        this._fireEvent({ type: "popout.blocked", reason: "desktop_shell_error", screenId: screen.screenId });
+        return { ok: false, reason: "desktop_shell_error", screenId: screen.screenId };
+      }
+      this._postChannel({
+        v: 1, type: "multimon.popout_opened", roomId: this.roomId,
+        screenId: screen.screenId, native: true, timestampMs: this._now(),
+      });
+      this._fireEvent({ type: "popout.opened", screenId: screen.screenId, native: true, popout: popout });
+      return { ok: true, screenId: screen.screenId, native: true, popout: popout };
+    }
     if (!this._windowOpen) {
       this._fireEvent({ type: "popout.blocked", reason: "window_open_unavailable", screenId: screen.screenId });
       return { ok: false, reason: "window_open_unavailable", screenId: screen.screenId };
     }
-    var url = this.popoutUrl || "";
-    var features = "popup=yes,width=" + (screen.width > 0 ? screen.width : 960) +
-      ",height=" + (screen.height > 0 ? screen.height : 540);
+    var url = this.popoutUrl || this._buildDefaultPopoutUrl(screen);
+    var features = "popup=yes,width=" + width + ",height=" + height;
     var win = null;
     try {
       win = this._windowOpen(url, "_blank", features);
@@ -598,18 +734,18 @@
       this._fireEvent({ type: "popout.blocked", reason: "window_open_blocked", screenId: screen.screenId });
       return { ok: false, reason: "window_open_blocked", screenId: screen.screenId };
     }
-    var popout = {
+    var webPopout = {
       screenId: screen.screenId, win: win, window: win, url: url,
       features: features, openedAtMs: this._now(),
     };
-    this._popouts.set(String(screen.screenId), popout);
+    this._popouts.set(String(screen.screenId), webPopout);
     this.popoutsOpened++;
     this._postChannel({
       v: 1, type: "multimon.popout_opened", roomId: this.roomId,
       screenId: screen.screenId, timestampMs: this._now(),
     });
-    this._fireEvent({ type: "popout.opened", screenId: screen.screenId, popout: popout });
-    return { ok: true, screenId: screen.screenId, popout: popout };
+    this._fireEvent({ type: "popout.opened", screenId: screen.screenId, popout: webPopout });
+    return { ok: true, screenId: screen.screenId, popout: webPopout };
   };
   MultiMonitorPopoutManagerV11.prototype.detachScreen = MultiMonitorPopoutManagerV11.prototype.popoutMonitor;
   MultiMonitorPopoutManagerV11.prototype.popout = MultiMonitorPopoutManagerV11.prototype.popoutMonitor;
@@ -835,6 +971,10 @@
       v: 1, type: "multimon.teardown", roomId: this.roomId, timestampMs: this._now(),
     });
     this.closeAllPopouts();
+    if (typeof this._unsubDesktopPopoutClosed === "function") {
+      try { this._unsubDesktopPopoutClosed(); } catch (e) { /* ignore */ }
+      this._unsubDesktopPopoutClosed = null;
+    }
     if (this._channel) {
       try {
         if (typeof this._channel.removeEventListener === "function" && this._boundChannelMessage) {

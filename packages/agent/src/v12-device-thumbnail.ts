@@ -361,4 +361,164 @@ export class DeviceThumbnailPublisher {
   }
 }
 
+export const V12_IDLE_THUMB_DEFAULT_INTERVAL_MS = 15_000;
+
+export type IdleThumbnailSkipReason =
+  | "not_connected"
+  | "active_session"
+  | "privacy_curtain"
+  | "permission_denied"
+  | "capture_failed"
+  | "invalid_frame";
+
+export interface IdleThumbnailTickResult {
+  attempted: boolean;
+  published: boolean;
+  skippedReason: IdleThumbnailSkipReason | null;
+}
+
+export interface IdleThumbnailSchedulerOptions {
+  /** Polling interval in ms while idle (default 15s). */
+  intervalMs?: number;
+  isConnected: () => boolean;
+  hasActiveSession: () => boolean;
+  isPrivacyCurtainActive: () => boolean;
+  captureFrame: () => { rgba: Uint8Array; width: number; height: number } | null;
+  publish: (rgba: Uint8Array, width: number, height: number) => void;
+  onLog?: (msg: string) => void;
+}
+
+const PERMISSION_DENIED_RE = /permission|denied|not permitted|eacces|eperm|unauthorized|screen recording|portal.*cancel|wayland.*denied|kcgerrornotpermitted/i;
+
+export function isCapturePermissionError(err: unknown): boolean {
+  if (!err) return false;
+  const code = typeof err === "object" && err !== null && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+  if (code === "EACCES" || code === "EPERM") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return PERMISSION_DENIED_RE.test(msg);
+}
+
+/**
+ * Low-frequency background timer that publishes device-wall thumbnails while
+ * the agent is connected without an active session. Pauses whenever a session
+ * is active or the privacy curtain is on, and skips cleanly if OS screen
+ * capture permissions are denied (macOS Screen Recording / Wayland portal).
+ */
+export class IdleThumbnailScheduler {
+  readonly intervalMs: number;
+  private readonly opts: IdleThumbnailSchedulerOptions;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private permissionDenied = false;
+  private permissionLogged = false;
+  private ticksAttempted = 0;
+  private ticksPublished = 0;
+  private ticksSkipped = 0;
+
+  constructor(opts: IdleThumbnailSchedulerOptions) {
+    this.opts = opts;
+    this.intervalMs = Math.max(50, Math.floor(opts.intervalMs ?? V12_IDLE_THUMB_DEFAULT_INTERVAL_MS));
+  }
+
+  get running(): boolean {
+    return this.timer !== null;
+  }
+
+  get isPermissionDenied(): boolean {
+    return this.permissionDenied;
+  }
+
+  resetPermissionDenied(): void {
+    this.permissionDenied = false;
+    this.permissionLogged = false;
+  }
+
+  tick(): IdleThumbnailTickResult {
+    if (!this.opts.isConnected()) {
+      this.ticksSkipped++;
+      return { attempted: false, published: false, skippedReason: "not_connected" };
+    }
+    if (this.opts.hasActiveSession()) {
+      this.ticksSkipped++;
+      return { attempted: false, published: false, skippedReason: "active_session" };
+    }
+    if (this.opts.isPrivacyCurtainActive()) {
+      this.ticksSkipped++;
+      return { attempted: false, published: false, skippedReason: "privacy_curtain" };
+    }
+    if (this.permissionDenied) {
+      this.ticksSkipped++;
+      return { attempted: false, published: false, skippedReason: "permission_denied" };
+    }
+
+    this.ticksAttempted++;
+    let frame: { rgba: Uint8Array; width: number; height: number } | null = null;
+    try {
+      frame = this.opts.captureFrame();
+    } catch (err) {
+      this.ticksSkipped++;
+      if (isCapturePermissionError(err)) {
+        this.permissionDenied = true;
+        if (!this.permissionLogged) {
+          this.permissionLogged = true;
+          this.opts.onLog?.(
+            `[v12-idle-thumb] screen capture permission denied (${err instanceof Error ? err.message : String(err)}); skipping idle thumbnails`,
+          );
+        }
+        return { attempted: true, published: false, skippedReason: "permission_denied" };
+      }
+      return { attempted: true, published: false, skippedReason: "capture_failed" };
+    }
+
+    if (
+      !frame ||
+      !frame.rgba ||
+      frame.width <= 0 ||
+      frame.height <= 0 ||
+      frame.rgba.length !== frame.width * frame.height * 4
+    ) {
+      this.ticksSkipped++;
+      return { attempted: true, published: false, skippedReason: "invalid_frame" };
+    }
+
+    try {
+      this.opts.publish(frame.rgba, frame.width, frame.height);
+      this.ticksPublished++;
+      return { attempted: true, published: true, skippedReason: null };
+    } catch {
+      this.ticksSkipped++;
+      return { attempted: true, published: false, skippedReason: "capture_failed" };
+    }
+  }
+
+  start(immediate = false): boolean {
+    if (this.timer) return false;
+    this.timer = setInterval(() => {
+      this.tick();
+    }, this.intervalMs);
+    if (typeof this.timer === "object" && this.timer !== null && "unref" in this.timer) {
+      (this.timer as { unref?: () => void }).unref?.();
+    }
+    if (immediate) this.tick();
+    return true;
+  }
+
+  stop(): boolean {
+    if (!this.timer) return false;
+    clearInterval(this.timer);
+    this.timer = null;
+    return true;
+  }
+
+  getStats() {
+    return {
+      running: this.running,
+      intervalMs: this.intervalMs,
+      permissionDenied: this.permissionDenied,
+      ticksAttempted: this.ticksAttempted,
+      ticksPublished: this.ticksPublished,
+      ticksSkipped: this.ticksSkipped,
+    };
+  }
+}
+
 export default DeviceThumbnailPublisher;

@@ -54,7 +54,22 @@ function bootController(opts: { url?: string; desktopShell?: AnyObj } = {}) {
   return win;
 }
 
-const flush = () => new Promise((r) => setTimeout(r, 25));
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 5000,
+  intervalMs = 10,
+  label = "condition",
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await Promise.resolve();
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+  await Promise.resolve();
+  if (predicate()) return;
+  throw new Error(`waitFor(${label}) timed out after ${timeoutMs}ms`);
+}
 
 function makeMockDesktopShell(overrides: {
   autostart?: AnyObj;
@@ -133,7 +148,12 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
   it("keeps Desktop Host Status section hidden with no errors when window.yoyoDesktopShell is absent", async () => {
     const win = bootController();
     try {
-      await flush();
+      await waitFor(
+        () => Boolean(win.__yoyoDesktopShellState) && win.__yoyoDesktopShellState.available === false,
+        5000,
+        10,
+        "desktop shell absent state initialized",
+      );
       const section = win.document.getElementById("desktop-host-status");
       assert.ok(section, "#desktop-host-status exists in DOM");
       assert.equal(section.hidden, true, "section remains hidden without desktop shell bridge");
@@ -150,7 +170,17 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
     const mock = makeMockDesktopShell();
     const win = bootController({ desktopShell: mock.bridge });
     try {
-      await flush();
+      await waitFor(
+        () =>
+          Boolean(win.__yoyoDesktopShellState?.autostart) &&
+          Boolean(win.__yoyoDesktopShellState?.permissions) &&
+          Boolean(win.__yoyoDesktopShellState?.hostdStatus) &&
+          win.document.getElementById("desktop-hostd-badge")?.dataset?.status === "unreachable" &&
+          win.document.getElementById("desktop-permissions-remediation")?.hidden === false,
+        5000,
+        10,
+        "initial unreachable/missing-permissions hydration",
+      );
       const section = win.document.getElementById("desktop-host-status");
       assert.equal(section.hidden, false, "section becomes visible when bridge is present");
 
@@ -207,7 +237,15 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
     });
     const win = bootController({ desktopShell: mock.bridge });
     try {
-      await flush();
+      await waitFor(
+        () =>
+          win.__yoyoDesktopShellState?.autostart?.enabled === true &&
+          win.document.getElementById("desktop-hostd-badge")?.dataset?.status === "running" &&
+          win.document.getElementById("desktop-permissions-remediation")?.hidden === true,
+        5000,
+        10,
+        "healthy running hydration",
+      );
       const chk = win.document.getElementById("chk-desktop-autostart");
       assert.equal(chk.checked, true);
 
@@ -231,13 +269,28 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
     const mock = makeMockDesktopShell();
     const win = bootController({ desktopShell: mock.bridge });
     try {
-      await flush();
+      await waitFor(
+        () =>
+          Boolean(win.__yoyoDesktopShellState?.autostart) &&
+          Boolean(win.__yoyoDesktopShellState?.permissions) &&
+          Boolean(win.__yoyoDesktopShellState?.hostdStatus),
+        5000,
+        10,
+        "initial diagnostics hydration before toggle",
+      );
 
       // Toggle Launch at Login checkbox on
       const chk = win.document.getElementById("chk-desktop-autostart");
       chk.checked = true;
       chk.dispatchEvent(new win.Event("change", { bubbles: true }));
-      await flush();
+      await waitFor(
+        () =>
+          win.__yoyoDesktopShellState?.autostart?.enabled === true &&
+          /开机自启/.test(win.document.getElementById("toast")?.textContent || ""),
+        5000,
+        10,
+        "setAutostart toggle completion",
+      );
 
       assert.ok(
         mock.calls.some((c) => c.op === "setAutostart" && c.enabled === true),
@@ -268,7 +321,17 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
       const prevGetHostd = mock.calls.filter((c) => c.op === "getHostdStatus").length;
 
       win.document.getElementById("btn-desktop-host-refresh").click();
-      await flush();
+      await waitFor(
+        () =>
+          mock.calls.filter((c) => c.op === "getAutostart").length === prevGetAutostart + 1 &&
+          mock.calls.filter((c) => c.op === "getPermissions").length === prevGetPermissions + 1 &&
+          mock.calls.filter((c) => c.op === "getHostdStatus").length === prevGetHostd + 1 &&
+          win.document.getElementById("desktop-hostd-badge")?.dataset?.status === "running" &&
+          win.document.getElementById("desktop-permissions-remediation")?.hidden === true,
+        5000,
+        10,
+        "refresh diagnostics completion",
+      );
 
       assert.equal(mock.calls.filter((c) => c.op === "getAutostart").length, prevGetAutostart + 1);
       assert.equal(mock.calls.filter((c) => c.op === "getPermissions").length, prevGetPermissions + 1);
@@ -295,7 +358,15 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
     };
     const win = bootController({ desktopShell: partialBridge });
     try {
-      await flush();
+      await waitFor(
+        () =>
+          win.document.getElementById("desktop-hostd-badge")?.dataset?.status === "unreachable" &&
+          /hostd timeout/.test(win.document.getElementById("desktop-hostd-detail")?.textContent || "") &&
+          win.document.getElementById("chk-desktop-autostart")?.disabled === true,
+        5000,
+        10,
+        "partial/rejecting bridge error handling",
+      );
       const section = win.document.getElementById("desktop-host-status");
       assert.equal(section.hidden, false);
       const badge = win.document.getElementById("desktop-hostd-badge");

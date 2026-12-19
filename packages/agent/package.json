@@ -4,7 +4,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./healthd": "./src/healthd.ts"
+    "./healthd": "./src/healthd.ts",
+    "./hostd": "./src/hostd.ts",
+    "./service-installer": "./src/service-installer.ts"
   },
   "dependencies": {
     "@yoyoremote/protocol": "*",

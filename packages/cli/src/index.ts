@@ -109,6 +109,12 @@ interface Opts {
   sig?: string;
   /** Installed version baseline for `update verify` version-monotonicity checks. */
   currentVersion?: string;
+  /** Preview actions without writing files or invoking OS service managers. */
+  dryRun: boolean;
+  /** Target OS platform for `service` commands (`linux` | `macos` | `windows`). */
+  platform?: string;
+  /** Loopback `yoyo-hostd` base URL for `service status`. */
+  hostdUrl?: string;
   /** Everything after `--` (term exec command line). */
   rest: string[];
   positional: string[];
@@ -178,13 +184,14 @@ function emptyOpts(): Opts {
     tokenStdin: false,
     codeStdin: false,
     bundle: false,
+    dryRun: false,
     deviceIds: [],
     rest: [],
     positional: [],
   };
 }
 
-const VALUE_FLAGS = new Set(["--server", "--device", "-d", "--room", "--path", "--shell", "--name", "--session", "--timeout", "--retries", "--code", "--pin", "--mac", "--port", "--broadcast", "--local-port", "--target-host", "--target-port", "--devices", "--job-type", "--job", "--payload", "--fleet", "--fleet-id", "--job-id", "--limit", "--output", "-o", "--format", "--window", "--pubkey", "--sig", "--signature", "--current-version"]);
+const VALUE_FLAGS = new Set(["--server", "--device", "-d", "--room", "--path", "--shell", "--name", "--session", "--timeout", "--retries", "--code", "--pin", "--mac", "--port", "--broadcast", "--local-port", "--target-host", "--target-port", "--devices", "--job-type", "--job", "--payload", "--fleet", "--fleet-id", "--job-id", "--limit", "--output", "-o", "--format", "--window", "--pubkey", "--sig", "--signature", "--current-version", "--platform", "--hostd-url"]);
 
 /**
  * Tiny zero-dependency argv parser. Supports `--flag value`, `--flag=value`,
@@ -234,6 +241,10 @@ function parseArgs(argv: string[]): Opts {
     // the optional output file (handled as a positional by cmdDoctor).
     if (arg === "--bundle") {
       opts.bundle = true;
+      continue;
+    }
+    if (arg === "--dry-run") {
+      opts.dryRun = true;
       continue;
     }
     // --flag=value form
@@ -383,6 +394,12 @@ function applyValueFlag(opts: Opts, flag: string, value: string): void {
       break;
     case "--current-version":
       opts.currentVersion = value;
+      break;
+    case "--platform":
+      opts.platform = value;
+      break;
+    case "--hostd-url":
+      opts.hostdUrl = value;
       break;
     default:
       throw cliErrors.usage(`unknown option: ${flag}`);
@@ -1632,6 +1649,124 @@ async function cmdSecurityAuditExport(ctx: CmdCtx): Promise<CmdResult> {
   };
 }
 
+// -- service ----------------------------------------------------------------
+
+async function loadServiceInstaller() {
+  return import("../../agent/src/service-installer.ts");
+}
+
+function parseServicePlatformOrUsage(
+  normalizeFn: (p?: string) => "linux" | "macos" | "windows",
+  platform?: string,
+): "linux" | "macos" | "windows" {
+  try {
+    return normalizeFn(platform);
+  } catch (err) {
+    throw cliErrors.usage(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function cmdServicePrint(ctx: CmdCtx): Promise<CmdResult> {
+  const mod = await loadServiceInstaller();
+  const platform = parseServicePlatformOrUsage(mod.normalizeServicePlatform, ctx.opts.platform);
+  const manifest = mod.generateServiceManifest({ platform, hostdPort: ctx.opts.port });
+  if (ctx.opts.output) {
+    writeFileSync(ctx.opts.output, manifest.content, "utf8");
+  }
+  const data: Record<string, unknown> = {
+    operation: "service.print",
+    platform: manifest.platform,
+    serviceName: manifest.serviceName,
+    fileName: manifest.fileName,
+    defaultPath: manifest.defaultPath,
+    output: ctx.opts.output ?? null,
+    content: manifest.content,
+    installCommands: manifest.installCommands.map((c) => c.display),
+    uninstallCommands: manifest.uninstallCommands.map((c) => c.display),
+  };
+  return {
+    data,
+    human: ctx.opts.output
+      ? `Wrote ${manifest.serviceName} (${manifest.platform}) manifest to ${ctx.opts.output}`
+      : manifest.content,
+  };
+}
+
+async function cmdServiceInstall(ctx: CmdCtx): Promise<CmdResult> {
+  const mod = await loadServiceInstaller();
+  const platform = parseServicePlatformOrUsage(mod.normalizeServicePlatform, ctx.opts.platform);
+  const res = mod.installService({
+    platform,
+    hostdPort: ctx.opts.port,
+    dryRun: ctx.opts.dryRun,
+    output: ctx.opts.output,
+  });
+  const data: Record<string, unknown> = {
+    operation: "service.install",
+    platform: res.platform,
+    serviceName: res.serviceName,
+    dryRun: res.dryRun,
+    targetPath: res.targetPath,
+    wroteFile: res.wroteFile,
+    plannedCommands: res.plannedCommands,
+    executedCommands: res.executedCommands,
+    manifest: res.manifest.content,
+  };
+  const human = res.dryRun
+    ? `[dry-run] Would write ${res.serviceName} (${res.platform}) to ${res.targetPath}\nCommands:\n${res.plannedCommands.map((c) => `  ${c}`).join("\n")}`
+    : `Installed ${res.serviceName} (${res.platform}) at ${res.targetPath}`;
+  return { data, human };
+}
+
+async function cmdServiceUninstall(ctx: CmdCtx): Promise<CmdResult> {
+  const mod = await loadServiceInstaller();
+  const platform = parseServicePlatformOrUsage(mod.normalizeServicePlatform, ctx.opts.platform);
+  const res = mod.uninstallService({
+    platform,
+    dryRun: ctx.opts.dryRun,
+    output: ctx.opts.output,
+  });
+  const data: Record<string, unknown> = {
+    operation: "service.uninstall",
+    platform: res.platform,
+    serviceName: res.serviceName,
+    dryRun: res.dryRun,
+    targetPath: res.targetPath,
+    removedFile: res.removedFile,
+    plannedCommands: res.plannedCommands,
+    executedCommands: res.executedCommands,
+  };
+  const human = res.dryRun
+    ? `[dry-run] Would uninstall ${res.serviceName} (${res.platform}) from ${res.targetPath}\nCommands:\n${res.plannedCommands.map((c) => `  ${c}`).join("\n")}`
+    : `Uninstalled ${res.serviceName} (${res.platform}) (removedFile=${res.removedFile})`;
+  return { data, human };
+}
+
+async function cmdServiceStatus(ctx: CmdCtx): Promise<CmdResult> {
+  const mod = await loadServiceInstaller();
+  const platform = parseServicePlatformOrUsage(mod.normalizeServicePlatform, ctx.opts.platform);
+  const hostdUrl = ctx.opts.hostdUrl ?? ctx.env.YOYO_HOSTD_URL ?? "http://127.0.0.1:19877";
+  const status = await mod.queryServiceStatus({
+    platform,
+    output: ctx.opts.output,
+    hostdUrl,
+    timeoutMs: ctx.opts.timeout,
+  });
+  const data: Record<string, unknown> = {
+    operation: "service.status",
+    ...status,
+  };
+  const human = [
+    `serviceName: ${status.serviceName}`,
+    `platform: ${status.platform}`,
+    `manifestPath: ${status.manifestPath} (${status.manifestExists ? "present" : "missing"})`,
+    `hostdUrl: ${status.hostdUrl}`,
+    `running: ${status.running}`,
+    ...(status.error ? [`error: ${status.error}`] : []),
+  ].join("\n");
+  return { data, human };
+}
+
 // ---------------------------------------------------------------------------
 // Help text
 // ---------------------------------------------------------------------------
@@ -1683,6 +1818,14 @@ Commands:
   doctor --bundle [out.json]      Sanitized JSON diagnostic bundle (prints, or writes [out.json])
   update verify <manifest.json> --pubkey <pem> --sig <base64>
                                   Verify an Ed25519-signed update manifest (--current-version optional)
+  service print [--platform linux|macos|windows] [--output file]
+                                  Print or write OS service manifest for yoyo-hostd
+  service install [--platform P] [--dry-run] [--output file]
+                                  Install yoyo-hostd OS service (systemd/launchd/Windows)
+  service uninstall [--platform P] [--dry-run] [--output file]
+                                  Uninstall yoyo-hostd OS service
+  service status [--platform P] [--hostd-url URL]
+                                  Query local yoyo-hostd supervisor status and manifest presence
 
 Terminal-taking verbs (term new) reject --json with exit 2, UU parity.
 
@@ -1729,6 +1872,10 @@ const COMMANDS: Record<string, Handler> = {
   "security-audit-export": cmdSecurityAuditExport,
   doctor: cmdDoctor,
   "update-verify": cmdUpdateVerify,
+  "service-print": cmdServicePrint,
+  "service-install": cmdServiceInstall,
+  "service-uninstall": cmdServiceUninstall,
+  "service-status": cmdServiceStatus,
 };
 
 function resolveCommand(positional: string[]): { key: string; sub: string[] } {
@@ -1742,10 +1889,13 @@ function resolveCommand(positional: string[]): { key: string; sub: string[] } {
     return { key: cmd, sub: positional.slice(1) };
   }
   if (
-    ["device", "assist", "file", "term", "tunnel", "fleet", "security", "doctor", "update"].includes(cmd) &&
+    ["device", "assist", "file", "term", "tunnel", "fleet", "security", "doctor", "update", "service"].includes(cmd) &&
     sub1 !== undefined
   ) {
     throw cliErrors.usage(`unknown ${cmd} subcommand: ${sub1}`);
+  }
+  if (cmd === "service" && sub1 === undefined) {
+    throw cliErrors.usage("service requires a subcommand: print, install, uninstall, or status");
   }
   void sub2;
   throw cliErrors.usage(`unknown command: ${cmd}`);

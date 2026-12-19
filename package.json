@@ -11,6 +11,7 @@
     "server": "node packages/server/src/index.ts",
     "agent": "node packages/agent/src/index.ts",
     "healthd": "node packages/agent/src/healthd.ts",
+    "hostd": "node packages/agent/src/hostd.ts",
     "test": "node --test \"test/**/*.test.ts\"",
     "dissect": "node scripts/yrp-dissector.ts",
     "cli": "node packages/cli/src/index.ts",

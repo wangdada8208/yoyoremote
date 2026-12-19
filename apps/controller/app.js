@@ -931,6 +931,9 @@ function handleControl(msg) {
     case "rtc.offer":
     case "rtc.answer":
     case "rtc.candidate":
+    case "rtc.standby.offer":
+    case "rtc.standby.answer":
+    case "rtc.standby.candidate":
     case "rtc.ice":
     case "rtc.state":
     case "rtc.stats":
@@ -1476,21 +1479,14 @@ function initV2SessionTools(roomId) {
       });
     }
   }
-  if (window.YoYoRtc && !window.YoYoWebRtcV9 && !state.rtc) {
-    state.rtc = new window.YoYoRtc.RtcTransport({
-      getSocket: () => state.ws,
-      getRoomId: () => state.roomId,
-      onMedia: (buf) => handleFrame(buf),
-      onBadge: ({ transport, e2ee }) => {
-        if (els.badgeTransport) {
-          els.badgeTransport.textContent = transport === "p2p" ? "P2P 直连" : "中转通道";
-          els.badgeTransport.className = `badge ${transport === "p2p" ? "p2p" : "relay"}`;
-        }
-        if (els.badgeE2ee) els.badgeE2ee.hidden = !e2ee;
-      },
-    });
+  // Unified WebRTC: legacy rtc.js startup is retired so v9-webrtc-client.js
+  // is the single browser WebRTC client (emitting one rtc.offer with
+  // yoyo-media and yoyo-ctrl channels, and falling back gracefully to WS
+  // relay when RTCPeerConnection is absent or both P2P and TURN fail).
+  if (state.rtc) {
+    try { state.rtc.close(); } catch {}
+    state.rtc = null;
   }
-  if (state.rtc) state.rtc.start(roomId);
 
   send({ v: 1, type: "display.list", roomId });
 
@@ -3710,6 +3706,7 @@ function bindV9WebRtc() {
       getSocket: () => state.ws,
       getRoomId: () => state.roomId || "",
       roomId: state.roomId || "",
+      enableTurnStandby: true,
       sendSignal: (msg) => {
         sendV9(msg);
         return true;

@@ -1021,6 +1021,12 @@ export class RelayHub {
           this.onDeviceThumbnail(ws, msg as unknown as Record<string, unknown>);
         } else if (msgType === "rtc.ice") {
           this.relayLegacyRtcIce(ws, msg as unknown as Record<string, unknown>);
+        } else if (
+          msgType === "rtc.standby.offer" ||
+          msgType === "rtc.standby.answer" ||
+          msgType === "rtc.standby.candidate"
+        ) {
+          this.relayStandbyRtc(ws, msg as unknown as Record<string, unknown>);
         } else if (msgType === "gamepad.rumble") {
           // Validated agent->controller haptics; invalid copies are dropped
           // here so they never fall through to the unvalidated V2 relay.
@@ -1220,6 +1226,12 @@ export class RelayHub {
       default: {
         if ((msg as { type?: unknown }).type === "rtc.ice") {
           this.relayLegacyRtcIce(ws, msg as unknown as Record<string, unknown>);
+        } else if (
+          (msg as { type?: unknown }).type === "rtc.standby.offer" ||
+          (msg as { type?: unknown }).type === "rtc.standby.answer" ||
+          (msg as { type?: unknown }).type === "rtc.standby.candidate"
+        ) {
+          this.relayStandbyRtc(ws, msg as unknown as Record<string, unknown>);
         } else if ((msg as { type?: unknown }).type === "gamepad.rumble") {
           // Validated controller->agent haptics; invalid copies are dropped
           // here so they never fall through to the unvalidated V2 relay.
@@ -2387,6 +2399,37 @@ export class RelayHub {
     if (!room) return false;
     const stamped = { ...msg, v: 1, roomId: room.id };
     // Never echo to sender; offer/answer use the v9 paths, ice fans both ways.
+    if (ws.__role === "agent") {
+      if (room.agent !== ws) return false;
+      this.sendToMembers(room, stamped);
+      return true;
+    }
+    if (!this.rooms.memberOf(room, ws)) return false;
+    if (room.agent && room.agent !== ws && this.isOpen(room.agent)) {
+      this.send(room.agent as RoleSocket, stamped);
+    }
+    return true;
+  }
+
+  /**
+   * Relay v9 TURN standby PeerConnection signaling (`rtc.standby.offer`,
+   * `rtc.standby.answer`, `rtc.standby.candidate`) between controller and
+   * agent in the same room without colliding with primary `rtc.offer` counts.
+   */
+  private relayStandbyRtc(ws: RoleSocket, msg: Record<string, unknown>): boolean {
+    const type = msg.type;
+    if (type !== "rtc.standby.offer" && type !== "rtc.standby.answer" && type !== "rtc.standby.candidate") {
+      return false;
+    }
+    if (typeof msg.roomId !== "string" || !msg.roomId) return false;
+    const room = this.rooms.get(msg.roomId);
+    if (!room) return false;
+    if (type === "rtc.standby.offer" || type === "rtc.standby.answer") {
+      if (typeof msg.sdp !== "string" || msg.sdp.length === 0 || msg.sdp.length > 1_048_576) return false;
+    } else {
+      if (typeof msg.candidate !== "string" || msg.candidate.length > 4096) return false;
+    }
+    const stamped = { ...msg, v: 1, roomId: room.id };
     if (ws.__role === "agent") {
       if (room.agent !== ws) return false;
       this.sendToMembers(room, stamped);

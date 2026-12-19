@@ -55,6 +55,10 @@ import type {
 
 export const V10_MEDIA_LABEL = "yoyo-media";
 export const V10_CTRL_LABEL = "yoyo-ctrl";
+export const V10_HEARTBEAT_INTERVAL_MS = 20;
+export const V10_HEARTBEAT_TIMEOUT_MS = 60;
+export const V10_MAX_SWITCHES_PER_WINDOW = 3;
+export const V10_SWITCH_WINDOW_MS = 60_000;
 
 /** YRP frames up to this size go over SCTP directly, larger ones chunk. */
 export const V10_MEDIA_DIRECT_MAX = 16 * 1024;
@@ -67,12 +71,42 @@ const REASSEMBLY_MAGIC_1 = 0x43; // "C"
 const MAX_ASSEMBLED_LEN = 16 * 1024 * 1024;
 const ASSEMBLY_TTL_MS = 5000;
 
+export interface RtcStandbyOfferMsg {
+  v: 1;
+  type: "rtc.standby.offer";
+  roomId: string;
+  sdp: string;
+  transportPref: "webrtc_dc";
+  mediaUnordered: boolean;
+}
+
+export interface RtcStandbyAnswerMsg {
+  v: 1;
+  type: "rtc.standby.answer";
+  roomId: string;
+  sdp: string;
+  acceptedTransport: "webrtc_dc";
+}
+
+export interface RtcStandbyCandidateMsg {
+  v: 1;
+  type: "rtc.standby.candidate";
+  roomId: string;
+  candidate: string;
+  sdpMid: string;
+  sdpMLineIndex: number;
+  candidateType?: V9CandidateType;
+}
+
 export type RtcSignalMsg =
   | RtcOfferMsg
   | RtcAnswerMsg
   | RtcCandidateMsg
   | RtcStateMsg
-  | RtcFailoverMsg;
+  | RtcFailoverMsg
+  | RtcStandbyOfferMsg
+  | RtcStandbyAnswerMsg
+  | RtcStandbyCandidateMsg;
 
 export interface IceServerLike {
   urls: string | string[];
@@ -101,6 +135,20 @@ export interface RealWebRtcPeerOptions {
   /** WS standby sink used when P2P is not open. Receives raw bytes / msg. */
   wsFallbackSend?: (data: Uint8Array | Record<string, unknown>) => void | Promise<void>;
   onError?: (err: unknown) => void;
+  /** ICE transport policy for the pre-connected TURN standby PC (default "relay"). */
+  standbyIceTransportPolicy?: "relay" | "all";
+  /** Heartbeat probe interval in ms (default 20ms). */
+  heartbeatIntervalMs?: number;
+  /** Heartbeat miss timeout in ms (default 60ms). */
+  heartbeatTimeoutMs?: number;
+  /** Enable automatic 20ms heartbeat timer when channels open (default false unless standby is used). */
+  enableHeartbeat?: boolean;
+  /** Flap guard: max path switches per switchWindowMs before latching (default 3). */
+  maxSwitchesPerWindow?: number;
+  /** Flap guard sliding window in ms (default 60_000). */
+  switchWindowMs?: number;
+  /** Injectable clock for deterministic heartbeat/flap-guard tests. */
+  now?: () => number;
 }
 
 export interface RealWebRtcStats {
@@ -205,10 +253,40 @@ export class RealWebRtcPeer {
 
   private readonly opts: RealWebRtcPeerOptions;
   private readonly pc: RTCPeerConnection;
+  private readonly normalizedIceServers: Array<{ urls: string[]; username?: string; credential?: string }>;
+  private readonly nowFn: () => number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly heartbeatTimeoutMs: number;
+  private readonly maxSwitchesPerWindow: number;
+  private readonly switchWindowMs: number;
 
   private mediaDc: RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never | null = null;
   private ctrlDc: typeof this.mediaDc = null;
   private readonly attached = new Set<object>();
+
+  // Pre-connected TURN standby RTCPeerConnection (iceTransportPolicy: "relay")
+  private standbyPc: RTCPeerConnection | null = null;
+  private standbyMediaDc: typeof this.mediaDc = null;
+  private standbyCtrlDc: typeof this.mediaDc = null;
+  private standbyMediaOpen = false;
+  private standbyCtrlOpen = false;
+  private standbyRemoteDescriptionSet = false;
+  private readonly standbyPendingCandidates: Array<{ candidate: string; sdpMid?: string; sdpMLineIndex?: number }> = [];
+  private readonly standbyMediaAssembly = new Map<string, Assembly>();
+  private readonly standbyCtrlAssembly = new Map<string, Assembly>();
+
+  private activeTransport: "primary" | "turn_standby" | "ws_relay" = "primary";
+  private primaryTornDown = false;
+  private readonly switchTimestamps: number[] = [];
+  private flapLatched = false;
+
+  // 20ms heartbeat state
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private hbSeq = 0;
+  private primaryHbPendingSeq = 0;
+  private primaryHbLastSentAt = 0;
+  private standbyHbPendingSeq = 0;
+  private standbyHbLastSentAt = 0;
 
   private remoteDescriptionSet = false;
   private remoteCandidatesEnded = false;
@@ -264,6 +342,12 @@ export class RealWebRtcPeer {
       ...(s.username !== undefined ? { username: s.username } : {}),
       ...(s.credential !== undefined ? { credential: s.credential } : {}),
     }));
+    this.normalizedIceServers = iceServers;
+    this.nowFn = opts.now ?? (() => Date.now());
+    this.heartbeatIntervalMs = Math.max(5, opts.heartbeatIntervalMs ?? V10_HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimeoutMs = Math.max(this.heartbeatIntervalMs, opts.heartbeatTimeoutMs ?? V10_HEARTBEAT_TIMEOUT_MS);
+    this.maxSwitchesPerWindow = Math.max(1, opts.maxSwitchesPerWindow ?? V10_MAX_SWITCHES_PER_WINDOW);
+    this.switchWindowMs = Math.max(1000, opts.switchWindowMs ?? V10_SWITCH_WINDOW_MS);
     const hasStun = iceServers.some((s) => s.urls.some((u) => u.startsWith("stun:")));
     void hasStun;
     this.pc = new RTCPeerConnection({
@@ -322,12 +406,30 @@ export class RealWebRtcPeer {
   get peerConnection(): RTCPeerConnection { return this.pc; }
   /** Alias for `peerConnection`. */
   get pcRef(): RTCPeerConnection { return this.pc; }
-  get mediaChannel(): NonNullable<typeof this.mediaDc> | null { return this.mediaDc; }
-  get controlChannel(): NonNullable<typeof this.mediaDc> | null { return this.ctrlDc; }
+  get standbyPeerConnection(): RTCPeerConnection | null { return this.standbyPc; }
+  get mediaChannel(): NonNullable<typeof this.mediaDc> | null {
+    return this.activeTransport === "turn_standby" ? this.standbyMediaDc : this.mediaDc;
+  }
+  get controlChannel(): NonNullable<typeof this.mediaDc> | null {
+    return this.activeTransport === "turn_standby" ? this.standbyCtrlDc : this.ctrlDc;
+  }
+  get standbyMediaChannel(): NonNullable<typeof this.mediaDc> | null { return this.standbyMediaDc; }
+  get standbyControlChannel(): NonNullable<typeof this.mediaDc> | null { return this.standbyCtrlDc; }
+  get currentTransport(): "primary" | "turn_standby" | "ws_relay" { return this.activeTransport; }
   get connectionState(): string {
+    if (this.activeTransport === "turn_standby" && this.standbyPc) {
+      return (this.standbyPc as unknown as { connectionState?: string }).connectionState ?? "closed";
+    }
     return (this.pc as unknown as { connectionState?: string }).connectionState ?? "closed";
   }
-  get isOpen(): boolean { return this.mediaOpen && this.ctrlOpen; }
+  get isOpen(): boolean {
+    if (this.activeTransport === "turn_standby") return this.standbyMediaOpen && this.standbyCtrlOpen;
+    if (this.activeTransport === "ws_relay") return false;
+    return this.mediaOpen && this.ctrlOpen;
+  }
+  get isStandbyOpen(): boolean { return this.standbyMediaOpen && this.standbyCtrlOpen; }
+  get isFlapLatched(): boolean { return this.flapLatched; }
+  get switchCount(): number { return this.switchTimestamps.length; }
   get handshakeMs(): number | null { return this.statsData.handshakeMs; }
   getStats(): RealWebRtcStats { return { ...this.statsData }; }
 
@@ -408,12 +510,343 @@ export class RealWebRtcPeer {
       if (m.type === "rtc.offer" && typeof m.sdp === "string") { await this.handleOffer(m.sdp); return true; }
       if (m.type === "rtc.answer" && typeof m.sdp === "string") { await this.handleAnswer(m.sdp); return true; }
       if (m.type === "rtc.candidate") return this.addRemoteCandidate(m);
+      if (m.type === "rtc.standby.offer" && typeof m.sdp === "string") { await this.handleStandbyOffer(m.sdp); return true; }
+      if (m.type === "rtc.standby.answer" && typeof m.sdp === "string") { await this.handleStandbyAnswer(m.sdp); return true; }
+      if (m.type === "rtc.standby.candidate") return this.addStandbyCandidate(m);
       if (typeof m.candidate === "string") return this.addRemoteCandidate(m);
       return false;
     } catch (err) {
       this.reportError(err);
       return false;
     }
+  }
+
+  // --------------------------------------------------- TURN standby peer
+
+  private ensureStandbyPc(): RTCPeerConnection {
+    if (this.standbyPc) return this.standbyPc;
+    const spc = new RTCPeerConnection({
+      iceServers: this.normalizedIceServers,
+      iceTransportPolicy: this.opts.standbyIceTransportPolicy ?? "relay",
+      iceUseDefaultStunServer: this.opts.useDefaultStunServer ?? false,
+    } as never);
+    this.standbyPc = spc;
+    this.standbyRemoteDescriptionSet = false;
+
+    spc.onicecandidate = (ev: { candidate?: { candidate: string; sdpMid?: string; sdpMLineIndex?: number } }) => {
+      const c = ev?.candidate;
+      if (!c || typeof c.candidate !== "string") {
+        this.emitSignal({
+          v: 1, type: "rtc.standby.candidate", roomId: this.roomId,
+          candidate: "", sdpMid: "0", sdpMLineIndex: 0,
+        });
+        return;
+      }
+      const type = candidateTypeOf(c.candidate);
+      this.emitSignal({
+        v: 1, type: "rtc.standby.candidate", roomId: this.roomId,
+        candidate: withCandidatePrefix(c.candidate),
+        sdpMid: typeof c.sdpMid === "string" && c.sdpMid.length > 0 ? c.sdpMid : "0",
+        sdpMLineIndex: typeof c.sdpMLineIndex === "number" ? c.sdpMLineIndex : 0,
+        ...(type ? { candidateType: type } : {}),
+      });
+    };
+
+    spc.ondatachannel = (ev: { channel: NonNullable<typeof this.mediaDc> }) => {
+      this.attachStandbyChannel(ev.channel);
+    };
+
+    spc.onconnectionstatechange = () => {
+      const st = (spc as unknown as { connectionState?: string }).connectionState ?? "new";
+      if ((st === "failed" || st === "closed") && this.activeTransport === "turn_standby" && !this.closedByUser) {
+        this.failoverToWsRelay("ice_failed");
+      }
+    };
+    return spc;
+  }
+
+  /** Offerer flow for the pre-connected TURN standby PC (iceTransportPolicy: "relay"). */
+  async startStandby(): Promise<string> {
+    const spc = this.ensureStandbyPc();
+    if (!this.standbyMediaDc) {
+      this.standbyMediaDc = spc.createDataChannel(V10_MEDIA_LABEL, { ordered: false, maxRetransmits: 0 });
+      this.attachStandbyChannel(this.standbyMediaDc);
+    }
+    if (!this.standbyCtrlDc) {
+      this.standbyCtrlDc = spc.createDataChannel(V10_CTRL_LABEL, { ordered: true });
+      this.attachStandbyChannel(this.standbyCtrlDc);
+    }
+    const offer = await spc.createOffer();
+    await spc.setLocalDescription(offer);
+    const local = spc.localDescription as unknown as { sdp?: string } | null;
+    const sdp = local?.sdp ?? (offer as unknown as { sdp: string }).sdp;
+    this.emitSignal({
+      v: 1, type: "rtc.standby.offer", roomId: this.roomId, sdp,
+      transportPref: "webrtc_dc", mediaUnordered: true,
+    });
+    return sdp;
+  }
+
+  /** Answerer flow for the pre-connected TURN standby PC. */
+  async handleStandbyOffer(sdp: string): Promise<string> {
+    if (typeof sdp !== "string" || sdp.length === 0) throw new Error("handleStandbyOffer: sdp string required");
+    const spc = this.ensureStandbyPc();
+    await spc.setRemoteDescription(toWeriftDescription("offer", sdp) as never);
+    this.standbyRemoteDescriptionSet = true;
+    await this.flushStandbyCandidates();
+    const answer = await spc.createAnswer();
+    await spc.setLocalDescription(answer);
+    const local = spc.localDescription as unknown as { sdp?: string } | null;
+    const outSdp = local?.sdp ?? (answer as unknown as { sdp: string }).sdp;
+    this.emitSignal({
+      v: 1, type: "rtc.standby.answer", roomId: this.roomId, sdp: outSdp,
+      acceptedTransport: "webrtc_dc",
+    });
+    return outSdp;
+  }
+
+  /** Offerer flow: apply remote answer for the standby PC. */
+  async handleStandbyAnswer(sdp: string): Promise<void> {
+    if (typeof sdp !== "string" || sdp.length === 0) throw new Error("handleStandbyAnswer: sdp string required");
+    if (!this.standbyPc) throw new Error("handleStandbyAnswer: standby PC not started");
+    await this.standbyPc.setRemoteDescription(toWeriftDescription("answer", sdp) as never);
+    this.standbyRemoteDescriptionSet = true;
+    await this.flushStandbyCandidates();
+  }
+
+  /** Queue or apply a remote ICE candidate for the standby PC. */
+  async addStandbyCandidate(input: unknown): Promise<boolean> {
+    const init = RealWebRtcPeer.normalizeCandidate(input);
+    if (init === null) return false;
+    if (init.candidate === "") {
+      if (this.standbyPc && this.standbyRemoteDescriptionSet && !this.closedByUser) {
+        try { await this.standbyPc.addIceCandidate(null as never); } catch { /* best-effort */ }
+      }
+      return true;
+    }
+    const normalized = {
+      candidate: withCandidatePrefix(init.candidate),
+      ...(init.sdpMid !== undefined ? { sdpMid: init.sdpMid } : {}),
+      ...(init.sdpMLineIndex !== undefined ? { sdpMLineIndex: init.sdpMLineIndex } : {}),
+    };
+    if (!this.standbyPc || !this.standbyRemoteDescriptionSet || this.closedByUser) {
+      this.standbyPendingCandidates.push(normalized);
+      return true;
+    }
+    try {
+      await this.standbyPc.addIceCandidate(toWeriftCandidate(normalized) as never);
+    } catch (err) {
+      this.reportError(err);
+    }
+    return true;
+  }
+
+  private async flushStandbyCandidates(): Promise<void> {
+    if (!this.standbyPc) return;
+    while (this.standbyPendingCandidates.length > 0 && !this.closedByUser) {
+      const init = this.standbyPendingCandidates.shift()!;
+      try {
+        await this.standbyPc.addIceCandidate(toWeriftCandidate(init) as never);
+      } catch (err) {
+        this.reportError(err);
+      }
+    }
+  }
+
+  private attachStandbyChannel(dc: NonNullable<typeof this.mediaDc>): void {
+    if (!dc || this.attached.has(dc as object)) return;
+    this.attached.add(dc as object);
+    const label = (dc as unknown as { label: string }).label;
+    if (label === V10_MEDIA_LABEL && !this.standbyMediaDc) this.standbyMediaDc = dc;
+    if (label === V10_CTRL_LABEL && !this.standbyCtrlDc) this.standbyCtrlDc = dc;
+
+    const ch = dc as unknown as {
+      label: string;
+      readyState: string;
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (ev: { data: unknown }) => void;
+      onerror?: (ev: unknown) => void;
+    };
+    ch.onopen = () => {
+      if (label === V10_MEDIA_LABEL) this.standbyMediaOpen = true;
+      if (label === V10_CTRL_LABEL) this.standbyCtrlOpen = true;
+      if (this.standbyCtrlOpen) this.startHeartbeat();
+    };
+    ch.onclose = () => {
+      if (label === V10_MEDIA_LABEL) this.standbyMediaOpen = false;
+      if (label === V10_CTRL_LABEL) this.standbyCtrlOpen = false;
+    };
+    ch.onerror = (ev: unknown) => this.reportError(ev);
+    ch.onmessage = (ev: { data: unknown }) => {
+      try { this.handleChannelMessage(label, ev?.data, "standby", dc); }
+      catch (err) { this.reportError(err); }
+    };
+    if (ch.readyState === "open") {
+      if (label === V10_MEDIA_LABEL) this.standbyMediaOpen = true;
+      if (label === V10_CTRL_LABEL) this.standbyCtrlOpen = true;
+      if (this.standbyCtrlOpen) this.startHeartbeat();
+    }
+  }
+
+  // ------------------------------------------------ 20ms heartbeat checks
+
+  startHeartbeat(): void {
+    if (this.heartbeatTimer !== null || this.closedByUser) return;
+    this.heartbeatTimer = setInterval(() => {
+      this.checkHeartbeat();
+    }, this.heartbeatIntervalMs);
+    (this.heartbeatTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  stopHeartbeat(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  /** Run one 20ms heartbeat probe/timeout tick on active primary or standby ctrl channel. */
+  checkHeartbeat(): void {
+    if (this.closedByUser) return;
+    const now = this.nowFn();
+    if (this.activeTransport === "primary") {
+      const dc = this.ctrlDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
+      if (dc && dc.readyState === "open" && typeof dc.send === "function") {
+        if (this.primaryHbPendingSeq > 0 && this.primaryHbLastSentAt > 0 &&
+            now - this.primaryHbLastSentAt >= this.heartbeatTimeoutMs) {
+          this.primaryHbPendingSeq = 0;
+          this.failover("ice_failed");
+        } else if (this.primaryHbPendingSeq === 0) {
+          this.hbSeq++;
+          this.primaryHbPendingSeq = this.hbSeq;
+          this.primaryHbLastSentAt = now;
+          try { dc.send(JSON.stringify({ __yoyoHb: "ping", seq: this.hbSeq, ts: now })); } catch { /* noop */ }
+        }
+      }
+    }
+    const sdc = this.standbyCtrlDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
+    if (sdc && sdc.readyState === "open" && typeof sdc.send === "function") {
+      if (this.standbyHbPendingSeq > 0 && this.standbyHbLastSentAt > 0 &&
+          now - this.standbyHbLastSentAt >= this.heartbeatTimeoutMs) {
+        this.standbyHbPendingSeq = 0;
+        if (this.activeTransport === "turn_standby") {
+          this.failoverToWsRelay("ice_failed");
+        }
+      } else if (this.standbyHbPendingSeq === 0) {
+        this.hbSeq++;
+        this.standbyHbPendingSeq = this.hbSeq;
+        this.standbyHbLastSentAt = now;
+        try { sdc.send(JSON.stringify({ __yoyoHb: "ping", seq: this.hbSeq, ts: now })); } catch { /* noop */ }
+      }
+    }
+  }
+
+  private flapGuardAllows(now: number): boolean {
+    const cutoff = now - this.switchWindowMs;
+    while (this.switchTimestamps.length > 0 && this.switchTimestamps[0] <= cutoff) {
+      this.switchTimestamps.shift();
+    }
+    if (this.switchTimestamps.length >= this.maxSwitchesPerWindow) {
+      this.flapLatched = true;
+      return false;
+    }
+    this.flapLatched = false;
+    return true;
+  }
+
+  /**
+   * Make-before-break failover: prefer pre-connected TURN standby PC when open,
+   * otherwise fall back to WS relay. Protected by 3-switches/60s flap guard.
+   */
+  failover(reason: V9FailoverReason = "ice_failed", opts?: { force?: boolean; toPath?: V9ActivePath }): boolean {
+    if (opts?.toPath === "ws_relay") {
+      return this.failoverToWsRelay(reason, opts);
+    }
+    if (opts?.toPath === "turn_relay" || (this.activeTransport === "primary" && this.isStandbyOpen)) {
+      if (this.failoverToStandby(reason, opts)) return true;
+      if (opts?.toPath === "turn_relay") return false;
+    }
+    return this.failoverToWsRelay(reason, opts);
+  }
+
+  /** Promote the pre-connected TURN standby PC (makeBeforeBreak: true) and tear down degraded primary. */
+  failoverToStandby(reason: V9FailoverReason = "ice_failed", opts?: { force?: boolean }): boolean {
+    if (this.activeTransport === "turn_standby") return false;
+    if (!this.isStandbyOpen && !this.standbyCtrlOpen) return false;
+    const now = this.nowFn();
+    if (!opts?.force && !this.flapGuardAllows(now)) return false;
+
+    const t0 = performance.now();
+    const fromPath = this.activePath();
+    this.activeTransport = "turn_standby";
+    this.wsActivePath = false;
+    this.outageNotified = false;
+    const switchoverMs = Math.round((performance.now() - t0) * 1000) / 1000;
+
+    this.switchTimestamps.push(now);
+    if (this.switchTimestamps.length >= this.maxSwitchesPerWindow) this.flapLatched = true;
+    this.statsData.failovers++;
+    this.statsData.lastSwitchoverMs = switchoverMs;
+    this.emitSignal({
+      v: 1, type: "rtc.failover", roomId: this.roomId,
+      fromPath, toPath: "turn_relay",
+      reason, switchoverMs, makeBeforeBreak: true,
+    });
+    this.emitState("connected", "turn_relay");
+    void this.teardownPrimary();
+    return true;
+  }
+
+  /** Switch to WebSocket relay and tear down the degraded primary SCTP path. */
+  failoverToWsRelay(reason: V9FailoverReason = "ice_failed", opts?: { force?: boolean }): boolean {
+    if (this.activeTransport === "ws_relay") return false;
+    const now = this.nowFn();
+    if (!opts?.force && !this.flapGuardAllows(now)) return false;
+
+    const t0 = performance.now();
+    const fromPath = this.activePath();
+    this.activeTransport = "ws_relay";
+    this.wsActivePath = true;
+    this.outageNotified = true;
+    const switchoverMs = Math.round((performance.now() - t0) * 1000) / 1000;
+
+    this.switchTimestamps.push(now);
+    if (this.switchTimestamps.length >= this.maxSwitchesPerWindow) this.flapLatched = true;
+    this.statsData.failovers++;
+    this.statsData.lastSwitchoverMs = switchoverMs;
+    this.emitSignal({
+      v: 1, type: "rtc.failover", roomId: this.roomId,
+      fromPath, toPath: "ws_relay",
+      reason, switchoverMs,
+      makeBeforeBreak: typeof this.opts.wsFallbackSend === "function",
+    });
+    this.emitState("relay_fallback", "ws_relay");
+    void this.teardownPrimary();
+    return true;
+  }
+
+  /** Tear down the degraded primary SCTP channels/PC without disturbing the standby PC. */
+  async teardownPrimary(): Promise<void> {
+    if (this.primaryTornDown) return;
+    this.primaryTornDown = true;
+    for (const dc of [this.mediaDc, this.ctrlDc]) {
+      try { (dc as unknown as { close?: () => void } | null)?.close?.(); } catch { /* noop */ }
+    }
+    this.mediaDc = null;
+    this.ctrlDc = null;
+    this.mediaOpen = false;
+    this.ctrlOpen = false;
+    this.pendingCandidates.length = 0;
+    try {
+      const r = (this.pc as unknown as { close: () => unknown }).close();
+      if (r && typeof (r as { then?: unknown }).then === "function") {
+        await Promise.race([
+          r as Promise<unknown>,
+          new Promise((res) => { const t = setTimeout(res, 500); (t as unknown as { unref?: () => void }).unref?.(); }),
+        ]);
+      }
+    } catch { /* noop */ }
   }
 
   /**
@@ -502,6 +935,7 @@ export class RealWebRtcPeer {
         this.outageNotified = false;
         this.noteFullyConnected();
         this.resolveOpenWaiters();
+        if (this.opts.enableHeartbeat) this.startHeartbeat();
       }
     };
     ch.onclose = () => {
@@ -510,7 +944,7 @@ export class RealWebRtcPeer {
     };
     ch.onerror = (ev: unknown) => this.reportError(ev);
     ch.onmessage = (ev: { data: unknown }) => {
-      try { this.handleChannelMessage(label, ev?.data); }
+      try { this.handleChannelMessage(label, ev?.data, "primary", dc); }
       catch (err) { this.reportError(err); }
     };
     // Already-open race: channel may have opened before handlers attached.
@@ -568,35 +1002,71 @@ export class RealWebRtcPeer {
   sendMedia(buf: Uint8Array): boolean {
     const t0 = performance.now();
     if (!buf || buf.length === 0) return false;
-    const dc = this.mediaDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
-    if (!this.closedByUser && dc && dc.readyState === "open" && typeof dc.send === "function") {
-      try {
-        this.sendChunked(dc as never, new Uint8Array(buf), () => this.mediaFrameSeq, (v) => { this.mediaFrameSeq = v; });
-        this.statsData.bytesSentViaSctp += buf.length;
-        this.statsData.mediaFramesSent++;
-        return true;
-      } catch (err) {
-        this.reportError(err);
+    if (!this.closedByUser && this.activeTransport !== "ws_relay") {
+      const activeDc = (this.activeTransport === "turn_standby" ? this.standbyMediaDc : this.mediaDc) as unknown as {
+        readyState?: string; send?: (d: unknown) => void;
+      } | null;
+      if (activeDc && activeDc.readyState === "open" && typeof activeDc.send === "function") {
+        try {
+          this.sendChunked(activeDc as never, new Uint8Array(buf), () => this.mediaFrameSeq, (v) => { this.mediaFrameSeq = v; });
+          this.statsData.bytesSentViaSctp += buf.length;
+          this.statsData.mediaFramesSent++;
+          return true;
+        } catch (err) {
+          this.reportError(err);
+        }
+      }
+      // Primary degraded/closed while TURN standby is open: promote standby synchronously.
+      if (this.activeTransport === "primary" && this.isStandbyOpen && this.failoverToStandby("ice_failed")) {
+        const sdc = this.standbyMediaDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
+        if (sdc && sdc.readyState === "open" && typeof sdc.send === "function") {
+          try {
+            this.sendChunked(sdc as never, new Uint8Array(buf), () => this.mediaFrameSeq, (v) => { this.mediaFrameSeq = v; });
+            this.statsData.bytesSentViaSctp += buf.length;
+            this.statsData.mediaFramesSent++;
+            return true;
+          } catch (err) {
+            this.reportError(err);
+          }
+        }
       }
     }
     return this.fallbackMedia(buf, t0);
   }
 
-  /** Send a JSON control/input message (SCTP `yoyo-ctrl`, else WS). */
+  /** Send a JSON control/input message (SCTP `yoyo-ctrl`, else standby TURN, else WS). */
   sendControl(msg: Record<string, unknown>): boolean {
     const t0 = performance.now();
     let text: string;
     try { text = JSON.stringify(msg); } catch (err) { this.reportError(err); return false; }
-    const dc = this.ctrlDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
-    if (!this.closedByUser && dc && dc.readyState === "open" && typeof dc.send === "function") {
-      try {
-        const bytes = new TextEncoder().encode(text);
-        this.sendChunked(dc as never, bytes, () => this.ctrlFrameSeq, (v) => { this.ctrlFrameSeq = v; });
-        this.statsData.bytesSentViaSctp += bytes.length;
-        this.statsData.controlMsgsSent++;
-        return true;
-      } catch (err) {
-        this.reportError(err);
+    if (!this.closedByUser && this.activeTransport !== "ws_relay") {
+      const activeDc = (this.activeTransport === "turn_standby" ? this.standbyCtrlDc : this.ctrlDc) as unknown as {
+        readyState?: string; send?: (d: unknown) => void;
+      } | null;
+      if (activeDc && activeDc.readyState === "open" && typeof activeDc.send === "function") {
+        try {
+          const bytes = new TextEncoder().encode(text);
+          this.sendChunked(activeDc as never, bytes, () => this.ctrlFrameSeq, (v) => { this.ctrlFrameSeq = v; });
+          this.statsData.bytesSentViaSctp += bytes.length;
+          this.statsData.controlMsgsSent++;
+          return true;
+        } catch (err) {
+          this.reportError(err);
+        }
+      }
+      if (this.activeTransport === "primary" && this.isStandbyOpen && this.failoverToStandby("ice_failed")) {
+        const sdc = this.standbyCtrlDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
+        if (sdc && sdc.readyState === "open" && typeof sdc.send === "function") {
+          try {
+            const bytes = new TextEncoder().encode(text);
+            this.sendChunked(sdc as never, bytes, () => this.ctrlFrameSeq, (v) => { this.ctrlFrameSeq = v; });
+            this.statsData.bytesSentViaSctp += bytes.length;
+            this.statsData.controlMsgsSent++;
+            return true;
+          } catch (err) {
+            this.reportError(err);
+          }
+        }
       }
     }
     return this.fallbackControl(msg, text, t0);
@@ -683,18 +1153,25 @@ export class RealWebRtcPeer {
     const msg: RtcFailoverMsg = {
       v: 1, type: "rtc.failover", roomId: this.roomId,
       fromPath: this.activePath(), toPath: "ws_relay",
-      reason, switchoverMs, makeBeforeBreak: false,
+      reason, switchoverMs,
+      makeBeforeBreak: typeof this.opts.wsFallbackSend === "function",
     };
     this.emitSignal(msg);
   }
 
   // -------------------------------------------------------------- receiving
 
-  private handleChannelMessage(label: string, data: unknown): void {
+  private handleChannelMessage(
+    label: string,
+    data: unknown,
+    source: "primary" | "standby" = "primary",
+    chRef?: unknown,
+  ): void {
     const bytes = toBytes(data);
     if (bytes === null) return;
     if (label === V10_CTRL_LABEL) {
-      const assembled = this.reassemble(this.ctrlAssembly, bytes) ?? (isChunk(bytes) ? null : bytes);
+      const store = source === "standby" ? this.standbyCtrlAssembly : this.ctrlAssembly;
+      const assembled = this.reassemble(store, bytes) ?? (isChunk(bytes) ? null : bytes);
       if (assembled === null) return;
       let parsed: Record<string, unknown>;
       try {
@@ -706,12 +1183,28 @@ export class RealWebRtcPeer {
       } catch {
         parsed = { _raw: new TextDecoder().decode(assembled) };
       }
+      // Intercept internal 20ms heartbeat ping/pong before application callbacks.
+      if (typeof parsed.__yoyoHb === "string") {
+        if (parsed.__yoyoHb === "ping") {
+          const dc = chRef as { readyState?: string; send?: (d: unknown) => void } | undefined;
+          try {
+            if (dc && dc.readyState === "open" && typeof dc.send === "function") {
+              dc.send(JSON.stringify({ __yoyoHb: "pong", seq: parsed.seq, ts: parsed.ts }));
+            }
+          } catch { /* noop */ }
+        } else if (parsed.__yoyoHb === "pong") {
+          if (source === "standby") this.standbyHbPendingSeq = 0;
+          else this.primaryHbPendingSeq = 0;
+        }
+        return;
+      }
       this.statsData.controlMsgsReceived++;
       try { this.opts.onControlMsg?.(parsed); } catch (err) { this.reportError(err); }
       return;
     }
     // Media (default for the media label and any unknown binary channel).
-    const assembled = this.reassemble(this.mediaAssembly, bytes) ?? (isChunk(bytes) ? null : bytes);
+    const mstore = source === "standby" ? this.standbyMediaAssembly : this.mediaAssembly;
+    const assembled = this.reassemble(mstore, bytes) ?? (isChunk(bytes) ? null : bytes);
     if (assembled === null) return;
     this.statsData.mediaFramesReceived++;
     try { this.opts.onMediaFrame?.(new Uint8Array(assembled)); } catch (err) { this.reportError(err); }
@@ -754,8 +1247,8 @@ export class RealWebRtcPeer {
   // ------------------------------------------------------------------ state
 
   private activePath(): V9ActivePath {
-    if (this.wsActivePath) return "ws_relay";
-    if (this.sawRelayCandidate) return "turn_relay";
+    if (this.activeTransport === "ws_relay" || this.wsActivePath) return "ws_relay";
+    if (this.activeTransport === "turn_standby" || this.sawRelayCandidate) return "turn_relay";
     if (this.sawSrflxCandidate) return "p2p_stun";
     return "p2p_direct";
   }
@@ -786,9 +1279,15 @@ export class RealWebRtcPeer {
       this.wasEverConnected = true;
       if (isConnectionEvent) this.noteFullyConnected();
     }
-    if ((raw === "failed" || raw === "closed") && this.wasEverConnected && !this.closedByUser) {
-      this.emitFailover("ice_failed", 0);
-      this.wsActivePath = true;
+    if ((raw === "failed" || raw === "closed" || raw === "disconnected") && this.wasEverConnected && !this.closedByUser && this.activeTransport === "primary") {
+      if (this.isStandbyOpen && this.failoverToStandby("ice_failed")) {
+        return;
+      }
+      if (raw === "failed" || raw === "closed") {
+        this.emitFailover("ice_failed", 0);
+        this.activeTransport = "ws_relay";
+        this.wsActivePath = true;
+      }
     }
     this.emitState(state, this.activePath());
   }
@@ -810,31 +1309,43 @@ export class RealWebRtcPeer {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closedByUser = true;
+    this.stopHeartbeat();
     this.closePromise = (async () => {
       const waiters = this.openWaiters.splice(0);
       for (const w of waiters) { clearTimeout(w.timer); w.reject(new Error("RealWebRtcPeer closed")); }
       if (this.wasEverConnected) {
         this.emitState("disconnected", "ws_relay");
       }
-      for (const dc of [this.mediaDc, this.ctrlDc]) {
+      for (const dc of [this.mediaDc, this.ctrlDc, this.standbyMediaDc, this.standbyCtrlDc]) {
         try { (dc as unknown as { close?: () => void } | null)?.close?.(); } catch { /* noop */ }
       }
       this.mediaDc = null;
       this.ctrlDc = null;
+      this.standbyMediaDc = null;
+      this.standbyCtrlDc = null;
       this.mediaOpen = false;
       this.ctrlOpen = false;
+      this.standbyMediaOpen = false;
+      this.standbyCtrlOpen = false;
       this.pendingCandidates.length = 0;
+      this.standbyPendingCandidates.length = 0;
       this.mediaAssembly.clear();
       this.ctrlAssembly.clear();
-      try {
-        const r = (this.pc as unknown as { close: () => unknown }).close();
-        if (r && typeof (r as { then?: unknown }).then === "function") {
-          await Promise.race([
-            r as Promise<unknown>,
-            new Promise((res) => { const t = setTimeout(res, 2000); (t as unknown as { unref?: () => void }).unref?.(); }),
-          ]);
-        }
-      } catch { /* noop */ }
+      this.standbyMediaAssembly.clear();
+      this.standbyCtrlAssembly.clear();
+      const pcs = [this.pc, this.standbyPc].filter((p): p is RTCPeerConnection => p !== null);
+      this.standbyPc = null;
+      for (const p of pcs) {
+        try {
+          const r = (p as unknown as { close: () => unknown }).close();
+          if (r && typeof (r as { then?: unknown }).then === "function") {
+            await Promise.race([
+              r as Promise<unknown>,
+              new Promise((res) => { const t = setTimeout(res, 2000); (t as unknown as { unref?: () => void }).unref?.(); }),
+            ]);
+          }
+        } catch { /* noop */ }
+      }
     })();
     return this.closePromise;
   }

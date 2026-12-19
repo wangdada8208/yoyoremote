@@ -2230,18 +2230,54 @@ function v10FlushPendingCandidates(roomId: string, peer: RealWebRtcPeer): void {
 }
 
 /**
+ * Validate that an inbound real-WebRTC offer satisfies the v9 dual-channel
+ * (`yoyo-media` unordered + `yoyo-ctrl` ordered) DataChannel expectations.
+ * Cleanly rejects legacy single-channel or non-DataChannel offers before
+ * touching a live peer.
+ */
+function v10OfferMeetsDualChannelExpectations(
+  sdp: string,
+  offerMeta?: { transportPref?: unknown; mediaUnordered?: unknown },
+): { ok: true } | { ok: false; reason: string } {
+  const hasDataChannelSection =
+    /\bm=application\b/i.test(sdp) &&
+    (/\bwebrtc-datachannel\b/i.test(sdp) || /\ba=sctp-port:\d+/i.test(sdp) || /\ba=sctpmap:/i.test(sdp));
+  if (!hasDataChannelSection) {
+    return { ok: false, reason: "missing m=application/webrtc-datachannel SDP section for yoyo-media & yoyo-ctrl" };
+  }
+  if (offerMeta) {
+    if (offerMeta.transportPref !== undefined && offerMeta.transportPref !== "webrtc_dc") {
+      return { ok: false, reason: `unsupported transportPref=${String(offerMeta.transportPref)}` };
+    }
+    if (offerMeta.mediaUnordered === false) {
+      return { ok: false, reason: "legacy ordered-only offer (mediaUnordered=false) lacks yoyo-media/yoyo-ctrl expectations" };
+    }
+  }
+  return { ok: true };
+}
+
+/**
  * Real-WebRTC offer handling; returns true when the real peer consumed it.
  * Serialized per the chain above: concurrent offers queue instead of
  * racing close/handleOffer. When the queued run executes:
+ *  - offers lacking yoyo-media & yoyo-ctrl DataChannel expectations are
+ *    cleanly rejected without disturbing any live peer;
  *  - exact-duplicate SDP on a live peer for the same room → ignored
  *    (answer already sent for that SDP; true);
- *  - a different SDP while the live peer is connected → ignored (the
- *    established DTLS session wins; a failed peer is replaced below);
- *  - otherwise (no peer, other room, failed/disconnected/closed peer, or
- *    a still-connecting peer with changed SDP) → serialized replace:
+ *  - renegotiation offer (changed SDP on a live/connected peer) or any
+ *    offer on a failed/disconnected/closed peer → serialized replace:
  *    close old peer, create+answer the new one, flush buffered ICE.
  */
-function v10HandleRealOffer(roomId: string, sdp: string): Promise<boolean> {
+function v10HandleRealOffer(
+  roomId: string,
+  sdp: string,
+  offerMeta?: { transportPref?: unknown; mediaUnordered?: unknown },
+): Promise<boolean> {
+  const check = v10OfferMeetsDualChannelExpectations(sdp, offerMeta);
+  if (!check.ok) {
+    log(`[v10-rtc] real offer rejected (${check.reason}) for room ${roomId.slice(0, 8)}`);
+    return Promise.resolve(false);
+  }
   v10QueuedOfferRooms.add(roomId);
   const run = async (): Promise<boolean> => {
     v10QueuedOfferRooms.delete(roomId);
@@ -2255,12 +2291,11 @@ function v10HandleRealOffer(roomId: string, sdp: string): Promise<boolean> {
         log(`[v10-rtc] duplicate real offer ignored (same SDP, live peer) for room ${roomId.slice(0, 8)}`);
         return true;
       }
-      if (live && st === "connected") {
-        log(`[v10-rtc] real offer ignored (live connected peer, state=${st}) for room ${roomId.slice(0, 8)}`);
-        return true;
+      if (live && (st === "connected" || st === "completed")) {
+        log(`[v10-rtc] accepting renegotiation offer (changed SDP, state=${st}) for room ${roomId.slice(0, 8)}`);
       }
-      // Serialized replace: changed SDP on a connecting peer, or any SDP
-      // on a failed/disconnected/closed peer.
+      // Serialized replace: renegotiation (changed SDP) on a live peer,
+      // or any valid SDP on a failed/disconnected/closed peer.
     }
     // Preserve candidates buffered for THIS room across the peer swap.
     const buffered = v10PendingCandidates.filter((c) => c.roomId === roomId);
@@ -2294,15 +2329,19 @@ function v10HandleRealOffer(roomId: string, sdp: string): Promise<boolean> {
   return result;
 }
 
-function handleV9RtcOffer(msg: RtcOfferMsg): void {
+function handleV9RtcOffer(msg: RtcOfferMsg, skipReal = false): void {
   const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
   // v10: a real DTLS/ICE offer is answered by the werift peer instead.
   // handleV9Message intercepts rtc.offer before this point, so this guard
   // only fires for direct/fallback calls — synthetic SDP (v9 E2E) always
   // continues down the exact v9 path below.
-  if (!NO_WEBRTC && v10IsRealSdp(msg.sdp)) {
-    void v10HandleRealOffer(roomId, msg.sdp).then((handled) => {
-      if (!handled) handleV9RtcOffer(msg);
+  if (!skipReal && !NO_WEBRTC && v10IsRealSdp(msg.sdp)) {
+    if (!v10OfferMeetsDualChannelExpectations(msg.sdp, msg).ok) {
+      log(`[v10-rtc] ignoring legacy/invalid real offer for room ${roomId.slice(0, 8)}`);
+      return;
+    }
+    void v10HandleRealOffer(roomId, msg.sdp, msg).then((handled) => {
+      if (!handled) handleV9RtcOffer(msg, true);
     });
     return;
   }
@@ -2386,11 +2425,25 @@ function handleV9RtcFailover(msg: RtcFailoverMsg): void {
   const roomId = roomIdOf(msg as unknown as Record<string, unknown>, session?.id ?? "default");
   const transport = v9EnsureP2p(roomId);
   const reason: V9FailoverReason = (["ice_failed", "loss_spike", "rtt_spike", "manual", "standby_ready"] as const).includes(msg.reason) ? msg.reason : "manual";
-  const flipped = transport.failover(reason, { force: reason === "manual" || reason === "ice_failed", toPath: msg.toPath });
+  const force = reason === "manual" || reason === "ice_failed";
+  const flipped = transport.failover(reason, { force, toPath: msg.toPath });
   if (!flipped) {
     // No pre-warmed standby yet: still surface a state so the controller
     // is never left waiting on a silent failover request.
     transport.setState(transport.activePath === "turn_relay" || transport.activePath === "ws_relay" ? "relay_fallback" : "degraded");
+  }
+  // Wire live v10Peer failover: switch to pre-connected TURN standby peer
+  // when requested and open, or immediately move off degraded SCTP onto WS
+  // relay and tear down the degraded primary path.
+  const peer = v10Peer;
+  if (peer && v10PeerRoomId === roomId) {
+    if (msg.toPath === "turn_relay" && peer.isStandbyOpen) {
+      peer.failoverToStandby(reason, { force });
+      log(`[v10-rtc] failover -> TURN standby (reason=${reason}) for room ${roomId.slice(0, 8)}`);
+    } else if (msg.toPath === "ws_relay" || !peer.isStandbyOpen) {
+      peer.failoverToWsRelay(reason, { force });
+      log(`[v10-rtc] failover -> ws_relay, degraded SCTP torn down (reason=${reason}) for room ${roomId.slice(0, 8)}`);
+    }
   }
 }
 
@@ -3547,11 +3600,47 @@ function handleV9Message(msg: Record<string, unknown>): boolean {
       const offerMsg = msg as unknown as RtcOfferMsg;
       const offerRoom = roomIdOf(msg, session?.id ?? "default");
       if (!NO_WEBRTC && v10IsRealSdp(offerMsg.sdp)) {
-        void v10HandleRealOffer(offerRoom, offerMsg.sdp).then((handled) => {
-          if (!handled) handleV9RtcOffer(offerMsg);
+        if (!v10OfferMeetsDualChannelExpectations(offerMsg.sdp, offerMsg).ok) {
+          log(`[v10-rtc] cleanly rejected offer lacking yoyo-media/yoyo-ctrl expectations for room ${offerRoom.slice(0, 8)}`);
+          return true;
+        }
+        void v10HandleRealOffer(offerRoom, offerMsg.sdp, offerMsg).then((handled) => {
+          if (!handled) handleV9RtcOffer(offerMsg, true);
         });
       } else {
-        handleV9RtcOffer(offerMsg);
+        handleV9RtcOffer(offerMsg, true);
+      }
+      return true;
+    }
+    case "rtc.standby.offer": {
+      const standbyRoom = roomIdOf(msg, session?.id ?? "default");
+      const sdp = typeof msg.sdp === "string" ? msg.sdp : "";
+      if (!NO_WEBRTC && v10Peer && v10PeerRoomId === standbyRoom && v10IsRealSdp(sdp)) {
+        void v10Peer
+          .handleStandbyOffer(sdp)
+          .catch((err) => log(`[v10-rtc] standby offer failed: ${err instanceof Error ? err.message : String(err)}`));
+      }
+      return true;
+    }
+    case "rtc.standby.answer": {
+      const standbyRoom = roomIdOf(msg, session?.id ?? "default");
+      const sdp = typeof msg.sdp === "string" ? msg.sdp : "";
+      if (!NO_WEBRTC && v10Peer && v10PeerRoomId === standbyRoom && sdp) {
+        void v10Peer
+          .handleStandbyAnswer(sdp)
+          .catch((err) => log(`[v10-rtc] standby answer failed: ${err instanceof Error ? err.message : String(err)}`));
+      }
+      return true;
+    }
+    case "rtc.standby.candidate": {
+      const standbyRoom = roomIdOf(msg, session?.id ?? "default");
+      if (!NO_WEBRTC && v10Peer && v10PeerRoomId === standbyRoom) {
+        const init = v10NormalizeCandidate(msg);
+        if (init) {
+          void v10Peer
+            .addStandbyCandidate(init)
+            .catch((err) => log(`[v10-rtc] standby candidate failed: ${err instanceof Error ? err.message : String(err)}`));
+        }
       }
       return true;
     }
@@ -5250,10 +5339,15 @@ function handleMessage(msg: Record<string, unknown>) {
       if (!session) break;
       const sdp = typeof msg.sdp === "string" ? msg.sdp : "";
       if (!NO_WEBRTC && v10IsRealSdp(sdp)) {
-        void v10HandleRealOffer(session.id, sdp).then((handled) => {
+        const meta = msg as { transportPref?: unknown; mediaUnordered?: unknown };
+        if (!v10OfferMeetsDualChannelExpectations(sdp, meta).ok) {
+          log(`[v10-rtc] cleanly rejected offer lacking yoyo-media/yoyo-ctrl expectations for room ${session.id.slice(0, 8)}`);
+          break;
+        }
+        void v10HandleRealOffer(session.id, sdp, meta).then((handled) => {
           if (!handled) {
             // Real peer rejected it — keep the v9 engine answer path below.
-            handleV9RtcOffer(msg as unknown as RtcOfferMsg);
+            handleV9RtcOffer(msg as unknown as RtcOfferMsg, true);
           }
         });
       } else {
@@ -6384,14 +6478,19 @@ function captureAndSend() {
           // Re-stamp the encoder's AU onto the session sequence so RTX/FEC
           // see one monotonic stream across tile↔live switches.
           let buf = f.frame;
+          const frameTs = Date.now() % 0x100000000;
+          let frameW = w;
+          let frameH = h;
           try {
             const dec = decodeMediaFrame(f.frame);
             if (dec) {
+              frameW = dec.width;
+              frameH = dec.height;
               buf = encodeMediaFrame({
                 type: dec.type,
                 payload: dec.payload,
                 seq: s,
-                timestampMs: Date.now() % 0x100000000,
+                timestampMs: frameTs,
                 roomId: liveSession.id,
                 width: dec.width,
                 height: dec.height,
@@ -6401,6 +6500,16 @@ function captureAndSend() {
             }
           } catch {
             /* keep encoder-stamped frame */
+          }
+          if (e2ee) {
+            buf = e2ee.wrapYrmFrame(buf, {
+              seq: s,
+              timestampMs: frameTs,
+              width: frameW,
+              height: frameH,
+              keyframe: f.keyframe,
+              lowLatency: true,
+            });
           }
           liveSession.framesSent++;
           qos.feed({ bytesSent: buf.length });

@@ -31,6 +31,8 @@
  * -> Send/ChannelData, with automatic 401-nonce retry.
  */
 import dgram from "node:dgram";
+import net from "node:net";
+import tls from "node:tls";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { TurnCredentialBroker } from "./v9-ice-turn.ts";
 
@@ -415,6 +417,7 @@ export interface TurnServerMetrics {
   relayedPackets: number;
   relayedBytes: number;
   authFailures: number;
+  quotaRejections: number;
   requests: number;
   errors: number;
   droppedMalformed: number;
@@ -423,6 +426,20 @@ export interface TurnServerMetrics {
 export interface EmbeddedTurnServerOptions {
   port?: number;
   address?: string;
+  /**
+   * Public/external IPv4 address advertised in XOR-RELAYED-ADDRESS.
+   * When omitted on a wildcard 0.0.0.0 bind, falls back to 127.0.0.1
+   * for loopback/local test compatibility.
+   */
+  relayAddress?: string;
+  /** Optional TCP TURN listener port (0 = ephemeral; undefined = disabled). */
+  tcpPort?: number;
+  /** Optional TLS (`turns:`) TURN listener port (0 = ephemeral; requires tlsOptions). */
+  tlsPort?: number;
+  /** TLS server options (cert/key) for the `turns:` listener. */
+  tlsOptions?: tls.TlsOptions;
+  /** Max concurrent allocations per userId (RFC 8656 quota; default 16). */
+  maxAllocationsPerUser?: number;
   realm?: string;
   software?: string;
   /** Credential broker used to verify ephemeral credentials. */
@@ -430,18 +447,87 @@ export interface EmbeddedTurnServerOptions {
   /** Default allocation lifetime (seconds). Default 600. */
   defaultLifetimeSec?: number;
   maxLifetimeSec?: number;
-  /** Max accepted datagram size. Default 65536 (UDP payload). */
+  /** Max accepted datagram/frame size. Default 65536. */
   maxRequestBytes?: number;
   /** Nonce validity window (seconds). Default 3600. */
   nonceTtlSec?: number;
   now?: () => number;
 }
 
+/**
+ * Extract the logical userId from a coturn-style ephemeral TURN username
+ * (`"<expiryUnix>:<userId>[:<roomHash>]"`). Falls back to the full username
+ * if no colon delimiter is present.
+ */
+export function extractTurnUserId(username: string): string {
+  const parts = username.split(":");
+  if (parts.length >= 2 && parts[1].length > 0) return parts[1];
+  return username;
+}
+
+/**
+ * RFC 5766 §11.5 TCP/TLS TURN stream deframer: extracts complete STUN/TURN
+ * messages (20-byte header + length) and 4-byte-padded ChannelData frames
+ * from an arbitrary stream buffer. Returns extracted frames + leftover bytes.
+ */
+export function extractTurnStreamFrames(
+  buf: Buffer,
+  maxFrameBytes = 65536,
+): { frames: Buffer[]; remainder: Buffer; malformed: boolean } {
+  const frames: Buffer[] = [];
+  let offset = 0;
+  while (offset < buf.length) {
+    if (buf.length - offset < 4) break;
+    const top2 = buf[offset] & 0xc0;
+    if (top2 === 0x00) {
+      // STUN/TURN message: 20-byte header, uint16BE length at bytes 2..3.
+      if (buf.length - offset < 20) break;
+      const bodyLen = buf.readUInt16BE(offset + 2);
+      const total = 20 + bodyLen;
+      if (bodyLen % 4 !== 0 || total > maxFrameBytes) {
+        return { frames, remainder: Buffer.alloc(0), malformed: true };
+      }
+      if (buf.length - offset < total) break;
+      frames.push(Buffer.from(buf.subarray(offset, offset + total)));
+      offset += total;
+    } else if (top2 === 0x40) {
+      // ChannelData: 4-byte header, uint16BE length at bytes 2..3;
+      // over TCP/TLS, payload is padded to a 4-byte boundary (RFC 5766 §11.5).
+      const dataLen = buf.readUInt16BE(offset + 2);
+      const pad = (4 - (dataLen % 4)) % 4;
+      const total = 4 + dataLen + pad;
+      if (total > maxFrameBytes) {
+        return { frames, remainder: Buffer.alloc(0), malformed: true };
+      }
+      if (buf.length - offset < total) break;
+      frames.push(Buffer.from(buf.subarray(offset, offset + 4 + dataLen)));
+      offset += total;
+    } else {
+      return { frames, remainder: Buffer.alloc(0), malformed: true };
+    }
+  }
+  return {
+    frames,
+    remainder: offset < buf.length ? Buffer.from(buf.subarray(offset)) : Buffer.alloc(0),
+    malformed: false,
+  };
+}
+
+interface ClientEndpoint {
+  key: string;
+  transport: "udp" | "tcp" | "tls";
+  address: string;
+  port: number;
+  send: (buf: Buffer, isChannelData?: boolean) => void;
+}
+
 interface Allocation {
-  clientKey: string; // "addr:port" of the TURN client (5-tuple client side)
+  clientKey: string; // "addr:port" (UDP) or "tcp|tls:addr:port"
   clientAddress: string;
   clientPort: number;
+  endpoint: ClientEndpoint;
   username: string;
+  userId: string;
   relaySocket: dgram.Socket;
   relayAddress: string;
   relayPort: number;
@@ -455,8 +541,16 @@ interface Allocation {
 
 export class EmbeddedTurnServer {
   private socket: dgram.Socket | null = null;
+  private tcpServer: net.Server | null = null;
+  private tlsServer: tls.Server | null = null;
+  private readonly streamSockets = new Set<net.Socket>();
   private readonly portOpt: number;
+  private readonly tcpPortOpt: number | undefined;
+  private readonly tlsPortOpt: number | undefined;
+  private readonly tlsOptions: tls.TlsOptions | undefined;
   private readonly addressOpt: string;
+  private readonly relayAddressOpt: string | null;
+  private readonly maxAllocationsPerUser: number;
   private readonly realm: string;
   private readonly software: string;
   private readonly broker: TurnCredentialBroker;
@@ -466,6 +560,8 @@ export class EmbeddedTurnServer {
   private readonly nonceTtlSec: number;
   private readonly nowFn: () => number;
   private boundPort: number | null = null;
+  private boundTcpPort: number | null = null;
+  private boundTlsPort: number | null = null;
   private listening = false;
   private closePromise: Promise<void> | null = null;
   private readonly allocations = new Map<string, Allocation>();
@@ -477,6 +573,7 @@ export class EmbeddedTurnServer {
     relayedPackets: 0,
     relayedBytes: 0,
     authFailures: 0,
+    quotaRejections: 0,
     requests: 0,
     errors: 0,
     droppedMalformed: 0,
@@ -488,7 +585,15 @@ export class EmbeddedTurnServer {
     }
     this.broker = options.broker;
     this.portOpt = options.port ?? 0;
+    this.tcpPortOpt = options.tcpPort;
+    this.tlsPortOpt = options.tlsPort;
+    this.tlsOptions = options.tlsOptions;
     this.addressOpt = options.address ?? "0.0.0.0";
+    this.relayAddressOpt = options.relayAddress?.trim() || null;
+    this.maxAllocationsPerUser = Math.max(
+      1,
+      Math.floor(options.maxAllocationsPerUser ?? 16),
+    );
     this.realm = options.realm?.trim() ? options.realm : DEFAULT_TURN_REALM;
     this.software =
       options.software?.trim() ? options.software : DEFAULT_TURN_SOFTWARE;
@@ -509,8 +614,34 @@ export class EmbeddedTurnServer {
     return this.boundPort ?? this.portOpt;
   }
 
+  get tcpPort(): number | null {
+    return this.boundTcpPort;
+  }
+
+  get tlsPort(): number | null {
+    return this.boundTlsPort;
+  }
+
+  get relayAddress(): string {
+    return this.resolveRelayAddress();
+  }
+
   get isListening(): boolean {
     return this.listening;
+  }
+
+  get isTcpListening(): boolean {
+    return this.tcpServer !== null && this.boundTcpPort !== null;
+  }
+
+  get isTlsListening(): boolean {
+    return this.tlsServer !== null && this.boundTlsPort !== null;
+  }
+
+  private resolveRelayAddress(): string {
+    if (this.relayAddressOpt) return this.relayAddressOpt;
+    if (this.addressOpt === "0.0.0.0") return "127.0.0.1";
+    return this.addressOpt;
   }
 
   get activeAllocationCount(): number {
@@ -544,10 +675,10 @@ export class EmbeddedTurnServer {
     }));
   }
 
-  listen(): Promise<number> {
-    if (this.socket) return Promise.resolve(this.port);
+  async listen(): Promise<number> {
+    if (this.socket) return this.port;
     this.closePromise = null;
-    return new Promise((resolve, reject) => {
+    const udpPort = await new Promise<number>((resolve, reject) => {
       const sock = dgram.createSocket({ type: "udp4", reuseAddr: true });
       this.socket = sock;
       const onError = (err: Error) => {
@@ -557,7 +688,16 @@ export class EmbeddedTurnServer {
       sock.once("error", onError);
       sock.on("message", (msg, rinfo) => {
         try {
-          this.handleDatagram(msg, rinfo);
+          const ep: ClientEndpoint = {
+            key: `${rinfo.address}:${rinfo.port}`,
+            transport: "udp",
+            address: rinfo.address,
+            port: rinfo.port,
+            send: (buf) => {
+              if (this.socket) this.socket.send(buf, rinfo.port, rinfo.address);
+            },
+          };
+          this.handleMessage(msg, ep);
         } catch {
           this.metrics.errors++;
         }
@@ -574,6 +714,105 @@ export class EmbeddedTurnServer {
         resolve(this.boundPort);
       });
     });
+
+    if (this.tcpPortOpt !== undefined) {
+      await this.listenTcp(this.tcpPortOpt);
+    }
+    if (this.tlsPortOpt !== undefined && this.tlsOptions) {
+      await this.listenTls(this.tlsPortOpt, this.tlsOptions);
+    }
+    return udpPort;
+  }
+
+  private listenTcp(port: number): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const srv = net.createServer((sock) => this.attachStreamSocket(sock, "tcp"));
+      this.tcpServer = srv;
+      const onErr = (err: Error) => {
+        this.metrics.errors++;
+        reject(err);
+      };
+      srv.once("error", onErr);
+      srv.listen(port, this.addressOpt, () => {
+        srv.removeListener("error", onErr);
+        srv.on("error", () => {
+          this.metrics.errors++;
+        });
+        const addr = srv.address();
+        this.boundTcpPort =
+          typeof addr === "object" && addr !== null ? addr.port : port;
+        resolve(this.boundTcpPort);
+      });
+    });
+  }
+
+  private listenTls(port: number, tlsOpts: tls.TlsOptions): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const srv = tls.createServer(tlsOpts, (sock) => this.attachStreamSocket(sock, "tls"));
+      this.tlsServer = srv;
+      const onErr = (err: Error) => {
+        this.metrics.errors++;
+        reject(err);
+      };
+      srv.once("error", onErr);
+      srv.listen(port, this.addressOpt, () => {
+        srv.removeListener("error", onErr);
+        srv.on("error", () => {
+          this.metrics.errors++;
+        });
+        const addr = srv.address();
+        this.boundTlsPort =
+          typeof addr === "object" && addr !== null ? addr.port : port;
+        resolve(this.boundTlsPort);
+      });
+    });
+  }
+
+  private attachStreamSocket(sock: net.Socket, transport: "tcp" | "tls"): void {
+    this.streamSockets.add(sock);
+    const rawAddr = sock.remoteAddress ?? "127.0.0.1";
+    const address = rawAddr.startsWith("::ffff:") ? rawAddr.slice(7) : rawAddr;
+    const port = sock.remotePort ?? 0;
+    const key = `${transport}:${address}:${port}`;
+    const ep: ClientEndpoint = {
+      key,
+      transport,
+      address,
+      port,
+      send: (buf, isChannelData) => {
+        if (sock.destroyed || !sock.writable) return;
+        try {
+          sock.write(isChannelData ? pad4(buf) : buf);
+        } catch {
+          this.metrics.errors++;
+        }
+      },
+    };
+    let rxBuf = Buffer.alloc(0);
+    sock.on("data", (chunk: Buffer) => {
+      rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
+      const { frames, remainder, malformed } = extractTurnStreamFrames(rxBuf, this.maxRequestBytes);
+      rxBuf = remainder;
+      for (const frame of frames) {
+        try {
+          this.handleMessage(frame, ep);
+        } catch {
+          this.metrics.errors++;
+        }
+      }
+      if (malformed) {
+        this.metrics.droppedMalformed++;
+        try { sock.destroy(); } catch { /* noop */ }
+      }
+    });
+    sock.on("error", () => {
+      this.metrics.errors++;
+    });
+    sock.on("close", () => {
+      this.streamSockets.delete(sock);
+      const alloc = this.allocations.get(key);
+      if (alloc) this.destroyAllocation(alloc, true);
+    });
   }
 
   close(): Promise<void> {
@@ -584,20 +823,42 @@ export class EmbeddedTurnServer {
     }
     this.allocations.clear();
     this.nonces.clear();
-    const sock = this.socket;
-    this.socket = null;
-    this.listening = false;
-    if (!sock) {
-      this.closePromise = Promise.resolve();
-      return this.closePromise;
+    for (const s of [...this.streamSockets]) {
+      try { s.destroy(); } catch { /* noop */ }
     }
-    this.closePromise = new Promise<void>((resolve) => {
-      try {
-        sock.close(() => resolve());
-      } catch {
-        resolve();
-      }
-    });
+    this.streamSockets.clear();
+    const sock = this.socket;
+    const tcpSrv = this.tcpServer;
+    const tlsSrv = this.tlsServer;
+    this.socket = null;
+    this.tcpServer = null;
+    this.tlsServer = null;
+    this.boundTcpPort = null;
+    this.boundTlsPort = null;
+    this.listening = false;
+    const tasks: Array<Promise<void>> = [];
+    if (sock) {
+      tasks.push(
+        new Promise<void>((resolve) => {
+          try { sock.close(() => resolve()); } catch { resolve(); }
+        }),
+      );
+    }
+    if (tcpSrv) {
+      tasks.push(
+        new Promise<void>((resolve) => {
+          try { tcpSrv.close(() => resolve()); } catch { resolve(); }
+        }),
+      );
+    }
+    if (tlsSrv) {
+      tasks.push(
+        new Promise<void>((resolve) => {
+          try { tlsSrv.close(() => resolve()); } catch { resolve(); }
+        }),
+      );
+    }
+    this.closePromise = Promise.all(tasks).then(() => undefined);
     return this.closePromise;
   }
 
@@ -639,8 +900,7 @@ export class EmbeddedTurnServer {
 
   // --- main dispatch --------------------------------------------------------
 
-  private handleDatagram(msg: Buffer, rinfo: dgram.RemoteInfo): void {
-    if (!this.socket) return;
+  private handleMessage(msg: Buffer, ep: ClientEndpoint): void {
     if (msg.length > this.maxRequestBytes) {
       this.metrics.droppedMalformed++;
       return;
@@ -649,7 +909,7 @@ export class EmbeddedTurnServer {
     if (msg.length >= 4 && (msg[0] & 0xc0) === 0x40) {
       const channel = msg.readUInt16BE(0);
       if (channel >= CHANNEL_MIN && channel <= CHANNEL_MAX) {
-        this.handleChannelData(msg, rinfo, channel);
+        this.handleChannelData(msg, ep, channel);
         return;
       }
       this.metrics.droppedMalformed++;
@@ -664,19 +924,19 @@ export class EmbeddedTurnServer {
 
     switch (parsed.method) {
       case TURN_METHOD_ALLOCATE:
-        if (parsed.cls === STUN_CLASS_REQUEST) this.handleAllocate(parsed, rinfo);
+        if (parsed.cls === STUN_CLASS_REQUEST) this.handleAllocate(parsed, ep);
         break;
       case TURN_METHOD_REFRESH:
-        if (parsed.cls === STUN_CLASS_REQUEST) this.handleRefresh(parsed, rinfo);
+        if (parsed.cls === STUN_CLASS_REQUEST) this.handleRefresh(parsed, ep);
         break;
       case TURN_METHOD_CREATE_PERMISSION:
-        if (parsed.cls === STUN_CLASS_REQUEST) this.handleCreatePermission(parsed, rinfo);
+        if (parsed.cls === STUN_CLASS_REQUEST) this.handleCreatePermission(parsed, ep);
         break;
       case TURN_METHOD_CHANNEL_BIND:
-        if (parsed.cls === STUN_CLASS_REQUEST) this.handleChannelBind(parsed, rinfo);
+        if (parsed.cls === STUN_CLASS_REQUEST) this.handleChannelBind(parsed, ep);
         break;
       case TURN_METHOD_SEND:
-        if (parsed.cls === STUN_CLASS_INDICATION) this.handleSendIndication(parsed, rinfo);
+        if (parsed.cls === STUN_CLASS_INDICATION) this.handleSendIndication(parsed, ep);
         break;
       default:
         this.metrics.droppedMalformed++;
@@ -684,18 +944,13 @@ export class EmbeddedTurnServer {
     }
   }
 
-  private clientKey(rinfo: dgram.RemoteInfo): string {
-    return `${rinfo.address}:${rinfo.port}`;
-  }
-
-  private sendToClient(buf: Buffer, rinfo: dgram.RemoteInfo): void {
-    if (!this.socket) return;
-    this.socket.send(buf, rinfo.port, rinfo.address);
+  private sendToClient(buf: Buffer, ep: ClientEndpoint, isChannelData = false): void {
+    ep.send(buf, isChannelData);
   }
 
   private send401(
     parsed: ParsedTurnMessage,
-    rinfo: dgram.RemoteInfo,
+    ep: ClientEndpoint,
     reason = "Unauthorized",
   ): void {
     const nonce = this.issueNonce();
@@ -705,7 +960,7 @@ export class EmbeddedTurnServer {
       encodeAttribute(ATTR_NONCE, Buffer.from(nonce, "utf8")),
     ];
     const resp = buildErrorResponse(parsed, 401, reason, attrs, this.software);
-    this.sendToClient(resp, rinfo);
+    this.sendToClient(resp, ep);
   }
 
   /**
@@ -716,7 +971,7 @@ export class EmbeddedTurnServer {
    */
   private verifyAuth(
     parsed: ParsedTurnMessage,
-    rinfo: dgram.RemoteInfo,
+    ep: ClientEndpoint,
   ): { ok: true; username: string } | { ok: false } {
     const usernameBuf = parsed.attributes.get(TURN_ATTR_USERNAME);
     const realmBuf = parsed.attributes.get(ATTR_REALM);
@@ -769,7 +1024,7 @@ export class EmbeddedTurnServer {
     } catch {
       return { ok: false };
     }
-    void rinfo;
+    void ep;
     return { ok: true, username };
   }
 
@@ -809,7 +1064,15 @@ export class EmbeddedTurnServer {
     return [...new Set(out)];
   }
 
-  private handleAllocate(parsed: ParsedTurnMessage, rinfo: dgram.RemoteInfo): void {
+  private activeAllocationsForUser(userId: string): number {
+    let count = 0;
+    for (const alloc of this.allocations.values()) {
+      if (alloc.userId === userId) count++;
+    }
+    return count;
+  }
+
+  private handleAllocate(parsed: ParsedTurnMessage, ep: ClientEndpoint): void {
     const hasAuth =
       parsed.attributes.has(TURN_ATTR_USERNAME) &&
       parsed.attributes.has(ATTR_NONCE) &&
@@ -817,27 +1080,39 @@ export class EmbeddedTurnServer {
 
     if (!hasAuth) {
       this.metrics.authFailures++;
-      this.send401(parsed, rinfo);
+      this.send401(parsed, ep);
       return;
     }
-    const auth = this.verifyAuth(parsed, rinfo);
+    const auth = this.verifyAuth(parsed, ep);
     if (!auth.ok) {
       this.metrics.authFailures++;
-      this.send401(parsed, rinfo);
+      this.send401(parsed, ep);
       return;
     }
 
-    const key = this.clientKey(rinfo);
+    const key = ep.key;
     const existing = this.allocations.get(key);
     if (existing) {
-      // RFC 5766 §7.1: a second Allocate on the same 5-tuple is an error
-      // (486 Allocation Mismatch) unless it is a retransmit. We treat a
-      // repeat Allocate with valid auth as refreshing the lifetime and
-      // returning the same relayed address (idempotent, test-friendly).
+      // Repeat Allocate with valid auth on the same 5-tuple refreshes lifetime.
       existing.expiresAtMs =
         this.nowFn() + existing.lifetimeSec * 1000;
       this.armExpiry(existing);
-      this.sendAllocateSuccess(parsed, rinfo, existing);
+      this.sendAllocateSuccess(parsed, ep, existing);
+      return;
+    }
+
+    // Per-user allocation quota enforcement (RFC 8656 error 486).
+    const userId = extractTurnUserId(auth.username);
+    if (this.activeAllocationsForUser(userId) >= this.maxAllocationsPerUser) {
+      this.metrics.quotaRejections++;
+      const resp = buildErrorResponse(
+        parsed,
+        486,
+        "Allocation Quota Reached",
+        [],
+        this.software,
+      );
+      this.sendToClient(resp, ep);
       return;
     }
 
@@ -845,11 +1120,13 @@ export class EmbeddedTurnServer {
     const relaySocket = dgram.createSocket({ type: "udp4", reuseAddr: true });
     const alloc: Allocation = {
       clientKey: key,
-      clientAddress: rinfo.address,
-      clientPort: rinfo.port,
+      clientAddress: ep.address,
+      clientPort: ep.port,
+      endpoint: ep,
       username: auth.username,
+      userId,
       relaySocket,
-      relayAddress: this.addressOpt === "0.0.0.0" ? "127.0.0.1" : this.addressOpt,
+      relayAddress: this.resolveRelayAddress(),
       relayPort: 0,
       permissions: new Set(),
       channels: new Map(),
@@ -874,17 +1151,29 @@ export class EmbeddedTurnServer {
       const addr = relaySocket.address();
       alloc.relayPort =
         typeof addr === "object" && addr !== null ? (addr as { port: number }).port : 0;
-      // Advertise loopback when bound to wildcard so loopback tests/clients
-      // can reach it; otherwise advertise the bind address.
       if (alloc.relayPort === 0) {
         this.metrics.errors++;
+        return;
+      }
+      // Re-check quota at bind completion to prevent concurrent bursts from exceeding limit.
+      if (this.activeAllocationsForUser(userId) >= this.maxAllocationsPerUser) {
+        this.metrics.quotaRejections++;
+        try { relaySocket.close(); } catch { /* noop */ }
+        const resp = buildErrorResponse(
+          parsed,
+          486,
+          "Allocation Quota Reached",
+          [],
+          this.software,
+        );
+        this.sendToClient(resp, ep);
         return;
       }
       this.allocations.set(key, alloc);
       this.metrics.allocations++;
       this.metrics.activeAllocations = this.allocations.size;
       this.armExpiry(alloc);
-      this.sendAllocateSuccess(parsed, rinfo, alloc);
+      this.sendAllocateSuccess(parsed, ep, alloc);
     });
   }
 
@@ -903,7 +1192,7 @@ export class EmbeddedTurnServer {
 
   private sendAllocateSuccess(
     parsed: ParsedTurnMessage,
-    rinfo: dgram.RemoteInfo,
+    ep: ClientEndpoint,
     alloc: Allocation,
   ): void {
     const relayedAddr =
@@ -919,8 +1208,8 @@ export class EmbeddedTurnServer {
       ),
       encodeXorAddressAttribute(
         TURN_ATTR_XOR_MAPPED_ADDRESS,
-        rinfo.address,
-        rinfo.port,
+        ep.address,
+        ep.port,
         parsed.transactionId,
       ),
       encodeAttribute(TURN_ATTR_LIFETIME, lifetimeBuf),
@@ -934,20 +1223,20 @@ export class EmbeddedTurnServer {
       transactionId: parsed.transactionId,
       attributes: attrs,
     });
-    this.sendToClient(resp, rinfo);
+    this.sendToClient(resp, ep);
   }
 
-  private handleRefresh(parsed: ParsedTurnMessage, rinfo: dgram.RemoteInfo): void {
-    const auth = this.verifyAuth(parsed, rinfo);
+  private handleRefresh(parsed: ParsedTurnMessage, ep: ClientEndpoint): void {
+    const auth = this.verifyAuth(parsed, ep);
     if (!auth.ok) {
       this.metrics.authFailures++;
-      this.send401(parsed, rinfo);
+      this.send401(parsed, ep);
       return;
     }
-    const alloc = this.allocations.get(this.clientKey(rinfo));
+    const alloc = this.allocations.get(ep.key);
     if (!alloc) {
       const resp = buildErrorResponse(parsed, 437, "Allocation Mismatch", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     const lifetimeAttr = parsed.attributes.get(TURN_ATTR_LIFETIME);
@@ -966,7 +1255,7 @@ export class EmbeddedTurnServer {
         transactionId: parsed.transactionId,
         attributes: attrs,
       });
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     lifetime = Math.min(lifetime, this.maxLifetimeSec);
@@ -981,37 +1270,37 @@ export class EmbeddedTurnServer {
       transactionId: parsed.transactionId,
       attributes: [encodeAttribute(TURN_ATTR_LIFETIME, lb)],
     });
-    this.sendToClient(resp, rinfo);
+    this.sendToClient(resp, ep);
   }
 
-  private handleCreatePermission(parsed: ParsedTurnMessage, rinfo: dgram.RemoteInfo): void {
-    const alloc = this.allocations.get(this.clientKey(rinfo));
+  private handleCreatePermission(parsed: ParsedTurnMessage, ep: ClientEndpoint): void {
+    const alloc = this.allocations.get(ep.key);
     if (!alloc) {
       const resp = buildErrorResponse(parsed, 437, "Allocation Mismatch", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     // RFC 5766: CreatePermission may be authenticated per long-term rules.
     // We accept both authenticated requests (verify when MI present) and
     // requests on an already-authenticated allocation from the same client.
     if (parsed.messageIntegrity) {
-      const auth = this.verifyAuth(parsed, rinfo);
+      const auth = this.verifyAuth(parsed, ep);
       if (!auth.ok) {
         this.metrics.authFailures++;
-        this.send401(parsed, rinfo);
+        this.send401(parsed, ep);
         return;
       }
     }
     const peerBuf = parsed.attributes.get(TURN_ATTR_XOR_PEER_ADDRESS);
     if (!peerBuf) {
       const resp = buildErrorResponse(parsed, 400, "Bad Request", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     const peer = decodeXorAddressValue(peerBuf);
     if (!peer) {
       const resp = buildErrorResponse(parsed, 400, "Bad Request", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     alloc.permissions.add(peer.address);
@@ -1020,21 +1309,21 @@ export class EmbeddedTurnServer {
       transactionId: parsed.transactionId,
       attributes: [],
     });
-    this.sendToClient(resp, rinfo);
+    this.sendToClient(resp, ep);
   }
 
-  private handleChannelBind(parsed: ParsedTurnMessage, rinfo: dgram.RemoteInfo): void {
-    const alloc = this.allocations.get(this.clientKey(rinfo));
+  private handleChannelBind(parsed: ParsedTurnMessage, ep: ClientEndpoint): void {
+    const alloc = this.allocations.get(ep.key);
     if (!alloc) {
       const resp = buildErrorResponse(parsed, 437, "Allocation Mismatch", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     if (parsed.messageIntegrity) {
-      const auth = this.verifyAuth(parsed, rinfo);
+      const auth = this.verifyAuth(parsed, ep);
       if (!auth.ok) {
         this.metrics.authFailures++;
-        this.send401(parsed, rinfo);
+        this.send401(parsed, ep);
         return;
       }
     }
@@ -1042,19 +1331,19 @@ export class EmbeddedTurnServer {
     const peerBuf = parsed.attributes.get(TURN_ATTR_XOR_PEER_ADDRESS);
     if (!channelBuf || channelBuf.length < 4 || !peerBuf) {
       const resp = buildErrorResponse(parsed, 400, "Bad Request", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     const channel = channelBuf.readUInt16BE(0);
     if (channel < CHANNEL_MIN || channel > CHANNEL_MAX) {
       const resp = buildErrorResponse(parsed, 400, "Bad Request", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     const peer = decodeXorAddressValue(peerBuf);
     if (!peer) {
       const resp = buildErrorResponse(parsed, 400, "Bad Request", [], this.software);
-      this.sendToClient(resp, rinfo);
+      this.sendToClient(resp, ep);
       return;
     }
     alloc.channels.set(channel, peer);
@@ -1065,11 +1354,11 @@ export class EmbeddedTurnServer {
       transactionId: parsed.transactionId,
       attributes: [],
     });
-    this.sendToClient(resp, rinfo);
+    this.sendToClient(resp, ep);
   }
 
-  private handleSendIndication(parsed: ParsedTurnMessage, rinfo: dgram.RemoteInfo): void {
-    const alloc = this.allocations.get(this.clientKey(rinfo));
+  private handleSendIndication(parsed: ParsedTurnMessage, ep: ClientEndpoint): void {
+    const alloc = this.allocations.get(ep.key);
     if (!alloc) return;
     const peerBuf = parsed.attributes.get(TURN_ATTR_XOR_PEER_ADDRESS);
     const dataBuf = parsed.attributes.get(TURN_ATTR_DATA);
@@ -1078,9 +1367,6 @@ export class EmbeddedTurnServer {
     if (!peer) return;
     // Permission check: peer IP must have a permission (RFC 5766 §7.2).
     if (!alloc.permissions.has(peer.address) && alloc.channels.size === 0) {
-      // Be lenient for loopback tests that skip CreatePermission ordering:
-      // if no permission exists at all, still drop per RFC. Tests always
-      // CreatePermission first, so this strictness is correct.
       return;
     }
     alloc.peersByIpPort.set(`${peer.address}:${peer.port}`, peer);
@@ -1089,8 +1375,8 @@ export class EmbeddedTurnServer {
     alloc.relaySocket.send(dataBuf, peer.port, peer.address);
   }
 
-  private handleChannelData(msg: Buffer, rinfo: dgram.RemoteInfo, channel: number): void {
-    const alloc = this.allocations.get(this.clientKey(rinfo));
+  private handleChannelData(msg: Buffer, ep: ClientEndpoint, channel: number): void {
+    const alloc = this.allocations.get(ep.key);
     if (!alloc) return;
     const peer = alloc.channels.get(channel);
     if (!peer) return;
@@ -1106,7 +1392,7 @@ export class EmbeddedTurnServer {
     msg: Buffer,
     peerRinfo: dgram.RemoteInfo,
   ): void {
-    if (!this.socket) return;
+    if (!this.listening) return;
     // Find channel bound to this peer, if any.
     let channelForPeer: number | null = null;
     for (const [ch, peer] of alloc.channels) {
@@ -1121,11 +1407,6 @@ export class EmbeddedTurnServer {
       port: peerRinfo.port,
     });
 
-    const clientRinfo = {
-      address: alloc.clientAddress,
-      port: alloc.clientPort,
-    } as dgram.RemoteInfo;
-
     this.metrics.relayedPackets++;
     this.metrics.relayedBytes += msg.length;
 
@@ -1135,7 +1416,7 @@ export class EmbeddedTurnServer {
       out.writeUInt16BE(channelForPeer, 0);
       out.writeUInt16BE(msg.length, 2);
       msg.copy(out, 4);
-      this.sendToClient(out, clientRinfo);
+      this.sendToClient(out, alloc.endpoint, true);
       return;
     }
 
@@ -1155,7 +1436,7 @@ export class EmbeddedTurnServer {
       transactionId: tid,
       attributes: attrs,
     });
-    this.sendToClient(out, clientRinfo);
+    this.sendToClient(out, alloc.endpoint, false);
   }
 
   private destroyAllocation(alloc: Allocation, updateMetrics: boolean): void {

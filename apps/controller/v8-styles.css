@@ -1262,3 +1262,210 @@
     transition: none !important;
   }
 }
+
+/* ==========================================================================
+   RemoteApp Ack Status Pills & Feedback
+   ========================================================================== */
+
+.remoteapp-feedback {
+  margin: 6px 0 8px;
+  padding: 6px 10px;
+  border-radius: var(--v8-radius-sm);
+  font-size: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.remoteapp-feedback.is-ok {
+  border-color: rgba(47, 214, 122, 0.35);
+  background: rgba(47, 214, 122, 0.12);
+  color: var(--v8-ok);
+}
+
+.remoteapp-feedback.is-error {
+  border-color: rgba(255, 77, 94, 0.4);
+  background: rgba(255, 77, 94, 0.14);
+  color: var(--v8-danger);
+}
+
+.remoteapp-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--v8-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--v8-text-dim);
+}
+
+.remoteapp-status-pill.is-running {
+  background: rgba(47, 214, 122, 0.16);
+  color: var(--v8-ok);
+}
+
+.remoteapp-status-pill.is-closed {
+  background: rgba(126, 139, 163, 0.18);
+  color: var(--v8-text-dim);
+}
+
+.remoteapp-status-pill.is-error {
+  background: rgba(255, 77, 94, 0.18);
+  color: var(--v8-danger);
+}
+
+/* ==========================================================================
+   Runtime Plugin Inspector (v8)
+   ========================================================================== */
+
+.v8-plugin-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.v8-plugin-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.v8-plugin-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v8-text-dim);
+}
+
+.v8-plugin-refresh-btn,
+.v8-plugin-select-btn,
+.v8-plugin-cmd-run {
+  padding: 5px 10px;
+  border-radius: var(--v8-radius-sm);
+  border: 1px solid var(--v8-glass-border);
+  background: rgba(0, 200, 255, 0.12);
+  color: var(--v8-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.v8-plugin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 220px;
+  overflow: auto;
+}
+
+.v8-plugin-empty {
+  font-size: 12px;
+  color: var(--v8-text-dim);
+  padding: 8px;
+}
+
+.v8-plugin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--v8-radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.v8-plugin-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.v8-plugin-name {
+  font-weight: 600;
+  color: var(--v8-text);
+}
+
+.v8-plugin-id,
+.v8-plugin-version {
+  font-size: 11px;
+  color: var(--v8-text-dim);
+}
+
+.v8-plugin-state {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: var(--v8-pill);
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.v8-plugin-state.is-active,
+.v8-plugin-state.is-running {
+  background: rgba(47, 214, 122, 0.16);
+  color: var(--v8-ok);
+}
+
+.v8-plugin-state.is-quarantined,
+.v8-plugin-state.is-error {
+  background: rgba(255, 77, 94, 0.16);
+  color: var(--v8-danger);
+}
+
+.v8-plugin-perms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.v8-plugin-perm {
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: rgba(139, 123, 255, 0.15);
+  color: var(--v8-text);
+}
+
+.v8-plugin-perm.is-empty {
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--v8-text-dim);
+}
+
+.v8-plugin-cmd-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.v8-plugin-cmd-form input {
+  padding: 6px 8px;
+  border-radius: var(--v8-radius-sm);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  color: var(--v8-text);
+  font-size: 12px;
+}
+
+.v8-plugin-cmd-result {
+  margin: 0;
+  padding: 8px;
+  border-radius: var(--v8-radius-sm);
+  background: rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow: auto;
+}
+
+.v8-plugin-cmd-result.is-ok {
+  border-color: rgba(47, 214, 122, 0.35);
+  color: var(--v8-ok);
+}
+
+.v8-plugin-cmd-result.is-error {
+  border-color: rgba(255, 77, 94, 0.4);
+  color: var(--v8-danger);
+}
+

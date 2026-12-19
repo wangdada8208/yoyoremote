@@ -932,6 +932,10 @@ function handleControl(msg) {
     case "pty.layout.sync":
     case "app.catalog.report":
     case "app.pin":
+    case "app.launch.ack":
+    case "app.action.ack":
+    case "plugin.list.res":
+    case "plugin.command.res":
     case "fleet.job.status":
     case "fleet.device.update":
     case "fleet.thumb":
@@ -2047,6 +2051,17 @@ if (window.YoYoTools) {
             } catch {}
           }
         }
+        if (id === "plugins-v8" && state.v8) {
+          bindV8PluginInspector();
+          if (state.v8.pluginInspector) {
+            if (typeof state.v8.pluginInspector.setRoomId === "function" && state.roomId) {
+              try { state.v8.pluginInspector.setRoomId(state.roomId); } catch {}
+            }
+            if (state.roomId && typeof state.v8.pluginInspector.refresh === "function") {
+              try { state.v8.pluginInspector.refresh(); } catch {}
+            }
+          }
+        }
       },
       monitorSelect: (index) => {
         if (state.roomId) send({ v: 1, type: "display.select", roomId: state.roomId, index });
@@ -2098,6 +2113,8 @@ if (window.YoYoTools) {
   if (els.itemOpenTerminal) els.itemOpenTerminal.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("terminal"); });
   if (els.itemOpenClipboard) els.itemOpenClipboard.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("clipboard"); });
   if (els.itemOpenMonitor) els.itemOpenMonitor.addEventListener("click", () => { els.popoverMore.hidden = true; state.drawers.openDrawer("monitor"); });
+  const itemOpenPlugins = document.getElementById("item-open-plugins");
+  if (itemOpenPlugins) itemOpenPlugins.addEventListener("click", () => { if (els.popoverMore) els.popoverMore.hidden = true; openDrawer("plugins-v8"); });
 }
 
 /**
@@ -3119,7 +3136,7 @@ function sendV8(msg) {
 function sendV8RoomId() {
   const v8 = state.v8;
   if (!v8 || !state.roomId) return;
-  const targets = [v8.fileManager, v8.terminalMux, v8.keymapStudio, v8.remoteAppDock];
+  const targets = [v8.fileManager, v8.terminalMux, v8.keymapStudio, v8.remoteAppDock, v8.pluginInspector];
   for (const t of targets) {
     if (t) {
       try {
@@ -3159,6 +3176,40 @@ function routeV8Message(msg) {
       case "app.catalog.report":
       case "app.pin":
         if (v8.remoteAppDock && typeof v8.remoteAppDock.handleMessage === "function") v8.remoteAppDock.handleMessage(msg);
+        break;
+      case "app.launch.ack": {
+        if (v8.remoteAppDock && typeof v8.remoteAppDock.handleMessage === "function") v8.remoteAppDock.handleMessage(msg);
+        const appInfo = v8.remoteAppDock && typeof v8.remoteAppDock.getApp === "function" ? v8.remoteAppDock.getApp(msg.appId) : null;
+        const appLabel = (appInfo && appInfo.name) || msg.appId || "远端应用";
+        if (msg.ok !== false && !msg.error) {
+          const pidText = typeof msg.pid === "number" && msg.pid > 0 ? ` (PID ${msg.pid})` : "";
+          toast(`远端应用 ${appLabel} 已启动${pidText}`);
+        } else {
+          toast(`远端应用 ${appLabel} 启动失败：${msg.error || msg.state || "未知错误"}`);
+        }
+        break;
+      }
+      case "app.action.ack": {
+        if (v8.remoteAppDock && typeof v8.remoteAppDock.handleMessage === "function") v8.remoteAppDock.handleMessage(msg);
+        const appInfo = v8.remoteAppDock && typeof v8.remoteAppDock.getApp === "function" ? v8.remoteAppDock.getApp(msg.appId) : null;
+        const appLabel = (appInfo && appInfo.name) || msg.appId || "远端应用";
+        const actionLabel = msg.action || "操作";
+        if (msg.ok !== false && !msg.error) {
+          toast(`远端应用 ${appLabel} ${actionLabel} 成功`);
+        } else {
+          toast(`远端应用 ${appLabel} ${actionLabel} 失败：${msg.error || msg.state || "未知错误"}`);
+        }
+        break;
+      }
+      case "plugin.list.res":
+      case "plugin.command.res":
+        if (!v8.pluginInspector) bindV8PluginInspector();
+        if (v8.pluginInspector && typeof v8.pluginInspector.handleMessage === "function") {
+          v8.pluginInspector.handleMessage(msg);
+        }
+        if (msg.type === "plugin.command.res" && (msg.ok === false || msg.error)) {
+          toast(`插件命令 ${msg.command || msg.name || ""} 失败：${msg.error || "执行错误"}`);
+        }
         break;
       case "fleet.job.status":
       case "fleet.device.update":
@@ -3470,12 +3521,31 @@ function bindV8ProControls() {
   }
 }
 
+function bindV8PluginInspector() {
+  const v8 = state.v8;
+  if (!v8 || v8.pluginInspector) return;
+  const api = window.YoYoProV8 || window.YoYoProControlsV8;
+  const Ctor = window.PluginInspectorUI || (api && api.PluginInspectorUI);
+  const rootEl = document.getElementById("v8-plugin-inspector-root");
+  if (typeof Ctor !== "function" || !rootEl) return;
+  try {
+    v8.pluginInspector = new Ctor({
+      doc: document,
+      containerEl: rootEl,
+      roomId: state.roomId || "",
+      send: sendV8,
+    });
+  } catch (err) {
+    console.warn("[v8] PluginInspectorUI unavailable:", err);
+  }
+}
+
 function v8AllBound() {
   const v8 = state.v8;
   if (!v8) return false;
   return Boolean(
     v8.fileManager && v8.terminalMux && v8.fleetWall && v8.remoteAppDock &&
-      v8.guestAssist && v8.watermark && v8.viewport && v8.keymapStudio && v8.pro,
+      v8.guestAssist && v8.watermark && v8.viewport && v8.keymapStudio && v8.pro && v8.pluginInspector,
   );
 }
 
@@ -3497,6 +3567,7 @@ function bindV8Features() {
       viewport: null,
       keymapStudio: null,
       pro: null,
+      pluginInspector: null,
       _viewportControlsBound: false,
     };
   }
@@ -3509,6 +3580,7 @@ function bindV8Features() {
   bindV8WatermarkAndViewport();
   bindV8KeymapStudio();
   bindV8ProControls();
+  bindV8PluginInspector();
   sendV8RoomId();
   // Bounded catch-up poll for ES-module globals that land after app.js.
   if (!v8AllBound() && !state.v8._pollTimer) {
@@ -5942,16 +6014,27 @@ function isDesktopPermissionMissing(status) {
   return s === "denied" || s === "missing" || s === "not-determined" || s === "restricted" || s === "unavailable" || s === "prompt";
 }
 
+function normalizeDesktopPermissionStatus(status) {
+  if (typeof status !== "string") return "";
+  return status.trim().toLowerCase();
+}
+
+function isDesktopPermissionNotApplicable(status) {
+  const s = normalizeDesktopPermissionStatus(status);
+  return s === "not_required" || s === "not-required" || s === "not_applicable" || s === "not-applicable";
+}
+
 function formatDesktopPermissionState(status) {
-  if (typeof status !== "string" || !status) return "未知";
+  if (typeof status !== "string" || !status.trim()) return "未知";
   const s = status.trim().toLowerCase();
   if (s === "granted") return "已授权";
   if (s === "denied") return "已拒绝";
-  if (s === "not-determined") return "未授权";
+  if (s === "not-determined" || s === "not_determined") return "未授权";
   if (s === "missing") return "缺失";
   if (s === "restricted") return "受限";
   if (s === "unavailable") return "不可用";
-  if (s === "not-applicable") return "无需";
+  if (s === "unknown") return "未知";
+  if (isDesktopPermissionNotApplicable(s)) return "无需";
   return status;
 }
 
@@ -6057,13 +6140,16 @@ function renderDesktopShellStatusPanel() {
           { key: "accessibility", label: "辅助功能 (Accessibility)", status: perms.accessibility },
           { key: "uinput", label: "输入注入 (uinput)", status: inputStatus },
         ];
+        const checkedItems = [];
         const missingItems = [];
         for (const item of items) {
-          if (item.status === undefined || item.status === null || item.status === "not-applicable") continue;
+          if (item.status === undefined || item.status === null || isDesktopPermissionNotApplicable(item.status)) continue;
+          const normalizedStatus = normalizeDesktopPermissionStatus(item.status);
           const missing = isDesktopPermissionMissing(item.status);
+          checkedItems.push({ ...item, normalizedStatus, missing });
           if (missing) missingItems.push(item);
           const chip = document.createElement("span");
-          chip.className = `desktop-perm-chip ${item.status === "granted" ? "is-ok" : (missing ? "is-warn" : "")}`;
+          chip.className = `desktop-perm-chip ${normalizedStatus === "granted" ? "is-ok" : (missing ? "is-warn" : "")}`;
           chip.dataset.permission = item.key;
           chip.dataset.status = String(item.status);
           chip.textContent = `${item.label}: ${formatDesktopPermissionState(item.status)}`;
@@ -6076,11 +6162,24 @@ function renderDesktopShellStatusPanel() {
         const hasIssues = missingItems.length > 0 || remediationHints.length > 0;
 
         if (!hasIssues) {
-          const okChip = document.createElement("span");
-          okChip.className = "desktop-perm-chip is-ok";
-          okChip.dataset.status = "healthy";
-          okChip.textContent = "OS 权限自检: 全部就绪 (All permissions granted)";
-          summaryEl.prepend(okChip);
+          const allGranted = !perms.error &&
+            checkedItems.length > 0 &&
+            checkedItems.every((i) => i.normalizedStatus === "granted") &&
+            perms.captureReady !== false &&
+            perms.inputReady !== false;
+          const statusChip = document.createElement("span");
+          if (allGranted) {
+            statusChip.className = "desktop-perm-chip is-ok";
+            statusChip.dataset.status = "healthy";
+            statusChip.textContent = "OS 权限自检: 全部就绪 (All permissions granted)";
+          } else {
+            statusChip.className = "desktop-perm-chip";
+            statusChip.dataset.status = perms.error ? "unavailable" : "unconfirmed";
+            statusChip.textContent = perms.error
+              ? `OS 权限自检: 暂不可用 (${perms.error})`
+              : "OS 权限自检: 未确认 (Permissions unconfirmed)";
+          }
+          summaryEl.prepend(statusChip);
         }
 
         if (bannerEl) {

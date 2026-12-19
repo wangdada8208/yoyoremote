@@ -1593,6 +1593,379 @@ function ipMatchesCidr(ip, cidr) {
 }
 
 /* ================================================================== */
+/* 7. PluginInspectorUI — Runtime Plugin Inspector & Command Runner    */
+/* ================================================================== */
+
+function normalizePluginEntry(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  var id = String(raw.id || "").trim();
+  if (!id) return null;
+  var perms = Array.isArray(raw.permissions)
+    ? raw.permissions.map(function (p) { return String(p); }).filter(Boolean)
+    : [];
+  return {
+    id: id,
+    name: String(raw.name || id),
+    version: String(raw.version || "0.0.0"),
+    state: String(raw.state || "unknown"),
+    permissions: perms,
+  };
+}
+
+function parsePluginCommandArgs(rawArgs) {
+  if (rawArgs === undefined || rawArgs === null || rawArgs === "") return {};
+  if (typeof rawArgs === "string") {
+    var trimmed = rawArgs.trim();
+    if (!trimmed) return {};
+    try {
+      return JSON.parse(trimmed);
+    } catch (e) {
+      return { raw: trimmed };
+    }
+  }
+  return rawArgs;
+}
+
+function formatPluginValue(val) {
+  if (val === undefined) return "";
+  if (val === null) return "null";
+  if (typeof val === "string") return val;
+  try {
+    return JSON.stringify(val, null, 2);
+  } catch (e) {
+    return String(val);
+  }
+}
+
+class PluginInspectorUI {
+  /**
+   * @param {object} [opts]
+   * @param {Document} [opts.doc]
+   * @param {Element}  [opts.containerEl]
+   * @param {Element}  [opts.rootEl]
+   * @param {string}   [opts.roomId]
+   * @param {(msg:object)=>void} [opts.send]
+   * @param {object}   [opts.hooks]  send/onSend/onList/onCommandResult
+   */
+  constructor(opts) {
+    var o = opts || {};
+    this.doc = docOf(o);
+    this.containerEl = o.containerEl || o.rootEl || null;
+    this.hooks = o.hooks || {};
+    this._sendFn = typeof o.send === "function"
+      ? o.send
+      : (typeof this.hooks.send === "function"
+        ? this.hooks.send
+        : (typeof this.hooks.onSend === "function" ? this.hooks.onSend : null));
+    this.roomId = String(o.roomId || "");
+    this.plugins = [];
+    this.selectedPluginId = "";
+    this.lastResult = null;
+    this.loading = false;
+    this.destroyed = false;
+
+    this._build();
+    this._render();
+  }
+
+  _hook(name) {
+    var fn = this.hooks && this.hooks[name];
+    return typeof fn === "function" ? fn : function () {};
+  }
+
+  _send(msg) {
+    try {
+      if (this._sendFn) this._sendFn(msg);
+    } catch (e) { /* never throw into UI handlers */ }
+    return msg;
+  }
+
+  setRoomId(roomId) {
+    this.roomId = String(roomId || "");
+    return this.roomId;
+  }
+
+  refresh() {
+    this.loading = true;
+    var msg = { v: 1, type: "plugin.list", roomId: this.roomId };
+    this._send(msg);
+    this._render();
+    return msg;
+  }
+
+  requestList() {
+    return this.refresh();
+  }
+
+  runCommand(pluginId, command, args) {
+    var pid = String(pluginId || "").trim();
+    var cmd = String(command || "").trim();
+    if (!cmd) {
+      return { ok: false, error: "command_required" };
+    }
+    var parsedArgs = parsePluginCommandArgs(args);
+    var msg = {
+      v: 1,
+      type: "plugin.command",
+      roomId: this.roomId,
+      pluginId: pid,
+      command: cmd,
+      args: parsedArgs,
+    };
+    this._send(msg);
+    return { ok: true, msg: msg };
+  }
+
+  handleMessage(msg) {
+    if (!msg || typeof msg !== "object") return false;
+    if (msg.type === "plugin.list.res") {
+      this.loading = false;
+      var rawList = Array.isArray(msg.plugins) ? msg.plugins : [];
+      var normalized = [];
+      for (var i = 0; i < rawList.length; i++) {
+        var entry = normalizePluginEntry(rawList[i]);
+        if (entry) normalized.push(entry);
+      }
+      this.plugins = normalized;
+      if (!this.selectedPluginId && this.plugins.length > 0) {
+        this.selectedPluginId = this.plugins[0].id;
+      }
+      this._hook("onList")(this.getPlugins(), msg);
+      this._render();
+      return true;
+    }
+    if (msg.type === "plugin.command.res") {
+      var cmdName = String(msg.command || msg.name || "");
+      var pluginId = msg.pluginId != null ? String(msg.pluginId) : "";
+      var errText = msg.error != null && String(msg.error).trim() ? String(msg.error).trim() : null;
+      var ok = msg.ok !== false && !errText;
+      var value = msg.value !== undefined ? msg.value : (msg.result !== undefined ? msg.result : undefined);
+      this.lastResult = {
+        ok: ok,
+        pluginId: pluginId,
+        command: cmdName,
+        value: value,
+        error: ok ? null : (errText || "command_failed"),
+        results: typeof msg.results === "number" ? msg.results : undefined,
+        updatedAt: Date.now(),
+      };
+      this._hook("onCommandResult")(Object.assign({}, this.lastResult), msg);
+      this._render();
+      return true;
+    }
+    return false;
+  }
+
+  getPlugins() {
+    return this.plugins.map(function (p) {
+      return {
+        id: p.id,
+        name: p.name,
+        version: p.version,
+        state: p.state,
+        permissions: p.permissions.slice(),
+      };
+    });
+  }
+
+  getLastResult() {
+    return this.lastResult ? Object.assign({}, this.lastResult) : null;
+  }
+
+  getState() {
+    return {
+      roomId: this.roomId,
+      loading: this.loading,
+      pluginCount: this.plugins.length,
+      plugins: this.getPlugins(),
+      selectedPluginId: this.selectedPluginId,
+      lastResult: this.getLastResult(),
+    };
+  }
+
+  destroy() {
+    this.destroyed = true;
+    if (this.containerEl) clearEl(this.containerEl);
+  }
+
+  _build() {
+    var doc = this.doc;
+    if (!doc || !this.containerEl) return;
+    var host = this.containerEl;
+    clearEl(host);
+    host.setAttribute("data-v8-plugin-inspector", "1");
+
+    var wrap = doc.createElement("div");
+    wrap.className = "v8-plugin-inspector";
+
+    var header = doc.createElement("div");
+    header.className = "v8-plugin-header";
+
+    var title = doc.createElement("span");
+    title.className = "v8-plugin-title";
+    title.textContent = "已加载插件";
+    header.appendChild(title);
+
+    var self = this;
+    this.refreshBtn = makeBtn(doc, "刷新插件", "v8-plugin-refresh-btn", "plugin-refresh", function () {
+      self.refresh();
+    });
+    header.appendChild(this.refreshBtn);
+    wrap.appendChild(header);
+
+    this.listEl = doc.createElement("div");
+    this.listEl.className = "v8-plugin-list";
+    wrap.appendChild(this.listEl);
+
+    var form = doc.createElement("form");
+    form.className = "v8-plugin-cmd-form";
+
+    this.pluginInput = makeInput(doc, "text", "v8-plugin-cmd-plugin", {
+      placeholder: "插件 ID (可选)",
+      "aria-label": "插件 ID",
+    });
+    this.commandInput = makeInput(doc, "text", "v8-plugin-cmd-name", {
+      placeholder: "命令名 (如 plugin.ping)",
+      "aria-label": "插件命令",
+    });
+    this.argsInput = makeInput(doc, "text", "v8-plugin-cmd-args", {
+      placeholder: "参数 JSON (可选，如 {\"k\":1})",
+      "aria-label": "命令参数",
+    });
+    this.runBtn = doc.createElement("button");
+    this.runBtn.type = "submit";
+    this.runBtn.className = "v8-plugin-cmd-run";
+    this.runBtn.setAttribute("data-action", "plugin-run-command");
+    this.runBtn.textContent = "执行命令";
+
+    form.addEventListener("submit", function (ev) {
+      if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
+      var pid = self.pluginInput ? self.pluginInput.value : self.selectedPluginId;
+      var cmd = self.commandInput ? self.commandInput.value : "";
+      var rawArgs = self.argsInput ? self.argsInput.value : "";
+      var res = self.runCommand(pid, cmd, rawArgs);
+      if (!res.ok && self.resultEl) {
+        self.resultEl.setAttribute("data-status", "error");
+        self.resultEl.className = "v8-plugin-cmd-result is-error";
+        self.resultEl.textContent = "请输入要执行的插件命令";
+      }
+    });
+
+    form.appendChild(this.pluginInput);
+    form.appendChild(this.commandInput);
+    form.appendChild(this.argsInput);
+    form.appendChild(this.runBtn);
+    wrap.appendChild(form);
+
+    this.resultEl = doc.createElement("pre");
+    this.resultEl.className = "v8-plugin-cmd-result";
+    this.resultEl.setAttribute("data-status", "idle");
+    this.resultEl.textContent = "等待执行插件命令…";
+    wrap.appendChild(this.resultEl);
+
+    host.appendChild(wrap);
+  }
+
+  _render() {
+    var doc = this.doc;
+    if (!doc || !this.listEl) return;
+    var self = this;
+
+    clearEl(this.listEl);
+    if (this.plugins.length === 0) {
+      var empty = doc.createElement("div");
+      empty.className = "v8-plugin-empty";
+      empty.textContent = this.loading ? "正在加载插件列表…" : "暂无已加载插件，点击「刷新插件」查询";
+      this.listEl.appendChild(empty);
+    } else {
+      for (var i = 0; i < this.plugins.length; i++) {
+        (function (p) {
+          var card = doc.createElement("div");
+          card.className = "v8-plugin-card";
+          card.setAttribute("data-plugin-id", p.id);
+          card.setAttribute("data-plugin-state", p.state);
+
+          var head = doc.createElement("div");
+          head.className = "v8-plugin-card-head";
+
+          var nameEl = doc.createElement("span");
+          nameEl.className = "v8-plugin-name";
+          nameEl.textContent = p.name;
+          head.appendChild(nameEl);
+
+          var idEl = doc.createElement("span");
+          idEl.className = "v8-plugin-id";
+          idEl.textContent = p.id;
+          head.appendChild(idEl);
+
+          var verEl = doc.createElement("span");
+          verEl.className = "v8-plugin-version";
+          verEl.textContent = "v" + p.version;
+          head.appendChild(verEl);
+
+          var stateEl = doc.createElement("span");
+          stateEl.className = "v8-plugin-state is-" + p.state;
+          stateEl.textContent = p.state;
+          head.appendChild(stateEl);
+
+          card.appendChild(head);
+
+          var permsEl = doc.createElement("div");
+          permsEl.className = "v8-plugin-perms";
+          if (p.permissions.length > 0) {
+            for (var j = 0; j < p.permissions.length; j++) {
+              var chip = doc.createElement("span");
+              chip.className = "v8-plugin-perm";
+              chip.textContent = p.permissions[j];
+              permsEl.appendChild(chip);
+            }
+          } else {
+            var none = doc.createElement("span");
+            none.className = "v8-plugin-perm is-empty";
+            none.textContent = "无特殊权限";
+            permsEl.appendChild(none);
+          }
+          card.appendChild(permsEl);
+
+          var selectBtn = makeBtn(doc, "选中", "v8-plugin-select-btn", "plugin-select", function () {
+            self.selectedPluginId = p.id;
+            if (self.pluginInput) self.pluginInput.value = p.id;
+          });
+          selectBtn.setAttribute("data-plugin-id", p.id);
+          card.appendChild(selectBtn);
+
+          self.listEl.appendChild(card);
+        })(this.plugins[i]);
+      }
+    }
+
+    if (this.pluginInput && !this.pluginInput.value && this.selectedPluginId) {
+      this.pluginInput.value = this.selectedPluginId;
+    }
+
+    if (this.resultEl) {
+      if (!this.lastResult) {
+        this.resultEl.setAttribute("data-status", "idle");
+        this.resultEl.className = "v8-plugin-cmd-result";
+        this.resultEl.textContent = "等待执行插件命令…";
+      } else if (this.lastResult.ok) {
+        this.resultEl.setAttribute("data-status", "ok");
+        this.resultEl.className = "v8-plugin-cmd-result is-ok";
+        var headerLine = "[OK] " + (this.lastResult.command || "command")
+          + (this.lastResult.pluginId ? " (" + this.lastResult.pluginId + ")" : "");
+        var body = this.lastResult.value !== undefined ? "\n" + formatPluginValue(this.lastResult.value) : "";
+        this.resultEl.textContent = headerLine + body;
+      } else {
+        this.resultEl.setAttribute("data-status", "error");
+        this.resultEl.className = "v8-plugin-cmd-result is-error";
+        this.resultEl.textContent = "[ERROR] " + (this.lastResult.command || "command")
+          + ": " + (this.lastResult.error || "command_failed");
+      }
+    }
+  }
+}
+
+/* ================================================================== */
 /* Combined ProControlsV8                                              */
 /* ================================================================== */
 
@@ -1648,6 +2021,7 @@ ProControlsV8.AudioMixer = AudioMixer;
 ProControlsV8.ProcessManager = ProcessManager;
 ProControlsV8.HotkeyRemapper = HotkeyRemapper;
 ProControlsV8.SecurityPanel = SecurityPanel;
+ProControlsV8.PluginInspectorUI = PluginInspectorUI;
 ProControlsV8.MOUSE_MODES = V8_MOUSE_MODES;
 ProControlsV8.MOUSE_MODE_LABELS = MOUSE_MODE_LABELS;
 ProControlsV8.DEFAULT_HOTKEYS = DEFAULT_HOTKEYS;
@@ -1664,6 +2038,7 @@ var _proControlsApi = {
   ProcessManager: ProcessManager,
   HotkeyRemapper: HotkeyRemapper,
   SecurityPanel: SecurityPanel,
+  PluginInspectorUI: PluginInspectorUI,
   MOUSE_MODES: V8_MOUSE_MODES,
   MOUSE_MODE_LABELS: MOUSE_MODE_LABELS,
   DEFAULT_HOTKEYS: DEFAULT_HOTKEYS,
@@ -1680,9 +2055,10 @@ try {
   var _root = rootObj();
   _root.YoYoProControlsV8 = ProControlsV8;
   _root.YoYoProV8 = _proControlsApi;
+  _root.PluginInspectorUI = PluginInspectorUI;
 } catch (e) { /* non-browser host — ES exports above are the surface */ }
 
 
 
-export { ProControlsV8, MouseModeSwitcher, HardwareCursorOverlay, AudioMixer, ProcessManager, HotkeyRemapper, SecurityPanel, V8_MOUSE_MODES, MOUSE_MODE_LABELS, CURSOR_SYSTEM_NAMES, DEFAULT_HOTKEYS, HOTKEY_ACTION_LABELS, HOTKEY_STORAGE_KEY, formatHotkeyFromEvent, isValidIpOrCidr, ipMatchesCidr, createProControlsV8 };
+export { ProControlsV8, MouseModeSwitcher, HardwareCursorOverlay, AudioMixer, ProcessManager, HotkeyRemapper, SecurityPanel, PluginInspectorUI, V8_MOUSE_MODES, MOUSE_MODE_LABELS, CURSOR_SYSTEM_NAMES, DEFAULT_HOTKEYS, HOTKEY_ACTION_LABELS, HOTKEY_STORAGE_KEY, formatHotkeyFromEvent, isValidIpOrCidr, ipMatchesCidr, createProControlsV8 };
 export default _proControlsApi;

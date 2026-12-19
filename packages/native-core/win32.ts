@@ -100,6 +100,29 @@ export interface NativeCaptureHandle {
 
 export type Win32MouseButton = "left" | "middle" | "right" | "x1" | "x2";
 
+export interface Win32PenPayload {
+  x: number;
+  y: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  tip: boolean;
+  barrel: boolean;
+  eraser: boolean;
+  inRange: boolean;
+  phase?: string;
+  pointerId?: number;
+}
+
+export interface Win32TouchContact {
+  id: number;
+  x: number;
+  y: number;
+  pressure: number;
+  phase: "start" | "move" | "end" | "cancel";
+}
+
 interface Win32Addon {
   version: string;
   addonVersion(): string;
@@ -112,6 +135,9 @@ interface Win32Addon {
   injectMouseWheel(dx: number, dy: number): boolean;
   injectKey(vk: number, scan: number, down: boolean, extended?: boolean): boolean;
   sendSas(): boolean;
+  injectPen?(pen: Win32PenPayload): boolean;
+  injectTouch?(contacts: Win32TouchContact[]): boolean;
+  closePointerDevices?(): boolean;
   setPrivacyCurtain(enabled: boolean): boolean;
   setHostMute(muted: boolean): boolean;
   listWindows(): Win32WindowInfo[];
@@ -268,6 +294,32 @@ export class NativeWin32Input {
   /** Ctrl+Alt+Del via dynamic sas.dll SendSAS (false when unavailable). */
   sendSas(): boolean {
     return this.#addon.sendSas();
+  }
+
+  /** Native stylus injection via Win32 CreateSyntheticPointerDevice (PT_PEN). */
+  injectPen(pen: Win32PenPayload): boolean {
+    if (typeof this.#addon.injectPen !== "function") return false;
+    return this.#addon.injectPen(pen);
+  }
+
+  /** Native multi-contact touch injection via Win32 PT_TOUCH synthetic pointer. */
+  injectTouch(contacts: Win32TouchContact[]): boolean {
+    if (typeof this.#addon.injectTouch !== "function") return false;
+    return this.#addon.injectTouch(contacts);
+  }
+
+  /** Destroy synthetic pointer handles cleanly. */
+  closePointerDevices(): boolean {
+    if (typeof this.#addon.closePointerDevices !== "function") return true;
+    return this.#addon.closePointerDevices();
+  }
+
+  releasePointers(): boolean {
+    return this.closePointerDevices();
+  }
+
+  close(): boolean {
+    return this.closePointerDevices();
   }
 }
 

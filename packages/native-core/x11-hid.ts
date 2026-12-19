@@ -122,14 +122,44 @@ interface NativeHandle {
   _native: unknown;
 }
 
+export interface NativeX11PenPayload {
+  x: number;
+  y: number;
+  xNorm?: number;
+  yNorm?: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  tip: boolean;
+  barrel: boolean;
+  eraser: boolean;
+  inRange: boolean;
+  phase?: string;
+}
+
+export interface NativeX11TouchContact {
+  id: number;
+  x: number;
+  y: number;
+  xNorm?: number;
+  yNorm?: number;
+  pressure: number;
+  phase: "start" | "move" | "end" | "cancel";
+}
+
 interface X11HidAddon {
   version: string;
   openDisplay(displayName?: string): NativeHandle;
   grabFrameRgba(handle: unknown, x?: number, y?: number, w?: number, h?: number): NativeFrameRgba;
   queryPointer(handle: unknown): NativePointer;
   injectMouseMove(handle: unknown, x: number, y: number): boolean;
+  injectMouseMoveRelative?(handle: unknown, dx: number, dy: number): boolean;
   injectMouseButton(handle: unknown, button: number, down: boolean): boolean;
   injectKeycode(handle: unknown, keycode: number, down: boolean): boolean;
+  injectPen?(handle: unknown, pen: NativeX11PenPayload): boolean;
+  injectTouch?(handle: unknown, contacts: NativeX11TouchContact[]): boolean;
+  releasePointers?(handle: unknown): boolean;
   closeDisplay(handle: unknown): boolean;
   probeUinput(): NativeUinputProbe;
   listWindows(handle: unknown): NativeWindowInfo[];
@@ -288,6 +318,12 @@ export class NativeX11Input {
     return this.#addon.injectMouseMove(this.#requireHandle(), x, y);
   }
 
+  /** Relative pointer move via XTestFakeRelativeMotionEvent (FPS pointer lock). */
+  moveRelative(dx: number, dy: number): boolean {
+    if (typeof this.#addon.injectMouseMoveRelative !== "function") return false;
+    return this.#addon.injectMouseMoveRelative(this.#requireHandle(), dx, dy);
+  }
+
   /** Mouse button press/release (1=left, 2=middle, 3=right, 4/5=wheel). */
   button(button: number, down: boolean): boolean {
     return this.#addon.injectMouseButton(this.#requireHandle(), button, down);
@@ -296,6 +332,24 @@ export class NativeX11Input {
   /** Raw X11 keycode press/release via XTestFakeKeyEvent. */
   keycode(keycode: number, down: boolean): boolean {
     return this.#addon.injectKeycode(this.#requireHandle(), keycode, down);
+  }
+
+  /** Native stylus injection via persistent /dev/uinput virtual tablet. */
+  injectPen(pen: NativeX11PenPayload): boolean {
+    if (typeof this.#addon.injectPen !== "function") return false;
+    return this.#addon.injectPen(this.#requireHandle(), pen);
+  }
+
+  /** Native multi-contact touch injection via persistent /dev/uinput MT device. */
+  injectTouch(contacts: NativeX11TouchContact[]): boolean {
+    if (typeof this.#addon.injectTouch !== "function") return false;
+    return this.#addon.injectTouch(this.#requireHandle(), contacts);
+  }
+
+  /** Release any active uinput pen/touch contacts without closing the display. */
+  releasePointers(): boolean {
+    if (!this.#handle || typeof this.#addon.releasePointers !== "function") return false;
+    return this.#addon.releasePointers(this.#handle);
   }
 
   queryPointer(): NativePointer {

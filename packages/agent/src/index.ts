@@ -298,6 +298,13 @@ import {
   type PenEventInputV11,
 } from "./v11-input-pen-macro.ts";
 import {
+  dispatchMultitouchToInput,
+  dispatchPenToInput,
+  dispatchRelativeMouseReports,
+  routeFpsRelativeDelta,
+  routeKeyboardWithHotkeys,
+} from "./v11-native-input-router.ts";
+import {
   RichClipboardEngine,
   ParallelChunkedTransferEngine,
 } from "./v11-rich-clipboard-transfer.ts";
@@ -1308,6 +1315,26 @@ interface V11SessionEngines {
 
 let v11: V11SessionEngines | null = null;
 let v11TeardownInFlight: Promise<void> | null = null;
+let v11FpsFlushTimer: NodeJS.Timeout | null = null;
+
+function v11ClearFpsFlushTimer(): void {
+  if (v11FpsFlushTimer) {
+    clearTimeout(v11FpsFlushTimer);
+    v11FpsFlushTimer = null;
+  }
+}
+
+function v11ScheduleFpsFlush(): void {
+  if (v11FpsFlushTimer || !v11?.fpsMouse?.hasPendingAggregation) return;
+  v11FpsFlushTimer = setTimeout(() => {
+    v11FpsFlushTimer = null;
+    if (!v11 || !session || session.viewOnly || !v11.fpsMouse.locked) return;
+    const reports = v11.fpsMouse.flush();
+    if (reports.length > 0) {
+      dispatchRelativeMouseReports(input, reports, capture.width, capture.height, session.viewOnly);
+    }
+  }, 2);
+}
 /** Live-power gate: power actions stay dry-run unless explicitly enabled. */
 const V11_ALLOW_LIVE_POWER = process.env.YOYO_ALLOW_LIVE_POWER === "1";
 
@@ -1623,9 +1650,15 @@ function v11StopQosTimer(eng: V11SessionEngines | null): void {
  */
 function v11TeardownSessionEngines(reason: string): Promise<void> {
   const eng = v11;
+  v11ClearFpsFlushTimer();
   if (!eng) return v11TeardownInFlight ?? Promise.resolve();
   v11 = null;
   v11StopQosTimer(eng);
+  try {
+    eng.fpsMouse.releasePointerLock();
+  } catch {
+    /* fps pointer lock release is best-effort */
+  }
   try {
     eng.macro.abort(`session-end:${reason}`);
   } catch {
@@ -1637,9 +1670,37 @@ function v11TeardownSessionEngines(reason: string): Promise<void> {
     /* key release is best-effort */
   }
   try {
-    eng.touch.releaseAll();
+    for (const s of eng.pen.activeStrokes()) {
+      const rel = eng.pen.handleLeave(s.pointerId);
+      if (rel) dispatchPenToInput(input, rel, capture.width, capture.height, false);
+    }
+  } catch {
+    /* pen release is best-effort */
+  }
+  try {
+    const touchCancels = eng.touch.releaseAll();
+    if (touchCancels.length > 0 && typeof input.applyMultitouch === "function") {
+      input.applyMultitouch(
+        touchCancels.map((c) => ({
+          id: c.id,
+          x: Math.round(c.nx * capture.width),
+          y: Math.round(c.ny * capture.height),
+          xNorm: c.nx,
+          yNorm: c.ny,
+          width: capture.width,
+          height: capture.height,
+          pressure: 0,
+          phase: "cancel",
+        })),
+      );
+    }
   } catch {
     /* touch release is best-effort */
+  }
+  try {
+    input.releasePointers?.();
+  } catch {
+    /* native pointer release is best-effort */
   }
   const teardownPromise = (async () => {
     try {
@@ -2799,8 +2860,12 @@ function v11HandleFpsLockSet(msg: Record<string, unknown>): void {
     curve: eng.fpsMouse.curve,
     aggregation: msg.aggregation === true,
   });
-  if (msg.enabled === true) eng.fpsMouse.engagePointerLock();
-  else eng.fpsMouse.releasePointerLock();
+  if (msg.enabled === true) {
+    eng.fpsMouse.engagePointerLock();
+  } else {
+    v11ClearFpsFlushTimer();
+    eng.fpsMouse.releasePointerLock();
+  }
   log(`[v11-input] fps_lock enabled=${msg.enabled === true} sens=${eng.fpsMouse.sensitivity} curve=${eng.fpsMouse.curve} agg=${eng.fpsMouse.aggregationEnabled}`);
 }
 
@@ -2870,21 +2935,8 @@ function v11HandlePen(msg: Record<string, unknown>): void {
     log(`[v11-pen] rejected: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
-  const ev = res.event;
-  const rx = Math.round(ev.xNorm * capture.width);
-  const ry = Math.round(ev.yNorm * capture.height);
-  const button = ev.buttons.barrel ? 2 : 0;
-  if (ev.buttons.tip || ev.phase === "down" || ev.phase === "contact") {
-    input.apply({ kind: "mouse.move", x: rx, y: ry });
-  }
-  if (ev.phase === "down" || (ev.buttons.tip && res.transition.includes("contact"))) {
-    input.apply({ kind: "mouse.down", button: button as 0 | 1 | 2, x: rx, y: ry });
-  } else if (ev.phase === "up" || !ev.buttons.tip) {
-    input.apply({ kind: "mouse.up", button: button as 0 | 1 | 2, x: rx, y: ry });
-  } else {
-    input.apply({ kind: "mouse.move", x: rx, y: ry });
-  }
-  inputCount++;
+  const dispatched = dispatchPenToInput(input, res, capture.width, capture.height, session.viewOnly);
+  if (dispatched.handled) inputCount++;
 }
 
 function v11HandleMacroRun(msg: Record<string, unknown>): void {
@@ -2922,19 +2974,8 @@ function v11HandleMultitouch(msg: Record<string, unknown>): void {
     log(`[v11-touch] rejected: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
-  for (const c of result.activeContacts) {
-    const rx = Math.round(c.nx * capture.width);
-    const ry = Math.round(c.ny * capture.height);
-    if (c.phase === "start") {
-      input.apply({ kind: "mouse.move", x: rx, y: ry });
-      input.apply({ kind: "mouse.down", button: 0, x: rx, y: ry });
-    } else if (c.phase === "move") {
-      input.apply({ kind: "mouse.move", x: rx, y: ry });
-    } else {
-      input.apply({ kind: "mouse.up", button: 0, x: rx, y: ry });
-    }
-  }
-  inputCount++;
+  const dispatched = dispatchMultitouchToInput(input, result, capture.width, capture.height, session.viewOnly);
+  if (dispatched.handled) inputCount++;
 }
 
 function v11HandleVkplanSync(msg: Record<string, unknown>): void {
@@ -3861,11 +3902,7 @@ function applyEngineEvents(events: EngineEvent[]): void {
 }
 
 function applySingleEngineEvent(ev: EngineEvent): void {
-  const st = (input as unknown as { state?: () => Record<string, unknown> }).state?.() as
-    | { mouseX?: number; mouseY?: number }
-    | undefined;
-  const curX = typeof st?.mouseX === "number" ? st.mouseX : Math.round(capture.width / 2);
-  const curY = typeof st?.mouseY === "number" ? st.mouseY : Math.round(capture.height / 2);
+  if (session?.viewOnly) return;
   switch (ev.kind) {
     case "mouse.move":
     case "mouse.down":
@@ -3875,9 +3912,15 @@ function applySingleEngineEvent(ev: EngineEvent): void {
     case "key.up":
       input.apply(ev);
       break;
-    case "mouse.relative":
-      input.apply({ kind: "mouse.move", x: Math.max(0, curX + Math.round(ev.dx)), y: Math.max(0, curY + Math.round(ev.dy)) });
+    case "mouse.relative": {
+      const res = routeFpsRelativeDelta(input, v11?.fpsMouse, ev.dx, ev.dy, {
+        viewOnly: session?.viewOnly ?? false,
+        fallbackWidth: capture.width,
+        fallbackHeight: capture.height,
+      });
+      if (res.pendingAggregation) v11ScheduleFpsFlush();
       break;
+    }
     case "touch.down":
     case "touch.move":
     case "touch.up": {
@@ -3909,7 +3952,9 @@ function releaseAllHeldInput(reason: string): void {
   // v11: release macro-held + heartbeat-tracked keys and any active touch
   // contacts so a disconnect can never strand host input state.
   try {
+    v11ClearFpsFlushTimer();
     if (v11) {
+      v11.fpsMouse.releasePointerLock();
       v11.macro.abort(`release:${reason}`);
       const guardReleases = v11.keyGuard.releaseAll();
       for (const rel of guardReleases) {
@@ -3917,11 +3962,35 @@ function releaseAllHeldInput(reason: string): void {
           input.apply({ kind: "key.up", code: rel.key, key: rel.key, modifiers: v11ModifiersOf(v11) });
         }
       }
+      for (const s of v11.pen.activeStrokes()) {
+        const penRel = v11.pen.handleLeave(s.pointerId);
+        if (penRel) dispatchPenToInput(input, penRel, capture.width, capture.height, false);
+      }
       const touchCancels = v11.touch.releaseAll();
-      for (const c of touchCancels) {
-        input.apply({ kind: "mouse.up", button: 0, x: Math.round(c.nx * capture.width), y: Math.round(c.ny * capture.height) });
+      if (touchCancels.length > 0) {
+        const nativeCleared =
+          typeof input.applyMultitouch === "function" &&
+          input.applyMultitouch(
+            touchCancels.map((c) => ({
+              id: c.id,
+              x: Math.round(c.nx * capture.width),
+              y: Math.round(c.ny * capture.height),
+              xNorm: c.nx,
+              yNorm: c.ny,
+              width: capture.width,
+              height: capture.height,
+              pressure: 0,
+              phase: "cancel",
+            })),
+          );
+        if (!nativeCleared) {
+          for (const c of touchCancels) {
+            input.apply({ kind: "mouse.up", button: 0, x: Math.round(c.nx * capture.width), y: Math.round(c.ny * capture.height) });
+          }
+        }
       }
     }
+    input.releasePointers?.();
   } catch (err) {
     log(`[v11-input] release failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -6875,6 +6944,38 @@ function handleInput(roomId: string, seq: number, eventIn: InputEvent) {
     if (mapped && mapped !== event.code) {
       event = { ...event, code: mapped };
     }
+  }
+  // FPS pointer lock: route relative mouse deltas through eng.fpsMouse.
+  if (event.kind === "mouse.move" && v11?.fpsMouse?.locked) {
+    const raw = event as unknown as { dx?: number; dy?: number; x: number; y: number };
+    const st = input.state?.();
+    const prevX = typeof st?.mouseX === "number" ? st.mouseX : Math.round(capture.width / 2);
+    const prevY = typeof st?.mouseY === "number" ? st.mouseY : Math.round(capture.height / 2);
+    const dx = typeof raw.dx === "number" && Number.isFinite(raw.dx) ? raw.dx : raw.x - prevX;
+    const dy = typeof raw.dy === "number" && Number.isFinite(raw.dy) ? raw.dy : raw.y - prevY;
+    const res = routeFpsRelativeDelta(input, v11.fpsMouse, dx, dy, {
+      viewOnly: session.viewOnly,
+      fallbackWidth: capture.width,
+      fallbackHeight: capture.height,
+    });
+    if (res.pendingAggregation) v11ScheduleFpsFlush();
+    if (res.applied) inputCount++;
+    send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: res.applied });
+    return;
+  }
+  // System hotkey routing: keep unlock/local chords local, gate disabled
+  // system shortcuts, and invoke Win32 SendSAS for Ctrl+Alt+Del.
+  if ((event.kind === "key.down" || event.kind === "key.up") && v11?.hotkeys) {
+    const routed = routeKeyboardWithHotkeys(input, v11.hotkeys, event, {
+      viewOnly: session.viewOnly,
+      onUnlock: () => {
+        v11ClearFpsFlushTimer();
+        v11?.fpsMouse.releasePointerLock();
+      },
+    });
+    if (routed.applied) inputCount++;
+    send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: routed.applied });
+    return;
   }
   const applied = input.apply(event);
   if (applied) inputCount++;

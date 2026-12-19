@@ -53,6 +53,65 @@
 #ifndef KEYEVENTF_EXTENDEDKEY
 #define KEYEVENTF_EXTENDEDKEY 0x0001
 #endif
+#ifndef PT_TOUCH
+#define PT_TOUCH 0x00000002
+#endif
+#ifndef PT_PEN
+#define PT_PEN 0x00000003
+#endif
+#ifndef POINTER_FEEDBACK_DEFAULT
+#define POINTER_FEEDBACK_DEFAULT 0x1
+#endif
+#ifndef POINTER_FLAG_NONE
+#define POINTER_FLAG_NONE 0x00000000
+#endif
+#ifndef POINTER_FLAG_INRANGE
+#define POINTER_FLAG_INRANGE 0x00000002
+#endif
+#ifndef POINTER_FLAG_INCONTACT
+#define POINTER_FLAG_INCONTACT 0x00000004
+#endif
+#ifndef POINTER_FLAG_DOWN
+#define POINTER_FLAG_DOWN 0x00010000
+#endif
+#ifndef POINTER_FLAG_UPDATE
+#define POINTER_FLAG_UPDATE 0x00020000
+#endif
+#ifndef POINTER_FLAG_UP
+#define POINTER_FLAG_UP 0x00040000
+#endif
+#ifndef POINTER_FLAG_CANCELED
+#define POINTER_FLAG_CANCELED 0x00008000
+#endif
+#ifndef PEN_FLAG_BARREL
+#define PEN_FLAG_BARREL 0x00000001
+#endif
+#ifndef PEN_FLAG_INVERTED
+#define PEN_FLAG_INVERTED 0x00000002
+#endif
+#ifndef PEN_FLAG_ERASER
+#define PEN_FLAG_ERASER 0x00000004
+#endif
+#ifndef PEN_MASK_PRESSURE
+#define PEN_MASK_PRESSURE 0x00000001
+#endif
+#ifndef PEN_MASK_ROTATION
+#define PEN_MASK_ROTATION 0x00000002
+#endif
+#ifndef PEN_MASK_TILT_X
+#define PEN_MASK_TILT_X 0x00000004
+#endif
+#ifndef PEN_MASK_TILT_Y
+#define PEN_MASK_TILT_Y 0x00000008
+#endif
+#ifndef TOUCH_MASK_CONTACTAREA
+#define TOUCH_MASK_CONTACTAREA 0x00000001
+#endif
+#ifndef TOUCH_MASK_PRESSURE
+#define TOUCH_MASK_PRESSURE 0x00000004
+#endif
+
+#define YOYO_MAX_SYNTH_TOUCH 10
 
 #define YOYO_WIN32_VERSION "12.0.0"
 #define CURTAIN_CLASSW L"YoYoRemotePrivacyCurtainV12"
@@ -854,6 +913,228 @@ static napi_value fn_send_sas(napi_env env, napi_callback_info info) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Synthetic Pointer Injection (Windows 10 1809+ PT_PEN / PT_TOUCH)    */
+/* Dynamically resolved from user32.dll so older builds never crash.   */
+/* ------------------------------------------------------------------ */
+
+typedef HANDLE (WINAPI *CreateSyntheticPointerDevice_t)(POINTER_INPUT_TYPE, ULONG, POINTER_FEEDBACK_MODE);
+typedef BOOL (WINAPI *InjectSyntheticPointerInput_t)(HANDLE, const POINTER_TYPE_INFO *, UINT32);
+typedef VOID (WINAPI *DestroySyntheticPointerDevice_t)(HANDLE);
+
+static CreateSyntheticPointerDevice_t g_fn_create_synth = NULL;
+static InjectSyntheticPointerInput_t g_fn_inject_synth = NULL;
+static DestroySyntheticPointerDevice_t g_fn_destroy_synth = NULL;
+static bool g_synth_apis_resolved = false;
+static HANDLE g_pen_device = NULL;
+static HANDLE g_touch_device = NULL;
+static bool g_pen_device_tried = false;
+static bool g_touch_device_tried = false;
+
+static bool resolve_synth_pointer_apis(void) {
+    if (g_synth_apis_resolved) {
+        return g_fn_create_synth != NULL && g_fn_inject_synth != NULL && g_fn_destroy_synth != NULL;
+    }
+    g_synth_apis_resolved = true;
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (!u32) u32 = LoadLibraryW(L"user32.dll");
+    if (!u32) return false;
+    g_fn_create_synth = (CreateSyntheticPointerDevice_t)GetProcAddress(u32, "CreateSyntheticPointerDevice");
+    g_fn_inject_synth = (InjectSyntheticPointerInput_t)GetProcAddress(u32, "InjectSyntheticPointerInput");
+    g_fn_destroy_synth = (DestroySyntheticPointerDevice_t)GetProcAddress(u32, "DestroySyntheticPointerDevice");
+    return g_fn_create_synth != NULL && g_fn_inject_synth != NULL && g_fn_destroy_synth != NULL;
+}
+
+static bool ensure_pen_device(void) {
+    if (g_pen_device) return true;
+    if (g_pen_device_tried) return false;
+    g_pen_device_tried = true;
+    if (!resolve_synth_pointer_apis()) return false;
+    g_pen_device = g_fn_create_synth((POINTER_INPUT_TYPE)PT_PEN, 1, (POINTER_FEEDBACK_MODE)POINTER_FEEDBACK_DEFAULT);
+    return g_pen_device != NULL;
+}
+
+static bool ensure_touch_device(void) {
+    if (g_touch_device) return true;
+    if (g_touch_device_tried) return false;
+    g_touch_device_tried = true;
+    if (!resolve_synth_pointer_apis()) return false;
+    g_touch_device = g_fn_create_synth((POINTER_INPUT_TYPE)PT_TOUCH, YOYO_MAX_SYNTH_TOUCH, (POINTER_FEEDBACK_MODE)POINTER_FEEDBACK_DEFAULT);
+    return g_touch_device != NULL;
+}
+
+static void destroy_pointer_devices(void) {
+    if (g_pen_device && g_fn_destroy_synth) {
+        g_fn_destroy_synth(g_pen_device);
+    }
+    if (g_touch_device && g_fn_destroy_synth) {
+        g_fn_destroy_synth(g_touch_device);
+    }
+    g_pen_device = NULL;
+    g_touch_device = NULL;
+    g_pen_device_tried = false;
+    g_touch_device_tried = false;
+}
+
+static void pointer_env_cleanup(void *arg) {
+    (void)arg;
+    destroy_pointer_devices();
+}
+
+static bool win_get_prop_double(napi_env env, napi_value obj, const char *key, double *out) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    return napi_get_value_double(env, v, out) == napi_ok;
+}
+
+static bool win_get_prop_bool(napi_env env, napi_value obj, const char *key, bool *out) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    return napi_get_value_bool(env, v, out) == napi_ok;
+}
+
+static bool win_get_prop_string(napi_env env, napi_value obj, const char *key, char *buf, size_t cap) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    napi_valuetype t;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_string) return false;
+    size_t len = 0;
+    return napi_get_value_string_utf8(env, v, buf, cap, &len) == napi_ok;
+}
+
+static napi_value fn_inject_pen(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "injectPen: (pen) required");
+    }
+    if (!ensure_pen_device()) return js_bool(env, false);
+
+    double x = 0, y = 0, pressure = 0, tiltX = 0, tiltY = 0, twist = 0, pid = 1;
+    bool tip = false, barrel = false, eraser = false, inRange = true;
+    char phase[16] = "hover";
+    (void)win_get_prop_double(env, argv[0], "x", &x);
+    (void)win_get_prop_double(env, argv[0], "y", &y);
+    (void)win_get_prop_double(env, argv[0], "pressure", &pressure);
+    (void)win_get_prop_double(env, argv[0], "tiltX", &tiltX);
+    (void)win_get_prop_double(env, argv[0], "tiltY", &tiltY);
+    (void)win_get_prop_double(env, argv[0], "twist", &twist);
+    (void)win_get_prop_double(env, argv[0], "pointerId", &pid);
+    (void)win_get_prop_bool(env, argv[0], "tip", &tip);
+    (void)win_get_prop_bool(env, argv[0], "barrel", &barrel);
+    (void)win_get_prop_bool(env, argv[0], "eraser", &eraser);
+    (void)win_get_prop_bool(env, argv[0], "inRange", &inRange);
+    (void)win_get_prop_string(env, argv[0], "phase", phase, sizeof(phase));
+
+    if (pressure < 0.0) pressure = 0.0;
+    if (pressure > 1.0) pressure = 1.0;
+    if (tiltX < -90.0) tiltX = -90.0;
+    if (tiltX > 90.0) tiltX = 90.0;
+    if (tiltY < -90.0) tiltY = -90.0;
+    if (tiltY > 90.0) tiltY = 90.0;
+    if (twist < 0.0) twist = 0.0;
+    if (twist > 359.0) twist = 359.0;
+
+    POINTER_TYPE_INFO pti;
+    memset(&pti, 0, sizeof(pti));
+    pti.type = PT_PEN;
+    pti.penInfo.pointerInfo.pointerType = PT_PEN;
+    pti.penInfo.pointerInfo.pointerId = (UINT32)pid;
+    pti.penInfo.pointerInfo.ptPixelLocation.x = (LONG)x;
+    pti.penInfo.pointerInfo.ptPixelLocation.y = (LONG)y;
+
+    POINTER_FLAGS pflags = POINTER_FLAG_NONE;
+    if (strcmp(phase, "up") == 0 || !inRange) {
+        pflags = POINTER_FLAG_UP;
+    } else if (tip || strcmp(phase, "contact") == 0) {
+        pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+    } else {
+        pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+    }
+    pti.penInfo.pointerInfo.pointerFlags = pflags;
+
+    UINT32 pen_flags = 0;
+    if (barrel) pen_flags |= PEN_FLAG_BARREL;
+    if (eraser) pen_flags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED;
+    pti.penInfo.penFlags = pen_flags;
+    pti.penInfo.penMask = PEN_MASK_PRESSURE | PEN_MASK_ROTATION | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
+    pti.penInfo.pressure = (UINT32)(pressure * 1024.0 + 0.5);
+    pti.penInfo.rotation = (UINT32)twist;
+    pti.penInfo.tiltX = (INT32)tiltX;
+    pti.penInfo.tiltY = (INT32)tiltY;
+
+    BOOL ok = g_fn_inject_synth(g_pen_device, &pti, 1);
+    return js_bool(env, ok != FALSE);
+}
+
+static napi_value fn_inject_touch(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "injectTouch: (contacts) required");
+    }
+    if (!ensure_touch_device()) return js_bool(env, false);
+
+    bool is_arr = false;
+    if (napi_is_array(env, argv[0], &is_arr) != napi_ok || !is_arr) {
+        return throw_err(env, "injectTouch: contacts must be an array");
+    }
+    uint32_t len = 0;
+    napi_get_array_length(env, argv[0], &len);
+    if (len == 0) return js_bool(env, true);
+    if (len > YOYO_MAX_SYNTH_TOUCH) len = YOYO_MAX_SYNTH_TOUCH;
+
+    POINTER_TYPE_INFO contacts[YOYO_MAX_SYNTH_TOUCH];
+    memset(contacts, 0, sizeof(contacts));
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < len; i++) {
+        napi_value item;
+        if (napi_get_element(env, argv[0], i, &item) != napi_ok) continue;
+        double id = i, x = 0, y = 0, pressure = 0.5;
+        char phase[16] = "move";
+        (void)win_get_prop_double(env, item, "id", &id);
+        (void)win_get_prop_double(env, item, "x", &x);
+        (void)win_get_prop_double(env, item, "y", &y);
+        (void)win_get_prop_double(env, item, "pressure", &pressure);
+        (void)win_get_prop_string(env, item, "phase", phase, sizeof(phase));
+
+        if (pressure < 0.0) pressure = 0.0;
+        if (pressure > 1.0) pressure = 1.0;
+
+        POINTER_TYPE_INFO *pti = &contacts[count++];
+        pti->type = PT_TOUCH;
+        pti->touchInfo.pointerInfo.pointerType = PT_TOUCH;
+        pti->touchInfo.pointerInfo.pointerId = (UINT32)id;
+        pti->touchInfo.pointerInfo.ptPixelLocation.x = (LONG)x;
+        pti->touchInfo.pointerInfo.ptPixelLocation.y = (LONG)y;
+
+        POINTER_FLAGS pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        if (strcmp(phase, "start") == 0) {
+            pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+        } else if (strcmp(phase, "end") == 0) {
+            pflags = POINTER_FLAG_UP;
+        } else if (strcmp(phase, "cancel") == 0) {
+            pflags = POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+        }
+        pti->touchInfo.pointerInfo.pointerFlags = pflags;
+        pti->touchInfo.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE;
+        pti->touchInfo.rcContact.left = (LONG)x - 2;
+        pti->touchInfo.rcContact.top = (LONG)y - 2;
+        pti->touchInfo.rcContact.right = (LONG)x + 2;
+        pti->touchInfo.rcContact.bottom = (LONG)y + 2;
+        pti->touchInfo.pressure = (UINT32)(pressure * 1024.0 + 0.5);
+    }
+    if (count == 0) return js_bool(env, true);
+    BOOL ok = g_fn_inject_synth(g_touch_device, contacts, count);
+    return js_bool(env, ok != FALSE);
+}
+
+static napi_value fn_close_pointer_devices(napi_env env, napi_callback_info info) {
+    (void)info;
+    destroy_pointer_devices();
+    return js_bool(env, true);
+}
+
+/* ------------------------------------------------------------------ */
 /* Privacy curtain: topmost layered black overlay excluded from capture */
 /* ------------------------------------------------------------------ */
 
@@ -1188,6 +1469,9 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_FN(exports, "injectMouseWheel", fn_inject_mouse_wheel);
     EXPORT_FN(exports, "injectKey", fn_inject_key);
     EXPORT_FN(exports, "sendSas", fn_send_sas);
+    EXPORT_FN(exports, "injectPen", fn_inject_pen);
+    EXPORT_FN(exports, "injectTouch", fn_inject_touch);
+    EXPORT_FN(exports, "closePointerDevices", fn_close_pointer_devices);
     EXPORT_FN(exports, "setPrivacyCurtain", fn_set_privacy_curtain);
     EXPORT_FN(exports, "setHostMute", fn_set_host_mute);
     EXPORT_FN(exports, "listWindows", fn_list_windows);
@@ -1200,6 +1484,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     napi_set_named_property(env, exports, "version", ver);
     /* Distinct property so callers can distinguish function vs string. */
     EXPORT_FN(exports, "addonVersion", fn_version);
+    napi_add_env_cleanup_hook(env, pointer_env_cleanup, NULL);
     return exports;
 }
 
@@ -1227,6 +1512,9 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_STUB("injectMouseWheel");
     EXPORT_STUB("injectKey");
     EXPORT_STUB("sendSas");
+    EXPORT_STUB("injectPen");
+    EXPORT_STUB("injectTouch");
+    EXPORT_STUB("closePointerDevices");
     EXPORT_STUB("setPrivacyCurtain");
     EXPORT_STUB("setHostMute");
     EXPORT_STUB("listWindows");

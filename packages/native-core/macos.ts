@@ -88,6 +88,20 @@ export interface NativeMacOsDisplayModeResult {
   refreshHz: number;
 }
 
+export interface NativeMacOsPenPayload {
+  x: number;
+  y: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  tip: boolean;
+  barrel: boolean;
+  eraser: boolean;
+  inRange?: boolean;
+  phase?: string;
+}
+
 interface MacOsAddon {
   version: string;
   probeCapabilities(): NativeMacOsCapabilities;
@@ -100,6 +114,7 @@ interface MacOsAddon {
   injectMouseButton(button: number, down: boolean): boolean;
   injectMouseWheel(dx: number, dy: number): boolean;
   injectKey(macKeycode: number, down: boolean, flags?: number): boolean;
+  injectPen?(pen: NativeMacOsPenPayload): boolean;
   setPrivacyCurtain(enabled: boolean): boolean;
   setHostMute(muted: boolean): NativeMacOsMuteResult;
   setDisplayMode(displayId: number, width: number, height: number, refreshHz?: number): NativeMacOsDisplayModeResult;
@@ -264,6 +279,12 @@ export class NativeMacOsInput {
   /** Raw macOS virtual keycode press/release with CGEventFlags. */
   key(macKeycode: number, down: boolean, flags = 0): boolean {
     return this.#addon.injectKey(macKeycode, down, flags);
+  }
+
+  /** Stylus injection via CGEvent tablet point fields. */
+  injectPen(pen: NativeMacOsPenPayload): boolean {
+    if (typeof this.#addon.injectPen !== "function") return false;
+    return this.#addon.injectPen(pen);
   }
 }
 

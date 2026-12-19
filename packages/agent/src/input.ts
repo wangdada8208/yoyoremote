@@ -27,9 +27,50 @@
 import type { InputEvent } from "@yoyoremote/protocol";
 import type { CaptureAdapter, RemoteState } from "./capture.ts";
 
+export interface NativePenInput {
+  x: number;
+  y: number;
+  xNorm?: number;
+  yNorm?: number;
+  width?: number;
+  height?: number;
+  pressure: number;
+  tiltX: number;
+  tiltY: number;
+  twist: number;
+  tip: boolean;
+  barrel: boolean;
+  eraser: boolean;
+  inRange: boolean;
+  phase: "hover" | "contact" | "up";
+  pointerId?: number;
+}
+
+export interface NativeTouchContactInput {
+  id: number;
+  x: number;
+  y: number;
+  xNorm?: number;
+  yNorm?: number;
+  width?: number;
+  height?: number;
+  pressure: number;
+  phase: "start" | "move" | "end" | "cancel";
+}
+
 export interface InputAdapter {
   /** Apply one input event; returns whether it was applied. */
   apply(event: InputEvent): boolean;
+  /** Inject raw relative mouse motion (FPS pointer lock). */
+  applyRelativeMouse?(dx: number, dy: number, wheel?: number, buttons?: number): boolean;
+  /** Inject a native stylus/pen frame. Returns false when native pen is unavailable (caller falls back to mouse). */
+  applyPen?(pen: NativePenInput): boolean;
+  /** Inject a native multi-contact touch frame. Returns false when unavailable (caller falls back to mouse). */
+  applyMultitouch?(contacts: NativeTouchContactInput[]): boolean;
+  /** Trigger OS Secure Attention Sequence (Ctrl+Alt+Del) via Win32 SendSAS when available. */
+  sendSas?(): boolean;
+  /** Release any active native pen/touch pointers (disconnect / viewOnly). */
+  releasePointers?(): void;
   /** Current observable state (for the synthetic renderer). */
   state(): RemoteState;
   /** Privacy mode: refuse all input (view_only / privacy_screen). */
@@ -94,6 +135,17 @@ export class SyntheticInput implements InputAdapter {
         break;
       default:
         return false;
+    }
+    this.capture?.setState?.(this._state);
+    return true;
+  }
+
+  applyRelativeMouse(dx: number, dy: number, wheel = 0): boolean {
+    if (this.viewOnly) return false;
+    this._state.mouseX = Math.max(0, this._state.mouseX + Math.round(dx));
+    this._state.mouseY = Math.max(0, this._state.mouseY + Math.round(dy));
+    if (wheel !== 0) {
+      this._state.scrollY = Math.max(0, this._state.scrollY + wheel);
     }
     this.capture?.setState?.(this._state);
     return true;
@@ -175,6 +227,19 @@ export class XdotoolInput implements InputAdapter {
     }
   }
 
+  applyRelativeMouse(dx: number, dy: number): boolean {
+    if (this.viewOnly) return false;
+    try {
+      const r = spawnSync("xdotool", ["mousemove_relative", "--sync", "--", String(Math.round(dx)), String(Math.round(dy))], {
+        stdio: "ignore",
+        timeout: 2000,
+      });
+      return r.status === 0;
+    } catch {
+      return false;
+    }
+  }
+
   state(): RemoteState {
     return { mouseX: 0, mouseY: 0, mouseDown: false, typed: "", scrollY: 0 };
   }
@@ -231,10 +296,14 @@ export function keyCodeToX11Keycode(code: string, key?: string): number {
   return 0;
 }
 
-interface NativeX11InputLike {
+export interface NativeX11InputLike {
   move(x: number, y: number): boolean;
+  moveRelative?(dx: number, dy: number): boolean;
   button(button: number, down: boolean): boolean;
   keycode(keycode: number, down: boolean): boolean;
+  injectPen?(pen: NativePenInput): boolean;
+  injectTouch?(contacts: NativeTouchContactInput[]): boolean;
+  releasePointers?(): boolean;
   close(): boolean;
 }
 
@@ -264,6 +333,8 @@ export interface NativeX11InputOptions {
   displayName?: string;
   /** Dry/log mode: record events in state, never touch the X server. */
   dryRun?: boolean;
+  /** Optional injected native handle (primarily for testing). */
+  inner?: NativeX11InputLike;
 }
 
 /**
@@ -284,7 +355,9 @@ export class NativeX11InputAdapter implements InputAdapter {
 
   constructor(opts: NativeX11InputOptions = {}) {
     this.dryRun = opts.dryRun ?? false;
-    if (!this.dryRun) {
+    if (opts.inner) {
+      this.inner = opts.inner;
+    } else if (!this.dryRun) {
       const Ctor = loadNativeX11InputCtor();
       if (!Ctor) throw new Error("NativeX11Input addon unavailable (yoyo_x11_hid.node not built)");
       this.inner = new Ctor(opts.displayName ?? process.env.DISPLAY ?? ":0");
@@ -298,7 +371,10 @@ export class NativeX11InputAdapter implements InputAdapter {
 
   setViewOnly(on: boolean): void {
     this.viewOnly = on;
-    if (on) this._state.mouseDown = false;
+    if (on) {
+      this._state.mouseDown = false;
+      this.releasePointers();
+    }
   }
 
   private xbutton(button: number): number {
@@ -367,6 +443,81 @@ export class NativeX11InputAdapter implements InputAdapter {
     return true;
   }
 
+  applyRelativeMouse(dx: number, dy: number, wheel = 0): boolean {
+    if (this.viewOnly || this.closed) return false;
+    const rdx = Math.round(dx);
+    const rdy = Math.round(dy);
+    this._state.mouseX = Math.max(0, this._state.mouseX + rdx);
+    this._state.mouseY = Math.max(0, this._state.mouseY + rdy);
+    try {
+      if (!this.dryRun && this.inner) {
+        if (typeof this.inner.moveRelative === "function") {
+          this.inner.moveRelative(rdx, rdy);
+        } else {
+          this.inner.move(Math.round(this._state.mouseX), Math.round(this._state.mouseY));
+        }
+        if (wheel !== 0) {
+          this._state.scrollY = Math.max(0, this._state.scrollY + wheel);
+          const btn = wheel > 0 ? 5 : 4;
+          this.inner.button(btn, true);
+          this.inner.button(btn, false);
+        }
+      }
+    } catch {
+      /* flaky X connection must never crash control loop */
+    }
+    this.appliedCount++;
+    this.capture?.setState?.(this._state);
+    return true;
+  }
+
+  applyPen(pen: NativePenInput): boolean {
+    if (this.viewOnly || this.closed || this.dryRun || !this.inner || typeof this.inner.injectPen !== "function") {
+      return false;
+    }
+    try {
+      const ok = this.inner.injectPen(pen);
+      if (!ok) return false;
+      this._state.mouseX = pen.x;
+      this._state.mouseY = pen.y;
+      this._state.mouseDown = pen.tip;
+      this.appliedCount++;
+      this.capture?.setState?.(this._state);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  applyMultitouch(contacts: NativeTouchContactInput[]): boolean {
+    if (this.viewOnly || this.closed || this.dryRun || !this.inner || typeof this.inner.injectTouch !== "function") {
+      return false;
+    }
+    try {
+      const ok = this.inner.injectTouch(contacts);
+      if (!ok) return false;
+      const first = contacts[0];
+      if (first) {
+        this._state.mouseX = first.x;
+        this._state.mouseY = first.y;
+        this._state.mouseDown = contacts.some((c) => c.phase === "start" || c.phase === "move");
+      }
+      this.appliedCount++;
+      this.capture?.setState?.(this._state);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  releasePointers(): void {
+    try {
+      this.inner?.releasePointers?.();
+    } catch {
+      /* best effort */
+    }
+  }
+
   state(): RemoteState {
     return this._state;
   }
@@ -375,11 +526,12 @@ export class NativeX11InputAdapter implements InputAdapter {
     return this.dryRun;
   }
 
-  /** Clean close: release the X display handle. Idempotent. */
+  /** Clean close: release pointers and the X display + uinput handles. Idempotent. */
   close(): void {
     if (this.closed) return;
     this.closed = true;
     try {
+      this.inner?.releasePointers?.();
       this.inner?.close();
     } catch {
       /* already gone */
@@ -436,11 +588,16 @@ export function keyCodeToVk(code: string, key?: string): number {
   return 0;
 }
 
-interface NativeWin32InputLike {
+export interface NativeWin32InputLike {
   move(x: number, y: number, absolute?: boolean): boolean;
   button(button: number, down: boolean): boolean;
   wheel(dx: number, dy: number): boolean;
   key(vk: number, scan: number, down: boolean, extended?: boolean): boolean;
+  sendSas?(): boolean;
+  injectPen?(pen: NativePenInput): boolean;
+  injectTouch?(contacts: NativeTouchContactInput[]): boolean;
+  releasePointers?(): boolean;
+  close?(): boolean;
 }
 
 let nativeWin32InputCtor: (new () => NativeWin32InputLike) | null | undefined;
@@ -479,9 +636,11 @@ export class NativeWin32InputAdapter implements InputAdapter {
   /** Events accepted (diagnostics/tests). */
   appliedCount = 0;
 
-  constructor(opts: { dryRun?: boolean } = {}) {
+  constructor(opts: { dryRun?: boolean; inner?: NativeWin32InputLike } = {}) {
     this.dryRun = opts.dryRun ?? false;
-    if (!this.dryRun) {
+    if (opts.inner) {
+      this.inner = opts.inner;
+    } else if (!this.dryRun) {
       const Ctor = loadNativeWin32InputCtor();
       if (!Ctor) throw new Error("NativeWin32Input addon unavailable (yoyo_win32.node not built)");
       this.inner = new Ctor();
@@ -495,7 +654,10 @@ export class NativeWin32InputAdapter implements InputAdapter {
 
   setViewOnly(on: boolean): void {
     this.viewOnly = on;
-    if (on) this._state.mouseDown = false;
+    if (on) {
+      this._state.mouseDown = false;
+      this.releasePointers();
+    }
   }
 
   private winButton(button: number): number {
@@ -561,6 +723,86 @@ export class NativeWin32InputAdapter implements InputAdapter {
     return true;
   }
 
+  applyRelativeMouse(dx: number, dy: number, wheel = 0): boolean {
+    if (this.viewOnly || this.closed) return false;
+    const rdx = Math.round(dx);
+    const rdy = Math.round(dy);
+    this._state.mouseX = Math.max(0, this._state.mouseX + rdx);
+    this._state.mouseY = Math.max(0, this._state.mouseY + rdy);
+    try {
+      if (!this.dryRun && this.inner) {
+        this.inner.move(rdx, rdy, false);
+        if (wheel !== 0) {
+          this._state.scrollY = Math.max(0, this._state.scrollY + wheel);
+          this.inner.wheel(0, wheel > 0 ? -120 : 120);
+        }
+      }
+    } catch {
+      /* flaky native call must never crash control loop */
+    }
+    this.appliedCount++;
+    this.capture?.setState?.(this._state);
+    return true;
+  }
+
+  applyPen(pen: NativePenInput): boolean {
+    if (this.viewOnly || this.closed || this.dryRun || !this.inner || typeof this.inner.injectPen !== "function") {
+      return false;
+    }
+    try {
+      const ok = this.inner.injectPen(pen);
+      if (!ok) return false;
+      this._state.mouseX = pen.x;
+      this._state.mouseY = pen.y;
+      this._state.mouseDown = pen.tip;
+      this.appliedCount++;
+      this.capture?.setState?.(this._state);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  applyMultitouch(contacts: NativeTouchContactInput[]): boolean {
+    if (this.viewOnly || this.closed || this.dryRun || !this.inner || typeof this.inner.injectTouch !== "function") {
+      return false;
+    }
+    try {
+      const ok = this.inner.injectTouch(contacts);
+      if (!ok) return false;
+      const first = contacts[0];
+      if (first) {
+        this._state.mouseX = first.x;
+        this._state.mouseY = first.y;
+        this._state.mouseDown = contacts.some((c) => c.phase === "start" || c.phase === "move");
+      }
+      this.appliedCount++;
+      this.capture?.setState?.(this._state);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  sendSas(): boolean {
+    if (this.viewOnly || this.closed || this.dryRun || !this.inner || typeof this.inner.sendSas !== "function") {
+      return false;
+    }
+    try {
+      return this.inner.sendSas();
+    } catch {
+      return false;
+    }
+  }
+
+  releasePointers(): void {
+    try {
+      this.inner?.releasePointers?.();
+    } catch {
+      /* best effort */
+    }
+  }
+
   state(): RemoteState {
     return this._state;
   }
@@ -569,10 +811,15 @@ export class NativeWin32InputAdapter implements InputAdapter {
     return this.dryRun;
   }
 
-  /** Clean close. Idempotent (the Win32 input handle owns no session state). */
+  /** Clean close: destroy synthetic pointer handles. Idempotent. */
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    try {
+      this.inner?.close?.();
+    } catch {
+      /* already gone */
+    }
     this.inner = null;
   }
 }
@@ -601,7 +848,7 @@ const CODE_TO_MAC_KEYCODE: Record<string, number> = {
   ArrowLeft: 123, ArrowRight: 124, ArrowDown: 125, ArrowUp: 126,
 };
 
-/** DOM code (or key) -> macOS virtual keycode; 0 when unmapped. */
+/** DOM code (or key) -> macOS virtual keycode; -1 when unmapped. */
 export function keyCodeToMacKeycode(code: string, key?: string): number {
   const byCode = CODE_TO_MAC_KEYCODE[code];
   if (byCode !== undefined) return byCode;
@@ -613,14 +860,15 @@ export function keyCodeToMacKeycode(code: string, key?: string): number {
     if (digit !== undefined) return digit;
   }
   if (key === " ") return CODE_TO_MAC_KEYCODE.Space ?? 49;
-  return 0;
+  return -1;
 }
 
-interface NativeMacOsInputLike {
+export interface NativeMacOsInputLike {
   move(x: number, y: number, dx?: number, dy?: number, relative?: boolean): boolean;
   button(button: number, down: boolean): boolean;
   wheel(dx: number, dy: number): boolean;
   key(macKeycode: number, down: boolean, flags?: number): boolean;
+  injectPen?(pen: NativePenInput): boolean;
 }
 
 let nativeMacOsInputCtor: (new () => NativeMacOsInputLike) | null | undefined;
@@ -658,9 +906,11 @@ export class NativeMacOsInputAdapter implements InputAdapter {
   /** Events accepted (diagnostics/tests). */
   appliedCount = 0;
 
-  constructor(opts: { dryRun?: boolean } = {}) {
+  constructor(opts: { dryRun?: boolean; inner?: NativeMacOsInputLike } = {}) {
     this.dryRun = opts.dryRun ?? false;
-    if (!this.dryRun) {
+    if (opts.inner) {
+      this.inner = opts.inner;
+    } else if (!this.dryRun) {
       const Ctor = loadNativeMacOsInputCtor();
       if (!Ctor) throw new Error("NativeMacOsInput addon unavailable (yoyo_macos.node not built)");
       this.inner = new Ctor();
@@ -720,12 +970,12 @@ export class NativeMacOsInputAdapter implements InputAdapter {
           else if (event.key === "Enter") this._state.typed = "";
           else if (event.key.length === 1) this._state.typed = (this._state.typed + event.key).slice(-64);
           const kc = keyCodeToMacKeycode(event.code, event.key);
-          if (kc > 0) this.inner?.key(kc, true);
+          if (kc >= 0) this.inner?.key(kc, true);
           break;
         }
         case "key.up": {
           const kc = keyCodeToMacKeycode(event.code, event.key);
-          if (kc > 0) this.inner?.key(kc, false);
+          if (kc >= 0) this.inner?.key(kc, false);
           break;
         }
         default:
@@ -737,6 +987,51 @@ export class NativeMacOsInputAdapter implements InputAdapter {
     this.appliedCount++;
     this.capture?.setState?.(this._state);
     return true;
+  }
+
+  applyRelativeMouse(dx: number, dy: number, wheel = 0): boolean {
+    if (this.viewOnly || this.closed) return false;
+    const rdx = Math.round(dx);
+    const rdy = Math.round(dy);
+    this._state.mouseX = Math.max(0, this._state.mouseX + rdx);
+    this._state.mouseY = Math.max(0, this._state.mouseY + rdy);
+    try {
+      if (!this.dryRun && this.inner) {
+        this.inner.move(0, 0, rdx, rdy, true);
+        if (wheel !== 0) {
+          this._state.scrollY = Math.max(0, this._state.scrollY + wheel);
+          this.inner.wheel(0, wheel > 0 ? -1 : 1);
+        }
+      }
+    } catch {
+      /* flaky native call must never crash control loop */
+    }
+    this.appliedCount++;
+    this.capture?.setState?.(this._state);
+    return true;
+  }
+
+  applyPen(pen: NativePenInput): boolean {
+    if (this.viewOnly || this.closed || this.dryRun || !this.inner || typeof this.inner.injectPen !== "function") {
+      return false;
+    }
+    try {
+      const ok = this.inner.injectPen(pen);
+      if (!ok) return false;
+      this._state.mouseX = pen.x;
+      this._state.mouseY = pen.y;
+      this._state.mouseDown = pen.tip;
+      this.appliedCount++;
+      this.capture?.setState?.(this._state);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Public macOS CGEvent APIs do not support multi-finger touch; stay on safe single-cursor fallback. */
+  applyMultitouch(_contacts: NativeTouchContactInput[]): boolean {
+    return false;
   }
 
   state(): RemoteState {

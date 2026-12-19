@@ -623,6 +623,77 @@ static napi_value fn_inject_key(napi_env env, napi_callback_info info) {
     return js_bool(env, post_event(ev));
 }
 
+static bool mac_get_prop_double(napi_env env, napi_value obj, const char *key, double *out) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    return napi_get_value_double(env, v, out) == napi_ok;
+}
+
+static bool mac_get_prop_bool(napi_env env, napi_value obj, const char *key, bool *out) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    return napi_get_value_bool(env, v, out) == napi_ok;
+}
+
+static bool g_mac_pen_down = false;
+
+static napi_value fn_inject_pen(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "injectPen: (pen) required");
+    }
+    double x = 0, y = 0, pressure = 0, tiltX = 0, tiltY = 0, twist = 0;
+    bool tip = false, barrel = false, eraser = false;
+    (void)mac_get_prop_double(env, argv[0], "x", &x);
+    (void)mac_get_prop_double(env, argv[0], "y", &y);
+    (void)mac_get_prop_double(env, argv[0], "pressure", &pressure);
+    (void)mac_get_prop_double(env, argv[0], "tiltX", &tiltX);
+    (void)mac_get_prop_double(env, argv[0], "tiltY", &tiltY);
+    (void)mac_get_prop_double(env, argv[0], "twist", &twist);
+    (void)mac_get_prop_bool(env, argv[0], "tip", &tip);
+    (void)mac_get_prop_bool(env, argv[0], "barrel", &barrel);
+    (void)mac_get_prop_bool(env, argv[0], "eraser", &eraser);
+
+    if (pressure < 0.0) pressure = 0.0;
+    if (pressure > 1.0) pressure = 1.0;
+    if (tiltX < -90.0) tiltX = -90.0;
+    if (tiltX > 90.0) tiltX = 90.0;
+    if (tiltY < -90.0) tiltY = -90.0;
+    if (tiltY > 90.0) tiltY = 90.0;
+    if (twist < 0.0) twist = 0.0;
+    if (twist > 359.0) twist = 359.0;
+
+    CGMouseButton button = barrel ? kCGMouseButtonRight : kCGMouseButtonLeft;
+    CGEventType type = kCGEventMouseMoved;
+    if (tip) {
+        if (!g_mac_pen_down) {
+            type = barrel ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+            g_mac_pen_down = true;
+        } else {
+            type = barrel ? kCGEventRightMouseDragged : kCGEventLeftMouseDragged;
+        }
+    } else if (g_mac_pen_down) {
+        type = barrel ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+        g_mac_pen_down = false;
+    }
+
+    CGPoint pt = CGPointMake(x, y);
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, pt, button);
+    if (!ev) return js_bool(env, false);
+
+    CGEventSetIntegerValueField(ev, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+    CGEventSetDoubleValueField(ev, kCGTabletEventPointPressure, tip ? pressure : 0.0);
+    CGEventSetDoubleValueField(ev, kCGTabletEventTiltX, tiltX / 90.0);
+    CGEventSetDoubleValueField(ev, kCGTabletEventTiltY, tiltY / 90.0);
+    CGEventSetDoubleValueField(ev, kCGTabletEventRotation, twist);
+    int64_t buttons = (tip ? 1 : 0) | (barrel ? 2 : 0) | (eraser ? 4 : 0);
+    CGEventSetIntegerValueField(ev, kCGTabletEventPointButtons, buttons);
+    CGEventSetIntegerValueField(ev, kCGTabletProximityEventPointerType, eraser ? 3 : 1);
+
+    return js_bool(env, post_event(ev));
+}
+
 /* ------------------------------------------------------------------ */
 /* Privacy curtain (NSWindow, capture-excluded, main thread only)     */
 /* ------------------------------------------------------------------ */
@@ -900,6 +971,7 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("injectMouseButton", fn_inject_mouse_button);
     EXPORT_FN("injectMouseWheel", fn_inject_mouse_wheel);
     EXPORT_FN("injectKey", fn_inject_key);
+    EXPORT_FN("injectPen", fn_inject_pen);
     EXPORT_FN("setPrivacyCurtain", fn_set_privacy_curtain);
     EXPORT_FN("setHostMute", fn_set_host_mute);
     EXPORT_FN("setDisplayMode", fn_set_display_mode);

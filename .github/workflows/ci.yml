@@ -29,13 +29,16 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Install system dependencies (ffmpeg, xvfb, x11-utils)
+      - name: Install system dependencies (ffmpeg, xvfb, x11-utils, libopus0)
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg xvfb x11-utils
+          sudo apt-get install -y ffmpeg xvfb x11-utils libopus0
 
       - name: Install npm dependencies
         run: npm ci --ignore-scripts
+
+      - name: Build native addons
+        run: npm run build:native
 
       - name: Syntax-check controller scripts
         run: |

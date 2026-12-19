@@ -21,7 +21,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -292,23 +292,32 @@ export function buildOpusAddon(opts: BuildOpusAddonOptions = {}): string {
 
   const nodeLib =
     opts.nodeLib ?? (platform === "win32" ? findWindowsNodeLib(includeDir) : null);
+  const tmpOutPath = join(buildDir, `.yoyo_opus.${process.pid}.${Date.now()}.tmp.node`);
   const spec = buildOpusCompileSpec({
     platform,
     compiler: opts.gcc,
     includeDir,
     sourcePath,
-    outPath,
+    outPath: tmpOutPath,
     nodeLib,
   });
 
   const result = spawnSync(spec.compiler, spec.args, { encoding: "utf8", timeout: 120_000 });
   if (result.error) {
+    try { rmSync(tmpOutPath, { force: true }); } catch { /* ignore */ }
     throw new Error(`failed to run ${spec.compiler}: ${result.error.message}`);
   }
   if (result.status !== 0) {
+    try { rmSync(tmpOutPath, { force: true }); } catch { /* ignore */ }
     throw new Error(
       `${spec.compiler} failed to build yoyo_opus.node (exit ${result.status}):\n${result.stderr ?? ""}`,
     );
+  }
+  try {
+    renameSync(tmpOutPath, outPath);
+  } catch (err) {
+    try { rmSync(tmpOutPath, { force: true }); } catch { /* ignore */ }
+    throw err;
   }
   return outPath;
 }

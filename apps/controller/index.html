@@ -105,6 +105,28 @@
             <h2>全部设备 <span id="device-count" class="count-badge">0</span></h2>
             <p class="pane-sub">在要控制的电脑上运行被控端，设备会自动出现在这里。</p>
           </header>
+          <section id="desktop-host-status" class="desktop-host-status" aria-label="桌面宿主状态" hidden>
+            <div class="desktop-host-head">
+              <div class="desktop-host-title-group">
+                <span class="desktop-host-title">桌面宿主状态</span>
+                <span id="desktop-hostd-badge" class="desktop-host-badge is-unknown" data-status="unknown">yoyo-hostd: 检测中</span>
+                <span id="desktop-hostd-detail" class="desktop-host-detail"></span>
+              </div>
+              <button type="button" id="btn-desktop-host-refresh" class="btn small ghost" title="刷新桌面宿主诊断状态">刷新</button>
+            </div>
+            <div class="desktop-host-controls">
+              <label class="desktop-autostart-toggle" for="chk-desktop-autostart">
+                <input type="checkbox" id="chk-desktop-autostart" />
+                <span>开机自启 (Launch at Login)</span>
+              </label>
+              <span id="desktop-autostart-detail" class="desktop-host-detail"></span>
+            </div>
+            <div id="desktop-permissions-summary" class="desktop-permissions-summary"></div>
+            <div id="desktop-permissions-remediation" class="desktop-permissions-remediation" role="alert" hidden>
+              <div id="desktop-permissions-remediation-title" class="desktop-permissions-remediation-title"></div>
+              <ul id="desktop-permissions-remediation-list" class="desktop-permissions-remediation-list"></ul>
+            </div>
+          </section>
           <div id="device-groups" class="device-groups">
             <button type="button" id="btn-new-group" class="group-pill add" title="新建分组">+ 新建分组</button>
             <button type="button" id="btn-refresh-groups" class="group-pill refresh" title="刷新分组">刷新</button>

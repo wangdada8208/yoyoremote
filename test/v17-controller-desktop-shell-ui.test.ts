@@ -1,0 +1,312 @@
+/**
+ * Controller Desktop Shell Status & Preflight UI tests (Happy DOM).
+ *
+ * Verifies:
+ *   - Absent `window.yoyoDesktopShell` keeps `#desktop-host-status` hidden with no errors
+ *   - Present `window.yoyoDesktopShell` hydrates autostart checkbox, `yoyo-hostd` health badge,
+ *     and OS permission preflight summary + remediation banner (missing vs healthy states)
+ *   - Toggling `#chk-desktop-autostart` calls `setAutostart(enabled)`, updates UI state & toast
+ *   - Clicking `#btn-desktop-host-refresh` re-queries `getAutostart`, `getPermissions`, `getHostdStatus`
+ *   - Defensive error handling when bridge methods are missing or reject
+ */
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Window } from "happy-dom";
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyObj = any;
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const CTRL_DIR = join(ROOT, "apps", "controller");
+const INDEX_HTML = readFileSync(join(CTRL_DIR, "index.html"), "utf8");
+const MULTIMON_SRC = readFileSync(join(CTRL_DIR, "v11-multimon-pip.js"), "utf8");
+const APP_SRC = readFileSync(join(CTRL_DIR, "app.js"), "utf8");
+
+function stripScripts(html: string): string {
+  return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+}
+
+function bootController(opts: { url?: string; desktopShell?: AnyObj } = {}) {
+  const win = new Window({ url: opts.url || "http://127.0.0.1:8787/" }) as AnyObj;
+  win.document.write(stripScripts(INDEX_HTML));
+  win.document.close();
+  win.HTMLCanvasElement.prototype.getContext = () => ({
+    clearRect() {},
+    fillRect() {},
+    drawImage() {},
+    putImageData() {},
+    createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h }),
+    fillText() {},
+    save() {},
+    restore() {},
+    scale() {},
+    setTransform() {},
+  });
+  win.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  if (opts.desktopShell) {
+    win.yoyoDesktopShell = opts.desktopShell;
+  }
+  win.eval(MULTIMON_SRC);
+  win.eval(APP_SRC);
+  return win;
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 25));
+
+function makeMockDesktopShell(overrides: {
+  autostart?: AnyObj;
+  permissions?: AnyObj;
+  hostdStatus?: AnyObj;
+} = {}) {
+  const calls: AnyObj[] = [];
+  let autostartState: AnyObj = overrides.autostart || {
+    enabled: false,
+    platform: "darwin",
+    mechanism: "electron-login-item",
+    detail: "Electron login item disabled",
+    supported: true,
+  };
+  let permissionsState: AnyObj = overrides.permissions || {
+    platform: "darwin",
+    sessionKind: "aqua",
+    screenRecording: "denied",
+    accessibility: "not-determined",
+    uinput: "not-applicable",
+    captureReady: false,
+    inputReady: false,
+    remediation: [
+      "Open System Settings -> Privacy & Security -> Screen Recording and enable YoYoRemote.",
+      "Open System Settings -> Privacy & Security -> Accessibility and enable YoYoRemote.",
+    ],
+  };
+  let hostdState: AnyObj = overrides.hostdStatus || {
+    running: false,
+    reachable: false,
+    hostd: null,
+    url: "http://127.0.0.1:8789",
+    error: "connect ECONNREFUSED 127.0.0.1:8789",
+  };
+
+  const bridge: AnyObj = {
+    getPlatformInfo: async () => ({ platform: autostartState.platform || "linux", packaged: true }),
+    getDisplays: async () => [],
+    getAgentStatus: async () => ({ agentRunning: true, serverRunning: true }),
+    getDeepLink: async () => null,
+    getPrivacyCurtain: async () => ({ enabled: false }),
+    getAutostart: async () => {
+      calls.push({ op: "getAutostart" });
+      return { ...autostartState };
+    },
+    setAutostart: async (enabled: boolean) => {
+      calls.push({ op: "setAutostart", enabled });
+      autostartState = {
+        ...autostartState,
+        ok: true,
+        enabled: Boolean(enabled),
+        detail: enabled ? "Electron login item enabled" : "Electron login item disabled",
+      };
+      return { ...autostartState };
+    },
+    getPermissions: async () => {
+      calls.push({ op: "getPermissions" });
+      return { ...permissionsState };
+    },
+    getHostdStatus: async () => {
+      calls.push({ op: "getHostdStatus" });
+      return { ...hostdState };
+    },
+  };
+
+  return {
+    bridge,
+    calls,
+    setAutostartState(next: AnyObj) { autostartState = next; },
+    setPermissionsState(next: AnyObj) { permissionsState = next; },
+    setHostdState(next: AnyObj) { hostdState = next; },
+  };
+}
+
+describe("Controller Desktop Host Status & Preflight UI", () => {
+  it("keeps Desktop Host Status section hidden with no errors when window.yoyoDesktopShell is absent", async () => {
+    const win = bootController();
+    try {
+      await flush();
+      const section = win.document.getElementById("desktop-host-status");
+      assert.ok(section, "#desktop-host-status exists in DOM");
+      assert.equal(section.hidden, true, "section remains hidden without desktop shell bridge");
+      assert.equal(win.__yoyoDesktopShellState.available, false);
+      assert.equal(win.__yoyoDesktopShellState.autostart, null);
+      assert.equal(win.__yoyoDesktopShellState.permissions, null);
+      assert.equal(win.__yoyoDesktopShellState.hostdStatus, null);
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
+  it("hydrates autostart, unreachable yoyo-hostd badge, and OS permission remediation banner when permissions are missing", async () => {
+    const mock = makeMockDesktopShell();
+    const win = bootController({ desktopShell: mock.bridge });
+    try {
+      await flush();
+      const section = win.document.getElementById("desktop-host-status");
+      assert.equal(section.hidden, false, "section becomes visible when bridge is present");
+
+      // State hydration
+      const ds = win.__yoyoDesktopShellState;
+      assert.equal(ds.available, true);
+      assert.equal(ds.autostart.enabled, false);
+      assert.equal(ds.hostdStatus.running, false);
+      assert.equal(ds.permissions.screenRecording, "denied");
+
+      // Autostart checkbox reflects initial state
+      const chk = win.document.getElementById("chk-desktop-autostart");
+      assert.equal(chk.checked, false);
+      assert.equal(chk.disabled, false);
+
+      // yoyo-hostd badge shows Unreachable + error detail
+      const badge = win.document.getElementById("desktop-hostd-badge");
+      const detail = win.document.getElementById("desktop-hostd-detail");
+      assert.equal(badge.dataset.status, "unreachable");
+      assert.match(badge.textContent, /Unreachable/);
+      assert.match(detail.textContent, /ECONNREFUSED/);
+
+      // OS Permission remediation banner is shown with remediation hints
+      const banner = win.document.getElementById("desktop-permissions-remediation");
+      const list = win.document.getElementById("desktop-permissions-remediation-list");
+      assert.equal(banner.hidden, false, "remediation banner is visible when permissions are denied");
+      assert.match(list.textContent, /Screen Recording/);
+      assert.match(list.textContent, /Accessibility/);
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
+  it("displays healthy running state and hides remediation banner when all permissions are granted", async () => {
+    const mock = makeMockDesktopShell({
+      autostart: { enabled: true, platform: "linux", mechanism: "xdg-autostart", supported: true },
+      permissions: {
+        platform: "linux",
+        sessionKind: "x11",
+        screenRecording: "granted",
+        accessibility: "not-applicable",
+        uinput: "granted",
+        captureReady: true,
+        inputReady: true,
+        remediation: [],
+      },
+      hostdStatus: {
+        running: true,
+        reachable: true,
+        hostd: { ok: true, pid: 4242, uptimeSec: 360 },
+        url: "http://127.0.0.1:8789",
+        error: null,
+      },
+    });
+    const win = bootController({ desktopShell: mock.bridge });
+    try {
+      await flush();
+      const chk = win.document.getElementById("chk-desktop-autostart");
+      assert.equal(chk.checked, true);
+
+      const badge = win.document.getElementById("desktop-hostd-badge");
+      const detail = win.document.getElementById("desktop-hostd-detail");
+      assert.equal(badge.dataset.status, "running");
+      assert.match(badge.textContent, /Running/);
+      assert.match(detail.textContent, /127\.0\.0\.1:8789/);
+      assert.match(detail.textContent, /4242/);
+
+      const summary = win.document.getElementById("desktop-permissions-summary");
+      const banner = win.document.getElementById("desktop-permissions-remediation");
+      assert.match(summary.textContent, /All permissions granted/);
+      assert.equal(banner.hidden, true, "remediation banner stays hidden when permissions are granted");
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
+  it("toggles Launch at Login via setAutostart and refreshes diagnostics on Refresh button click", async () => {
+    const mock = makeMockDesktopShell();
+    const win = bootController({ desktopShell: mock.bridge });
+    try {
+      await flush();
+
+      // Toggle Launch at Login checkbox on
+      const chk = win.document.getElementById("chk-desktop-autostart");
+      chk.checked = true;
+      chk.dispatchEvent(new win.Event("change", { bubbles: true }));
+      await flush();
+
+      assert.ok(
+        mock.calls.some((c) => c.op === "setAutostart" && c.enabled === true),
+        "setAutostart(true) invoked on checkbox change",
+      );
+      assert.equal(win.__yoyoDesktopShellState.autostart.enabled, true);
+      const toastEl = win.document.getElementById("toast");
+      assert.match(toastEl.textContent, /开机自启/);
+
+      // Update mock backend to healthy + running, then click Refresh
+      mock.setPermissionsState({
+        platform: "darwin",
+        screenRecording: "granted",
+        accessibility: "granted",
+        uinput: "not-applicable",
+        remediation: [],
+      });
+      mock.setHostdState({
+        running: true,
+        reachable: true,
+        hostd: { ok: true, pid: 9001, uptimeSec: 45 },
+        url: "http://127.0.0.1:8789",
+        error: null,
+      });
+
+      const prevGetAutostart = mock.calls.filter((c) => c.op === "getAutostart").length;
+      const prevGetPermissions = mock.calls.filter((c) => c.op === "getPermissions").length;
+      const prevGetHostd = mock.calls.filter((c) => c.op === "getHostdStatus").length;
+
+      win.document.getElementById("btn-desktop-host-refresh").click();
+      await flush();
+
+      assert.equal(mock.calls.filter((c) => c.op === "getAutostart").length, prevGetAutostart + 1);
+      assert.equal(mock.calls.filter((c) => c.op === "getPermissions").length, prevGetPermissions + 1);
+      assert.equal(mock.calls.filter((c) => c.op === "getHostdStatus").length, prevGetHostd + 1);
+
+      const badge = win.document.getElementById("desktop-hostd-badge");
+      const banner = win.document.getElementById("desktop-permissions-remediation");
+      assert.equal(badge.dataset.status, "running");
+      assert.equal(banner.hidden, true);
+
+      // Debug/test action hooks exposed
+      assert.equal(typeof win.__yoyoDesktopShellActions.refreshDesktopShellDiagnostics, "function");
+      assert.equal(typeof win.__yoyoDesktopShellActions.toggleDesktopShellAutostart, "function");
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
+  it("handles missing or rejecting bridge methods gracefully without throwing", async () => {
+    const partialBridge = {
+      getAutostart: async () => { throw new Error("autostart boom"); },
+      getHostdStatus: async () => { throw new Error("hostd timeout"); },
+      // getPermissions and setAutostart intentionally omitted
+    };
+    const win = bootController({ desktopShell: partialBridge });
+    try {
+      await flush();
+      const section = win.document.getElementById("desktop-host-status");
+      assert.equal(section.hidden, false);
+      const badge = win.document.getElementById("desktop-hostd-badge");
+      const detail = win.document.getElementById("desktop-hostd-detail");
+      assert.equal(badge.dataset.status, "unreachable");
+      assert.match(detail.textContent, /hostd timeout/);
+
+      const chk = win.document.getElementById("chk-desktop-autostart");
+      assert.equal(chk.disabled, true, "checkbox disabled when setAutostart is absent");
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+});

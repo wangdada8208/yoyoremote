@@ -5911,6 +5911,9 @@ function ensureDesktopShellState() {
       platformInfo: null,
       displays: [],
       agentStatus: null,
+      autostart: null,
+      permissions: null,
+      hostdStatus: null,
       privacyCurtain: false,
       fullscreenLock: false,
       lastDeepLink: null,
@@ -5925,8 +5928,281 @@ function exposeDesktopShellState() {
   try {
     if (typeof window !== "undefined") {
       window.__yoyoDesktopShellState = ensureDesktopShellState();
+      window.__yoyoDesktopShellActions = {
+        refreshDesktopShellDiagnostics,
+        toggleDesktopShellAutostart,
+      };
     }
   } catch {}
+}
+
+function isDesktopPermissionMissing(status) {
+  if (typeof status !== "string") return false;
+  const s = status.trim().toLowerCase();
+  return s === "denied" || s === "missing" || s === "not-determined" || s === "restricted" || s === "unavailable" || s === "prompt";
+}
+
+function formatDesktopPermissionState(status) {
+  if (typeof status !== "string" || !status) return "未知";
+  const s = status.trim().toLowerCase();
+  if (s === "granted") return "已授权";
+  if (s === "denied") return "已拒绝";
+  if (s === "not-determined") return "未授权";
+  if (s === "missing") return "缺失";
+  if (s === "restricted") return "受限";
+  if (s === "unavailable") return "不可用";
+  if (s === "not-applicable") return "无需";
+  return status;
+}
+
+function formatHostdDetail(hostdStatus) {
+  if (!hostdStatus || typeof hostdStatus !== "object") return "";
+  const parts = [];
+  if (hostdStatus.url) parts.push(String(hostdStatus.url));
+  if (hostdStatus.running) {
+    const info = hostdStatus.hostd && typeof hostdStatus.hostd === "object" ? hostdStatus.hostd : null;
+    if (info && typeof info.pid === "number") parts.push(`PID ${info.pid}`);
+    if (info && typeof info.uptimeSec === "number" && Number.isFinite(info.uptimeSec)) {
+      parts.push(`uptime ${Math.max(0, Math.round(info.uptimeSec))}s`);
+    } else if (info && typeof info.uptimeMs === "number" && Number.isFinite(info.uptimeMs)) {
+      parts.push(`uptime ${Math.max(0, Math.round(info.uptimeMs / 1000))}s`);
+    }
+  } else if (hostdStatus.error) {
+    parts.push(String(hostdStatus.error));
+  }
+  return parts.join(" · ");
+}
+
+function renderDesktopShellStatusPanel() {
+  try {
+    if (typeof document === "undefined") return;
+    const section = document.getElementById("desktop-host-status");
+    if (!section) return;
+    const ds = ensureDesktopShellState();
+    const shell = getDesktopShellBridge();
+    if (!ds.available || !shell) {
+      section.hidden = true;
+      return;
+    }
+    section.hidden = false;
+
+    // 1. Launch at Login checkbox
+    const autostartChk = document.getElementById("chk-desktop-autostart");
+    const autostartDetail = document.getElementById("desktop-autostart-detail");
+    const canSetAutostart = typeof shell.setAutostart === "function";
+    const autostartSupported = !ds.autostart || ds.autostart.supported !== false;
+    if (autostartChk) {
+      autostartChk.checked = Boolean(ds.autostart && ds.autostart.enabled === true);
+      autostartChk.disabled = !canSetAutostart || !autostartSupported;
+    }
+    if (autostartDetail) {
+      if (ds.autostart && typeof ds.autostart === "object") {
+        if (ds.autostart.supported === false) {
+          autostartDetail.textContent = ds.autostart.detail || "当前环境不支持开机自启";
+        } else if (ds.autostart.detail) {
+          autostartDetail.textContent = ds.autostart.detail;
+        } else if (ds.autostart.mechanism) {
+          autostartDetail.textContent = `${ds.autostart.enabled ? "已开启" : "未开启"} · ${ds.autostart.mechanism}`;
+        } else {
+          autostartDetail.textContent = ds.autostart.enabled ? "已开启" : "未开启";
+        }
+      } else {
+        autostartDetail.textContent = "";
+      }
+    }
+
+    // 2. yoyo-hostd supervisor health badge
+    const badgeEl = document.getElementById("desktop-hostd-badge");
+    const detailEl = document.getElementById("desktop-hostd-detail");
+    if (badgeEl) {
+      badgeEl.classList.remove("is-ok", "is-bad", "is-unknown");
+      if (ds.hostdStatus && typeof ds.hostdStatus === "object") {
+        if (ds.hostdStatus.running === true) {
+          badgeEl.classList.add("is-ok");
+          badgeEl.dataset.status = "running";
+          badgeEl.textContent = "yoyo-hostd: Running";
+        } else {
+          badgeEl.classList.add("is-bad");
+          badgeEl.dataset.status = "unreachable";
+          badgeEl.textContent = "yoyo-hostd: Unreachable";
+        }
+      } else {
+        badgeEl.classList.add("is-unknown");
+        badgeEl.dataset.status = "unknown";
+        badgeEl.textContent = "yoyo-hostd: 未检测";
+      }
+    }
+    if (detailEl) {
+      detailEl.textContent = formatHostdDetail(ds.hostdStatus);
+    }
+
+    // 3. OS Permission Preflight summary & remediation banner
+    const summaryEl = document.getElementById("desktop-permissions-summary");
+    const bannerEl = document.getElementById("desktop-permissions-remediation");
+    const bannerTitleEl = document.getElementById("desktop-permissions-remediation-title");
+    const bannerListEl = document.getElementById("desktop-permissions-remediation-list");
+    const perms = ds.permissions && typeof ds.permissions === "object" ? ds.permissions : null;
+
+    if (summaryEl) {
+      summaryEl.textContent = "";
+      if (!perms) {
+        const chip = document.createElement("span");
+        chip.className = "desktop-perm-chip";
+        chip.textContent = "OS 权限自检: 未检测";
+        summaryEl.appendChild(chip);
+      } else {
+        const inputStatus = perms.uinput !== undefined ? perms.uinput : perms.inputDevice;
+        const items = [
+          { key: "screenRecording", label: "屏幕录制 (Screen Recording)", status: perms.screenRecording },
+          { key: "accessibility", label: "辅助功能 (Accessibility)", status: perms.accessibility },
+          { key: "uinput", label: "输入注入 (uinput)", status: inputStatus },
+        ];
+        const missingItems = [];
+        for (const item of items) {
+          if (item.status === undefined || item.status === null || item.status === "not-applicable") continue;
+          const missing = isDesktopPermissionMissing(item.status);
+          if (missing) missingItems.push(item);
+          const chip = document.createElement("span");
+          chip.className = `desktop-perm-chip ${item.status === "granted" ? "is-ok" : (missing ? "is-warn" : "")}`;
+          chip.dataset.permission = item.key;
+          chip.dataset.status = String(item.status);
+          chip.textContent = `${item.label}: ${formatDesktopPermissionState(item.status)}`;
+          summaryEl.appendChild(chip);
+        }
+
+        const remediationHints = Array.isArray(perms.remediation)
+          ? perms.remediation.filter((line) => typeof line === "string" && line.trim())
+          : [];
+        const hasIssues = missingItems.length > 0 || remediationHints.length > 0;
+
+        if (!hasIssues) {
+          const okChip = document.createElement("span");
+          okChip.className = "desktop-perm-chip is-ok";
+          okChip.dataset.status = "healthy";
+          okChip.textContent = "OS 权限自检: 全部就绪 (All permissions granted)";
+          summaryEl.prepend(okChip);
+        }
+
+        if (bannerEl) {
+          if (hasIssues) {
+            bannerEl.hidden = false;
+            if (bannerTitleEl) {
+              const missingLabels = missingItems.map((i) => i.label).join("、");
+              bannerTitleEl.textContent = missingLabels
+                ? `缺少系统权限 (${missingLabels})，远程控制或画面采集可能受限：`
+                : "系统权限预检提示：";
+            }
+            if (bannerListEl) {
+              bannerListEl.textContent = "";
+              const lines = remediationHints.length > 0
+                ? remediationHints
+                : missingItems.map((i) => `请在系统设置中授予「${i.label}」权限后点击刷新。`);
+              for (const line of lines) {
+                const li = document.createElement("li");
+                li.textContent = line;
+                bannerListEl.appendChild(li);
+              }
+            }
+          } else {
+            bannerEl.hidden = true;
+            if (bannerTitleEl) bannerTitleEl.textContent = "";
+            if (bannerListEl) bannerListEl.textContent = "";
+          }
+        }
+      }
+    }
+    if (!perms && bannerEl) {
+      bannerEl.hidden = true;
+    }
+  } catch {}
+}
+
+async function refreshDesktopShellDiagnostics() {
+  const ds = ensureDesktopShellState();
+  const shell = getDesktopShellBridge();
+  if (!shell) {
+    ds.available = false;
+    exposeDesktopShellState();
+    renderDesktopShellStatusPanel();
+    return { autostart: ds.autostart, permissions: ds.permissions, hostdStatus: ds.hostdStatus };
+  }
+
+  const tasks = [];
+
+  if (typeof shell.getAutostart === "function") {
+    tasks.push(
+      Promise.resolve()
+        .then(() => shell.getAutostart())
+        .then((res) => { ds.autostart = res && typeof res === "object" ? res : null; })
+        .catch(() => {})
+    );
+  }
+
+  if (typeof shell.getPermissions === "function") {
+    tasks.push(
+      Promise.resolve()
+        .then(() => shell.getPermissions())
+        .then((res) => { ds.permissions = res && typeof res === "object" ? res : null; })
+        .catch(() => {})
+    );
+  }
+
+  if (typeof shell.getHostdStatus === "function") {
+    tasks.push(
+      Promise.resolve()
+        .then(() => shell.getHostdStatus())
+        .then((res) => { ds.hostdStatus = res && typeof res === "object" ? res : null; })
+        .catch((err) => {
+          ds.hostdStatus = {
+            running: false,
+            reachable: false,
+            hostd: null,
+            url: null,
+            error: err && err.message ? err.message : String(err),
+          };
+        })
+    );
+  }
+
+  await Promise.all(tasks);
+  exposeDesktopShellState();
+  renderDesktopShellStatusPanel();
+  return { autostart: ds.autostart, permissions: ds.permissions, hostdStatus: ds.hostdStatus };
+}
+
+async function toggleDesktopShellAutostart(enabled) {
+  const next = Boolean(enabled);
+  const ds = ensureDesktopShellState();
+  const shell = getDesktopShellBridge();
+  if (!shell || typeof shell.setAutostart !== "function") {
+    renderDesktopShellStatusPanel();
+    return null;
+  }
+  try {
+    const res = await Promise.resolve(shell.setAutostart(next));
+    const normalized = res && typeof res === "object" ? res : { ok: true, enabled: next };
+    ds.autostart = normalized;
+    exposeDesktopShellState();
+    renderDesktopShellStatusPanel();
+    try {
+      if (typeof toast === "function") {
+        if (normalized.ok === false) {
+          toast(`开机自启设置失败: ${normalized.detail || "当前环境不支持"}`);
+        } else {
+          toast(normalized.enabled ? "已开启开机自启 (Launch at Login)" : "已关闭开机自启 (Launch at Login)");
+        }
+      }
+    } catch {}
+    return normalized;
+  } catch (err) {
+    renderDesktopShellStatusPanel();
+    try {
+      if (typeof toast === "function") {
+        toast(`开机自启设置失败: ${err && err.message ? err.message : String(err)}`);
+      }
+    } catch {}
+    return null;
+  }
 }
 
 function applyPopoutViewerMode(meta) {
@@ -6076,14 +6352,35 @@ function bindDesktopShellBridge() {
   if (!shell) {
     ds.available = false;
     exposeDesktopShellState();
+    renderDesktopShellStatusPanel();
     return false;
   }
   ds.available = true;
   if (ds.bound) {
     exposeDesktopShellState();
+    renderDesktopShellStatusPanel();
     return true;
   }
   ds.bound = true;
+
+  // Bind Desktop Host Status panel controls once
+  if (typeof document !== "undefined") {
+    try {
+      const autostartChk = document.getElementById("chk-desktop-autostart");
+      if (autostartChk) {
+        autostartChk.addEventListener("change", (ev) => {
+          const checked = Boolean(ev && ev.target ? ev.target.checked : autostartChk.checked);
+          void toggleDesktopShellAutostart(checked);
+        });
+      }
+      const refreshBtn = document.getElementById("btn-desktop-host-refresh");
+      if (refreshBtn) {
+        refreshBtn.addEventListener("click", () => {
+          void refreshDesktopShellDiagnostics();
+        });
+      }
+    } catch {}
+  }
 
   // Platform info
   if (typeof shell.getPlatformInfo === "function") {
@@ -6171,7 +6468,9 @@ function bindDesktopShellBridge() {
   }
 
   renderDesktopShellAgentControl();
+  renderDesktopShellStatusPanel();
   exposeDesktopShellState();
+  void refreshDesktopShellDiagnostics();
   return true;
 }
 

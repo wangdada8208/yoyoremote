@@ -49,12 +49,14 @@
 
   var VIEW_MODES = ["single", "multi", "super_screen"];
   var DEFAULT_CHUNK_SIZE = 256 * 1024;
+  var DEFAULT_PARALLELISM = 4;
+  var MAX_CLIPBOARD_IMAGE_BYTES = 10 * 1024 * 1024;
   var DEFAULT_PIP_FPS = 30;
   var DEFAULT_MINI_WIDTH = 320;
   var DEFAULT_MINI_HEIGHT = 180;
   var MINI_OPACITY_MIN = 0.3;
   var MINI_OPACITY_MAX = 1.0;
-  var RICH_IMAGE_TYPES = ["image/png", "image/webp"];
+  var RICH_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp"];
   var BROADCAST_PREFIX = "yoyo-multimon-";
 
   /* ------------------------------------------------------------------ */
@@ -1522,6 +1524,12 @@
     this.onDropOverlay = typeof options.onDropOverlay === "function" ? options.onDropOverlay : null;
     this.chunkSize = isFiniteNumber(options.chunkSize) && options.chunkSize > 0
       ? Math.floor(options.chunkSize) : DEFAULT_CHUNK_SIZE;
+    var rawPar = options.parallelism !== undefined ? options.parallelism : options.concurrency;
+    this.parallelism = isFiniteNumber(rawPar) && rawPar > 0
+      ? Math.min(16, Math.max(1, Math.floor(rawPar))) : DEFAULT_PARALLELISM;
+    this.clipHandshake = !!options.clipHandshake;
+    this.waitForInitAck = !!options.waitForInitAck;
+    this.onRemoteImage = typeof options.onRemoteImage === "function" ? options.onRemoteImage : null;
     this._readSlice = typeof options.readSlice === "function" ? options.readSlice : null;
     this._crypto = options.cryptoObj || options.crypto || null;
     this.roomId = typeof options.roomId === "string" ? options.roomId : "";
@@ -1534,6 +1542,11 @@
     this._lastTextKey = null;
     this._lastImageKey = null;
     this._seenKeys = new Map(); /* contentKey -> true (echo guard) */
+    this._applyingRemote = false; /* owner/state echo guard */
+    this._outboundClips = new Map(); /* transferId -> outbound clip session */
+    this._inboundClips = new Map(); /* transferId -> inbound clip session */
+    this._activeTransfers = new Map(); /* transferId -> active parallel transfer */
+    this._transferSeq = 0;
 
     this.dropsHandled = 0;
     this.filesDropped = 0;
@@ -1544,6 +1557,9 @@
     this.imagePastes = 0;
     this.deduped = 0;
     this.errors = 0;
+    this.blocksConfirmed = 0;
+    this.acksReceived = 0;
+    this.resumesHandled = 0;
   }
 
   CanvasDropAndRichPasteV11.prototype._resolveScreenId = function (explicit) {
@@ -1645,75 +1661,369 @@
   };
 
   /**
-   * Slice one dropped file into `chunkSize` ranges and upload every
-   * slice through the chunk callback (parallel fan-out: all reads are
-   * started together, completion order does not matter), emitting
-   * `file.ole_drop` first and a progress toast per chunk.
+   * Run `indices` through a bounded-concurrency worker pool (`concurrency`),
+   * reading each file slice, computing its SHA-256 digest, and emitting
+   * `file.parallel.chunk` (or invoking `onChunk` when configured).
+   */
+  CanvasDropAndRichPasteV11.prototype._sendChunkIndices = function (tx, indices) {
+    var self = this;
+    var list = Array.isArray(indices) ? indices.slice() : [];
+    if (list.length === 0) return Promise.resolve([]);
+    var totalChunks = tx.ranges.length;
+    var width = Math.min(Math.max(1, tx.parallelism || self.parallelism), list.length);
+    var allResults = [];
+
+    function prepareOne(chunkIdx) {
+      var range = tx.ranges[chunkIdx];
+      if (!range) return Promise.resolve(null);
+      return readFileSlice(tx.file, range.start, range.end, self._readSlice).then(function (bytes) {
+        var data = toUint8Array(bytes);
+        return self._hashBytes(data).then(function (chunkSha) {
+          return { range: range, data: data, chunkSha: chunkSha };
+        });
+      });
+    }
+
+    function runWindow(offset) {
+      if (offset >= list.length) return Promise.resolve(allResults);
+      var batch = list.slice(offset, offset + width);
+      return Promise.all(batch.map(prepareOne)).then(function (prepared) {
+        for (var i = 0; i < prepared.length; i++) {
+          var item = prepared[i];
+          if (!item) continue;
+          var range = item.range;
+          var data = item.data;
+          var wireMsg = {
+            v: 1, type: "file.parallel.chunk", roomId: self.roomId,
+            transferId: tx.transferId,
+            index: range.index,
+            offset: range.start,
+            dataB64: bytesToBase64(data),
+            sha256: item.chunkSha,
+            isLast: range.index === totalChunks - 1,
+            fileName: tx.fileName, fileIndex: tx.fileIndex,
+            chunkIndex: range.index,
+            totalChunks: totalChunks, chunkCount: totalChunks,
+            start: range.start, end: range.end,
+            byteLength: data.length, length: data.length,
+            targetX: tx.oleDrop.targetX, targetY: tx.oleDrop.targetY,
+          };
+          if (tx.oleDrop.screenId) wireMsg.screenId = tx.oleDrop.screenId;
+
+          self.chunksSent++;
+          self.bytesSent += data.length;
+          tx.sentChunks.add(range.index);
+          tx.sentBytes += data.length;
+
+          var callbackChunk = Object.assign({}, wireMsg, { data: data, bytes: data });
+          if (self.onChunk) {
+            if (!safeCall(self.onChunk, callbackChunk)) self.errors++;
+          } else {
+            self._emitSend(wireMsg);
+          }
+
+          if (!tx.hasVerifiedAcks) {
+            self._toast({
+              type: "transfer.progress", roomId: self.roomId,
+              transferId: tx.transferId,
+              fileName: tx.fileName, fileIndex: tx.fileIndex,
+              sentBytes: Math.min(tx.size, tx.sentBytes), totalBytes: tx.size,
+              chunkIndex: range.index, totalChunks: totalChunks,
+              percent: tx.size > 0 ? roundTo(clamp01(tx.sentBytes / tx.size), 4) : 1,
+              verified: false,
+            });
+          }
+          allResults.push(callbackChunk);
+        }
+        return runWindow(offset + width);
+      });
+    }
+
+    return runWindow(0);
+  };
+
+  /**
+   * Slice one dropped file into `chunkSize` ranges and upload via the v11
+   * parallel transfer protocol:
+   *  1. Emit normalized `file.ole_drop` with `files` array and `transferId`.
+   *  2. Emit `file.parallel.init` with `transferId`, `fileName`, `sizeBytes`,
+   *     `chunkSize`, and `parallelism`.
+   *  3. Stream base64 `file.parallel.chunk` slices with per-chunk SHA-256
+   *     digests under bounded concurrency (`parallelism`).
+   *
    * Returns a promise for the per-file summary.
    */
-  CanvasDropAndRichPasteV11.prototype.uploadFile = function (file, coords, fileIndex) {
+  CanvasDropAndRichPasteV11.prototype.uploadFile = function (file, coords, fileIndex, uploadOpts) {
     var self = this;
+    var uopts = uploadOpts && typeof uploadOpts === "object" ? uploadOpts : {};
     var name = fileNameOf(file, fileIndex || 0);
     var size = fileBytesLength(file);
+    var fileType = file && typeof file.type === "string" ? file.type : "";
     var c = coords && typeof coords === "object" ? coords : {};
+    var xNorm = isFiniteNumber(c.targetX) ? clamp01(c.targetX) : isFiniteNumber(c.x) ? clamp01(c.x) : 0;
+    var yNorm = isFiniteNumber(c.targetY) ? clamp01(c.targetY) : isFiniteNumber(c.y) ? clamp01(c.y) : 0;
+    var screenIdVal = c.screenId !== undefined ? c.screenId : this._resolveScreenId();
+    var transferId = typeof uopts.transferId === "string" && uopts.transferId
+      ? uopts.transferId
+      : "v11-xfer-" + Date.now().toString(36) + "-" + (++this._transferSeq);
+    var ranges = size === 0 ? [] : sliceRangeList(size, this.chunkSize);
+    var totalChunks = ranges.length;
+
+    var fileEntry = { name: name, size: size };
+    if (fileType) fileEntry.mime = fileType;
+
     var oleDrop = {
       v: 1, type: "file.ole_drop", roomId: this.roomId,
-      targetX: isFiniteNumber(c.targetX) ? c.targetX : 0,
-      targetY: isFiniteNumber(c.targetY) ? c.targetY : 0,
-      screenId: c.screenId !== undefined ? c.screenId : this._resolveScreenId(),
+      transferId: transferId,
+      files: [fileEntry],
+      x: xNorm, y: yNorm,
+      targetX: xNorm, targetY: yNorm,
       fileName: name, fileSize: size,
-      fileType: file && typeof file.type === "string" ? file.type : "",
+      fileType: fileType,
       fileIndex: fileIndex || 0,
       chunkSize: this.chunkSize,
-      totalChunks: sliceRangeList(size, this.chunkSize).length,
+      totalChunks: totalChunks,
       timestampMs: Date.now(),
     };
+    if (typeof screenIdVal === "string" && screenIdVal.length > 0) {
+      oleDrop.screenId = screenIdVal;
+    }
     this._emitSend(oleDrop);
-    var ranges = sliceRangeList(size, this.chunkSize);
-    var totalChunks = ranges.length;
-    var sentInFile = 0;
-    var reads = ranges.map(function (range) {
-      return readFileSlice(file, range.start, range.end, self._readSlice).then(function (bytes) {
-        var data = toUint8Array(bytes);
-        var chunk = {
-          v: 1, type: "file.chunk", roomId: self.roomId,
-          fileName: name, fileIndex: fileIndex || 0,
-          chunkIndex: range.index, index: range.index,
-          totalChunks: totalChunks, chunkCount: totalChunks,
-          start: range.start, end: range.end, offset: range.start,
-          byteLength: data.length, length: data.length,
-          data: data, bytes: data,
-          targetX: oleDrop.targetX, targetY: oleDrop.targetY, screenId: oleDrop.screenId,
+
+    var initMsg = {
+      v: 1, type: "file.parallel.init", roomId: this.roomId,
+      transferId: transferId,
+      fileName: name,
+      sizeBytes: size,
+      chunkSize: this.chunkSize,
+      parallelism: this.parallelism,
+      chunkCount: totalChunks,
+    };
+    if (fileType) initMsg.mime = fileType;
+    if (typeof uopts.sha256 === "string" && uopts.sha256) initMsg.sha256 = uopts.sha256;
+
+    var resolveInitAck = null;
+    var initAckPromise = new Promise(function (resolve) { resolveInitAck = resolve; });
+
+    var tx = {
+      transferId: transferId,
+      file: file,
+      fileName: name,
+      fileIndex: fileIndex || 0,
+      size: size,
+      chunkSize: this.chunkSize,
+      parallelism: this.parallelism,
+      oleDrop: oleDrop,
+      initMsg: initMsg,
+      ranges: ranges,
+      sentChunks: new Set(),
+      sentBytes: 0,
+      ackedChunks: new Set(),
+      verifiedBytes: 0,
+      hasVerifiedAcks: false,
+      resumed: false,
+      missingChunks: null,
+      complete: false,
+      error: null,
+      initAckPromise: initAckPromise,
+      resolveInitAck: resolveInitAck,
+    };
+    this._activeTransfers.set(transferId, tx);
+    this._emitSend(initMsg);
+
+    var waitInit = uopts.waitForInitAck !== undefined ? !!uopts.waitForInitAck : this.waitForInitAck;
+    var ready = waitInit ? initAckPromise : Promise.resolve(null);
+
+    return ready.then(function (initAck) {
+      if (initAck && initAck.ok === false) {
+        tx.error = initAck.error || "parallel init rejected";
+        return {
+          ok: false, error: tx.error, transferId: transferId,
+          fileName: name, fileSize: size, totalChunks: totalChunks,
+          chunks: [], oleDrop: oleDrop, initMsg: initMsg,
         };
-        self.chunksSent++;
-        self.bytesSent += data.length;
-        sentInFile += data.length;
-        if (self.onChunk) {
-          if (!safeCall(self.onChunk, chunk)) self.errors++;
-        } else {
-          self._emitSend(chunk);
+      }
+      var indicesToSend;
+      if (Array.isArray(uopts.missingChunks)) {
+        indicesToSend = uopts.missingChunks.slice();
+      } else if (initAck && Array.isArray(initAck.missingChunks)) {
+        indicesToSend = initAck.missingChunks.slice();
+      } else {
+        indicesToSend = ranges.map(function (r) { return r.index; });
+      }
+      return self._sendChunkIndices(tx, indicesToSend).then(function (chunks) {
+        if (!tx.hasVerifiedAcks) {
+          self._toast({
+            type: "transfer.progress", roomId: self.roomId,
+            transferId: transferId,
+            fileName: name, fileIndex: fileIndex || 0,
+            sentBytes: size, totalBytes: size,
+            chunkIndex: totalChunks, totalChunks: totalChunks,
+            percent: 1, done: true, verified: false,
+          });
         }
-        self._toast({
-          type: "transfer.progress", roomId: self.roomId, fileName: name,
-          fileIndex: fileIndex || 0,
-          sentBytes: sentInFile, totalBytes: size,
-          chunkIndex: range.index, totalChunks: totalChunks,
-          percent: size > 0 ? roundTo(clamp01(sentInFile / size), 4) : 1,
-        });
-        return chunk;
+        return {
+          ok: true, transferId: transferId,
+          fileName: name, fileSize: size, totalChunks: totalChunks,
+          chunks: chunks, oleDrop: oleDrop, initMsg: initMsg,
+          resumed: tx.resumed,
+        };
       });
     });
-    return Promise.all(reads).then(function (chunks) {
-      self._toast({
-        type: "transfer.progress", roomId: self.roomId, fileName: name,
-        fileIndex: fileIndex || 0, sentBytes: size, totalBytes: size,
-        chunkIndex: totalChunks, totalChunks: totalChunks, percent: 1, done: true,
+  };
+
+  /**
+   * Handle an incoming `file.parallel.ack` reply from the agent.
+   * Updates verified progress toasts and resolves pending init/completion state.
+   */
+  CanvasDropAndRichPasteV11.prototype.handleParallelAck = function (msg) {
+    if (!msg || typeof msg !== "object") return { ok: false, reason: "invalid" };
+    var transferId = typeof msg.transferId === "string" ? msg.transferId : "";
+    var tx = this._activeTransfers.get(transferId);
+    this.acksReceived++;
+    if (!tx) return { ok: false, reason: "unknown_transfer", transferId: transferId };
+
+    var idx = isFiniteNumber(msg.index) ? Math.round(msg.index) : -1;
+    if (idx === -1 && !msg.complete) {
+      tx.resumed = !!msg.resumed;
+      if (Array.isArray(msg.missingChunks)) {
+        tx.missingChunks = msg.missingChunks.slice();
+        var missingSet = new Set(tx.missingChunks);
+        tx.verifiedBytes = 0;
+        for (var i = 0; i < tx.ranges.length; i++) {
+          if (!missingSet.has(i)) {
+            tx.ackedChunks.add(i);
+            tx.verifiedBytes += tx.ranges[i].length;
+          }
+        }
+      }
+      if (msg.ok === false) {
+        tx.error = msg.error || "parallel init failed";
+        this._toast({
+          type: "transfer.progress", roomId: this.roomId,
+          transferId: transferId, fileName: tx.fileName, fileIndex: tx.fileIndex,
+          sentBytes: tx.verifiedBytes, totalBytes: tx.size,
+          chunkIndex: -1, totalChunks: tx.ranges.length,
+          percent: 0, verified: true, done: false, ok: false, error: tx.error,
+        });
+      }
+      if (typeof tx.resolveInitAck === "function") {
+        var r = tx.resolveInitAck;
+        tx.resolveInitAck = null;
+        r(msg);
+      }
+      return { ok: msg.ok !== false, kind: "init", transferId: transferId, resumed: tx.resumed, missingChunks: tx.missingChunks };
+    }
+
+    tx.hasVerifiedAcks = true;
+    if (msg.complete === true) {
+      tx.complete = msg.ok !== false;
+      var finalBytes = isFiniteNumber(msg.receivedBytes) ? msg.receivedBytes : tx.size;
+      this._toast({
+        type: "transfer.progress", roomId: this.roomId,
+        transferId: transferId, fileName: tx.fileName, fileIndex: tx.fileIndex,
+        sentBytes: finalBytes, receivedBytes: finalBytes, totalBytes: tx.size,
+        chunkIndex: tx.ranges.length, totalChunks: tx.ranges.length,
+        percent: tx.complete ? 1 : (tx.size > 0 ? roundTo(clamp01(finalBytes / tx.size), 4) : 0),
+        verified: true, done: tx.complete, ok: tx.complete,
+        sha256: msg.sha256 || null, destPath: msg.destPath || null,
+        error: tx.complete ? undefined : (msg.error || "complete failed"),
       });
+      safeCall(this.onEvent, {
+        type: "transfer.complete", transferId: transferId,
+        fileName: tx.fileName, ok: tx.complete, sha256: msg.sha256 || null, destPath: msg.destPath || null,
+      });
+      return { ok: tx.complete, kind: "complete", transferId: transferId };
+    }
+
+    if (idx >= 0 && msg.ok !== false) {
+      if (!tx.ackedChunks.has(idx)) {
+        tx.ackedChunks.add(idx);
+        var range = tx.ranges[idx];
+        tx.verifiedBytes += range ? range.length : 0;
+      }
+      var pct = tx.size > 0 ? roundTo(clamp01(tx.verifiedBytes / tx.size), 4) : 1;
+      this._toast({
+        type: "transfer.progress", roomId: this.roomId,
+        transferId: transferId, fileName: tx.fileName, fileIndex: tx.fileIndex,
+        sentBytes: tx.verifiedBytes, receivedBytes: tx.verifiedBytes, totalBytes: tx.size,
+        chunkIndex: idx, totalChunks: tx.ranges.length,
+        ackedChunks: tx.ackedChunks.size,
+        percent: pct, verified: true, done: false,
+      });
+      return { ok: true, kind: "chunk", transferId: transferId, index: idx, verifiedBytes: tx.verifiedBytes };
+    }
+
+    this.errors++;
+    this._toast({
+      type: "transfer.progress", roomId: this.roomId,
+      transferId: transferId, fileName: tx.fileName, fileIndex: tx.fileIndex,
+      sentBytes: tx.verifiedBytes, totalBytes: tx.size,
+      chunkIndex: idx, totalChunks: tx.ranges.length,
+      percent: tx.size > 0 ? roundTo(clamp01(tx.verifiedBytes / tx.size), 4) : 0,
+      verified: true, done: false, ok: false, error: msg.error || "chunk rejected",
+    });
+    return { ok: false, kind: "chunk_error", transferId: transferId, index: idx, error: msg.error || "chunk rejected" };
+  };
+
+  /**
+   * Handle an incoming `file.parallel.resume` reply from the agent.
+   * Retries ONLY `missingChunks` (derived from `msg.missingChunks` or the
+   * complement of `msg.receivedIndexes`) without re-uploading completed chunks.
+   */
+  CanvasDropAndRichPasteV11.prototype.handleParallelResume = function (msg) {
+    if (!msg || typeof msg !== "object") return Promise.resolve({ ok: false, reason: "invalid" });
+    var transferId = typeof msg.transferId === "string" ? msg.transferId : "";
+    var tx = this._activeTransfers.get(transferId);
+    this.resumesHandled++;
+    if (!tx) return Promise.resolve({ ok: false, reason: "unknown_transfer", transferId: transferId });
+
+    var totalChunks = tx.ranges.length;
+    var missing;
+    if (Array.isArray(msg.missingChunks)) {
+      missing = msg.missingChunks.filter(function (n) { return isFiniteNumber(n) && n >= 0 && n < totalChunks; });
+    } else if (Array.isArray(msg.receivedIndexes)) {
+      var receivedSet = new Set(msg.receivedIndexes);
+      missing = [];
+      for (var i = 0; i < totalChunks; i++) {
+        if (!receivedSet.has(i)) missing.push(i);
+      }
+    } else {
+      missing = [];
+      for (var j = 0; j < totalChunks; j++) {
+        if (!tx.ackedChunks.has(j)) missing.push(j);
+      }
+    }
+
+    var missingLookup = new Set(missing);
+    tx.resumed = true;
+    tx.hasVerifiedAcks = true;
+    tx.verifiedBytes = 0;
+    for (var k = 0; k < totalChunks; k++) {
+      if (!missingLookup.has(k)) {
+        tx.ackedChunks.add(k);
+        tx.verifiedBytes += tx.ranges[k].length;
+      }
+    }
+
+    return this._sendChunkIndices(tx, missing).then(function (chunks) {
       return {
-        fileName: name, fileSize: size, totalChunks: totalChunks,
-        chunks: chunks, oleDrop: oleDrop,
+        ok: true, transferId: transferId,
+        retriedChunks: missing, chunks: chunks,
       };
     });
+  };
+
+  /** Request resume state from the agent for an in-flight transfer. */
+  CanvasDropAndRichPasteV11.prototype.requestParallelResume = function (transferId) {
+    var tx = this._activeTransfers.get(transferId);
+    var msg = {
+      v: 1, type: "file.parallel.resume", roomId: this.roomId,
+      transferId: transferId,
+      receivedBytes: tx ? tx.verifiedBytes : 0,
+    };
+    this._emitSend(msg);
+    return msg;
   };
 
   /**
@@ -1782,46 +2092,343 @@
     return sha256Hex(bytes, this._crypto);
   };
 
+  CanvasDropAndRichPasteV11.prototype._buildClipBlockMessages = function (session) {
+    var self = this;
+    var ranges = session.ranges;
+    return Promise.all(ranges.map(function (range) {
+      var slice = session.data.subarray(range.start, range.end);
+      return self._hashBytes(slice).then(function (blockSha) {
+        var b64 = bytesToBase64(slice);
+        return {
+          v: 1, type: "clip.block", roomId: self.roomId,
+          transferId: session.transferId,
+          blockKey: session.blockKey,
+          index: range.index,
+          blockId: range.index,
+          id: range.index,
+          totalIndexes: ranges.length,
+          totalChunks: ranges.length,
+          mime: session.mime,
+          formatName: session.mime,
+          chunkIndex: range.index,
+          dataB64: b64,
+          data: b64,
+          byteLength: slice.length,
+          sha256: blockSha,
+        };
+      });
+    }));
+  };
+
   /**
-   * Emit one rich image paste: `clip.format_list` naming the image
-   * format, then chunked base64 `clip.block` messages under one
-   * `blockKey`. Deduped by content key (echo suppression).
+   * Emit one rich image paste: enforces allowlisted image MIME types
+   * (`image/png`, `image/jpeg`, `image/webp`) and the 10 MiB cap, stores
+   * the outbound session for `clip.ask` -> `clip.confirm` -> `clip.block`
+   * handshake, and emits `clip.format_list` (plus immediate `clip.block`s
+   * when `clipHandshake` is false for direct/standalone callers).
    */
   CanvasDropAndRichPasteV11.prototype.sendImagePaste = function (bytes, mimeType) {
     var self = this;
     var data = toUint8Array(bytes);
+    var mime = typeof mimeType === "string" && mimeType ? mimeType : "image/png";
+    if (RICH_IMAGE_TYPES.indexOf(mime) === -1) {
+      return Promise.resolve({ ok: false, deduped: false, reason: "unsupported_mime", sha256: null });
+    }
+    if (data.length === 0) {
+      return Promise.resolve({ ok: false, deduped: false, reason: "empty", sha256: null });
+    }
+    if (data.length > MAX_CLIPBOARD_IMAGE_BYTES) {
+      return Promise.resolve({ ok: false, deduped: false, reason: "too_large", sha256: null });
+    }
     var key = contentKeyForBytes(data);
-    if (alreadySeen(this, key) || key === this._lastImageKey) {
+    if (this._applyingRemote || alreadySeen(this, key) || key === this._lastImageKey) {
       this.deduped++;
       return Promise.resolve({ ok: false, deduped: true, reason: "echo", sha256: null });
     }
     markSeen(this, key);
     this._lastImageKey = key;
-    var mime = typeof mimeType === "string" && mimeType ? mimeType : "image/png";
     var blockKey = "clip-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e9).toString(36);
     var ranges = sliceRangeList(data.length, this.chunkSize);
-    this._emitSend({
-      v: 1, type: "clip.format_list", roomId: this.roomId,
-      formats: [{ name: mime, formatName: mime }], formatName: mime,
-      blockKey: blockKey, blockCount: ranges.length, contentKey: key,
-      timestampMs: Date.now(),
-    });
-    var blocks = ranges.map(function (range) {
-      var slice = data.subarray(range.start, range.end);
-      var msg = {
-        v: 1, type: "clip.block", roomId: self.roomId,
-        blockKey: blockKey, blockId: range.index, id: range.index,
-        formatName: mime, chunkIndex: range.index, totalChunks: ranges.length,
-        dataB64: bytesToBase64(slice), data: bytesToBase64(slice),
-        byteLength: slice.length,
-      };
-      self._emitSend(msg);
-      return msg;
-    });
-    this.imagePastes++;
+
     return this._hashBytes(data).then(function (sha) {
-      return { ok: true, deduped: false, blockKey: blockKey, blocks: blocks, sha256: sha, contentKey: key, formatName: mime };
+      var session = {
+        transferId: blockKey,
+        blockKey: blockKey,
+        mime: mime,
+        data: data,
+        ranges: ranges,
+        chunkSize: self.chunkSize,
+        sha256: sha,
+        contentKey: key,
+        acked: new Set(),
+        confirmed: false,
+      };
+      self._outboundClips.set(blockKey, session);
+      self._emitSend({
+        v: 1, type: "clip.format_list", roomId: self.roomId,
+        transferId: blockKey,
+        formats: [{ mime: mime, name: mime, formatName: mime, size: data.length, sha256: sha }],
+        formatName: mime,
+        blockKey: blockKey, blockCount: ranges.length, totalBytes: data.length,
+        contentKey: key,
+        timestampMs: Date.now(),
+      });
+      self.imagePastes++;
+      if (self.clipHandshake) {
+        return {
+          ok: true, deduped: false, transferId: blockKey, blockKey: blockKey,
+          blocks: [], sha256: sha, contentKey: key, formatName: mime, mime: mime,
+        };
+      }
+      return self._buildClipBlockMessages(session).then(function (blocks) {
+        for (var i = 0; i < blocks.length; i++) self._emitSend(blocks[i]);
+        return {
+          ok: true, deduped: false, transferId: blockKey, blockKey: blockKey,
+          blocks: blocks, sha256: sha, contentKey: key, formatName: mime, mime: mime,
+        };
+      });
     });
+  };
+
+  /**
+   * Handle an incoming `clip.ask` from the agent: emit `clip.confirm` with
+   * `{transferId, blockKey, accepted, blockCount, totalBytes, chunkSize, sha256}`
+   * and stream all `clip.block` payloads.
+   */
+  CanvasDropAndRichPasteV11.prototype.handleClipAsk = function (msg) {
+    var self = this;
+    if (!msg || typeof msg !== "object") return Promise.resolve({ ok: false, reason: "invalid" });
+    var transferId = (typeof msg.transferId === "string" && msg.transferId)
+      ? msg.transferId : (typeof msg.blockKey === "string" ? msg.blockKey : "");
+    var mime = (typeof msg.mime === "string" && msg.mime)
+      ? msg.mime : (typeof msg.formatName === "string" ? msg.formatName : "");
+    var session = this._outboundClips.get(transferId) || null;
+    if (!session && mime) {
+      this._outboundClips.forEach(function (s) {
+        if (!session && s.mime === mime) session = s;
+      });
+    }
+    if (!session) {
+      this._emitSend({
+        v: 1, type: "clip.confirm", roomId: this.roomId,
+        transferId: transferId, blockKey: transferId,
+        mime: mime || "image/png", formatName: mime || "image/png",
+        accepted: false, blockCount: 0, totalBytes: 0, err: "CB_FAILED",
+      });
+      return Promise.resolve({ ok: false, reason: "unknown_transfer", transferId: transferId });
+    }
+    var wireId = transferId || session.transferId;
+    var sendSession = Object.assign({}, session, { transferId: wireId, blockKey: wireId });
+    if (wireId !== session.transferId) this._outboundClips.set(wireId, sendSession);
+    sendSession.confirmed = true;
+
+    this._emitSend({
+      v: 1, type: "clip.confirm", roomId: this.roomId,
+      transferId: wireId, blockKey: wireId,
+      mime: sendSession.mime, formatName: sendSession.mime,
+      accepted: true,
+      blockCount: sendSession.ranges.length,
+      totalBytes: sendSession.data.length,
+      chunkSize: sendSession.chunkSize,
+      sha256: sendSession.sha256,
+    });
+    return this._buildClipBlockMessages(sendSession).then(function (blocks) {
+      for (var i = 0; i < blocks.length; i++) self._emitSend(blocks[i]);
+      return { ok: true, transferId: wireId, blocks: blocks, sha256: sendSession.sha256 };
+    });
+  };
+
+  /** Handle an incoming `clip.block_confirm` acknowledgment from the agent. */
+  CanvasDropAndRichPasteV11.prototype.handleClipBlockConfirm = function (msg) {
+    if (!msg || typeof msg !== "object") return { ok: false, reason: "invalid" };
+    var transferId = (typeof msg.transferId === "string" && msg.transferId)
+      ? msg.transferId : (typeof msg.blockKey === "string" ? msg.blockKey : "");
+    var blockId = isFiniteNumber(msg.index) ? Math.round(msg.index)
+      : isFiniteNumber(msg.blockId) ? Math.round(msg.blockId) : -1;
+    var session = this._outboundClips.get(transferId);
+    if (!session) return { ok: false, reason: "unknown_transfer", transferId: transferId };
+    if (msg.ok === false || msg.err === "CB_FAILED") {
+      this.errors++;
+      return { ok: false, transferId: transferId, blockId: blockId, error: msg.err || "CB_FAILED" };
+    }
+    session.acked.add(blockId);
+    this.blocksConfirmed++;
+    var done = session.acked.size >= session.ranges.length;
+    if (done) {
+      safeCall(this.onEvent, {
+        type: "clip.paste.confirmed", transferId: transferId,
+        mime: session.mime, sha256: session.sha256,
+      });
+    }
+    return { ok: true, transferId: transferId, blockId: blockId, done: done };
+  };
+
+  /** Handle an incoming `clip.format_list` from the agent: lazily send `clip.ask`. */
+  CanvasDropAndRichPasteV11.prototype.handleClipFormatList = function (msg) {
+    if (!msg || typeof msg !== "object") return { ok: false, reason: "invalid" };
+    var formats = Array.isArray(msg.formats) ? msg.formats : [];
+    var mimes = formats.map(function (f) {
+      if (typeof f === "string") return f;
+      if (f && typeof f === "object") return f.mime || f.formatName || f.name || "";
+      return "";
+    }).filter(function (m) {
+      return m && (!m.startsWith("image/") || RICH_IMAGE_TYPES.indexOf(m) !== -1);
+    });
+    if (mimes.length === 0) return { ok: false, reason: "no_supported_formats" };
+    var preferred = mimes.find(function (m) { return RICH_IMAGE_TYPES.indexOf(m) !== -1; }) || mimes[0];
+    var transferId = (typeof msg.transferId === "string" && msg.transferId)
+      ? msg.transferId : (typeof msg.blockKey === "string" && msg.blockKey)
+        ? msg.blockKey : "clip-in-" + Date.now().toString(36) + "-" + (++this._transferSeq);
+    this._inboundClips.set(transferId, {
+      transferId: transferId, mime: preferred,
+      blockCount: 0, totalBytes: 0, sha256: "",
+      chunks: new Map(), complete: false, failed: false,
+    });
+    this._emitSend({
+      v: 1, type: "clip.ask", roomId: this.roomId,
+      transferId: transferId, blockKey: transferId,
+      mime: preferred, formatName: preferred,
+    });
+    return { ok: true, transferId: transferId, mime: preferred };
+  };
+
+  /** Handle an incoming `clip.confirm` from the agent. */
+  CanvasDropAndRichPasteV11.prototype.handleClipConfirm = function (msg) {
+    if (!msg || typeof msg !== "object") return { ok: false, reason: "invalid" };
+    var transferId = (typeof msg.transferId === "string" && msg.transferId)
+      ? msg.transferId : (typeof msg.blockKey === "string" ? msg.blockKey : "");
+    if (!transferId) return { ok: false, reason: "missing_transfer_id" };
+    if (msg.accepted === false || msg.err === "CB_FAILED") {
+      this._inboundClips.delete(transferId);
+      return { ok: false, reason: "rejected" };
+    }
+    var totalBytes = isFiniteNumber(msg.totalBytes) ? Math.round(msg.totalBytes) : 0;
+    if (totalBytes > MAX_CLIPBOARD_IMAGE_BYTES) {
+      this._inboundClips.delete(transferId);
+      return { ok: false, reason: "too_large" };
+    }
+    var existing = this._inboundClips.get(transferId);
+    var mime = (typeof msg.mime === "string" && msg.mime)
+      ? msg.mime : (typeof msg.formatName === "string" && msg.formatName)
+        ? msg.formatName : (existing ? existing.mime : "image/png");
+    if (mime.startsWith("image/") && RICH_IMAGE_TYPES.indexOf(mime) === -1) {
+      this._inboundClips.delete(transferId);
+      return { ok: false, reason: "unsupported_mime" };
+    }
+    this._inboundClips.set(transferId, {
+      transferId: transferId,
+      mime: mime,
+      blockCount: isFiniteNumber(msg.blockCount) ? Math.round(msg.blockCount) : 0,
+      totalBytes: totalBytes,
+      sha256: typeof msg.sha256 === "string" ? msg.sha256.toLowerCase() : "",
+      chunks: new Map(),
+      complete: false,
+      failed: false,
+    });
+    return { ok: true, transferId: transferId, mime: mime };
+  };
+
+  /** Handle an incoming `clip.block` from the agent, verify SHA-256, and send `clip.block_confirm`. */
+  CanvasDropAndRichPasteV11.prototype.handleClipBlock = function (msg) {
+    var self = this;
+    if (!msg || typeof msg !== "object") return Promise.resolve({ ok: false, reason: "invalid" });
+    var transferId = (typeof msg.transferId === "string" && msg.transferId)
+      ? msg.transferId : (typeof msg.blockKey === "string" ? msg.blockKey : "");
+    var blockId = isFiniteNumber(msg.index) ? Math.round(msg.index)
+      : isFiniteNumber(msg.blockId) ? Math.round(msg.blockId) : -1;
+    var session = this._inboundClips.get(transferId);
+
+    var reply = function (ok, complete) {
+      self._emitSend({
+        v: 1, type: "clip.block_confirm", roomId: self.roomId,
+        transferId: transferId, blockKey: transferId,
+        index: blockId, blockId: blockId,
+        ok: ok, complete: !!complete,
+        err: ok ? undefined : "CB_FAILED",
+      });
+    };
+
+    if (!session || session.failed || session.complete || blockId < 0 || blockId >= session.blockCount) {
+      reply(false, false);
+      return Promise.resolve({ ok: false, reason: "invalid_block" });
+    }
+    var b64 = typeof msg.dataB64 === "string" ? msg.dataB64 : (typeof msg.data === "string" ? msg.data : "");
+    var bytes = base64ToBytes(b64);
+    session.chunks.set(blockId, bytes);
+
+    if (session.chunks.size < session.blockCount) {
+      reply(true, false);
+      return Promise.resolve({ ok: true, complete: false, blockId: blockId });
+    }
+
+    var total = 0;
+    for (var i = 0; i < session.blockCount; i++) {
+      var part = session.chunks.get(i);
+      if (!part) {
+        session.failed = true;
+        reply(false, false);
+        return Promise.resolve({ ok: false, reason: "missing_block" });
+      }
+      total += part.length;
+    }
+    if (total > MAX_CLIPBOARD_IMAGE_BYTES || (session.totalBytes > 0 && total !== session.totalBytes)) {
+      session.failed = true;
+      reply(false, false);
+      return Promise.resolve({ ok: false, reason: "size_mismatch" });
+    }
+    var assembled = new Uint8Array(total);
+    var offset = 0;
+    for (var j = 0; j < session.blockCount; j++) {
+      var p = session.chunks.get(j);
+      assembled.set(p, offset);
+      offset += p.length;
+    }
+    return this._hashBytes(assembled).then(function (actualSha) {
+      if (session.sha256 && actualSha.toLowerCase() !== session.sha256) {
+        session.failed = true;
+        reply(false, false);
+        return { ok: false, reason: "sha256_mismatch" };
+      }
+      session.complete = true;
+      self._applyingRemote = true;
+      try {
+        self.noteRemoteContent(assembled);
+        safeCall(self.onRemoteImage, { mime: session.mime, data: assembled, sha256: actualSha, transferId: transferId });
+        safeCall(self.onEvent, { type: "clip.remote.image", mime: session.mime, byteLength: assembled.length, sha256: actualSha });
+      } finally {
+        self._applyingRemote = false;
+      }
+      reply(true, true);
+      return { ok: true, complete: true, mime: session.mime, data: assembled, sha256: actualSha };
+    });
+  };
+
+  /** Unified router for inbound `clip.*` and `file.parallel.*` messages from the agent. */
+  CanvasDropAndRichPasteV11.prototype.handleRemoteMessage = function (msg) {
+    if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return false;
+    switch (msg.type) {
+      case "clip.format_list":
+        return this.handleClipFormatList(msg);
+      case "clip.ask":
+        return this.handleClipAsk(msg);
+      case "clip.confirm":
+        return this.handleClipConfirm(msg);
+      case "clip.block":
+        return this.handleClipBlock(msg);
+      case "clip.block_confirm":
+        return this.handleClipBlockConfirm(msg);
+      case "clip.text_change": {
+        var text = typeof msg.text === "string" ? msg.text : (typeof msg.data === "string" ? msg.data : "");
+        if (text) this.noteRemoteContent(text);
+        return { ok: true, type: "clip.text_change" };
+      }
+      case "file.parallel.ack":
+        return this.handleParallelAck(msg);
+      case "file.parallel.resume":
+        return this.handleParallelResume(msg);
+      default:
+        return false;
+    }
   };
 
   /**
@@ -1833,7 +2440,7 @@
     var data = typeof text === "string" ? text : String(text === null || text === undefined ? "" : text);
     if (data === "") return { ok: false, reason: "empty" };
     var key = contentKeyForString(data);
-    if (key === this._lastTextKey || alreadySeen(this, key)) {
+    if (this._applyingRemote || key === this._lastTextKey || alreadySeen(this, key)) {
       this.deduped++;
       return { ok: false, deduped: true, reason: "echo", contentKey: key };
     }
@@ -2020,6 +2627,8 @@
     createV11MultiMonPipEngine: createV11MultiMonPipEngine,
     VIEW_MODES: VIEW_MODES,
     DEFAULT_CHUNK_SIZE: DEFAULT_CHUNK_SIZE,
+    DEFAULT_PARALLELISM: DEFAULT_PARALLELISM,
+    MAX_CLIPBOARD_IMAGE_BYTES: MAX_CLIPBOARD_IMAGE_BYTES,
     DEFAULT_PIP_FPS: DEFAULT_PIP_FPS,
     DEFAULT_MINI_WIDTH: DEFAULT_MINI_WIDTH,
     DEFAULT_MINI_HEIGHT: DEFAULT_MINI_HEIGHT,

@@ -70,6 +70,7 @@ import {
   V9_VALIDATORS,
   isV11ControlMessage,
   isV11MessageType,
+  isV11ClipBlockConfirmMsg,
   isGamepadRumbleMsg,
   type GamepadRumbleMsg,
   type V9MessageType,
@@ -352,6 +353,7 @@ const V11_BIDIRECTIONAL_TYPES = new Set<string>([
   "clip.ask",
   "clip.confirm",
   "clip.block",
+  "clip.block_confirm",
   "clip.text_change",
   "file.parallel.init",
   "file.parallel.chunk",
@@ -1040,7 +1042,7 @@ export class RelayHub {
           // Validated agent->controller haptics; invalid copies are dropped
           // here so they never fall through to the unvalidated V2 relay.
           this.relayGamepadRumbleAgent(ws, msg as unknown as Record<string, unknown>);
-        } else if (isV11MessageType(msgType)) {
+        } else if (isV11MessageType(msgType) || msgType === "clip.block_confirm") {
           this.onAgentV11Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV9MessageType(msgType)) {
           this.onAgentV9Message(ws, msg as unknown as Record<string, unknown>);
@@ -1252,7 +1254,10 @@ export class RelayHub {
           // Validated controller->agent haptics; invalid copies are dropped
           // here so they never fall through to the unvalidated V2 relay.
           this.relayGamepadRumbleController(ws, msg as unknown as Record<string, unknown>);
-        } else if (isV11MessageType((msg as { type?: unknown }).type)) {
+        } else if (
+          isV11MessageType((msg as { type?: unknown }).type) ||
+          (msg as { type?: unknown }).type === "clip.block_confirm"
+        ) {
           this.onControllerV11Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV9MessageType((msg as { type?: unknown }).type)) {
           this.onControllerV9Message(ws, msg as unknown as Record<string, unknown>);
@@ -2703,7 +2708,7 @@ export class RelayHub {
       this.logOps("warn", "view-only sender blocked", { type, roomId: room.id, username: state.username });
       return;
     }
-    if (!isV11ControlMessage(msg)) {
+    if (!isV11ControlMessage(msg) && !(type === "clip.block_confirm" && isV11ClipBlockConfirmMsg(msg))) {
       this.v8Error(ws, ErrorCodes.BAD_REQUEST, `invalid ${type}`);
       return;
     }
@@ -2714,7 +2719,7 @@ export class RelayHub {
 
   private onAgentV11Message(ws: RoleSocket, msg: Record<string, unknown>) {
     const type = String(msg.type ?? "");
-    if (!isV11ControlMessage(msg)) return; // drop malformed cleanly (never fall through to V2)
+    if (!isV11ControlMessage(msg) && !(type === "clip.block_confirm" && isV11ClipBlockConfirmMsg(msg))) return; // drop malformed cleanly (never fall through to V2)
     if (!V11_AGENT_TO_CONTROLLER_TYPES.has(type) && !V11_BIDIRECTIONAL_TYPES.has(type)) return; // controller-only command from the agent: drop
     const room = this.v9RoomFor(msg, { agentWs: ws });
     if (!room || room.agent !== ws) return;

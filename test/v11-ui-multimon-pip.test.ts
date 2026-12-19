@@ -738,7 +738,8 @@ describe("CanvasDropAndRichPasteV11 canvas drop", () => {
       clientX: 0, clientY: 0, preventDefault() {},
       dataTransfer: { files: [fakeFile("a.txt", new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9]))] },
     });
-    assert.equal(sent.filter((m: AnyObj) => m.type === "file.chunk").length, 3);
+    assert.equal(sent.filter((m: AnyObj) => m.type === "file.parallel.init").length, 1);
+    assert.equal(sent.filter((m: AnyObj) => m.type === "file.parallel.chunk").length, 3);
   });
 });
 

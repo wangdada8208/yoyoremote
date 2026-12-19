@@ -804,6 +804,8 @@ export class EncoderWatchdog {
   private seenFrames = 0;
   private baselineKeyframes = 0;
   private seenKeyframes = 0;
+  private lastFramesEmitted = 0;
+  private lastKeyframesEmitted = 0;
   private restartTimestamps: number[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private restarting = false;
@@ -847,18 +849,30 @@ export class EncoderWatchdog {
   get currentCandidate(): EncoderCandidate | null { return this.current; }
   get restartCount(): number { return this.restartTimestamps.length; }
 
-  /** (Re)arm the watchdog for a live candidate; clocks and baselines reset. */
-  attach(candidate: EncoderCandidate, atMs?: number): void {
+  /**
+   * (Re)arm the watchdog for a live candidate; clocks reset and frame
+   * baselines anchor to the supplied cumulative counters so `check()` measures
+   * only frames emitted by the active generation.
+   */
+  attach(
+    candidate: EncoderCandidate,
+    atMs?: number,
+    baselines?: { framesEmitted?: number; keyframesEmitted?: number },
+  ): void {
     this.current = candidate;
     const t = atMs ?? this.now();
+    const baseFrames = baselines?.framesEmitted ?? 0;
+    const baseKeyframes = baselines?.keyframesEmitted ?? 0;
     this.startedAtMs = t;
     this.lastAuAtMs = t;
     this.seenAu = false;
     this.seenKeyframe = false;
-    this.baselineFrames = 0;
+    this.baselineFrames = baseFrames;
     this.seenFrames = 0;
-    this.baselineKeyframes = 0;
+    this.baselineKeyframes = baseKeyframes;
     this.seenKeyframes = 0;
+    this.lastFramesEmitted = baseFrames;
+    this.lastKeyframesEmitted = baseKeyframes;
   }
 
   /** Feed one emitted access unit (from the live encoder's frame callback). */
@@ -870,8 +884,12 @@ export class EncoderWatchdog {
   }
 
   /** Feed a process exit. Non-zero (and any unexpected exit) triggers fallback. */
-  recordExit(exitCode: number | null, atMs?: number): WatchdogDecision {
-    return this.handleFailure(exitCode === 0 ? "process-exit" : "process-exit-nonzero", atMs);
+  recordExit(
+    exitCode: number | null,
+    atMs?: number,
+    baselines?: { framesEmitted?: number; keyframesEmitted?: number },
+  ): WatchdogDecision {
+    return this.handleFailure(exitCode === 0 ? "process-exit" : "process-exit-nonzero", atMs, baselines);
   }
 
   /**
@@ -883,8 +901,17 @@ export class EncoderWatchdog {
     const t = sample?.atMs ?? atMs ?? this.now();
     if (!this.current) return { action: "ok", backoffMs: 0, restartCount: this.restartTimestamps.length, attempt: 0 };
     if (sample) {
+      if (sample.framesEmitted !== undefined) {
+        this.lastFramesEmitted = sample.framesEmitted;
+      }
+      if (sample.keyframesEmitted !== undefined) {
+        this.lastKeyframesEmitted = sample.keyframesEmitted;
+      }
       if (sample.exitCode !== null && sample.exitCode !== undefined) {
-        return this.recordExit(sample.exitCode, t);
+        return this.recordExit(sample.exitCode, t, {
+          framesEmitted: this.lastFramesEmitted,
+          keyframesEmitted: this.lastKeyframesEmitted,
+        });
       }
       if (sample.framesEmitted !== undefined) {
         const delta = sample.framesEmitted - this.baselineFrames;
@@ -902,14 +929,18 @@ export class EncoderWatchdog {
         }
       }
     }
+    const currentBaselines = {
+      framesEmitted: this.lastFramesEmitted,
+      keyframesEmitted: this.lastKeyframesEmitted,
+    };
     if (!this.seenAu && t - this.startedAtMs > this.stallMs) {
-      return this.handleFailure("stall-no-au", t);
+      return this.handleFailure("stall-no-au", t, currentBaselines);
     }
     if (this.seenAu && !this.seenKeyframe && t - this.startedAtMs > this.keyframeTimeoutMs) {
-      return this.handleFailure("no-keyframe", t);
+      return this.handleFailure("no-keyframe", t, currentBaselines);
     }
     if (this.seenAu && t - this.lastAuAtMs > this.stallMs) {
-      return this.handleFailure("stall-no-au", t);
+      return this.handleFailure("stall-no-au", t, currentBaselines);
     }
     return { action: "ok", backoffMs: 0, restartCount: this.restartTimestamps.length, attempt: this.restartTimestamps.length };
   }
@@ -918,9 +949,14 @@ export class EncoderWatchdog {
    * Advance to the next candidate (if budget + chain allow), emitting
    * `encoder.fallback` with exponential backoff; otherwise emit
    * `encoder.exhausted`. After a fallback the watchdog is armed for the new
-   * candidate (clocks reset) so `restart()` only has to swap the process.
+   * candidate (clocks reset, baselines anchored to cumulative counters) so
+   * `restart()` only has to swap the process.
    */
-  handleFailure(reason: WatchdogFailureReason, atMs?: number): WatchdogDecision {
+  handleFailure(
+    reason: WatchdogFailureReason,
+    atMs?: number,
+    baselines?: { framesEmitted?: number; keyframesEmitted?: number },
+  ): WatchdogDecision {
     const t = atMs ?? this.now();
     const from = this.current;
     // Prune the restart window.
@@ -936,7 +972,10 @@ export class EncoderWatchdog {
     this.restartTimestamps.push(t);
     this.fallbackHistory.push({ from: from as EncoderCandidate, to: next, reason, backoffMs, attempt, atMs: t });
     this.emit({ type: "encoder.fallback", from: from as EncoderCandidate, to: next, reason, backoffMs, attempt });
-    this.attach(next, t);
+    this.attach(next, t, {
+      framesEmitted: baselines?.framesEmitted ?? this.lastFramesEmitted,
+      keyframesEmitted: baselines?.keyframesEmitted ?? this.lastKeyframesEmitted,
+    });
     return { action: "fallback", reason, nextCandidate: next, backoffMs, restartCount: this.restartTimestamps.length, attempt };
   }
 
@@ -1042,7 +1081,10 @@ export function attachWatchdogToLiveEncoder(
   candidate: EncoderCandidate,
   opts: { pollIntervalMs?: number; onFallback?: (d: WatchdogDecision) => Promise<void> | void } = {},
 ): () => void {
-  watchdog.attach(candidate);
+  watchdog.attach(candidate, undefined, {
+    framesEmitted: encoder.stats.framesEmitted ?? 0,
+    keyframesEmitted: encoder.stats.keyframesEmitted ?? 0,
+  });
   encoder.onFrame((f) => watchdog.recordAccessUnit(f.keyframe === true));
   watchdog.startPolling(
     () => ({
@@ -1053,6 +1095,12 @@ export function attachWatchdogToLiveEncoder(
     async (decision) => {
       await watchdog.restart(decision, async (next) => {
         await encoder.switchCodec(next.codec, { vendor: next.vendor, encoder: next.ffmpegEncoder });
+        // Re-anchor baselines after switchCodec finishes draining any tail AUs
+        // from the previous generation so only new-generation frames count.
+        watchdog.attach(next, undefined, {
+          framesEmitted: encoder.stats.framesEmitted ?? 0,
+          keyframesEmitted: encoder.stats.keyframesEmitted ?? 0,
+        });
       });
       await opts.onFallback?.(decision);
     },

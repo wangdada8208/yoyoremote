@@ -795,22 +795,18 @@
       return frame;
     }
 
-    if (frame.type === FrameType.VIDEO_H265 || frame.type === FrameType.VIDEO_AV1) {
+    if (frame.type === FrameType.VIDEO_H264 || frame.type === FrameType.VIDEO_H265 || frame.type === FrameType.VIDEO_AV1) {
       this._trackVideoWireFrame(frame.seq, buf);
+      if (this._dispatchVideoCodecFrame(frame, false)) {
+        this.bytes += buf.byteLength;
+        return frame;
+      }
+      if (frame.type === FrameType.VIDEO_H264) {
+        // Fallback to legacy _decodeH264 when WebCodecsPipeline is absent/inactive.
+        return this._decodeVideo(frame, buf.byteLength, false, true);
+      }
       this.lastCodec = frame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
       this.frames++;
-      if (this.onVideoCodecFrame) {
-        try {
-          this.onVideoCodecFrame({
-            codec: this.lastCodec,
-            type: frame.type,
-            width: frame.width,
-            height: frame.height,
-            keyframe: (frame.flags & FrameFlags.KEYFRAME) !== 0,
-            payload: frame.payload,
-          });
-        } catch (e) { /* consumer bugs must not break decoding */ }
-      }
       return frame;
     }
 
@@ -981,21 +977,15 @@
       });
       return true;
     }
-    if (recFrame.type === FrameType.VIDEO_H265 || recFrame.type === FrameType.VIDEO_AV1) {
+    if (recFrame.type === FrameType.VIDEO_H264 || recFrame.type === FrameType.VIDEO_H265 || recFrame.type === FrameType.VIDEO_AV1) {
+      if (this._dispatchVideoCodecFrame(recFrame, false)) {
+        return true;
+      }
+      if (recFrame.type === FrameType.VIDEO_H264) {
+        return this._decodeVideo(recFrame, recoveredBuf.byteLength, false, true) !== null;
+      }
       this.lastCodec = recFrame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
       this.frames++;
-      if (this.onVideoCodecFrame) {
-        try {
-          this.onVideoCodecFrame({
-            codec: this.lastCodec,
-            type: recFrame.type,
-            width: recFrame.width,
-            height: recFrame.height,
-            keyframe: (recFrame.flags & FrameFlags.KEYFRAME) !== 0,
-            payload: recFrame.payload,
-          });
-        } catch (e) { /* consumer bugs must not break decoding */ }
-      }
       return true;
     }
     return this._decodeVideo(recFrame, recoveredBuf.byteLength, false) !== null;
@@ -1071,7 +1061,41 @@
     return null;
   };
 
-  FrameDecoder.prototype._decodeVideo = function (frame, wireBytes, wasEncrypted) {
+  /**
+   * Dispatch a codec frame (H.264/H.265/AV1) to `onVideoCodecFrame` (v9
+   * WebCodecsPipeline). Returns true when handled; returns false when no
+   * callback is registered or the callback explicitly returns false (signalling
+   * WebCodecsPipeline is absent/inactive so H.264 can fall back to _decodeH264).
+   */
+  FrameDecoder.prototype._dispatchVideoCodecFrame = function (frame, wasEncrypted) {
+    if (!this.onVideoCodecFrame) return false;
+    var baseLabel = frame.type === FrameType.VIDEO_H264
+      ? "H.264"
+      : frame.type === FrameType.VIDEO_H265
+        ? "H.265"
+        : "AV1";
+    var codecLabel = wasEncrypted ? baseLabel + "·E2EE" : baseLabel;
+    var handled = true;
+    try {
+      var res = this.onVideoCodecFrame({
+        codec: codecLabel,
+        type: frame.type,
+        seq: frame.seq,
+        width: frame.width,
+        height: frame.height,
+        keyframe: (frame.flags & FrameFlags.KEYFRAME) !== 0,
+        payload: frame.payload,
+      });
+      if (res === false) handled = false;
+    } catch (e) { /* consumer bugs must not break decoding */ }
+    if (handled) {
+      this.lastCodec = codecLabel;
+      this.frames++;
+    }
+    return handled;
+  };
+
+  FrameDecoder.prototype._decodeVideo = function (frame, wireBytes, wasEncrypted, skipCodecDispatch) {
     if (!frame) return null;
     // Deduplicate frames during P2P <-> relay zero-drop handover.
     if (frame.seq === this._lastSeq && frame.seq !== 0) return null;
@@ -1094,8 +1118,11 @@
         handled = this._drawJpeg(frame);
         break;
       case FrameType.VIDEO_H264:
-        // Real WebCodecs path when the platform provides it; the badge says
-        // H.264·HW (hardware/software decode) or H.264·E2EE when wrapped.
+        if (!skipCodecDispatch && this._dispatchVideoCodecFrame(frame, wasEncrypted)) {
+          handled = true;
+          break;
+        }
+        // Legacy fallback when WebCodecsPipeline is absent/inactive.
         this.lastCodec = wasEncrypted
           ? "H.264·E2EE"
           : this._h264.available
@@ -1105,23 +1132,12 @@
         break;
       case FrameType.VIDEO_H265:
       case FrameType.VIDEO_AV1:
-        // E2EE-unwrapped v8 codec frames: no local WebCodecs path yet, so
-        // surface them like the direct path (counter + callback) instead of
-        // dropping them as unknown.
+        if (!skipCodecDispatch && this._dispatchVideoCodecFrame(frame, wasEncrypted)) {
+          handled = true;
+          break;
+        }
         this.lastCodec = frame.type === FrameType.VIDEO_H265 ? "H.265·E2EE" : "AV1·E2EE";
         this.frames++;
-        if (this.onVideoCodecFrame) {
-          try {
-            this.onVideoCodecFrame({
-              codec: this.lastCodec,
-              type: frame.type,
-              width: frame.width,
-              height: frame.height,
-              keyframe: (frame.flags & FrameFlags.KEYFRAME) !== 0,
-              payload: frame.payload,
-            });
-          } catch (e) { /* consumer bugs must not break decoding */ }
-        }
         handled = true;
         break;
       default:

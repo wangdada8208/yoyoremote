@@ -162,6 +162,10 @@ import {
   resolvePrivacyMode,
 } from "./v13-driver-manager.ts";
 import {
+  probeHostGraphicCard,
+  buildV11DeviceFacts,
+} from "./gpu-probe.ts";
+import {
   SignedDeltaUpdater,
   compareVersions,
   type UpdateManifest,
@@ -1305,21 +1309,21 @@ function v11RoomIdOf(msg: Record<string, unknown>): string {
   return roomIdOf(msg, session?.id ?? v11?.roomId ?? "default");
 }
 
+/** Cached once at startup with a short timeout so session startup never blocks. */
+const cachedHostGraphicCard: string = probeHostGraphicCard({
+  platform: hostCapabilities.platform,
+  timeoutMs: 1500,
+});
+
 function v11DeviceFacts(): DeviceFacts {
-  const enc = hostCapabilities.encoders as unknown as Record<string, unknown>;
-  const adapters = Object.entries(enc)
-    .filter(([k, v]) => k !== "preferred" && v === true)
-    .map(([k]) => k);
-  return {
-    role: "controlled",
+  return buildV11DeviceFacts({
     platform: hostCapabilities.platform,
-    systemVersion: process.version,
+    encoders: hostCapabilities.encoders as unknown as Record<string, unknown>,
+    graphicCard: cachedHostGraphicCard,
     streamerVersion: AGENT_VERSION,
-    adapters,
-    // caps.ts does not probe GPU model strings; an empty facts set simply
-    // matches no quirk rule (honest "no quirks" report, never a guess).
-    graphicCard: "",
-  };
+    systemVersion: process.version,
+    role: "controlled",
+  });
 }
 
 /** Create the per-session v11 bundle on first use (idempotent per room). */

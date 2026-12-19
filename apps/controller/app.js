@@ -1200,6 +1200,7 @@ function onSessionStarted(session) {
   // v10: (re)bind feature modules for this room and auto-start the real
   // UDP WebRTC P2P offer (ICE config fetched with the bearer token).
   try { bindV10Features(); } catch (err) { console.warn("[v10] bind failed:", err); }
+  try { enableV10WebGl2Renderer(); } catch (err) { console.warn("[v10] WebGL2 enable failed:", err); }
   try { startV10AutoP2p(); } catch (err) { console.warn("[v10] auto P2P failed:", err); }
   // v11: (re)bind flagship capsule/HUD/multi-mon/touch widgets for this room.
   try { bindV11Features(); } catch (err) { console.warn("[v11] bind failed:", err); }
@@ -1444,8 +1445,9 @@ function initV2SessionTools(roomId) {
       onVideoCodecFrame: (info) => {
         // v9: hand H.264/H.265/AV1 access units (FrameTypes 4/9/10) to
         // the WebCodecs HW pipeline when bound (see routeVideoCodecFrameToV9).
+        let handled = false;
         try {
-          routeVideoCodecFrameToV9(info);
+          handled = routeVideoCodecFrameToV9(info) === true;
         } catch {}
         if (info && info.codec) {
           state.v8LastCodec = info.codec;
@@ -1455,6 +1457,7 @@ function initV2SessionTools(roomId) {
             } catch {}
           }
         }
+        return handled;
       },
       onMediaFeedback: (fb) => {
         state.v8LastMediaFeedback = fb;
@@ -1529,6 +1532,7 @@ function initV2SessionTools(roomId) {
   // v10: bind Opus/WebGL2/mobile pieces for this room (auto P2P starts in
   // onSessionStarted via startV10AutoP2p()).
   try { bindV10Features(); } catch {}
+  try { enableV10WebGl2Renderer(); } catch {}
 
   if (state.feedbackTimer) clearInterval(state.feedbackTimer);
   state.feedbackTimer = setInterval(() => {
@@ -3547,12 +3551,15 @@ function bindV9WebCodecs() {
       onStatus: () => {},
       // v10: when the WebGL2 renderer is enabled, hand each decoded
       // VideoFrame to it BEFORE the pipeline closes it (zero-copy path).
-      // The pipeline's own 2D/WebGL path still runs afterwards.
+      // Return false when inactive/unavailable so WebCodecsPipeline falls
+      // back to Canvas2D drawImage on #remote-canvas.
       onGlFrame: (frame) => {
-        try {
-          const r = state.v10 && state.v10.renderer;
-          if (r && typeof r.renderVideoFrame === "function") r.renderVideoFrame(frame);
-        } catch {}
+        const v10 = state.v10;
+        const r = v10 && v10.renderer;
+        if (r && v10.rendererActive && r.backend !== "none" && typeof r.renderVideoFrame === "function") {
+          return r.renderVideoFrame(frame);
+        }
+        return false;
       },
     });
     // Brief-facing alias: the pipeline's feed method is decode(frame).
@@ -3585,8 +3592,9 @@ function v9CodecNameFromInfo(info) {
  */
 function routeVideoCodecFrameToV9(info) {
   try {
-    if (!state.v9 || !state.v9.webcodecs || !info) return;
+    if (!state.v9 || !state.v9.webcodecs || !info) return false;
     const webcodecs = state.v9.webcodecs;
+    if (webcodecs.available === false) return false;
     const name = v9CodecNameFromInfo(info);
     const type =
       info.type === 4 || info.type === 9 || info.type === 10
@@ -3601,6 +3609,7 @@ function routeVideoCodecFrameToV9(info) {
     const frame = {
       type,
       codec: name || undefined,
+      seq: typeof info.seq === "number" ? info.seq : undefined,
       width: info.width || 0,
       height: info.height || 0,
       keyframe: info.keyframe === true,
@@ -3614,7 +3623,11 @@ function routeVideoCodecFrameToV9(info) {
     }
     if (typeof webcodecs.decodeFrame === "function") webcodecs.decodeFrame(frame);
     else if (typeof webcodecs.decode === "function") webcodecs.decode(frame);
-  } catch {}
+    else return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -3870,10 +3883,13 @@ function routeV9Message(msg) {
       // Force a WebCodecs reconfigure on the next keyframe of the new codec.
       v9._webcodecsCodec = null;
     }
-    if (msg.type === "media.hdr.config" && v9.webcodecs) {
-      const wc = v9.webcodecs;
-      if (typeof wc.applyHdrConfig === "function") wc.applyHdrConfig(msg);
-      else if (typeof wc.setHdrConfig === "function") wc.setHdrConfig(msg);
+    if (msg.type === "media.hdr.config") {
+      if (v9.webcodecs) {
+        const wc = v9.webcodecs;
+        if (typeof wc.applyHdrConfig === "function") wc.applyHdrConfig(msg);
+        else if (typeof wc.setHdrConfig === "function") wc.setHdrConfig(msg);
+      }
+      enableV10WebGl2Renderer({ hdrMode: hdrModeFromColorConfig(msg) });
     }
   } catch {}
   updateV9Pill(msg);
@@ -4161,15 +4177,35 @@ function bindV10WebGl2() {
   }
 }
 
+/** Map a media.color.config or media.hdr.config payload to WebGl2VideoRenderer hdrMode (0=SDR, 1=HDR10/PQ, 2=HLG). */
+function hdrModeFromColorConfig(msg) {
+  if (!msg || typeof msg !== "object") return 0;
+  if (msg.hdr === false || msg.enabled === false) return 0;
+  const raw = msg.hdrMode !== undefined ? msg.hdrMode : (msg.transfer ?? msg.mode ?? msg.colorTrc);
+  if (typeof raw === "number" && (raw === 0 || raw === 1 || raw === 2)) return raw;
+  if (typeof raw === "string") {
+    const s = raw.toLowerCase().replace(/[\s_-]+/g, "");
+    if (s === "hlg" || s === "hybridloggamma" || s === "aribstdb67") return 2;
+    if (s === "pq" || s === "hdr10" || s === "pqhdr10" || s === "st2084" || s === "smpte2084" || s === "2084") return 1;
+    if (s === "sdr" || s === "bt709" || s === "bt601" || s === "off" || s === "none") return 0;
+  }
+  if (msg.hdr === true || msg.enabled === true) return 1;
+  return 0;
+}
+
 function enableV10WebGl2Renderer(opts) {
   try {
     bindV10WebGl2();
     const v10 = state.v10;
-    if (!v10 || !v10.renderer) return false;
+    if (!v10 || !v10.renderer || v10.renderer.backend === "none") {
+      if (v10) v10.rendererActive = false;
+      return false;
+    }
     const o = opts || {};
     if (typeof v10.renderer.setHdrMode === "function" && o.hdrMode !== undefined) v10.renderer.setHdrMode(o.hdrMode);
     if (typeof v10.renderer.setSharpness === "function" && o.sharpness !== undefined) v10.renderer.setSharpness(o.sharpness);
     if (typeof v10.renderer.setRotation === "function") v10.renderer.setRotation(state.rotationDeg || 0);
+    v10.rendererActive = true;
     if (v10.rendererCanvas) v10.rendererCanvas.style.display = "";
     syncV10Telemetry({ rendererBackend: v10.renderer.backend || "canvas2d" });
     return true;
@@ -4181,6 +4217,7 @@ function enableV10WebGl2Renderer(opts) {
 function disableV10WebGl2Renderer() {
   try {
     const v10 = state.v10;
+    if (v10) v10.rendererActive = false;
     if (v10 && v10.rendererCanvas) v10.rendererCanvas.style.display = "none";
     syncV10Telemetry({ rendererBackend: "canvas2d" });
   } catch {}
@@ -5017,6 +5054,21 @@ function routeV11Message(msg) {
     } else if (t === "media.color.config") {
       handled = true;
       v11.chromaSampling = msg.chromaSampling || msg.chroma || v11.chromaSampling;
+      const hdrMode = hdrModeFromColorConfig(msg);
+      try {
+        enableV10WebGl2Renderer({ hdrMode });
+      } catch {}
+      try {
+        const wc = state.v9 && state.v9.webcodecs;
+        if (wc && typeof wc.setHdrConfig === "function") {
+          wc.setHdrConfig({
+            enabled: hdrMode !== 0,
+            transfer: hdrMode === 2 ? "hlg" : hdrMode === 1 ? "pq_hdr10" : "sdr",
+            primaries: hdrMode !== 0 ? "bt2020" : "bt709",
+            tonemapFallback: true,
+          });
+        }
+      } catch {}
       try {
         if (v11.perfHud && typeof v11.perfHud.handleMessage === "function") {
           v11.perfHud.handleMessage(msg);

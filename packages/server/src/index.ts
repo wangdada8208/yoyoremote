@@ -118,7 +118,45 @@ function loginLockout(): LoginLockout {
 }
 
 function clientIpOf(req: http.IncomingMessage): string {
-  return clientIp(req, TRUSTED_PROXIES);
+  const proxies = hub?.zeroTrust?.cidr?.getTrustedProxies() ?? TRUSTED_PROXIES;
+  return clientIp(req, proxies);
+}
+
+/**
+ * Enforce configured Zero-Trust IP CIDR allowlist/denylist on HTTP `/api/*`
+ * routes. Returns true when allowed, or writes 403 + audits `security.cidr.denied`
+ * and returns false. Exempts authenticated admin recovery on `/api/v1/security/cidr`
+ * from loopback/private addresses so an admin cannot permanently self-lockout.
+ */
+function enforceCidrHttp(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+): boolean {
+  const ip = clientIpOf(req);
+  const hasRules =
+    hub.zeroTrust.cidr.getAllowlist().length > 0 ||
+    hub.zeroTrust.cidr.getDenylist().length > 0;
+  if (!hasRules && ip === "unknown") return true;
+  const evalResult = hub.zeroTrust.cidr.evaluate(ip);
+  if (evalResult.allowed) return true;
+
+  // Loopback/private authenticated-admin recovery path for CIDR policy endpoint.
+  if (pathname === "/api/v1/security/cidr" && isPrivateOrLoopbackIp(ip)) {
+    const tok = bearer(req);
+    if (tok && !revokedTokensFallback.has(tok)) {
+      const user = auth.resolve(tok);
+      if (user && isAdminUser(user)) return true;
+    }
+  }
+
+  hub.zeroTrust.auditEvent("security.cidr.denied", "-", {
+    ip: evalResult.ip,
+    result: evalResult.reason,
+    detail: `${req.method ?? "GET"} ${pathname}${evalResult.matchedCidr ? ` matched=${evalResult.matchedCidr}` : ""}`,
+  });
+  json(res, 403, { ok: false, error: "IP_DENIED", reason: evalResult.reason });
+  return false;
 }
 
 const ADMIN_USERS_ENV: string[] = (process.env.YOYO_ADMIN_USERS ?? "")
@@ -906,6 +944,10 @@ async function handleApi(
   pathname: string,
   searchParams: URLSearchParams,
 ) {
+  // Zero-Trust CIDR allowlist/denylist enforcement on all /api/* routes
+  // (/healthz and /readyz are routed before handleApi and remain exempt).
+  if (!enforceCidrHttp(req, res, pathname)) return;
+
   // v13 ops REST limiter (flood guard; tighter per-endpoint buckets and
   // lockouts below still apply). Health/metrics are probe paths: exempt.
   if (pathname !== "/api/health" && pathname !== "/api/metrics") {
@@ -1481,6 +1523,44 @@ async function handleApi(
       loginLockout().recordFailure(loginName, loginIp);
       try { ops.metrics.yoyo.authFailure("login"); } catch { /* metrics best-effort */ }
       return json(res, 401, { ok: false, error: r.error });
+    }
+    if (hub.zeroTrust.totp.isEnrolled(loginName)) {
+      const rawTotp =
+        typeof body?.totp === "string"
+          ? body.totp
+          : typeof body?.code === "string"
+            ? body.code
+            : "";
+      const totpCode = rawTotp.trim();
+      if (!totpCode) {
+        authRevokeToken(r.token);
+        hub.zeroTrust.auditEvent("account.login.totp_required", loginName, {
+          ip: loginIp,
+          result: "totp_required",
+        });
+        store.audit("account.login.totp_required", loginName);
+        return json(res, 401, { ok: false, totpRequired: true, error: "需要动态验证码 (TOTP)" });
+      }
+      if (!hub.zeroTrust.totp.verify(loginName, totpCode)) {
+        authRevokeToken(r.token);
+        loginLockout().recordFailure(loginName, loginIp);
+        try { ops.metrics.yoyo.authFailure("login"); } catch { /* metrics best-effort */ }
+        hub.zeroTrust.auditEvent("account.login.totp_failed", loginName, {
+          ip: loginIp,
+          result: "fail",
+        });
+        store.audit("account.login.totp_failed", loginName);
+        return json(res, 401, { ok: false, totpRequired: true, error: "动态验证码无效" });
+      }
+      loginLockout().recordSuccess(loginName, loginIp);
+      store.audit("account.login", loginName, { detail: "totp=verified" });
+      hub.zeroTrust.auditEvent("account.login", loginName, {
+        ip: loginIp,
+        authMethod: "password+totp",
+        result: "ok",
+        detail: "totp=verified",
+      });
+      return json(res, 200, { ok: true, token: r.token, username: loginName });
     }
     loginLockout().recordSuccess(loginName, loginIp);
     store.audit("account.login", loginName);

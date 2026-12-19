@@ -403,6 +403,40 @@ export class CliClient {
     return this.assertOk(res, "login failed");
   }
 
+  /** POST /api/v1/security/totp/setup {account?} */
+  async securityTotpSetup(body: { account?: string } = {}): Promise<Record<string, unknown>> {
+    const res = await this.request("POST", "/api/v1/security/totp/setup", body);
+    return this.assertOk(res, "TOTP setup failed");
+  }
+
+  /** POST /api/v1/security/totp/verify {code} */
+  async securityTotpVerify(code: string): Promise<Record<string, unknown>> {
+    const res = await this.request("POST", "/api/v1/security/totp/verify", { code });
+    if (res.status === 401) {
+      const msg = typeof res.body.error === "string" ? res.body.error : "";
+      if (/验证码错误|验证码不正确|wrong (code|totp)|invalid.*(code|totp)/i.test(msg)) {
+        throw cliErrors.codeFailed(msg || "verification code / credential failure");
+      }
+    }
+    return this.assertOk(res, "TOTP verification failed");
+  }
+
+  /** GET /api/v1/security/cidr */
+  async securityCidrGet(): Promise<Record<string, unknown>> {
+    const res = await this.request("GET", "/api/v1/security/cidr");
+    return this.assertOk(res, "CIDR policy query failed");
+  }
+
+  /** PUT /api/v1/security/cidr {allowlist?, denylist?, trustedProxies?} */
+  async securityCidrSet(body: {
+    allowlist?: string[];
+    denylist?: string[];
+    trustedProxies?: string[];
+  }): Promise<Record<string, unknown>> {
+    const res = await this.request("PUT", "/api/v1/security/cidr", body);
+    return this.assertOk(res, "CIDR policy update failed");
+  }
+
   /** Generic JSON request with the standard ok/error assertion applied. */
   async jsonRequest(
     method: string,
@@ -560,6 +594,61 @@ export class CliClient {
           }
         }
       }
+    });
+  }
+
+  /** Send `plugin.list` over controller WebSocket and return `plugin.list.res`. */
+  async pluginList(deviceId: string): Promise<{ roomId: string; response: Record<string, unknown> }> {
+    return this.requestRoom({ deviceId }, async ({ session, roomId }) => {
+      if (!roomId) throw cliErrors.remote("plugin list: no room established");
+      const reply = await session.request(
+        { type: "plugin.list", roomId },
+        (m) => m.type === "plugin.list.res" || m.type === "error",
+        this.timeoutMs,
+      );
+      if (reply.type === "error") {
+        throw mapServerError(
+          typeof reply.code === "string" ? reply.code : undefined,
+          typeof reply.message === "string" ? reply.message : "plugin.list failed",
+        );
+      }
+      return { roomId, response: reply };
+    });
+  }
+
+  /** Send `plugin.command` over controller WebSocket and return `plugin.command.res`. */
+  async pluginExec(
+    deviceId: string,
+    opts: { pluginId: string; command: string; payload?: unknown },
+  ): Promise<{ roomId: string; response: Record<string, unknown> }> {
+    return this.requestRoom({ deviceId }, async ({ session, roomId }) => {
+      if (!roomId) throw cliErrors.remote("plugin exec: no room established");
+      const reply = await session.request(
+        {
+          type: "plugin.command",
+          roomId,
+          pluginId: opts.pluginId,
+          name: opts.command,
+          command: opts.command,
+          params: opts.payload !== undefined ? opts.payload : {},
+        },
+        (m) =>
+          (m.type === "plugin.command.res" && (m.name === opts.command || m.name === undefined)) ||
+          m.type === "error",
+        this.timeoutMs,
+      );
+      if (reply.type === "error") {
+        throw mapServerError(
+          typeof reply.code === "string" ? reply.code : undefined,
+          typeof reply.message === "string" ? reply.message : "plugin.command failed",
+        );
+      }
+      if (reply.ok === false) {
+        throw cliErrors.remote(
+          typeof reply.error === "string" ? reply.error : `plugin command "${opts.command}" failed`,
+        );
+      }
+      return { roomId, response: reply };
     });
   }
 }

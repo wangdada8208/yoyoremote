@@ -113,8 +113,20 @@ interface Opts {
   dryRun: boolean;
   /** Target OS platform for `service` commands (`linux` | `macos` | `windows`). */
   platform?: string;
-  /** Loopback `yoyo-hostd` base URL for `service status`. */
+  /** Loopback `yoyo-hostd` base URL for `service status` and `doctor`. */
   hostdUrl?: string;
+  /** Opt-in server-backed TOTP enrollment (`security totp-setup --enroll`). */
+  enroll: boolean;
+  /** CIDR allowlist entries (`security cidr set --allow <csv>`). */
+  allow?: string[];
+  /** CIDR denylist entries (`security cidr set --deny <csv>`). */
+  deny?: string[];
+  /** Trusted proxy entries (`security cidr set --trusted-proxies <csv>`). */
+  trustedProxies?: string[];
+  /** Target plugin ID (`plugin exec --plugin <pluginId>`). */
+  plugin?: string;
+  /** Plugin command name (`plugin exec --command <cmd>`). */
+  command?: string;
   /** Everything after `--` (term exec command line). */
   rest: string[];
   positional: string[];
@@ -185,13 +197,14 @@ function emptyOpts(): Opts {
     codeStdin: false,
     bundle: false,
     dryRun: false,
+    enroll: false,
     deviceIds: [],
     rest: [],
     positional: [],
   };
 }
 
-const VALUE_FLAGS = new Set(["--server", "--device", "-d", "--room", "--path", "--shell", "--name", "--session", "--timeout", "--retries", "--code", "--pin", "--mac", "--port", "--broadcast", "--local-port", "--target-host", "--target-port", "--devices", "--job-type", "--job", "--payload", "--fleet", "--fleet-id", "--job-id", "--limit", "--output", "-o", "--format", "--window", "--pubkey", "--sig", "--signature", "--current-version", "--platform", "--hostd-url"]);
+const VALUE_FLAGS = new Set(["--server", "--device", "-d", "--room", "--path", "--shell", "--name", "--session", "--timeout", "--retries", "--code", "--pin", "--mac", "--port", "--broadcast", "--local-port", "--target-host", "--target-port", "--devices", "--job-type", "--job", "--payload", "--fleet", "--fleet-id", "--job-id", "--limit", "--output", "-o", "--format", "--window", "--pubkey", "--sig", "--signature", "--current-version", "--platform", "--hostd-url", "--allow", "--deny", "--trusted-proxies", "--plugin", "--command"]);
 
 /**
  * Tiny zero-dependency argv parser. Supports `--flag value`, `--flag=value`,
@@ -245,6 +258,10 @@ function parseArgs(argv: string[]): Opts {
     }
     if (arg === "--dry-run") {
       opts.dryRun = true;
+      continue;
+    }
+    if (arg === "--enroll") {
+      opts.enroll = true;
       continue;
     }
     // --flag=value form
@@ -400,6 +417,21 @@ function applyValueFlag(opts: Opts, flag: string, value: string): void {
       break;
     case "--hostd-url":
       opts.hostdUrl = value;
+      break;
+    case "--allow":
+      opts.allow = value.split(",").map((s) => s.trim()).filter(Boolean);
+      break;
+    case "--deny":
+      opts.deny = value.split(",").map((s) => s.trim()).filter(Boolean);
+      break;
+    case "--trusted-proxies":
+      opts.trustedProxies = value.split(",").map((s) => s.trim()).filter(Boolean);
+      break;
+    case "--plugin":
+      opts.plugin = value;
+      break;
+    case "--command":
+      opts.command = value;
       break;
     default:
       throw cliErrors.usage(`unknown option: ${flag}`);
@@ -1348,14 +1380,124 @@ function resolveSignatureInput(raw: string): string {
   return trimmed;
 }
 
+function scrubDeepWith(value: unknown, scrub: (input: string) => string): unknown {
+  if (typeof value === "string") return scrub(value);
+  if (Array.isArray(value)) return value.map((item) => scrubDeepWith(item, scrub));
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[scrub(k)] = scrubDeepWith(v, scrub);
+    }
+    return out;
+  }
+  return value;
+}
+
+async function probeDoctorHostd(
+  rawUrl: string,
+  timeoutMs: number,
+  sanitizeUrl: (u: string) => string,
+  scrub: (s: string) => string,
+): Promise<Record<string, unknown>> {
+  const baseUrl = rawUrl.replace(/\/+$/, "");
+  const safeUrl = sanitizeUrl(baseUrl);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(100, timeoutMs));
+  timer.unref?.();
+  try {
+    const res = await fetch(`${baseUrl}/hostd/status`, {
+      method: "GET",
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const json = JSON.parse(text) as unknown;
+      if (isRecord(json)) parsed = json;
+    } catch {
+      parsed = null;
+    }
+    const running = res.ok && parsed?.ok === true;
+    return scrubDeepWith(
+      {
+        url: safeUrl,
+        reachable: res.ok,
+        running,
+        status: parsed,
+        error: running ? null : `HTTP ${res.status}`,
+      },
+      scrub,
+    ) as Record<string, unknown>;
+  } catch (err) {
+    return scrubDeepWith(
+      {
+        url: safeUrl,
+        reachable: false,
+        running: false,
+        status: null,
+        error: err instanceof Error ? err.message : String(err),
+      },
+      scrub,
+    ) as Record<string, unknown>;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function cmdDoctor(ctx: CmdCtx): Promise<CmdResult> {
   // `doctor --bundle [out.json]` — sanitized diagnostic bundle via the
-  // agent's DoctorBundleExporter (every string field secret-scrubbed).
-  // Dynamic import keeps the agent/native-core graph out of other verbs.
+  // agent's DoctorBundleExporter (every string field secret-scrubbed),
+  // enriched with optional loopback hostd health check and OS permission
+  // preflight summary. Dynamic imports keep heavy graphs out of other verbs.
   const mod = await import("../../agent/src/v12-updater-doctor.ts");
   const exporter = new mod.DoctorBundleExporter({ env: ctx.env });
-  const bundleJson: string = exporter.toJson();
-  const bundle = JSON.parse(bundleJson) as Record<string, unknown>;
+  const baseBundle = exporter.collect() as unknown as Record<string, unknown>;
+
+  const hostdUrl = ctx.opts.hostdUrl ?? ctx.env.YOYO_HOSTD_URL ?? "http://127.0.0.1:19877";
+  const hostdTimeoutMs = Math.min(ctx.opts.timeout ?? 1500, 3000);
+  const hostd = await probeDoctorHostd(hostdUrl, hostdTimeoutMs, mod.sanitizeServerUrl, mod.scrubSecrets);
+
+  let permissions: Record<string, unknown>;
+  try {
+    const permMod = await import("../../desktop/src/tcc-permissions.ts");
+    const detailed = permMod.inspectOsPermissionsDetailed({
+      platform: ctx.opts.platform,
+      env: ctx.env,
+    });
+    permissions = scrubDeepWith(
+      {
+        platform: detailed.platform,
+        sessionKind: detailed.sessionKind,
+        captureReady: detailed.captureReady,
+        inputReady: detailed.inputReady,
+        audioReady: detailed.audioReady,
+        report: detailed.report,
+        checks: detailed.checks,
+      },
+      mod.scrubSecrets,
+    ) as Record<string, unknown>;
+  } catch (err) {
+    permissions = scrubDeepWith(
+      {
+        platform: ctx.opts.platform ?? process.platform,
+        sessionKind: "unknown",
+        captureReady: false,
+        inputReady: false,
+        audioReady: false,
+        report: null,
+        checks: [],
+        error: err instanceof Error ? err.message : String(err),
+      },
+      mod.scrubSecrets,
+    ) as Record<string, unknown>;
+  }
+
+  const bundle: Record<string, unknown> = {
+    ...baseBundle,
+    hostd,
+    permissions,
+  };
+  const bundleJson = JSON.stringify(bundle, null, 2);
   let output: string | undefined = ctx.opts.bundleOutput ?? ctx.opts.output;
   if (!output) {
     // `--bundle [out.json]` / bare `doctor [out.json]`: the file, when
@@ -1584,6 +1726,39 @@ export function base32Decode(s: string): Buffer {
 }
 
 async function cmdSecurityTotpSetup(ctx: CmdCtx): Promise<CmdResult> {
+  if (ctx.opts.enroll) {
+    const res = await ctx.client.securityTotpSetup(ctx.opts.name ? { account: ctx.opts.name } : {});
+    const secret = typeof res.secret === "string" ? res.secret : "";
+    const otpauthUri = typeof res.otpauthUri === "string" ? res.otpauthUri : "";
+    const recoveryCodes = Array.isArray(res.recoveryCodes)
+      ? res.recoveryCodes.filter((c): c is string => typeof c === "string")
+      : [];
+    const digits = typeof res.digits === "number" ? res.digits : 6;
+    const period = typeof res.period === "number" ? res.period : 30;
+    const algorithm = typeof res.algorithm === "string" ? res.algorithm : "SHA1";
+    const account = ctx.opts.name ?? ctx.env.YOYO_USER ?? "yoyo-cli";
+    const data: Record<string, unknown> = {
+      operation: "security.totp.setup",
+      enrolled: true,
+      account,
+      issuer: "YoYoRemote",
+      secret,
+      otpauthUri,
+      recoveryCodes,
+      digits,
+      period,
+      periodSec: period,
+      algorithm,
+    };
+    const human = [
+      `TOTP enrolled on server`,
+      `TOTP secret: ${secret}`,
+      `otpauth: ${otpauthUri}`,
+      `recoveryCodes (${recoveryCodes.length}): ${recoveryCodes.join(", ")}`,
+    ].join("\n");
+    return { data, human };
+  }
+
   const account = ctx.opts.name ?? ctx.env.YOYO_USER ?? "yoyo-cli";
   const issuer = "YoYoRemote";
   const secretBytes = randomBytes(20);
@@ -1602,6 +1777,139 @@ async function cmdSecurityTotpSetup(ctx: CmdCtx): Promise<CmdResult> {
     data,
     human: `TOTP secret: ${secret}\n otpauth: ${otpauth}`,
   };
+}
+
+async function cmdSecurityTotpVerify(ctx: CmdCtx): Promise<CmdResult> {
+  const resolved = await resolveCode(ctx, ctx.opts);
+  const code = resolved ?? ctx.sub[0];
+  if (!code || !code.trim()) {
+    throw cliErrors.usage("security totp-verify requires --code <6-digit> (or --code-stdin)");
+  }
+  const res = await ctx.client.securityTotpVerify(code.trim());
+  const data: Record<string, unknown> = {
+    operation: "security.totp.verify",
+    ok: res.ok !== false,
+    verified: res.verified === true,
+  };
+  return { data, human: "TOTP verified" };
+}
+
+async function cmdSecurityCidrGet(ctx: CmdCtx): Promise<CmdResult> {
+  const res = await ctx.client.securityCidrGet();
+  const allowlist = Array.isArray(res.allowlist) ? res.allowlist.filter((x): x is string => typeof x === "string") : [];
+  const denylist = Array.isArray(res.denylist) ? res.denylist.filter((x): x is string => typeof x === "string") : [];
+  const trustedProxies = Array.isArray(res.trustedProxies)
+    ? res.trustedProxies.filter((x): x is string => typeof x === "string")
+    : [];
+  const data: Record<string, unknown> = {
+    operation: "security.cidr.get",
+    allowlist,
+    denylist,
+    trustedProxies,
+  };
+  const human = [
+    `allowlist: ${allowlist.length ? allowlist.join(", ") : "(empty)"}`,
+    `denylist: ${denylist.length ? denylist.join(", ") : "(empty)"}`,
+    `trustedProxies: ${trustedProxies.length ? trustedProxies.join(", ") : "(empty)"}`,
+  ].join("\n");
+  return { data, human };
+}
+
+async function cmdSecurityCidrSet(ctx: CmdCtx): Promise<CmdResult> {
+  const body: { allowlist?: string[]; denylist?: string[]; trustedProxies?: string[] } = {};
+  if (ctx.opts.allow !== undefined) body.allowlist = ctx.opts.allow;
+  if (ctx.opts.deny !== undefined) body.denylist = ctx.opts.deny;
+  if (ctx.opts.trustedProxies !== undefined) body.trustedProxies = ctx.opts.trustedProxies;
+  if (
+    body.allowlist === undefined &&
+    body.denylist === undefined &&
+    body.trustedProxies === undefined
+  ) {
+    throw cliErrors.usage("security cidr set requires at least one of --allow, --deny, or --trusted-proxies");
+  }
+  const res = await ctx.client.securityCidrSet(body);
+  const allowlist = Array.isArray(res.allowlist) ? res.allowlist.filter((x): x is string => typeof x === "string") : [];
+  const denylist = Array.isArray(res.denylist) ? res.denylist.filter((x): x is string => typeof x === "string") : [];
+  const trustedProxies = Array.isArray(res.trustedProxies)
+    ? res.trustedProxies.filter((x): x is string => typeof x === "string")
+    : [];
+  const data: Record<string, unknown> = {
+    operation: "security.cidr.set",
+    allowlist,
+    denylist,
+    trustedProxies,
+  };
+  const human = [
+    `CIDR policy updated`,
+    `allowlist: ${allowlist.length ? allowlist.join(", ") : "(empty)"}`,
+    `denylist: ${denylist.length ? denylist.join(", ") : "(empty)"}`,
+    `trustedProxies: ${trustedProxies.length ? trustedProxies.join(", ") : "(empty)"}`,
+  ].join("\n");
+  return { data, human };
+}
+
+// -- plugin -----------------------------------------------------------------
+
+async function cmdPluginList(ctx: CmdCtx): Promise<CmdResult> {
+  const deviceId = ctx.opts.device ?? ctx.sub[0];
+  if (!deviceId) throw cliErrors.usage("plugin list requires --device <id>");
+  const { roomId, response } = await ctx.client.pluginList(deviceId);
+  const rawPlugins = Array.isArray(response.plugins) ? response.plugins.filter(isRecord) : [];
+  const plugins = rawPlugins.map((p) => ({
+    id: String(p.id ?? ""),
+    name: String(p.name ?? ""),
+    version: String(p.version ?? ""),
+    state: String(p.state ?? "unknown"),
+    permissions: Array.isArray(p.permissions) ? p.permissions.filter((x): x is string => typeof x === "string") : [],
+  }));
+  const data: Record<string, unknown> = {
+    operation: "plugin.list",
+    deviceId,
+    roomId,
+    plugins,
+  };
+  const human =
+    plugins.length === 0
+      ? "No plugins loaded"
+      : plugins.map((p) => `${p.id}\t${p.name}\t${p.version}\t${p.state}`).join("\n");
+  return { data, human };
+}
+
+async function cmdPluginExec(ctx: CmdCtx): Promise<CmdResult> {
+  const deviceId = ctx.opts.device;
+  if (!deviceId) throw cliErrors.usage("plugin exec requires --device <id>");
+  const pluginId = ctx.opts.plugin;
+  if (!pluginId) throw cliErrors.usage("plugin exec requires --plugin <pluginId>");
+  const command = ctx.opts.command;
+  if (!command) throw cliErrors.usage("plugin exec requires --command <cmd>");
+  let payload: unknown = {};
+  if (ctx.opts.payload !== undefined) {
+    try {
+      payload = JSON.parse(ctx.opts.payload);
+    } catch (err) {
+      throw cliErrors.usage(
+        `plugin exec: invalid --payload JSON (${err instanceof Error ? err.message : String(err)})`,
+      );
+    }
+  }
+  const { roomId, response } = await ctx.client.pluginExec(deviceId, { pluginId, command, payload });
+  const data: Record<string, unknown> = {
+    operation: "plugin.command",
+    deviceId,
+    roomId,
+    pluginId: typeof response.pluginId === "string" ? response.pluginId : pluginId,
+    requestedPluginId: pluginId,
+    command,
+    name: typeof response.name === "string" ? response.name : command,
+    ok: response.ok !== false,
+    results: typeof response.results === "number" ? response.results : null,
+    value: response.value !== undefined ? response.value : null,
+  };
+  const human =
+    data.value !== null
+      ? `${String(data.pluginId)}:${command} -> ${typeof data.value === "object" ? JSON.stringify(data.value) : String(data.value)}`
+      : `${String(data.pluginId)}:${command} -> ok`;
+  return { data, human };
 }
 
 async function cmdSecurityAuditExport(ctx: CmdCtx): Promise<CmdResult> {
@@ -1813,9 +2121,16 @@ Commands:
   tunnel ls                     List CLI-side tunnels
   fleet broadcast --devices a,b -- <text>
   fleet job -d <DEV> [--job-type T] [--payload JSON] [-- -- command]
-  security totp-setup [--name account]
+  security totp-setup [--name account] [--enroll]
+  security totp-verify --code <6-digit>
+  security cidr get
+  security cidr set [--allow <csv>] [--deny <csv>] [--trusted-proxies <csv>]
   security audit-export [--format json|csv] [--limit N] [--output file]
-  doctor --bundle [out.json]      Sanitized JSON diagnostic bundle (prints, or writes [out.json])
+  plugin list --device <id>     List loaded runtime plugins on agent
+  plugin exec --device <id> --plugin <pluginId> --command <cmd> [--payload <json>]
+                                Execute a runtime plugin command on agent
+  doctor [--bundle [out.json]] [--hostd-url URL] [--platform P]
+                                Sanitized JSON diagnostic bundle with hostd + OS permissions
   update verify <manifest.json> --pubkey <pem> --sig <base64>
                                   Verify an Ed25519-signed update manifest (--current-version optional)
   service print [--platform linux|macos|windows] [--output file]
@@ -1869,7 +2184,12 @@ const COMMANDS: Record<string, Handler> = {
   "fleet-broadcast": cmdFleetBroadcast,
   "fleet-job": cmdFleetJob,
   "security-totp-setup": cmdSecurityTotpSetup,
+  "security-totp-verify": cmdSecurityTotpVerify,
+  "security-cidr-get": cmdSecurityCidrGet,
+  "security-cidr-set": cmdSecurityCidrSet,
   "security-audit-export": cmdSecurityAuditExport,
+  "plugin-list": cmdPluginList,
+  "plugin-exec": cmdPluginExec,
   doctor: cmdDoctor,
   "update-verify": cmdUpdateVerify,
   "service-print": cmdServicePrint,
@@ -1881,6 +2201,10 @@ const COMMANDS: Record<string, Handler> = {
 function resolveCommand(positional: string[]): { key: string; sub: string[] } {
   const [cmd, sub1, sub2] = positional;
   if (cmd === undefined) throw cliErrors.usage("no command given (see --help)");
+  const three = `${cmd}-${sub1 ?? ""}-${sub2 ?? ""}`;
+  if (sub1 !== undefined && sub2 !== undefined && COMMANDS[three] !== undefined) {
+    return { key: three, sub: positional.slice(3) };
+  }
   const two = `${cmd}-${sub1 ?? ""}`;
   if (sub1 !== undefined && COMMANDS[two] !== undefined) {
     return { key: two, sub: positional.slice(2) };
@@ -1888,8 +2212,18 @@ function resolveCommand(positional: string[]): { key: string; sub: string[] } {
   if (COMMANDS[cmd] !== undefined) {
     return { key: cmd, sub: positional.slice(1) };
   }
+  if (cmd === "security" && sub1 === "cidr") {
+    throw cliErrors.usage(
+      sub2 === undefined
+        ? "security cidr requires a subcommand: get or set"
+        : `unknown security cidr subcommand: ${sub2}`,
+    );
+  }
+  if (cmd === "plugin" && sub1 === undefined) {
+    throw cliErrors.usage("plugin requires a subcommand: list or exec");
+  }
   if (
-    ["device", "assist", "file", "term", "tunnel", "fleet", "security", "doctor", "update", "service"].includes(cmd) &&
+    ["device", "assist", "file", "term", "tunnel", "fleet", "security", "plugin", "doctor", "update", "service"].includes(cmd) &&
     sub1 !== undefined
   ) {
     throw cliErrors.usage(`unknown ${cmd} subcommand: ${sub1}`);
@@ -1897,7 +2231,6 @@ function resolveCommand(positional: string[]): { key: string; sub: string[] } {
   if (cmd === "service" && sub1 === undefined) {
     throw cliErrors.usage("service requires a subcommand: print, install, uninstall, or status");
   }
-  void sub2;
   throw cliErrors.usage(`unknown command: ${cmd}`);
 }
 

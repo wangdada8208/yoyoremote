@@ -44,10 +44,12 @@ import { join } from "node:path";
 import { createCapture, type CaptureAdapter } from "./capture.ts";
 import {
   createInput,
+  executeSystemShortcut,
   SyntheticInput,
   NativeX11InputAdapter,
   type InputAdapter,
 } from "./input.ts";
+import { VirtualGamepadInjector, type GamepadStateInput } from "./v11-gamepad-injector.ts";
 import { TileDiffEncoder, downscaleRgbaFast } from "./encoder.ts";
 import { AbrController } from "./abr.ts";
 import { listDisplays, selectDisplay, activeIndexGet } from "./displays.ts";
@@ -1137,6 +1139,17 @@ const v8TransferConfigs = new Map<string, { conflictPolicy: ConflictPolicy; maxB
 const pressedGuard = new PressedStateGuard();
 const inputModeEngine = new InputModeEngine({ guard: pressedGuard, clientId: "default" });
 const gamepadRumbleRouter = new GamepadRumbleRouter();
+const virtualGamepad = new VirtualGamepadInjector({
+  input,
+  guard: pressedGuard,
+  driverManager: new DriverManager(),
+  dryRun: !isOsExecEnabled(),
+  getRumbleRouter: () => (session ? v8RoomState(session.id).rumbleRouter : gamepadRumbleRouter),
+  onRumble: (msg) => {
+    if (session) send(msg);
+  },
+  log,
+});
 const audioMixer = new BidirectionalAudioMixer();
 const edidManager = new EdidDisplayProfileManager({ backend: "synthetic" });
 const peripheralBroker = new PeripheralRedirectBroker({ defaultPolicy: "deny" });
@@ -3877,6 +3890,11 @@ function releaseAllHeldInput(reason: string): void {
     log(`[v11-input] release failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
   }
   try {
+    virtualGamepad.releaseAll(reason);
+  } catch (err) {
+    log(`[v11-gamepad] release failed (${reason}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
     const releases = inputModeEngine.handleDisconnect();
     applyEngineEvents(releases);
     if (releases.length > 0) log(`[v8-input] released ${releases.length} held input(s) (${reason})`);
@@ -5673,14 +5691,28 @@ function handleMessage(msg: Record<string, unknown>) {
     }
     case "input.shortcut": {
       if (!session || session.viewOnly) break;
-      console.log(`[agent] shortcut: ${msg.shortcut}`);
+      const shortcut = typeof msg.shortcut === "string" ? msg.shortcut : "";
+      const res = executeSystemShortcut(shortcut, {
+        input,
+        viewOnly: session.viewOnly,
+        log,
+      });
+      if (!res.ok) {
+        log(`[agent] shortcut ${shortcut} (${res.method}${res.dryRun ? ", dry-run" : ""}): ${res.message}`);
+      }
       break;
     }
     case "gamepad.state": {
       if (!session || session.viewOnly) break;
       inputCount++;
-      // v8: forward gamepad state to plugins (rumble routing itself only
-      // builds outbound messages; the host has no ViGEm driver in-process).
+      try {
+        virtualGamepad.inject({
+          ...(msg as unknown as GamepadStateInput),
+          roomId: session.id,
+        });
+      } catch (err) {
+        log(`[v11-gamepad] inject failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
       pluginNotify(() => pluginHost.dispatchCommand({ name: "gamepad.state", params: msg }));
       break;
     }

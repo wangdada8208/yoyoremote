@@ -60,7 +60,10 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
+#include <linux/input.h>
 #include <linux/uinput.h>
+
+#define YOYO_MAX_TOUCH_SLOTS 10
 
 /* ------------------------------------------------------------------ */
 /* X11 ABI (no dev headers): exact standard x86_64 layouts            */
@@ -160,6 +163,7 @@ typedef struct {
     int (*XShmGetImage)(Display *, XWindow, XImageABI *, int, int, unsigned long);
 
     int (*XTestFakeMotionEvent)(Display *, int, int, int, unsigned long, unsigned long);
+    int (*XTestFakeRelativeMotionEvent)(Display *, int, int, unsigned long);
     int (*XTestFakeButtonEvent)(Display *, unsigned int, int, unsigned long);
     int (*XTestFakeKeyEvent)(Display *, unsigned int, int, unsigned long);
     int (*XQueryPointer)(Display *, XWindow, XWindow *, XWindow *, int *, int *,
@@ -197,6 +201,13 @@ typedef struct {
     XFixesQueryExtensionFn xfixes_query_extension;
     bool xfixes_probed;
     bool xfixes_present;
+
+    /* Persistent /dev/uinput virtual stylus and multitouch devices (lazy). */
+    int uinput_pen_fd;
+    bool uinput_pen_tried;
+    int uinput_touch_fd;
+    bool uinput_touch_tried;
+    int32_t uinput_touch_slots[YOYO_MAX_TOUCH_SLOTS];
 } Ctx;
 
 /* ------------------------------------------------------------------ */
@@ -278,6 +289,7 @@ static bool load_libs(Ctx *ctx, char *errbuf, size_t errcap) {
     ok = ok && sym((void **)&l->XShmGetImage, ctx->handle_xext, "XShmGetImage");
 
     ok = ok && sym((void **)&l->XTestFakeMotionEvent, ctx->handle_xtst, "XTestFakeMotionEvent");
+    sym((void **)&l->XTestFakeRelativeMotionEvent, ctx->handle_xtst, "XTestFakeRelativeMotionEvent");
     ok = ok && sym((void **)&l->XTestFakeButtonEvent, ctx->handle_xtst, "XTestFakeButtonEvent");
     ok = ok && sym((void **)&l->XTestFakeKeyEvent, ctx->handle_xtst, "XTestFakeKeyEvent");
     ok = ok && sym((void **)&l->XQueryPointer, ctx->handle_x11, "XQueryPointer");
@@ -319,8 +331,62 @@ static void cleanup_shm(Ctx *ctx) {
     ctx->using_shm = false;
 }
 
+static bool uinput_emit(int fd, uint16_t type, uint16_t code, int32_t value) {
+    if (fd < 0) return false;
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    ev.code = code;
+    ev.value = value;
+    ssize_t n = write(fd, &ev, sizeof(ev));
+    return n == (ssize_t)sizeof(ev);
+}
+
+static void uinput_release_pointers(Ctx *ctx) {
+    if (!ctx) return;
+    if (ctx->uinput_pen_fd >= 0) {
+        uinput_emit(ctx->uinput_pen_fd, EV_ABS, ABS_PRESSURE, 0);
+        uinput_emit(ctx->uinput_pen_fd, EV_KEY, BTN_TOUCH, 0);
+        uinput_emit(ctx->uinput_pen_fd, EV_KEY, BTN_STYLUS, 0);
+        uinput_emit(ctx->uinput_pen_fd, EV_KEY, BTN_TOOL_PEN, 0);
+        uinput_emit(ctx->uinput_pen_fd, EV_KEY, BTN_TOOL_RUBBER, 0);
+        uinput_emit(ctx->uinput_pen_fd, EV_SYN, SYN_REPORT, 0);
+    }
+    if (ctx->uinput_touch_fd >= 0) {
+        bool any = false;
+        for (int i = 0; i < YOYO_MAX_TOUCH_SLOTS; i++) {
+            if (ctx->uinput_touch_slots[i] >= 0) {
+                uinput_emit(ctx->uinput_touch_fd, EV_ABS, ABS_MT_SLOT, i);
+                uinput_emit(ctx->uinput_touch_fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+                ctx->uinput_touch_slots[i] = -1;
+                any = true;
+            }
+        }
+        if (any) {
+            uinput_emit(ctx->uinput_touch_fd, EV_KEY, BTN_TOUCH, 0);
+            uinput_emit(ctx->uinput_touch_fd, EV_SYN, SYN_REPORT, 0);
+        }
+    }
+}
+
+static void cleanup_uinput(Ctx *ctx) {
+    if (!ctx) return;
+    uinput_release_pointers(ctx);
+    if (ctx->uinput_pen_fd >= 0) {
+        (void)ioctl(ctx->uinput_pen_fd, UI_DEV_DESTROY);
+        close(ctx->uinput_pen_fd);
+        ctx->uinput_pen_fd = -1;
+    }
+    if (ctx->uinput_touch_fd >= 0) {
+        (void)ioctl(ctx->uinput_touch_fd, UI_DEV_DESTROY);
+        close(ctx->uinput_touch_fd);
+        ctx->uinput_touch_fd = -1;
+    }
+}
+
 static void cleanup_ctx(Ctx *ctx) {
     if (!ctx) return;
+    cleanup_uinput(ctx);
     cleanup_shm(ctx);
     if (ctx->display && ctx->lib.XCloseDisplay) {
         ctx->lib.XCloseDisplay(ctx->display);
@@ -480,6 +546,11 @@ static napi_value fn_open_display(napi_env env, napi_callback_info info) {
     Ctx *ctx = (Ctx *)calloc(1, sizeof(Ctx));
     if (!ctx) return throw_err(env, "openDisplay: out of memory");
     ctx->shmid = -1;
+    ctx->uinput_pen_fd = -1;
+    ctx->uinput_touch_fd = -1;
+    for (int i = 0; i < YOYO_MAX_TOUCH_SLOTS; i++) {
+        ctx->uinput_touch_slots[i] = -1;
+    }
 
     char errbuf[512] = {0};
     if (!load_libs(ctx, errbuf, sizeof(errbuf))) {
@@ -727,6 +798,26 @@ static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
     return js_bool(env, st != 0);
 }
 
+static napi_value fn_inject_mouse_move_relative(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value argv[3] = {NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+        return throw_err(env, "injectMouseMoveRelative: (handle, dx, dy) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectMouseMoveRelative: display is closed or invalid");
+    int32_t dx = 0, dy = 0;
+    if (!get_int32(env, argv[1], &dx) || !get_int32(env, argv[2], &dy)) {
+        return throw_err(env, "injectMouseMoveRelative: dx/dy must be integers");
+    }
+    if (!ctx->lib.XTestFakeRelativeMotionEvent) {
+        return js_bool(env, false);
+    }
+    int st = ctx->lib.XTestFakeRelativeMotionEvent(ctx->display, (int)dx, (int)dy, 0);
+    if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+    return js_bool(env, st != 0);
+}
+
 static napi_value fn_inject_mouse_button(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value argv[3] = {NULL, NULL, NULL};
@@ -784,32 +875,21 @@ static napi_value fn_probe_uinput(napi_env env, napi_callback_info info) {
     const char *path = "/dev/uinput";
     bool exists = access(path, F_OK) == 0;
     bool accessible = false;
-    char errbuf[128] = "";
+    char errstr[160] = "";
+    unsigned int kernel_version = 0;
     int fd = open(path, O_RDWR | O_NONBLOCK);
     if (fd >= 0) {
         /* Real kernel roundtrip when permitted: protocol version. */
         unsigned int version = 0;
         if (ioctl(fd, UI_GET_VERSION, &version) == 0) {
             accessible = true;
-            snprintf(errbuf, sizeof(errbuf), "%u", version);
+            kernel_version = version;
         } else {
             accessible = true; /* opened fine; version read is best effort */
-            errbuf[0] = '\0';
         }
         close(fd);
     } else {
-        snprintf(errbuf, sizeof(errbuf), "%s", strerror(errno));
-    }
-
-    /* NOTE: errbuf holds version-or-error; expose both channels cleanly. */
-    char errstr[160] = "";
-    unsigned int kernel_version = 0;
-    if (fd >= 0) {
-        /* fd already closed above; re-derive without leaking the string. */
-        kernel_version = 0;
-        errstr[0] = '\0';
-    } else {
-        snprintf(errstr, sizeof(errstr), "%s", errbuf);
+        snprintf(errstr, sizeof(errstr), "%s", strerror(errno));
     }
 
     napi_value obj;
@@ -846,6 +926,284 @@ static napi_value fn_probe_uinput(napi_env env, napi_callback_info info) {
     set_prop(env, obj, "evAbs", js_uint32(env, (uint32_t)EV_ABS));
     set_prop(env, obj, "evSyn", js_uint32(env, (uint32_t)EV_SYN));
     return obj;
+}
+
+/* ------------------------------------------------------------------ */
+/* Persistent /dev/uinput virtual stylus and multitouch devices        */
+/* ------------------------------------------------------------------ */
+
+static bool uinput_setup_abs(int fd, uint16_t code, int32_t minv, int32_t maxv, int32_t res) {
+    if (ioctl(fd, UI_SET_ABSBIT, code) < 0) return false;
+    struct uinput_abs_setup abs;
+    memset(&abs, 0, sizeof(abs));
+    abs.code = code;
+    abs.absinfo.minimum = minv;
+    abs.absinfo.maximum = maxv;
+    abs.absinfo.resolution = res;
+    return ioctl(fd, UI_ABS_SETUP, &abs) == 0;
+}
+
+static bool uinput_ensure_pen(Ctx *ctx) {
+    if (ctx->uinput_pen_fd >= 0) return true;
+    if (ctx->uinput_pen_tried) return false;
+    ctx->uinput_pen_tried = true;
+
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return false;
+
+    bool ok = true;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_ABS) == 0;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0;
+    ok = ok && ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_PEN) == 0;
+    ok = ok && ioctl(fd, UI_SET_KEYBIT, BTN_TOOL_RUBBER) == 0;
+    ok = ok && ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) == 0;
+    ok = ok && ioctl(fd, UI_SET_KEYBIT, BTN_STYLUS) == 0;
+    ok = ok && ioctl(fd, UI_SET_KEYBIT, BTN_STYLUS2) == 0;
+#ifdef INPUT_PROP_DIRECT
+    (void)ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+#endif
+    ok = ok && uinput_setup_abs(fd, ABS_X, 0, 32767, 100);
+    ok = ok && uinput_setup_abs(fd, ABS_Y, 0, 32767, 100);
+    ok = ok && uinput_setup_abs(fd, ABS_PRESSURE, 0, 8192, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_TILT_X, -90, 90, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_TILT_Y, -90, 90, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_Z, 0, 359, 0);
+
+    if (ok) {
+        struct uinput_setup usetup;
+        memset(&usetup, 0, sizeof(usetup));
+        usetup.id.bustype = BUS_VIRTUAL;
+        usetup.id.vendor = 0x1d6b;
+        usetup.id.product = 0x5950;
+        usetup.id.version = 1;
+        snprintf(usetup.name, sizeof(usetup.name), "YoYoRemote Virtual Stylus");
+        ok = ioctl(fd, UI_DEV_SETUP, &usetup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0;
+    }
+
+    if (!ok) {
+        close(fd);
+        return false;
+    }
+    ctx->uinput_pen_fd = fd;
+    return true;
+}
+
+static bool uinput_ensure_touch(Ctx *ctx) {
+    if (ctx->uinput_touch_fd >= 0) return true;
+    if (ctx->uinput_touch_tried) return false;
+    ctx->uinput_touch_tried = true;
+
+    int fd = open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (fd < 0) return false;
+
+    bool ok = true;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_ABS) == 0;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0;
+    ok = ok && ioctl(fd, UI_SET_KEYBIT, BTN_TOUCH) == 0;
+#ifdef INPUT_PROP_DIRECT
+    (void)ioctl(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT);
+#endif
+    ok = ok && uinput_setup_abs(fd, ABS_MT_SLOT, 0, YOYO_MAX_TOUCH_SLOTS - 1, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_MT_TRACKING_ID, 0, 65535, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_MT_POSITION_X, 0, 32767, 100);
+    ok = ok && uinput_setup_abs(fd, ABS_MT_POSITION_Y, 0, 32767, 100);
+    ok = ok && uinput_setup_abs(fd, ABS_MT_PRESSURE, 0, 1024, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_X, 0, 32767, 100);
+    ok = ok && uinput_setup_abs(fd, ABS_Y, 0, 32767, 100);
+
+    if (ok) {
+        struct uinput_setup usetup;
+        memset(&usetup, 0, sizeof(usetup));
+        usetup.id.bustype = BUS_VIRTUAL;
+        usetup.id.vendor = 0x1d6b;
+        usetup.id.product = 0x5954;
+        usetup.id.version = 1;
+        snprintf(usetup.name, sizeof(usetup.name), "YoYoRemote Virtual Touch");
+        ok = ioctl(fd, UI_DEV_SETUP, &usetup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0;
+    }
+
+    if (!ok) {
+        close(fd);
+        return false;
+    }
+    ctx->uinput_touch_fd = fd;
+    return true;
+}
+
+static bool get_prop_double(napi_env env, napi_value obj, const char *key, double *out) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    return napi_get_value_double(env, v, out) == napi_ok;
+}
+
+static bool get_prop_bool(napi_env env, napi_value obj, const char *key, bool *out) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    return napi_get_value_bool(env, v, out) == napi_ok;
+}
+
+static bool get_prop_string(napi_env env, napi_value obj, const char *key, char *buf, size_t cap) {
+    napi_value v;
+    if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
+    napi_valuetype t;
+    if (napi_typeof(env, v, &t) != napi_ok || t != napi_string) return false;
+    size_t len = 0;
+    return napi_get_value_string_utf8(env, v, buf, cap, &len) == napi_ok;
+}
+
+static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static napi_value fn_inject_pen(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        return throw_err(env, "injectPen: (handle, pen) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectPen: display is closed or invalid");
+    if (!uinput_ensure_pen(ctx)) return js_bool(env, false);
+
+    double x = 0, y = 0, xNorm = -1, yNorm = -1, pressure = 0, tiltX = 0, tiltY = 0, twist = 0;
+    bool tip = false, barrel = false, eraser = false, inRange = true;
+    (void)get_prop_double(env, argv[1], "x", &x);
+    (void)get_prop_double(env, argv[1], "y", &y);
+    (void)get_prop_double(env, argv[1], "xNorm", &xNorm);
+    (void)get_prop_double(env, argv[1], "yNorm", &yNorm);
+    (void)get_prop_double(env, argv[1], "pressure", &pressure);
+    (void)get_prop_double(env, argv[1], "tiltX", &tiltX);
+    (void)get_prop_double(env, argv[1], "tiltY", &tiltY);
+    (void)get_prop_double(env, argv[1], "twist", &twist);
+    (void)get_prop_bool(env, argv[1], "tip", &tip);
+    (void)get_prop_bool(env, argv[1], "barrel", &barrel);
+    (void)get_prop_bool(env, argv[1], "eraser", &eraser);
+    (void)get_prop_bool(env, argv[1], "inRange", &inRange);
+
+    double nx = (xNorm >= 0.0 && xNorm <= 1.0) ? xNorm : (ctx->width > 0 ? x / (double)ctx->width : 0.0);
+    double ny = (yNorm >= 0.0 && yNorm <= 1.0) ? yNorm : (ctx->height > 0 ? y / (double)ctx->height : 0.0);
+    int32_t abs_x = clamp_i32((int32_t)(nx * 32767.0 + 0.5), 0, 32767);
+    int32_t abs_y = clamp_i32((int32_t)(ny * 32767.0 + 0.5), 0, 32767);
+    int32_t abs_p = clamp_i32((int32_t)(pressure * 8192.0 + 0.5), 0, 8192);
+    int32_t abs_tx = clamp_i32((int32_t)tiltX, -90, 90);
+    int32_t abs_ty = clamp_i32((int32_t)tiltY, -90, 90);
+    int32_t abs_tw = clamp_i32((int32_t)twist, 0, 359);
+
+    int fd = ctx->uinput_pen_fd;
+    uinput_emit(fd, EV_KEY, BTN_TOOL_PEN, (inRange && !eraser) ? 1 : 0);
+    uinput_emit(fd, EV_KEY, BTN_TOOL_RUBBER, (inRange && eraser) ? 1 : 0);
+    uinput_emit(fd, EV_KEY, BTN_TOUCH, tip ? 1 : 0);
+    uinput_emit(fd, EV_KEY, BTN_STYLUS, barrel ? 1 : 0);
+    uinput_emit(fd, EV_ABS, ABS_X, abs_x);
+    uinput_emit(fd, EV_ABS, ABS_Y, abs_y);
+    uinput_emit(fd, EV_ABS, ABS_PRESSURE, tip ? abs_p : 0);
+    uinput_emit(fd, EV_ABS, ABS_TILT_X, abs_tx);
+    uinput_emit(fd, EV_ABS, ABS_TILT_Y, abs_ty);
+    uinput_emit(fd, EV_ABS, ABS_Z, abs_tw);
+    bool ok = uinput_emit(fd, EV_SYN, SYN_REPORT, 0);
+    return js_bool(env, ok);
+}
+
+static int find_or_alloc_touch_slot(Ctx *ctx, int32_t id, bool alloc) {
+    for (int i = 0; i < YOYO_MAX_TOUCH_SLOTS; i++) {
+        if (ctx->uinput_touch_slots[i] == id) return i;
+    }
+    if (!alloc) return -1;
+    for (int i = 0; i < YOYO_MAX_TOUCH_SLOTS; i++) {
+        if (ctx->uinput_touch_slots[i] < 0) {
+            ctx->uinput_touch_slots[i] = id;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static napi_value fn_inject_touch(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        return throw_err(env, "injectTouch: (handle, contacts) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectTouch: display is closed or invalid");
+    if (!uinput_ensure_touch(ctx)) return js_bool(env, false);
+
+    bool is_arr = false;
+    if (napi_is_array(env, argv[1], &is_arr) != napi_ok || !is_arr) {
+        return throw_err(env, "injectTouch: contacts must be an array");
+    }
+    uint32_t len = 0;
+    napi_get_array_length(env, argv[1], &len);
+    if (len == 0) return js_bool(env, true);
+
+    int fd = ctx->uinput_touch_fd;
+    int32_t first_x = -1, first_y = -1;
+    for (uint32_t i = 0; i < len && i < YOYO_MAX_TOUCH_SLOTS; i++) {
+        napi_value item;
+        if (napi_get_element(env, argv[1], i, &item) != napi_ok) continue;
+        double id_d = 0, x = 0, y = 0, xNorm = -1, yNorm = -1, pressure = 0.5;
+        char phase[16] = "move";
+        (void)get_prop_double(env, item, "id", &id_d);
+        (void)get_prop_double(env, item, "x", &x);
+        (void)get_prop_double(env, item, "y", &y);
+        (void)get_prop_double(env, item, "xNorm", &xNorm);
+        (void)get_prop_double(env, item, "yNorm", &yNorm);
+        (void)get_prop_double(env, item, "pressure", &pressure);
+        (void)get_prop_string(env, item, "phase", phase, sizeof(phase));
+
+        int32_t cid = (int32_t)id_d;
+        bool ending = (strcmp(phase, "end") == 0 || strcmp(phase, "cancel") == 0);
+        int slot = find_or_alloc_touch_slot(ctx, cid, !ending);
+        if (slot < 0) continue;
+
+        uinput_emit(fd, EV_ABS, ABS_MT_SLOT, slot);
+        if (ending) {
+            uinput_emit(fd, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            ctx->uinput_touch_slots[slot] = -1;
+        } else {
+            double nx = (xNorm >= 0.0 && xNorm <= 1.0) ? xNorm : (ctx->width > 0 ? x / (double)ctx->width : 0.0);
+            double ny = (yNorm >= 0.0 && yNorm <= 1.0) ? yNorm : (ctx->height > 0 ? y / (double)ctx->height : 0.0);
+            int32_t abs_x = clamp_i32((int32_t)(nx * 32767.0 + 0.5), 0, 32767);
+            int32_t abs_y = clamp_i32((int32_t)(ny * 32767.0 + 0.5), 0, 32767);
+            int32_t abs_p = clamp_i32((int32_t)(pressure * 1024.0 + 0.5), 0, 1024);
+            uinput_emit(fd, EV_ABS, ABS_MT_TRACKING_ID, cid & 0xffff);
+            uinput_emit(fd, EV_ABS, ABS_MT_POSITION_X, abs_x);
+            uinput_emit(fd, EV_ABS, ABS_MT_POSITION_Y, abs_y);
+            uinput_emit(fd, EV_ABS, ABS_MT_PRESSURE, abs_p);
+            if (first_x < 0) {
+                first_x = abs_x;
+                first_y = abs_y;
+            }
+        }
+    }
+
+    int active = 0;
+    for (int i = 0; i < YOYO_MAX_TOUCH_SLOTS; i++) {
+        if (ctx->uinput_touch_slots[i] >= 0) active++;
+    }
+    if (first_x >= 0) {
+        uinput_emit(fd, EV_ABS, ABS_X, first_x);
+        uinput_emit(fd, EV_ABS, ABS_Y, first_y);
+    }
+    uinput_emit(fd, EV_KEY, BTN_TOUCH, active > 0 ? 1 : 0);
+    bool ok = uinput_emit(fd, EV_SYN, SYN_REPORT, 0);
+    return js_bool(env, ok);
+}
+
+static napi_value fn_release_pointers(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "releasePointers: handle required");
+    }
+    Ctx *ctx = unwrap_ctx(env, argv[0]);
+    if (!ctx) return js_bool(env, false);
+    uinput_release_pointers(ctx);
+    return js_bool(env, true);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1115,8 +1473,12 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("grabFrameRgba", fn_grab_frame_rgba);
     EXPORT_FN("queryPointer", fn_query_pointer);
     EXPORT_FN("injectMouseMove", fn_inject_mouse_move);
+    EXPORT_FN("injectMouseMoveRelative", fn_inject_mouse_move_relative);
     EXPORT_FN("injectMouseButton", fn_inject_mouse_button);
     EXPORT_FN("injectKeycode", fn_inject_keycode);
+    EXPORT_FN("injectPen", fn_inject_pen);
+    EXPORT_FN("injectTouch", fn_inject_touch);
+    EXPORT_FN("releasePointers", fn_release_pointers);
     EXPORT_FN("closeDisplay", fn_close_display);
     EXPORT_FN("probeUinput", fn_probe_uinput);
     EXPORT_FN("listWindows", fn_list_windows);

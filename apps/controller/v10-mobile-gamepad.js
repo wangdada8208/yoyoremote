@@ -167,6 +167,53 @@
   }
 
   /**
+   * Detect Capacitor's native YoYoNativeHid plugin at runtime.
+   * Returns the plugin object inside the Android APK (or when explicitly
+   * injected for tests), and null on desktop web with zero errors.
+   */
+  function detectCapacitorNativeHid(explicitPlugin) {
+    if (explicitPlugin && typeof explicitPlugin === "object") {
+      if (
+        typeof explicitPlugin.startCapture === "function" ||
+        typeof explicitPlugin.startGyro === "function" ||
+        typeof explicitPlugin.rumble === "function"
+      ) {
+        return explicitPlugin;
+      }
+      return null;
+    }
+    try {
+      var cap = lookupGlobal("Capacitor");
+      if (!cap || typeof cap !== "object") return null;
+      if (typeof cap.isNativePlatform === "function" && !cap.isNativePlatform()) return null;
+      var plugins = cap.Plugins;
+      var plugin = plugins && plugins.YoYoNativeHid ? plugins.YoYoNativeHid : null;
+      if (
+        plugin &&
+        (typeof plugin.startCapture === "function" ||
+          typeof plugin.startGyro === "function" ||
+          typeof plugin.rumble === "function")
+      ) {
+        return plugin;
+      }
+    } catch (e) { /* non-Capacitor browser */ }
+    return null;
+  }
+
+  function removeNativeListenerHandle(handle) {
+    if (!handle) return;
+    try {
+      if (typeof handle.remove === "function") {
+        handle.remove();
+      } else if (typeof handle.then === "function") {
+        handle.then(function (resolved) {
+          if (resolved && typeof resolved.remove === "function") resolved.remove();
+        }, function () {});
+      }
+    } catch (e) { /* ignore teardown error */ }
+  }
+
+  /**
    * Axial deadzone with rescale: |v| <= dz -> 0, otherwise the
    * remaining travel is stretched back onto [0, 1] so a fully
    * deflected stick still reports exactly +/-1. Works for both
@@ -365,6 +412,12 @@
       typeof clearInterval === "function" ? clearInterval : null;
     this._now = typeof options.now === "function" ? options.now : defaultNow;
     this._eventTarget = options.eventTarget || options.target || options.window || null;
+    this._nativeHid =
+      "nativeHid" in options
+        ? (options.nativeHid ? detectCapacitorNativeHid(options.nativeHid) : null)
+        : detectCapacitorNativeHid(null);
+    this._nativePadListener = null;
+    this._nativeActive = false;
 
     this._snapshots = new Array(this.maxSlots).fill(null);
     this._wasConnected = new Array(this.maxSlots).fill(false);
@@ -387,10 +440,16 @@
     this.connectedCount = 0;
   }
 
+  Object.defineProperty(GamepadBridgeV10.prototype, "usingNativeHid", {
+    enumerable: true,
+    get: function () {
+      return !!this._nativeHid && !this._destroyed;
+    },
+  });
   Object.defineProperty(GamepadBridgeV10.prototype, "available", {
     enumerable: true,
     get: function () {
-      return !!this._resolveGetGamepads() && !this._destroyed;
+      return (!!this._nativeHid || !!this._resolveGetGamepads()) && !this._destroyed;
     },
   });
   Object.defineProperty(GamepadBridgeV10.prototype, "running", {
@@ -495,15 +554,74 @@
   GamepadBridgeV10.prototype.poll = GamepadBridgeV10.prototype.pollOnce;
 
   /**
-   * Start the interval poll loop at `pollHz`. Returns false (safe
+   * Process one native gamepad snapshot delivered by YoYoNativeHid
+   * (Android MotionEvent / KeyEvent). Applies the same deadzone and
+   * delta-dedup pipeline as browser polling.
+   */
+  GamepadBridgeV10.prototype.handleNativeGamepadState = function (pad, nowMs) {
+    if (this._destroyed || !pad || typeof pad !== "object") return false;
+    var now = isFiniteNumber(nowMs) ? nowMs : (isFiniteNumber(pad.timestampMs) ? pad.timestampMs : this._now());
+    var slot = Math.floor(numOr(pad.padIndex, pad.index, 0));
+    if (slot < 0 || slot >= this.maxSlots) return false;
+    this.polls++;
+    this.lastPollAtMs = now;
+    if (pad.connected === false) {
+      if (this._wasConnected[slot]) {
+        this._wasConnected[slot] = false;
+        this._snapshots[slot] = null;
+        this._emitState({
+          padIndex: slot, id: typeof pad.id === "string" ? pad.id : "",
+          mapping: "standard", connected: false, buttons: [], axes: [], namedButtons: {},
+        }, now);
+        this.connectedCount = this._wasConnected.filter(Boolean).length;
+        return true;
+      }
+      return false;
+    }
+    var snap = normalizeGamepad(pad, { deadzone: this.deadzone, padIndex: slot });
+    snap.padIndex = slot;
+    snap.index = slot;
+    var key = snapshotKey(snap);
+    if (this._wasConnected[slot] && this._snapshots[slot] === key) {
+      this.suppressed++;
+      return false;
+    }
+    this._wasConnected[slot] = true;
+    this._snapshots[slot] = key;
+    this.connectedCount = this._wasConnected.filter(Boolean).length;
+    this._emitState(snap, now);
+    return true;
+  };
+
+  /**
+   * Start the interval poll loop at `pollHz` (or native HID capture when
+   * running inside the Capacitor Android APK). Returns false (safe
    * no-op) when no interval function exists in the host. Calling
    * start() twice is idempotent.
    */
   GamepadBridgeV10.prototype.start = function () {
     if (this._destroyed || this._running) return this._running;
+    if (this._nativeHid && typeof this._nativeHid.startCapture === "function") {
+      var self = this;
+      try {
+        if (typeof this._nativeHid.addListener === "function") {
+          this._nativePadListener = this._nativeHid.addListener("gamepadState", function (ev) {
+            self.handleNativeGamepadState(ev);
+          });
+        }
+        this._nativeHid.startCapture();
+        this._nativeActive = true;
+        this._running = true;
+        return true;
+      } catch (e) {
+        this.errors++;
+        this._nativeActive = false;
+        /* fall through to browser polling if available */
+      }
+    }
     if (!this._setIntervalFn) return false;
-    var self = this;
-    this._timer = this._setIntervalFn(function () { self.pollOnce(); }, this.pollIntervalMs);
+    var self2 = this;
+    this._timer = this._setIntervalFn(function () { self2.pollOnce(); }, this.pollIntervalMs);
     if (this._timer && typeof this._timer.unref === "function") {
       try { this._timer.unref(); } catch (e) { /* browser timer */ }
     }
@@ -514,6 +632,14 @@
 
   /** Stop the poll loop and detach pad events. Safe to repeat. */
   GamepadBridgeV10.prototype.stop = function () {
+    if (this._nativeActive) {
+      removeNativeListenerHandle(this._nativePadListener);
+      this._nativePadListener = null;
+      this._nativeActive = false;
+      if (this._nativeHid && typeof this._nativeHid.stopCapture === "function") {
+        try { this._nativeHid.stopCapture(); } catch (e) { /* already stopped */ }
+      }
+    }
     if (this._timer !== null && this._timer !== undefined && this._clearIntervalFn) {
       try { this._clearIntervalFn(this._timer); } catch (e) { /* already gone */ }
     }
@@ -606,6 +732,27 @@
       startDelay: roundTo(startDelay, 3),
     };
 
+    if (this._nativeHid && typeof this._nativeHid.rumble === "function" && effect.duration > 0) {
+      try {
+        var nativeRumble = this._nativeHid.rumble({
+          padIndex: padIndex,
+          durationMs: effect.duration,
+          strongMagnitude: effect.strongMagnitude,
+          weakMagnitude: effect.weakMagnitude,
+          startDelayMs: effect.startDelay,
+        });
+        this.rumblesSent++;
+        if (nativeRumble && typeof nativeRumble.then === "function") {
+          var selfNative = this;
+          nativeRumble.then(undefined, function () { selfNative.rumbleErrors++; });
+        }
+        return true;
+      } catch (e) {
+        this.rumbleErrors++;
+        /* fall through to browser vibrationActuator / navigator.vibrate */
+      }
+    }
+
     if (pad && pad.vibrationActuator && typeof pad.vibrationActuator.playEffect === "function") {
       this.rumblesSent++;
       try {
@@ -651,6 +798,7 @@
   GamepadBridgeV10.prototype.getStats = function () {
     return {
       available: this.available,
+      usingNativeHid: this.usingNativeHid,
       running: this._running,
       polls: this.polls,
       emitted: this.emitted,
@@ -1377,6 +1525,12 @@
     this._now = typeof options.now === "function" ? options.now : defaultNow;
     this._DeviceOrientationEventCtor =
       "DeviceOrientationEvent" in options ? options.DeviceOrientationEvent : lookupGlobal("DeviceOrientationEvent");
+    this._nativeHid =
+      "nativeHid" in options
+        ? (options.nativeHid ? detectCapacitorNativeHid(options.nativeHid) : null)
+        : detectCapacitorNativeHid(null);
+    this._nativeGyroListener = null;
+    this._nativeGyroActive = false;
 
     var yawAxis = typeof options.yawAxis === "string" ? options.yawAxis : DEFAULT_GYRO_OPTS.yawAxis;
     var pitchAxis = typeof options.pitchAxis === "string" ? options.pitchAxis : DEFAULT_GYRO_OPTS.pitchAxis;
@@ -1432,6 +1586,10 @@
     enumerable: true,
     get: function () { return this._enabled; },
     set: function (v) { this._enabled = !!v; },
+  });
+  Object.defineProperty(GyroAimControllerV10.prototype, "usingNativeHid", {
+    enumerable: true,
+    get: function () { return !!this._nativeHid; },
   });
 
   GyroAimControllerV10.prototype._detectOrientation = function () {
@@ -1560,6 +1718,62 @@
   GyroAimControllerV10.prototype.onDeviceOrientation = GyroAimControllerV10.prototype.handleOrientation;
 
   /**
+   * Process one native SensorManager gyro delta { dYaw, dPitch, timestampMs }
+   * delivered by YoYoNativeHid through the same deadzone, sensitivity,
+   * smoothing, and sub-pixel accumulation pipeline as DeviceOrientation.
+   */
+  GyroAimControllerV10.prototype.handleNativeGyro = function (ev, nowMs) {
+    if (!ev || typeof ev !== "object") { this.ignored++; return null; }
+    var dYaw = ev.dYaw;
+    var dPitch = ev.dPitch;
+    if (!isFiniteNumber(dYaw) || !isFiniteNumber(dPitch)) { this.ignored++; return null; }
+    this.events++;
+    if (!this._enabled) {
+      this.droppedDisabled++;
+      return null;
+    }
+    var dxDeg = applyDeadzone(dYaw, this._deadzoneDeg) * (this.invertX ? -1 : 1);
+    var dyDeg = applyDeadzone(dPitch, this._deadzoneDeg) * (this.invertY ? -1 : 1);
+    var dx = dxDeg * this._sensitivity;
+    var dy = dyDeg * this._sensitivity;
+
+    if (this.smoothing > 0) {
+      this._smoothX += (dx - this._smoothX) * this.smoothing;
+      this._smoothY += (dy - this._smoothY) * this.smoothing;
+      dx = this._smoothX;
+      dy = this._smoothY;
+    }
+
+    this._accX += dx;
+    this._accY += dy;
+    var outX = Math.trunc(this._accX);
+    var outY = Math.trunc(this._accY);
+    this._accX -= outX;
+    this._accY -= outY;
+
+    if (Math.abs(outX) > this.maxDeltaPx) { outX = Math.sign(outX) * this.maxDeltaPx; this._accX = 0; }
+    if (Math.abs(outY) > this.maxDeltaPx) { outY = Math.sign(outY) * this.maxDeltaPx; this._accY = 0; }
+
+    if (outX === 0 && outY === 0) {
+      this.suppressed++;
+      return null;
+    }
+
+    var evt = {
+      v: 1, type: "gyro.aim", kind: "mouse.relative", roomId: this.roomId,
+      dx: outX, dy: outY,
+      timestampMs: isFiniteNumber(nowMs) ? nowMs : (isFiniteNumber(ev.timestampMs) ? ev.timestampMs : this._now()),
+    };
+    this.emitted++;
+    this.totalDx += outX;
+    this.totalDy += outY;
+    this.lastDelta = { dx: outX, dy: outY };
+    var cb = this.onAim || this.onDelta;
+    safeCall(cb, evt);
+    return evt;
+  };
+
+  /**
    * iOS 13+ permission flow: resolves true when permission is
    * granted or not required (no `requestPermission` on the ctor),
    * false when denied or the request rejects/throws.
@@ -1584,6 +1798,24 @@
    * window-like). Returns true when a listener was attached.
    */
   GyroAimControllerV10.prototype.attach = function (target) {
+    if (!target && this._nativeHid && typeof this._nativeHid.startGyro === "function") {
+      if (this._nativeGyroActive) return true;
+      this.detach();
+      var selfNative = this;
+      try {
+        if (typeof this._nativeHid.addListener === "function") {
+          this._nativeGyroListener = this._nativeHid.addListener("gyroData", function (ev) {
+            selfNative.handleNativeGyro(ev);
+          });
+        }
+        this._nativeHid.startGyro({ delay: "game" });
+        this._nativeGyroActive = true;
+        return true;
+      } catch (e) {
+        this._nativeGyroActive = false;
+        /* fall through to DOM deviceorientation */
+      }
+    }
     var el = target || lookupGlobal("window") || lookupGlobal("globalThis");
     if (!el || typeof el.addEventListener !== "function") return false;
     if (this._attachedTarget === el) return true;
@@ -1602,6 +1834,14 @@
   };
 
   GyroAimControllerV10.prototype.detach = function () {
+    if (this._nativeGyroActive) {
+      removeNativeListenerHandle(this._nativeGyroListener);
+      this._nativeGyroListener = null;
+      this._nativeGyroActive = false;
+      if (this._nativeHid && typeof this._nativeHid.stopGyro === "function") {
+        try { this._nativeHid.stopGyro(); } catch (e) { /* already stopped */ }
+      }
+    }
     if (!this._attachedTarget || !this._boundOrientation) return;
     try {
       if (typeof this._attachedTarget.removeEventListener === "function") {
@@ -1619,6 +1859,7 @@
   GyroAimControllerV10.prototype.getStats = function () {
     return {
       enabled: this._enabled,
+      usingNativeHid: this.usingNativeHid,
       seeded: !!this._last,
       events: this.events,
       emitted: this.emitted,
@@ -1711,6 +1952,7 @@
     normalizeGamepad: normalizeGamepad,
     shortestAngleDelta: shortestAngleDelta,
     clamp01: clamp01,
+    detectCapacitorNativeHid: detectCapacitorNativeHid,
   };
 
   if (typeof module !== "undefined" && module.exports) module.exports = api;

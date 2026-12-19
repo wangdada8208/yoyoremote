@@ -6,7 +6,11 @@ apps/desktop-shell/runtime/
 apps/desktop-shell/dist/
 apps/mobile-android/www/
 apps/mobile-android/android/.gradle/
+apps/mobile-android/android/build/
 apps/mobile-android/android/app/build/
+apps/mobile-android/android/capacitor-cordova-android-plugins/build/
+apps/mobile-android/android/app/src/main/assets/public/
+apps/mobile-android/android/local.properties
 *.log
 .DS_Store
 shots/

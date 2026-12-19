@@ -33,6 +33,10 @@ const IPC_CHANNELS = Object.freeze({
   SET_FULLSCREEN_LOCK: 'yoyo:set-fullscreen-lock',
   CHECK_FOR_UPDATES: 'yoyo:check-for-updates',
   SHOW_MAIN_WINDOW: 'yoyo:show-main-window',
+  GET_AUTOSTART: 'yoyo:get-autostart',
+  SET_AUTOSTART: 'yoyo:set-autostart',
+  GET_PERMISSIONS: 'yoyo:get-permissions',
+  GET_HOSTD_STATUS: 'yoyo:get-hostd-status',
   DEEP_LINK: 'yoyo:deep-link',
   AGENT_STATUS: 'yoyo:agent-status',
   PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
@@ -234,6 +238,17 @@ function createDesktopShellBridge(ipcRendererImpl, opts = {}) {
     },
     checkForUpdates: () => ipc.invoke(IPC_CHANNELS.CHECK_FOR_UPDATES),
     showMainWindow: () => ipc.invoke(IPC_CHANNELS.SHOW_MAIN_WINDOW),
+    /** Query OS launch-at-login autostart state. */
+    getAutostart: () => ipc.invoke(IPC_CHANNELS.GET_AUTOSTART),
+    /** Enable or disable OS launch-at-login autostart. */
+    setAutostart: (enabled) => {
+      if (typeof enabled !== 'boolean') throw new TypeError('autostart flag must be boolean');
+      return ipc.invoke(IPC_CHANNELS.SET_AUTOSTART, enabled);
+    },
+    /** Query OS permission preflight report (screenRecording/accessibility/uinput + remediation). */
+    getPermissions: () => ipc.invoke(IPC_CHANNELS.GET_PERMISSIONS),
+    /** Query local `yoyo-hostd` supervisor health (`{ running, reachable, hostd, error }`). */
+    getHostdStatus: () => ipc.invoke(IPC_CHANNELS.GET_HOSTD_STATUS),
     /** Subscribe to deep links; payload is sanitized to `{ deviceId, code }`. */
     onDeepLink: subscribe(IPC_CHANNELS.DEEP_LINK, sanitizeDeepLink),
     onAgentStatus: subscribe(IPC_CHANNELS.AGENT_STATUS, null),

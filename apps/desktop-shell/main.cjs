@@ -73,6 +73,10 @@ const IPC_CHANNELS = Object.freeze({
   SET_FULLSCREEN_LOCK: 'yoyo:set-fullscreen-lock',
   CHECK_FOR_UPDATES: 'yoyo:check-for-updates',
   SHOW_MAIN_WINDOW: 'yoyo:show-main-window',
+  GET_AUTOSTART: 'yoyo:get-autostart',
+  SET_AUTOSTART: 'yoyo:set-autostart',
+  GET_PERMISSIONS: 'yoyo:get-permissions',
+  GET_HOSTD_STATUS: 'yoyo:get-hostd-status',
   DEEP_LINK: 'yoyo:deep-link',
   AGENT_STATUS: 'yoyo:agent-status',
   PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
@@ -85,7 +89,10 @@ const ASSIST_CODE_RE = /^\d{9}$/;
 const DEFAULT_AGENT_GRACE_MS = 3000;
 const SMOKE_FLAG = '--smoke';
 const DEFAULT_SERVER_PORT = 8787;
+const DEFAULT_HOSTD_PORT = 19877;
 const DEFAULT_LOOPBACK_HOST = '127.0.0.1';
+const DEFAULT_HOSTD_URL = `http://${DEFAULT_LOOPBACK_HOST}:${DEFAULT_HOSTD_PORT}`;
+const DEFAULT_HOSTD_TIMEOUT_MS = 1500;
 const DISABLE_AUTOSTART_ENV = 'YOYO_DISABLE_EMBEDDED_AUTOSTART';
 
 /* ------------------------------------------------------------------ */
@@ -360,6 +367,114 @@ function resolveControllerUrl(opts = {}) {
   return pathToFileURL(file).href;
 }
 
+/**
+ * Resolve the `yoyo-hostd` loopback supervisor base URL:
+ *  1. explicit `opts.hostdUrl`
+ *  2. `$YOYO_HOSTD_URL`
+ *  3. default loopback URL (`http://127.0.0.1:19877`)
+ * Only `http:` on loopback or `https:` is permitted.
+ */
+function resolveHostdUrl(opts = {}) {
+  const env = opts.env || process.env;
+  const raw = opts.hostdUrl || (env && env.YOYO_HOSTD_URL) || DEFAULT_HOSTD_URL;
+  let url;
+  try {
+    url = new URL(String(raw).trim());
+  } catch {
+    throw new TypeError(`invalid hostd URL: ${String(raw)}`);
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))) {
+    throw new TypeError('hostd URL must be https or http on loopback');
+  }
+  return url.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Query `GET <hostdUrl>/hostd/status` with a short timeout and return a
+ * normalized frozen `{ running, reachable, hostd, url, error }` snapshot.
+ */
+async function queryHostdStatus(opts = {}) {
+  let baseUrl;
+  try {
+    baseUrl = resolveHostdUrl(opts);
+  } catch (err) {
+    return Object.freeze({
+      running: false,
+      reachable: false,
+      hostd: null,
+      url: null,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+
+  const fetchImpl = typeof opts.fetchImpl === 'function' ? opts.fetchImpl : globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    return Object.freeze({
+      running: false,
+      reachable: false,
+      hostd: null,
+      url: baseUrl,
+      error: 'fetch unavailable',
+    });
+  }
+
+  const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? opts.timeoutMs
+    : DEFAULT_HOSTD_TIMEOUT_MS;
+  const endpoint = `${baseUrl}/hostd/status`;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    const status = res && typeof res.status === 'number' ? res.status : (res && res.ok ? 200 : 0);
+    if (status < 200 || status >= 300) {
+      return Object.freeze({
+        running: false,
+        reachable: false,
+        hostd: null,
+        url: baseUrl,
+        error: `hostd status HTTP ${status || 'unknown'}`,
+      });
+    }
+    let body = null;
+    try {
+      body = typeof res.json === 'function' ? await res.json() : null;
+    } catch (parseErr) {
+      return Object.freeze({
+        running: false,
+        reachable: true,
+        hostd: null,
+        url: baseUrl,
+        error: `invalid hostd JSON: ${parseErr && parseErr.message ? parseErr.message : String(parseErr)}`,
+      });
+    }
+    const running = Boolean(body && typeof body === 'object' && body.ok === true);
+    return Object.freeze({
+      running,
+      reachable: true,
+      hostd: body && typeof body === 'object' ? body : null,
+      url: baseUrl,
+      error: running ? null : 'hostd reported not ok',
+    });
+  } catch (err) {
+    const isAbort = err && (err.name === 'AbortError' || err.code === 'ABORT_ERR');
+    return Object.freeze({
+      running: false,
+      reachable: false,
+      hostd: null,
+      url: baseUrl,
+      error: isAbort ? `timeout after ${timeoutMs}ms` : (err && err.message ? err.message : String(err)),
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** Secure `BrowserWindow` options. Renderer never gets Node (`sandbox` + preload only). */
 function buildWindowOptions(opts = {}) {
   const webPreferences = {
@@ -406,6 +521,17 @@ function buildTrayMenuTemplate(state = {}, handlers = {}) {
     if (handlers && typeof click[handlerName] === 'function') entry.click = click[handlerName];
     return entry;
   };
+  let hostdLabel = 'Host Daemon Status: Unknown';
+  if (state.hostdStatus && typeof state.hostdStatus === 'object') {
+    if (state.hostdStatus.running) {
+      const pid = state.hostdStatus.hostd && state.hostdStatus.hostd.pid ? ` (PID ${state.hostdStatus.hostd.pid})` : '';
+      hostdLabel = `Host Daemon Status: Running${pid}`;
+    } else if (state.hostdStatus.reachable === false) {
+      hostdLabel = 'Host Daemon Status: Offline';
+    } else {
+      hostdLabel = 'Host Daemon Status: Stopped';
+    }
+  }
   return [
     item('Open Controller', 'openController'),
     item(`Quick-Assist Code${code}`, 'showQuickAssistCode'),
@@ -416,7 +542,17 @@ function buildTrayMenuTemplate(state = {}, handlers = {}) {
       checked: state.privacyCurtain === true,
       ...(handlers && typeof click.togglePrivacyCurtain === 'function' ? { click: click.togglePrivacyCurtain } : {}),
     },
+    {
+      label: 'Launch at Login',
+      type: 'checkbox',
+      checked: state.autostartEnabled === true,
+      ...(handlers && typeof click.toggleAutostart === 'function' ? { click: click.toggleAutostart } : {}),
+    },
     item(state.agentRunning ? 'Stop Local Agent' : 'Start Local Agent', 'toggleAgent'),
+    {
+      label: hostdLabel,
+      enabled: false,
+    },
     { type: 'separator' },
     item('Check for Updates', 'checkForUpdates'),
     item('Quit YoYoRemote', 'quit'),
@@ -836,6 +972,16 @@ class DesktopShell {
     this._fetchImpl = typeof deps.fetchImpl === 'function' ? deps.fetchImpl : undefined;
     this._healthDeadlineMs = typeof deps.healthDeadlineMs === 'number' ? deps.healthDeadlineMs : undefined;
     this._healthIntervalMs = typeof deps.healthIntervalMs === 'number' ? deps.healthIntervalMs : undefined;
+    this._autostartManager = deps.autostartManager || null;
+    this._autostartOptions = deps.autostartOptions && typeof deps.autostartOptions === 'object' ? deps.autostartOptions : null;
+    this._preferElectronLoginItem = deps.preferElectronLoginItem === true;
+    this._permissionsInspector = typeof deps.permissionsInspector === 'function' ? deps.permissionsInspector : null;
+    this._permissionsOptions = deps.permissionsOptions && typeof deps.permissionsOptions === 'object' ? deps.permissionsOptions : null;
+    this.hostdUrl = deps.hostdUrl || null;
+    this._hostdTimeoutMs = typeof deps.hostdTimeoutMs === 'number' ? deps.hostdTimeoutMs : DEFAULT_HOSTD_TIMEOUT_MS;
+    this._hostdFetchImpl = typeof deps.hostdFetchImpl === 'function' ? deps.hostdFetchImpl : undefined;
+    this._desktopAutostartModPromise = null;
+    this._desktopPermissionsModPromise = null;
 
     this.controllerUrl = deps.controllerUrl || resolveControllerUrl({
       env: this.env,
@@ -864,6 +1010,8 @@ class DesktopShell {
       ready: false,
       quitting: false,
       privacyCurtain: false,
+      autostartEnabled: deps.autostartEnabled === true,
+      hostdStatus: null,
       minimizedToTray: false,
       quickAssistCode: isValidAssistCode(deps.quickAssistCode) ? deps.quickAssistCode : null,
       lastDeepLink: null,
@@ -1264,6 +1412,8 @@ class DesktopShell {
       agentRunning: agentStatus.agentRunning,
       serverRunning: agentStatus.serverRunning,
       privacyCurtain: this.state.privacyCurtain,
+      autostartEnabled: this.state.autostartEnabled === true,
+      hostdStatus: this.state.hostdStatus,
       quickAssistCode: this.state.quickAssistCode,
       lastDeepLink: this.state.lastDeepLink,
     };
@@ -1279,6 +1429,7 @@ class DesktopShell {
         return code;
       },
       togglePrivacyCurtain: () => this.setPrivacyCurtain(!this.state.privacyCurtain),
+      toggleAutostart: () => { void this.setAutostart(!this.state.autostartEnabled); },
       toggleAgent: () => { void this.toggleAgent(); },
       checkForUpdates: () => { void this.checkForUpdates(); },
       quit: () => { void this.quit(); },
@@ -1394,6 +1545,244 @@ class DesktopShell {
     this.updateTray();
     this._sendToAllWindows(IPC_CHANNELS.AGENT_STATUS, status);
     return status;
+  }
+
+  _hasElectronLoginItemApi() {
+    return Boolean(
+      this.app
+      && typeof this.app.getLoginItemSettings === 'function'
+      && typeof this.app.setLoginItemSettings === 'function',
+    );
+  }
+
+  async _loadDesktopAutostartModule() {
+    if (!this._desktopAutostartModPromise) {
+      const modPath = path.resolve(this.appPath, '..', '..', 'packages', 'desktop', 'src', 'autostart.ts');
+      if (!fs.existsSync(modPath)) return null;
+      this._desktopAutostartModPromise = import(pathToFileURL(modPath).href).catch(() => null);
+    }
+    return this._desktopAutostartModPromise;
+  }
+
+  async _loadDesktopPermissionsModule() {
+    if (!this._desktopPermissionsModPromise) {
+      const modPath = path.resolve(this.appPath, '..', '..', 'packages', 'desktop', 'src', 'tcc-permissions.ts');
+      if (!fs.existsSync(modPath)) return null;
+      this._desktopPermissionsModPromise = import(pathToFileURL(modPath).href).catch(() => null);
+    }
+    return this._desktopPermissionsModPromise;
+  }
+
+  async _resolveAutostartBackend() {
+    if (this._autostartManager) return { kind: 'manager', manager: this._autostartManager };
+    if (this._autostartOptions) {
+      const mod = await this._loadDesktopAutostartModule();
+      if (mod && typeof mod.createAutoStartManager === 'function') {
+        this._autostartManager = mod.createAutoStartManager({
+          platform: this.platform,
+          env: this.env,
+          ...this._autostartOptions,
+        });
+        return { kind: 'manager', manager: this._autostartManager };
+      }
+    }
+    const useElectron = this._hasElectronLoginItemApi()
+      && (this._preferElectronLoginItem || this.platform === 'darwin' || this.platform === 'win32');
+    if (useElectron) return { kind: 'electron' };
+
+    const mod = await this._loadDesktopAutostartModule();
+    if (mod && typeof mod.createAutoStartManager === 'function') {
+      this._autostartManager = mod.createAutoStartManager({
+        platform: this.platform,
+        env: this.env,
+      });
+      return { kind: 'manager', manager: this._autostartManager };
+    }
+    if (this._hasElectronLoginItemApi()) return { kind: 'electron' };
+    return { kind: 'unsupported' };
+  }
+
+  async getAutostart() {
+    const backend = await this._resolveAutostartBackend();
+    if (backend.kind === 'manager') {
+      const mgr = backend.manager;
+      const raw = typeof mgr.status === 'function'
+        ? await mgr.status()
+        : (typeof mgr.get === 'function' ? await mgr.get() : { enabled: this.state.autostartEnabled });
+      const enabled = Boolean(raw && raw.enabled === true);
+      this.state.autostartEnabled = enabled;
+      this.updateTray();
+      return Object.freeze({
+        enabled,
+        platform: (raw && raw.platform) || this.platform,
+        mechanism: (raw && raw.mechanism) || 'autostart-manager',
+        location: (raw && raw.location) || null,
+        detail: (raw && raw.detail) || '',
+        supported: raw && typeof raw.supported === 'boolean' ? raw.supported : true,
+      });
+    }
+    if (backend.kind === 'electron') {
+      const settings = this.app.getLoginItemSettings() || {};
+      const enabled = Boolean(settings.openAtLogin === true);
+      this.state.autostartEnabled = enabled;
+      this.updateTray();
+      return Object.freeze({
+        enabled,
+        platform: this.platform,
+        mechanism: 'electron-login-item',
+        location: null,
+        detail: enabled ? 'Electron login item enabled' : 'Electron login item disabled',
+        supported: true,
+      });
+    }
+    return Object.freeze({
+      enabled: this.state.autostartEnabled === true,
+      platform: this.platform,
+      mechanism: 'unsupported',
+      location: null,
+      detail: 'autostart backend unavailable',
+      supported: false,
+    });
+  }
+
+  async setAutostart(enabled) {
+    if (typeof enabled !== 'boolean') {
+      throw new TypeError('autostart flag must be boolean');
+    }
+    const backend = await this._resolveAutostartBackend();
+    if (backend.kind === 'manager') {
+      const mgr = backend.manager;
+      let opResult = null;
+      if (enabled && typeof mgr.enable === 'function') {
+        opResult = await mgr.enable();
+      } else if (!enabled && typeof mgr.disable === 'function') {
+        opResult = await mgr.disable();
+      } else if (typeof mgr.set === 'function') {
+        opResult = await mgr.set(enabled);
+      } else {
+        throw new Error('autostart manager does not implement enable/disable or set');
+      }
+      const status = typeof mgr.status === 'function'
+        ? await mgr.status()
+        : (typeof mgr.get === 'function' ? await mgr.get() : null);
+      const nextEnabled = status && typeof status.enabled === 'boolean' ? status.enabled : enabled;
+      this.state.autostartEnabled = nextEnabled;
+      this.updateTray();
+      return Object.freeze({
+        ok: opResult && typeof opResult.ok === 'boolean' ? opResult.ok : true,
+        enabled: nextEnabled,
+        platform: (status && status.platform) || (opResult && opResult.platform) || this.platform,
+        mechanism: (status && status.mechanism) || 'autostart-manager',
+        location: (status && status.location) || null,
+        detail: (status && status.detail) || '',
+        supported: true,
+        ...(opResult && Array.isArray(opResult.steps) ? { steps: opResult.steps } : {}),
+      });
+    }
+    if (backend.kind === 'electron') {
+      this.app.setLoginItemSettings({ openAtLogin: enabled, args: ['--auto-run'] });
+      const settings = this.app.getLoginItemSettings() || {};
+      const nextEnabled = typeof settings.openAtLogin === 'boolean' ? settings.openAtLogin : enabled;
+      this.state.autostartEnabled = nextEnabled;
+      this.updateTray();
+      return Object.freeze({
+        ok: true,
+        enabled: nextEnabled,
+        platform: this.platform,
+        mechanism: 'electron-login-item',
+        location: null,
+        detail: nextEnabled ? 'Electron login item enabled' : 'Electron login item disabled',
+        supported: true,
+      });
+    }
+    this.state.autostartEnabled = enabled;
+    this.updateTray();
+    return Object.freeze({
+      ok: false,
+      enabled: this.state.autostartEnabled,
+      platform: this.platform,
+      mechanism: 'unsupported',
+      location: null,
+      detail: 'autostart backend unavailable',
+      supported: false,
+    });
+  }
+
+  async getPermissions(opts = {}) {
+    const inspectOpts = {
+      platform: this.platform,
+      env: this.env,
+      ...(this._permissionsOptions || {}),
+      ...(opts && typeof opts === 'object' ? opts : {}),
+    };
+
+    const normalize = (raw) => {
+      const report = raw && raw.report && typeof raw.report === 'object' ? raw.report : raw;
+      const screenRecording = (report && report.screenRecording) || 'unknown';
+      const accessibility = (report && report.accessibility) || 'unknown';
+      const microphone = (report && report.microphone) || 'unknown';
+      const inputDevice = (report && report.inputDevice) || 'unknown';
+      const remediation = report && Array.isArray(report.remediation) ? [...report.remediation] : [];
+      const checks = raw && Array.isArray(raw.checks) ? raw.checks : [];
+      return Object.freeze({
+        platform: (raw && raw.platform) || (report && report.platform) || this.platform,
+        sessionKind: (raw && raw.sessionKind) || 'unknown',
+        screenRecording,
+        accessibility,
+        microphone,
+        inputDevice,
+        uinput: inputDevice,
+        captureReady: raw && typeof raw.captureReady === 'boolean' ? raw.captureReady : screenRecording === 'granted',
+        inputReady: raw && typeof raw.inputReady === 'boolean' ? raw.inputReady : inputDevice === 'granted',
+        audioReady: raw && typeof raw.audioReady === 'boolean' ? raw.audioReady : microphone === 'granted',
+        remediation,
+        checks,
+        report: report || null,
+      });
+    };
+
+    if (this._permissionsInspector) {
+      const raw = await this._permissionsInspector(inspectOpts);
+      return normalize(raw);
+    }
+
+    const mod = await this._loadDesktopPermissionsModule();
+    if (mod && typeof mod.inspectOsPermissionsDetailed === 'function') {
+      return normalize(mod.inspectOsPermissionsDetailed(inspectOpts));
+    }
+    if (mod && typeof mod.inspectOsPermissions === 'function') {
+      return normalize(mod.inspectOsPermissions(inspectOpts));
+    }
+    return Object.freeze({
+      platform: this.platform,
+      sessionKind: 'unknown',
+      screenRecording: 'unknown',
+      accessibility: 'unknown',
+      microphone: 'unknown',
+      inputDevice: 'unknown',
+      uinput: 'unknown',
+      captureReady: false,
+      inputReady: false,
+      audioReady: false,
+      remediation: [],
+      checks: [],
+      report: null,
+      error: 'permission preflight inspector unavailable',
+    });
+  }
+
+  async getHostdStatus(opts = {}) {
+    const result = await queryHostdStatus({
+      hostdUrl: (opts && opts.hostdUrl) || this.hostdUrl || undefined,
+      env: this.env,
+      timeoutMs: (opts && typeof opts.timeoutMs === 'number') ? opts.timeoutMs : this._hostdTimeoutMs,
+      fetchImpl: (opts && typeof opts.fetchImpl === 'function')
+        ? opts.fetchImpl
+        : (this._hostdFetchImpl || this._fetchImpl),
+    });
+    this.state.hostdStatus = result;
+    this.updateTray();
+    return result;
   }
 
   async checkForUpdates() {
@@ -1527,6 +1916,10 @@ class DesktopShell {
     handler(IPC_CHANNELS.SET_FULLSCREEN_LOCK, (payload) => this.setFullscreenLock(payload));
     handler(IPC_CHANNELS.CHECK_FOR_UPDATES, () => this.checkForUpdates());
     handler(IPC_CHANNELS.SHOW_MAIN_WINDOW, () => { this.showMainWindow(); return Object.freeze({ ok: true }); });
+    handler(IPC_CHANNELS.GET_AUTOSTART, () => this.getAutostart());
+    handler(IPC_CHANNELS.SET_AUTOSTART, (payload) => this.setAutostart(payload));
+    handler(IPC_CHANNELS.GET_PERMISSIONS, () => this.getPermissions());
+    handler(IPC_CHANNELS.GET_HOSTD_STATUS, () => this.getHostdStatus());
     this._ipcRegistered = true;
     return true;
   }
@@ -1671,8 +2064,13 @@ module.exports = {
   buildChildEnv,
   SMOKE_FLAG,
   DEFAULT_SERVER_PORT,
+  DEFAULT_HOSTD_PORT,
   DEFAULT_LOOPBACK_HOST,
+  DEFAULT_HOSTD_URL,
+  DEFAULT_HOSTD_TIMEOUT_MS,
   DISABLE_AUTOSTART_ENV,
+  resolveHostdUrl,
+  queryHostdStatus,
   isEmbeddedAutoStartDisabled,
   findAvailableLoopbackPort,
   buildPopoutUrl,

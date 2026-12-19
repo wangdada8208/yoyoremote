@@ -5942,6 +5942,12 @@ function isDesktopPermissionMissing(status) {
   return s === "denied" || s === "missing" || s === "not-determined" || s === "restricted" || s === "unavailable" || s === "prompt";
 }
 
+function isDesktopPermissionNotApplicable(status) {
+  if (typeof status !== "string") return false;
+  const s = status.trim().toLowerCase();
+  return s === "not-applicable" || s === "not_applicable" || s === "not_required" || s === "not-required";
+}
+
 function formatDesktopPermissionState(status) {
   if (typeof status !== "string" || !status) return "未知";
   const s = status.trim().toLowerCase();
@@ -5951,7 +5957,8 @@ function formatDesktopPermissionState(status) {
   if (s === "missing") return "缺失";
   if (s === "restricted") return "受限";
   if (s === "unavailable") return "不可用";
-  if (s === "not-applicable") return "无需";
+  if (s === "unknown") return "未知";
+  if (isDesktopPermissionNotApplicable(s)) return "无需";
   return status;
 }
 
@@ -6057,13 +6064,17 @@ function renderDesktopShellStatusPanel() {
           { key: "accessibility", label: "辅助功能 (Accessibility)", status: perms.accessibility },
           { key: "uinput", label: "输入注入 (uinput)", status: inputStatus },
         ];
+        const checkedItems = [];
         const missingItems = [];
         for (const item of items) {
-          if (item.status === undefined || item.status === null || item.status === "not-applicable") continue;
+          if (item.status === undefined || item.status === null || isDesktopPermissionNotApplicable(item.status)) continue;
+          const normalizedStatus = typeof item.status === "string" ? item.status.trim().toLowerCase() : "";
+          const entry = { ...item, normalizedStatus };
+          checkedItems.push(entry);
           const missing = isDesktopPermissionMissing(item.status);
-          if (missing) missingItems.push(item);
+          if (missing) missingItems.push(entry);
           const chip = document.createElement("span");
-          chip.className = `desktop-perm-chip ${item.status === "granted" ? "is-ok" : (missing ? "is-warn" : "")}`;
+          chip.className = `desktop-perm-chip ${normalizedStatus === "granted" ? "is-ok" : (missing ? "is-warn" : "")}`;
           chip.dataset.permission = item.key;
           chip.dataset.status = String(item.status);
           chip.textContent = `${item.label}: ${formatDesktopPermissionState(item.status)}`;
@@ -6073,14 +6084,30 @@ function renderDesktopShellStatusPanel() {
         const remediationHints = Array.isArray(perms.remediation)
           ? perms.remediation.filter((line) => typeof line === "string" && line.trim())
           : [];
+        const errorText = typeof perms.error === "string" ? perms.error.trim() : "";
+        const hasError = Boolean(errorText);
         const hasIssues = missingItems.length > 0 || remediationHints.length > 0;
+        const allGranted = !hasIssues
+          && !hasError
+          && checkedItems.length > 0
+          && checkedItems.every((i) => i.normalizedStatus === "granted")
+          && perms.captureReady !== false
+          && perms.inputReady !== false;
 
-        if (!hasIssues) {
+        if (allGranted) {
           const okChip = document.createElement("span");
           okChip.className = "desktop-perm-chip is-ok";
           okChip.dataset.status = "healthy";
           okChip.textContent = "OS 权限自检: 全部就绪 (All permissions granted)";
           summaryEl.prepend(okChip);
+        } else if (!hasIssues) {
+          const unknownChip = document.createElement("span");
+          unknownChip.className = "desktop-perm-chip";
+          unknownChip.dataset.status = "unknown";
+          unknownChip.textContent = hasError
+            ? `OS 权限自检: 不可用 (${errorText})`
+            : "OS 权限自检: 未确认";
+          summaryEl.prepend(unknownChip);
         }
 
         if (bannerEl) {

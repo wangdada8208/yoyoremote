@@ -1,7 +1,7 @@
 name: Build Android APK
 
 # Builds and verifies the YoYoRemote Capacitor Android APK on ubuntu-latest:
-#   - Installs Node.js 22, JDK 17, and Android SDK 35 (platform-tools,
+#   - Installs Node.js 22, JDK 21, and Android SDK 35 (platform-tools,
 #     platforms;android-35, build-tools;35.0.0).
 #   - Runs static contract and native-bridge tests (test/v13-mobile.test.ts
 #     and test/v14-android-native-streaming.test.ts).
@@ -56,15 +56,15 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
           cache: gradle
 
       - name: Set up Android SDK (API 35)
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install Android SDK 35 components
         run: |
@@ -92,7 +92,8 @@ jobs:
           BUILD_TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
           test -f "${APK}"
           ls -lh "${APK}"
-          "${BUILD_TOOLS}/aapt2" dump badging "${APK}" | tee /tmp/debug-badging.txt | head -n 30
+          "${BUILD_TOOLS}/aapt2" dump badging "${APK}" > /tmp/debug-badging.txt
+          head -n 30 /tmp/debug-badging.txt
           grep -q "package: name='com.yoyoremote.controller'" /tmp/debug-badging.txt
           grep -q "targetSdkVersion:'35'" /tmp/debug-badging.txt
           "${BUILD_TOOLS}/apksigner" verify --verbose "${APK}"
@@ -140,7 +141,8 @@ jobs:
           BUILD_TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
           test -f "${APK}"
           ls -lh "${APK}"
-          "${BUILD_TOOLS}/aapt2" dump badging "${APK}" | tee /tmp/release-badging.txt | head -n 30
+          "${BUILD_TOOLS}/aapt2" dump badging "${APK}" > /tmp/release-badging.txt
+          head -n 30 /tmp/release-badging.txt
           grep -q "package: name='com.yoyoremote.controller'" /tmp/release-badging.txt
           grep -q "targetSdkVersion:'35'" /tmp/release-badging.txt
           if grep -q "application-debuggable" /tmp/release-badging.txt; then

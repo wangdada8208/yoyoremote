@@ -217,9 +217,10 @@ describe("v14 Native Capacitor Media & HID Java plugins", () => {
 });
 
 describe("v14 GitHub Actions Android workflow & iOS scaffold stub", () => {
-  it("build-android.yml sets up JDK 17, Android SDK 35, builds & verifies APK, runs tests, and uploads artifacts", () => {
+  it("build-android.yml sets up JDK 21, Android SDK 35, builds & verifies APK, runs tests, and uploads artifacts", () => {
     const yml = readFileSync(join(ROOT, ".github/workflows/build-android.yml"), "utf8");
-    assert.ok(yml.includes('java-version: "17"'));
+    assert.ok(yml.includes('java-version: "21"'));
+    assert.ok(yml.includes("android-actions/setup-android@v4"));
     assert.ok(yml.includes("platforms;android-35"));
     assert.ok(yml.includes("build-tools;35.0.0"));
     assert.ok(yml.includes("bash apps/mobile-android/build-apk.sh"));

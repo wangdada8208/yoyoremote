@@ -609,8 +609,10 @@ function handleControl(msg) {
       if (state.e2ee && typeof state.e2ee.onAck === "function") {
         state.e2ee.onAck(msg).then((ok) => {
           if (ok) {
+            state._e2eePendingEpoch = 0;
             if (els.badgeE2ee) els.badgeE2ee.hidden = false;
             if (state.rtc) state.rtc.setE2ee(true);
+            updateE2eeSecurityUi();
             toast("零知识 E2EE 端到端加密已激活");
           }
         });
@@ -1262,9 +1264,19 @@ function endSessionLocal(reason) {
     updateV9Pill(null);
   }
   if (state.drawers) state.drawers.closeAll();
-  if (els.badgeE2ee) els.badgeE2ee.hidden = true;
+  if (els.badgeE2ee) {
+    els.badgeE2ee.hidden = true;
+    els.badgeE2ee.title = "零知识端到端加密已启用";
+    els.badgeE2ee.removeAttribute("data-sas-code");
+    els.badgeE2ee.removeAttribute("data-sas-hex");
+    els.badgeE2ee.removeAttribute("data-e2ee-epoch");
+  }
   if (els.badgeMembers) els.badgeMembers.hidden = true;
   state.e2ee = null;
+  state._e2eePendingEpoch = 0;
+  if (state.v8 && state.v8.pro && state.v8.pro.securityPanel && typeof state.v8.pro.securityPanel.setSasFingerprint === "function") {
+    try { state.v8.pro.securityPanel.setSasFingerprint(null); } catch {}
+  }
   state.ptyId = null;
   setOverlay(reason || "会话已结束");
   setTimeout(() => {
@@ -1419,6 +1431,7 @@ function fnv1aHash(str) {
 
 function initV2SessionTools(roomId) {
   if (window.YoYoDecoder) {
+    state._e2eePendingEpoch = 0;
     state.e2ee = new window.YoYoDecoder.E2eeSession();
     state.decoder = new window.YoYoDecoder.FrameDecoder({
       canvas: els.canvas,
@@ -2995,10 +3008,83 @@ function bindV7Features() {
 // constructed at most once; missing globals/DOM degrade silently, which is
 // what keeps happy-dom runs (no module execution) at zero JS errors.
 
+/** Refresh E2EE badge tooltip and SecurityPanel with current epoch and SAS safety code. */
+function updateE2eeSecurityUi() {
+  const e2ee = state.e2ee;
+  if (!e2ee || !e2ee.ready) return;
+  const epoch = typeof e2ee.epoch === "number" ? e2ee.epoch : 0;
+  if (els.badgeE2ee) {
+    els.badgeE2ee.hidden = false;
+    els.badgeE2ee.setAttribute("data-e2ee-epoch", String(epoch));
+  }
+  const secPanel = state.v8 && state.v8.pro && state.v8.pro.securityPanel;
+  if (secPanel && typeof secPanel.setEpoch === "function") {
+    try { secPanel.setEpoch(epoch); } catch {}
+  }
+  if (typeof e2ee.computeSasFingerprint === "function") {
+    e2ee.computeSasFingerprint().then((sas) => {
+      if (!sas || state.e2ee !== e2ee) return;
+      if (els.badgeE2ee) {
+        els.badgeE2ee.hidden = false;
+        els.badgeE2ee.title = `零知识端到端加密已启用 · Epoch ${e2ee.epoch ?? epoch} · SAS 安全码 ${sas.code} (${sas.hex})`;
+        els.badgeE2ee.setAttribute("data-sas-code", sas.code);
+        els.badgeE2ee.setAttribute("data-sas-hex", sas.hex);
+        els.badgeE2ee.setAttribute("data-e2ee-epoch", String(e2ee.epoch ?? epoch));
+      }
+      const panel = state.v8 && state.v8.pro && state.v8.pro.securityPanel;
+      if (panel && typeof panel.setSasFingerprint === "function") {
+        try { panel.setSasFingerprint(sas); } catch {}
+      }
+    }).catch(() => {});
+  }
+}
+
+/** Ratchet the active controller E2eeSession in place, or start a fresh e2ee.hello if none exists. */
+function applyControllerE2eeRekey(msg, opts) {
+  const silent = !!(opts && opts.silent);
+  const epoch = typeof msg.epoch === "number" && Number.isFinite(msg.epoch) ? Math.floor(msg.epoch) : 0;
+  if (state.e2ee && state.e2ee.ready && typeof state.e2ee.rekey === "function") {
+    const currentEpoch = typeof state.e2ee.epoch === "number" ? state.e2ee.epoch : 0;
+    const pendingEpoch = typeof state._e2eePendingEpoch === "number" ? state._e2eePendingEpoch : 0;
+    if (epoch <= Math.max(currentEpoch, pendingEpoch)) {
+      if (els.badgeE2ee) els.badgeE2ee.hidden = false;
+      return;
+    }
+    state._e2eePendingEpoch = epoch;
+    const targetE2ee = state.e2ee;
+    targetE2ee.rekey(epoch, msg.saltHex || "", msg.hkdfInfo).then((res) => {
+      if (state.e2ee !== targetE2ee) return;
+      if (els.badgeE2ee) els.badgeE2ee.hidden = false;
+      updateE2eeSecurityUi();
+      if (!silent) toast(`E2EE 已轮换到 epoch ${res.epoch}`);
+    }).catch((err) => {
+      if (state._e2eePendingEpoch === epoch) state._e2eePendingEpoch = currentEpoch;
+      console.warn("[e2ee] rekey failed:", err);
+      if (!silent) toast(`E2EE 轮换失败: ${err && err.message ? err.message : err}`);
+    });
+    return;
+  }
+  if (!state.e2ee && window.YoYoDecoder && window.YoYoDecoder.cryptoAvailable && state.roomId) {
+    const roomId = state.roomId;
+    state._e2eePendingEpoch = 0;
+    state.e2ee = new window.YoYoDecoder.E2eeSession();
+    if (state.decoder) state.decoder.e2ee = state.e2ee;
+    state.e2ee.init().then((hello) => {
+      if (hello && state.roomId === roomId) {
+        send({ v: 1, type: "e2ee.hello", roomId, pubKey: hello.pubKey, sessionId: hello.sessionId });
+      }
+    });
+    if (!silent) toast("E2EE 会话未建立，已发起新握手");
+  }
+}
+
 /** Outbound bridge for every v8 studio: stamp roomId, then use the live WS. */
 function sendV8(msg) {
   if (!msg || typeof msg !== "object") return;
   if (state.roomId && msg.roomId == null) msg.roomId = state.roomId;
+  if (msg.type === "e2ee.rekey") {
+    applyControllerE2eeRekey(msg, { silent: true });
+  }
   send(msg);
 }
 
@@ -3087,15 +3173,15 @@ function routeV8Message(msg) {
         break;
       }
       case "e2ee.rekey":
-        // A fresh epoch invalidates the cached E2EE session keys; drop them
-        // so the next e2ee.hello/ack handshake re-derives cleanly.
-        state.e2ee = null;
-        if (els.badgeE2ee) els.badgeE2ee.hidden = true;
-        toast(`E2EE 已轮换到 epoch ${msg.epoch ?? ""}，等待重新握手`);
+        applyControllerE2eeRekey(msg);
         break;
       case "e2ee.rekey.ack":
-        if (msg.ok) toast(`E2EE epoch ${msg.epoch ?? ""} 轮换确认`);
-        else if (msg.message) toast(msg.message);
+        if (msg.ok) {
+          if (state.e2ee && state.e2ee.ready) updateE2eeSecurityUi();
+          toast(`E2EE epoch ${msg.epoch ?? ""} 轮换确认`);
+        } else if (msg.message) {
+          toast(msg.message);
+        }
         break;
       default:
         break;
@@ -3351,6 +3437,7 @@ function bindV8ProControls() {
     } else if (typeof api.ProControlsV8 === "function") {
       v8.pro = new api.ProControlsV8(opts);
     }
+    if (state.e2ee && state.e2ee.ready) updateE2eeSecurityUi();
   } catch (err) {
     console.warn("[v8] ProControlsV8 unavailable:", err);
   }

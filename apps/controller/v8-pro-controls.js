@@ -1137,6 +1137,7 @@ function SecurityPanel(opts) {
   Object.setPrototypeOf(self, SecurityPanel.prototype);
   self.storage = storageOf(o);
   self.epoch = Math.max(1, Math.floor(Number(o.epoch) || 1));
+  self.sasFingerprint = null;
   self.totpEnabled = !!o.totpEnabled;
   self.totpSecret = o.totpSecret || "";
   self.totpVerified = false;
@@ -1213,6 +1214,10 @@ function SecurityPanel(opts) {
     self.epochEl.className = "v8-epoch-value";
     self.epochEl.setAttribute("data-epoch", String(self.epoch));
     rekeyBox.appendChild(self.epochEl);
+    self.sasEl = doc.createElement("div");
+    self.sasEl.className = "v8-e2ee-sas";
+    self.sasEl.setAttribute("data-e2ee-sas", "");
+    rekeyBox.appendChild(self.sasEl);
     self.rekeyBtn = makeBtn(doc, "Rekey Now", "v8-rekey-trigger", "e2ee-rekey", function () { self.triggerRekey(); });
     self.rekeyBtn.setAttribute("data-rekey-trigger", "");
     rekeyBox.appendChild(self.rekeyBtn);
@@ -1430,6 +1435,18 @@ SecurityPanel.prototype._syncTotpUi = function () {
     this.epochEl.textContent = "Epoch " + this.epoch;
     this.epochEl.setAttribute("data-epoch", String(this.epoch));
   }
+  if (this.sasEl) {
+    if (this.sasFingerprint && this.sasFingerprint.code) {
+      this.sasEl.textContent = "SAS: " + this.sasFingerprint.code +
+        (this.sasFingerprint.hex ? " (" + this.sasFingerprint.hex + ")" : "");
+      this.sasEl.setAttribute("data-sas-code", this.sasFingerprint.code);
+      if (this.sasFingerprint.hex) this.sasEl.setAttribute("data-sas-hex", this.sasFingerprint.hex);
+    } else {
+      this.sasEl.textContent = "";
+      this.sasEl.removeAttribute("data-sas-code");
+      this.sasEl.removeAttribute("data-sas-hex");
+    }
+  }
 };
 
 SecurityPanel.prototype.addIpAllowlist = function (entry) {
@@ -1510,6 +1527,21 @@ SecurityPanel.prototype.triggerRekey = function (opts) {
 SecurityPanel.prototype.rekey = function (opts) { return this.triggerRekey(opts); };
 SecurityPanel.prototype.requestRekey = function (opts) { return this.triggerRekey(opts); };
 SecurityPanel.prototype.getEpoch = function () { return this.epoch; };
+SecurityPanel.prototype.setEpoch = function (epoch) {
+  if (typeof epoch === "number" && Number.isFinite(epoch) && epoch >= 0) {
+    this.epoch = Math.floor(epoch);
+    this._syncTotpUi();
+  }
+  return this.epoch;
+};
+SecurityPanel.prototype.setSasFingerprint = function (sas) {
+  this.sasFingerprint = sas && sas.code ? { code: String(sas.code), hex: sas.hex ? String(sas.hex) : "" } : null;
+  this._syncTotpUi();
+  return this.sasFingerprint ? deepClone(this.sasFingerprint) : null;
+};
+SecurityPanel.prototype.getSasFingerprint = function () {
+  return this.sasFingerprint ? deepClone(this.sasFingerprint) : null;
+};
 
 SecurityPanel.prototype.destroy = function () { destroyRoot(this); };
 

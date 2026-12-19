@@ -4557,27 +4557,29 @@ function handleV8E2eeRekey(msg: E2eeRekeyMsg): void {
       send(ack);
       return;
     }
-    // HKDF epoch acknowledgement: derive a confirmation tag binding the
-    // epoch, the controller-supplied salt and the info label to the room's
-    // established ECDH secret (when E2EE is active). Without an E2EE session
-    // we still ack epochs monotonically — the tag then binds only the public
-    // room/salt/info inputs, which is exactly what a rekey ack needs to prove
-    // liveness of the new epoch on this endpoint. The derived bytes are never
-    // used as a traffic key here (frame keys stay with E2eeSession); this is
-    // an epoch-liveness proof, not key material distribution.
     const saltHex = typeof msg.saltHex === "string" ? msg.saltHex : "";
-    const salt = /^[0-9a-fA-F]*$/.test(saltHex) && saltHex.length % 2 === 0 ? Buffer.from(saltHex, "hex") : Buffer.from(saltHex, "utf8");
-    const ikm = createHash("sha256").update(e2ee?.publicKeyBase64 ?? roomId).digest();
-    const info = Buffer.from(`${msg.hkdfInfo ?? "yoyoremote-e2ee-rekey"}:epoch=${epoch}:room=${roomId}`, "utf8");
-    const derived = Buffer.from(hkdfSync("sha256", ikm, salt, info, 32) as ArrayBuffer);
-    room.rekeyEpoch = epoch;
+    let confirmTagHex: string;
+    if (e2ee) {
+      const res = e2ee.rekey(epoch, saltHex, msg.hkdfInfo);
+      room.rekeyEpoch = res.epoch;
+      confirmTagHex = res.confirmTagHex;
+    } else {
+      // Fallback when E2EE has not been negotiated yet: acknowledge epochs
+      // monotonically using a liveness tag bound to roomId/salt/info.
+      const salt = /^[0-9a-fA-F]*$/.test(saltHex) && saltHex.length % 2 === 0 ? Buffer.from(saltHex, "hex") : Buffer.from(saltHex, "utf8");
+      const ikm = createHash("sha256").update(roomId).digest();
+      const info = Buffer.from(`${msg.hkdfInfo ?? "yoyoremote-e2ee-rekey"}:epoch=${epoch}:room=${roomId}`, "utf8");
+      const derived = Buffer.from(hkdfSync("sha256", ikm, salt, info, 16) as ArrayBuffer);
+      room.rekeyEpoch = epoch;
+      confirmTagHex = derived.toString("hex");
+    }
     const ack: E2eeRekeyAckMsg = {
       v: 1,
       type: "e2ee.rekey.ack",
       roomId,
-      epoch,
+      epoch: room.rekeyEpoch,
       ok: true,
-      message: `hkdf-sha256 epoch ${epoch} ack tag ${derived.toString("hex").slice(0, 16)}…`,
+      message: `hkdf-sha256 epoch ${room.rekeyEpoch} ack tag ${confirmTagHex}`,
     };
     send(ack);
     encoder.forceKeyframe();
@@ -5485,9 +5487,11 @@ function handleMessage(msg: Record<string, unknown>) {
       const pubKey = String(msg.pubKey ?? "");
       try {
         e2ee = E2eeSession.fromHello(session.id, sessionId, pubKey);
+        v8RoomState(session.id).rekeyEpoch = 0;
+        const sas = e2ee.computeSasFingerprint();
         encoder.forceKeyframe();
         send({ v: PROTOCOL_VERSION, type: "e2ee.ack", roomId: session.id, pubKey: e2ee.publicKeyBase64, sessionId });
-        console.log(`[agent] E2EE active for room ${session.id.slice(0, 8)}`);
+        console.log(`[agent] E2EE active for room ${session.id.slice(0, 8)} (SAS ${sas.code} / ${sas.hex})`);
       } catch (err) {
         console.error("[agent] e2ee.hello failed:", err);
       }

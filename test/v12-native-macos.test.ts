@@ -12,9 +12,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { Module } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   NativeMacOsCapture,
   NativeMacOsInput,
@@ -292,6 +294,112 @@ describe("v12 native macOS TS wrapper contracts", () => {
       assert.ok(tsSrc.includes(name), `macos.ts missing ${name}`);
       assert.ok(src.includes(`"${name}"`), `mac_capture_hid.m missing ${name}`);
     }
+  });
+});
+
+describe("v12 native macOS export validation", () => {
+  async function withFakeMacOsAddon(
+    exportsFactory: () => Record<string, unknown>,
+    caseName: string,
+    fn: (mod: typeof import("../packages/native-core/macos.ts"), getLoadCount: () => number) => void,
+  ) {
+    const tmpDir = mkdtempSync(join(tmpdir(), "yoyo-macos-validate-"));
+    const addonFile = join(tmpDir, "yoyo_macos.node");
+    writeFileSync(addonFile, "");
+
+    const origPlatformDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    const origNativeDir = process.env.YOYO_NATIVE_DIR;
+    const modExt = (Module as unknown as { _extensions: Record<string, (m: { exports: unknown }, f: string) => void> })._extensions;
+    const origNodeExt = modExt[".node"];
+    let loadCount = 0;
+
+    try {
+      Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+      process.env.YOYO_NATIVE_DIR = tmpDir;
+      modExt[".node"] = (m: { exports: unknown }, filename: string) => {
+        if (filename === addonFile) {
+          loadCount += 1;
+          m.exports = exportsFactory();
+          return;
+        }
+        return origNodeExt(m, filename);
+      };
+
+      const freshUrl = `${pathToFileURL(MACOS_TS).href}?case=${encodeURIComponent(caseName)}-${Date.now()}`;
+      const mod = await import(freshUrl) as typeof import("../packages/native-core/macos.ts");
+      fn(mod, () => loadCount);
+    } finally {
+      modExt[".node"] = origNodeExt;
+      if (origPlatformDesc) Object.defineProperty(process, "platform", origPlatformDesc);
+      if (origNativeDir === undefined) delete process.env.YOYO_NATIVE_DIR;
+      else process.env.YOYO_NATIVE_DIR = origNativeDir;
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  it("rejects decoy addon missing required exports, caches load error, and reports unavailable", async () => {
+    await withFakeMacOsAddon(
+      () => ({ diffTiles: () => [], version: "decoy" }),
+      "decoy",
+      (mod, getLoadCount) => {
+        assert.equal(mod.isMacOsAddonAvailable(), false);
+        assert.equal(getLoadCount(), 1, "decoy addon should be attempted once");
+        assert.throws(
+          () => mod.loadMacOsAddon(),
+          /lacks required exports.*probeCapabilities.*openCapture.*grabFrameRgba.*injectMouseMove.*setPrivacyCurtain.*setHostMute/,
+        );
+        assert.equal(getLoadCount(), 1, "load error should be cached without re-requiring");
+        assert.equal(mod.isMacOsAddonAvailable(), false);
+      },
+    );
+  });
+
+  it("rejects addon missing any single required export", async () => {
+    const required = [
+      "probeCapabilities",
+      "openCapture",
+      "grabFrameRgba",
+      "injectMouseMove",
+      "setPrivacyCurtain",
+      "setHostMute",
+    ];
+    for (const missing of required) {
+      await withFakeMacOsAddon(
+        () => {
+          const obj: Record<string, unknown> = {};
+          for (const key of required) {
+            if (key !== missing) obj[key] = () => ({});
+          }
+          return obj;
+        },
+        `missing-${missing}`,
+        (mod) => {
+          assert.equal(mod.isMacOsAddonAvailable(), false, `should reject when ${missing} is missing`);
+          assert.throws(() => mod.loadMacOsAddon(), /lacks required exports/);
+        },
+      );
+    }
+  });
+
+  it("accepts and caches an addon with all required exports", async () => {
+    const stub = {
+      version: "yoyo_macos/1.0-test",
+      probeCapabilities: () => ({ platform: "darwin", version: "1.0", osVersion: "15", displays: [], mainDisplayId: 0, screenCaptureGranted: true, accessibilityTrusted: true, audioDefaultOutputDeviceId: 0, audioDefaultOutputDeviceName: "" }),
+      openCapture: () => ({ displayId: 1, width: 100, height: 100, backingScaleFactor: 2 }),
+      grabFrameRgba: () => ({ width: 100, height: 100, data: Buffer.alloc(40000), bytesPerLine: 400, api: "test" }),
+      injectMouseMove: () => true,
+      setPrivacyCurtain: () => true,
+      setHostMute: () => ({ ok: true, deviceId: 1, muted: true, previousMuted: false }),
+    };
+    await withFakeMacOsAddon(
+      () => stub,
+      "valid",
+      (mod, getLoadCount) => {
+        assert.equal(mod.isMacOsAddonAvailable(), true);
+        assert.equal(mod.loadMacOsAddon(), stub);
+        assert.equal(getLoadCount(), 1, "valid addon should be cached after first load");
+      },
+    );
   });
 });
 

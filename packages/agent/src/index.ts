@@ -37,7 +37,7 @@
  */
 import { WebSocket } from "ws";
 import { createHash, createPublicKey, hkdfSync, verify as edVerify, type KeyObject } from "node:crypto";
-import { createRequire } from "node:module";
+import { Module } from "node:module";
 import { mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -341,27 +341,28 @@ export function resolveNativeAddonPath(name: string): string | null {
  * module init (before this body runs), so it additionally needs the
  * env-first lookup in native-core itself — see the coordinator summary.
  */
-function installNativeDirRedirect(): void {
-  if (!YOYO_NATIVE_DIR) return;
+export function installNativeDirRedirect(nativeDir = YOYO_NATIVE_DIR): void {
+  const dir = nativeDir.trim();
+  if (!dir) return;
   try {
-    const reqMod = createRequire(import.meta.url) as {
-      default?: { _resolveFilename?: unknown };
-      _resolveFilename?: unknown;
+    const ctor = Module as unknown as {
+      _resolveFilename?: ((request: string, ...rest: unknown[]) => unknown) & {
+        __yoyoNativeDirRedirect?: boolean;
+      };
     };
-    const ctor = (reqMod?.default ?? reqMod) as { _resolveFilename?: unknown };
     const orig = ctor?._resolveFilename;
-    if (typeof orig !== "function" || (orig as { __yoyoNativeDirRedirect?: boolean }).__yoyoNativeDirRedirect) return;
+    if (typeof orig !== "function" || orig.__yoyoNativeDirRedirect) return;
     const patched = function (this: unknown, request: string, ...rest: unknown[]) {
       const base = String(request).split(/[\\/]/).pop() ?? "";
       if (KNOWN_NATIVE_ADDONS.includes(base)) {
-        const cand = join(YOYO_NATIVE_DIR, base);
+        const cand = join(dir, base);
         if (existsSync(cand)) return cand;
       }
-      return (orig as (...a: unknown[]) => unknown).apply(this, [request, ...rest]);
+      return orig.apply(this, [request, ...rest]);
     };
     (patched as unknown as { __yoyoNativeDirRedirect: boolean }).__yoyoNativeDirRedirect = true;
     ctor._resolveFilename = patched;
-    log(`[v13-native] YOYO_NATIVE_DIR=${YOYO_NATIVE_DIR} redirect installed for ${KNOWN_NATIVE_ADDONS.join(",")}`);
+    log(`[v13-native] YOYO_NATIVE_DIR=${dir} redirect installed for ${KNOWN_NATIVE_ADDONS.join(",")}`);
   } catch (err) {
     log(`[v13-native] YOYO_NATIVE_DIR redirect install failed: ${err instanceof Error ? err.message : String(err)}`);
   }

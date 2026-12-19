@@ -107,6 +107,7 @@ interface MacOsAddon {
 }
 
 let cachedAddon: MacOsAddon | null = null;
+let cachedError: string | null = null;
 
 export function macOsAddonPath(): string {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -130,6 +131,7 @@ export function isMacOsAddonAvailable(): boolean {
 /** Load (once) and return the compiled `yoyo_macos.node` addon. */
 export function loadMacOsAddon(): MacOsAddon {
   if (cachedAddon) return cachedAddon;
+  if (cachedError) throw new Error(cachedError);
   if (process.platform !== "darwin") {
     throw new Error(
       `yoyo_macos.node is macOS-only (platform=${process.platform}); see packages/native-core/macos.ts`,
@@ -137,13 +139,33 @@ export function loadMacOsAddon(): MacOsAddon {
   }
   const path = macOsAddonPath();
   if (!existsSync(path)) {
-    throw new Error(
-      `yoyo_macos.node not found at ${path}; build it with node packages/native-core/build-macos.mjs`,
-    );
+    const msg = `yoyo_macos.node not found at ${path}; build it with node packages/native-core/build-macos.mjs`;
+    cachedError = msg;
+    throw new Error(msg);
   }
-  const req = createRequire(import.meta.url);
-  cachedAddon = req(path) as MacOsAddon;
-  return cachedAddon;
+  try {
+    const req = createRequire(import.meta.url);
+    const loaded = req(path) as MacOsAddon;
+    if (
+      !loaded ||
+      typeof loaded.probeCapabilities !== "function" ||
+      typeof loaded.openCapture !== "function" ||
+      typeof loaded.grabFrameRgba !== "function" ||
+      typeof loaded.injectMouseMove !== "function" ||
+      typeof loaded.setPrivacyCurtain !== "function" ||
+      typeof loaded.setHostMute !== "function"
+    ) {
+      throw new Error(
+        "yoyo_macos.node loaded but lacks required exports (probeCapabilities/openCapture/grabFrameRgba/injectMouseMove/setPrivacyCurtain/setHostMute)",
+      );
+    }
+    cachedAddon = loaded;
+    return loaded;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    cachedError = msg;
+    throw new Error(`failed to load yoyo_macos.node: ${msg}`);
+  }
 }
 
 /** Compile hint kept for callers/tests that want the canonical build path. */

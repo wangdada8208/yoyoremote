@@ -5,8 +5,7 @@
   "type": "module",
   "description": "YoYoRemote — open-source high-speed remote desktop with E2EE, WebRTC/WebCodecs and multi-monitor support",
   "workspaces": [
-    "packages/*",
-    "apps/*"
+    "packages/*"
   ],
   "scripts": {
     "server": "node packages/server/src/index.ts",

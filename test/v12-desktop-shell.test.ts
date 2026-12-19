@@ -1190,4 +1190,62 @@ describe("v12 desktop shell: packaging schema", () => {
     assert.match(workflowYml, /platform_addon: x11_hid/);
     assert.match(workflowYml, /arch: arm64/);
   });
+
+  it("release workflow compiles real mac_capture_hid.m and win_capture_hid.c addons and aligns root workspaces", () => {
+    // Parse every binding.gyp heredoc embedded in release-desktop.yml and inspect targets.
+    const heredocs = [...workflowYml.matchAll(/cat > apps\/desktop-shell\/native-build\/binding\.gyp <<EOF\n([\s\S]*?)\n\s*EOF/g)];
+    assert.equal(heredocs.length, 3, "expected linux, macOS, and Windows binding.gyp blocks");
+
+    const targetsByName = new Map<string, Record<string, unknown>>();
+    for (const [, raw] of heredocs) {
+      const normalized = raw.replace(/\$\{SRC\}/g, "../../../packages/native-core/src");
+      const parsed = JSON.parse(normalized) as { targets: Array<Record<string, unknown>> };
+      assert.ok(Array.isArray(parsed.targets));
+      for (const t of parsed.targets) {
+        targetsByName.set(String(t.target_name), t);
+      }
+    }
+
+    const macTarget = targetsByName.get("yoyo_macos") as {
+      sources: string[];
+      xcode_settings?: { OTHER_CFLAGS?: string[] };
+      libraries?: string[];
+    };
+    assert.ok(macTarget, "yoyo_macos target present");
+    assert.ok(macTarget.sources.some((s) => s.endsWith("mac_capture_hid.m")), "yoyo_macos compiles mac_capture_hid.m");
+    assert.ok(!macTarget.sources.some((s) => s.includes("simd_core.c") || s.includes("addon.c")), "yoyo_macos must not compile decoy simd_core.c/addon.c");
+    assert.ok(macTarget.xcode_settings?.OTHER_CFLAGS?.includes("-ObjC"), "yoyo_macos passes -ObjC");
+    for (const fw of ["CoreGraphics", "CoreFoundation", "ApplicationServices", "AppKit", "CoreAudio", "AudioToolbox"]) {
+      assert.ok(
+        macTarget.libraries?.includes(`-framework ${fw}`),
+        `yoyo_macos links -framework ${fw}`,
+      );
+    }
+
+    const winTarget = targetsByName.get("yoyo_win32") as {
+      sources: string[];
+      libraries?: string[];
+      msvs_settings?: {
+        VCCLCompilerTool?: { AdditionalOptions?: string[] };
+        VCLinkerTool?: { AdditionalOptions?: string[] };
+      };
+    };
+    assert.ok(winTarget, "yoyo_win32 target present");
+    assert.ok(winTarget.sources.some((s) => s.endsWith("win_capture_hid.c")), "yoyo_win32 compiles win_capture_hid.c");
+    assert.ok(!winTarget.sources.some((s) => s.includes("simd_core.c") || s.includes("addon.c")), "yoyo_win32 must not compile decoy simd_core.c/addon.c");
+    assert.ok(winTarget.msvs_settings?.VCCLCompilerTool?.AdditionalOptions?.includes("/std:c11"), "yoyo_win32 passes /std:c11");
+    for (const lib of ["user32.lib", "gdi32.lib", "ole32.lib", "uuid.lib", "dxgi.lib", "d3d11.lib", "dwmapi.lib", "delayimp.lib"]) {
+      assert.ok(winTarget.libraries?.includes(lib), `yoyo_win32 links ${lib}`);
+    }
+    assert.ok(winTarget.msvs_settings?.VCLinkerTool?.AdditionalOptions?.includes("/DELAYLOAD:dxgi.dll"), "yoyo_win32 delay-loads dxgi.dll");
+    assert.ok(winTarget.msvs_settings?.VCLinkerTool?.AdditionalOptions?.includes("/DELAYLOAD:d3d11.dll"), "yoyo_win32 delay-loads d3d11.dll");
+
+    // Root package.json workspaces must exclude apps/* so npm ci matches package-lock.json,
+    // while release-desktop.yml still installs apps/desktop-shell separately.
+    const rootPkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { workspaces?: string[] };
+    assert.ok(Array.isArray(rootPkg.workspaces), "root package.json defines workspaces");
+    assert.ok(!rootPkg.workspaces.includes("apps/*"), "root package.json excludes apps/*");
+    assert.ok(workflowYml.includes("npm ci --ignore-scripts --workspaces=false"));
+    assert.ok(workflowYml.includes("npm install --prefix apps/desktop-shell"));
+  });
 });

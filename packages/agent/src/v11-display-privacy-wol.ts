@@ -798,6 +798,26 @@ export class LinuxXrandrBackend implements OsDisplayBackend {
     const res = await this.runCommand("xrandr", ["--query"]);
     return parseXrandrQuery(res.stdout);
   }
+
+  async restoreSnapshot(snap: TopologySnapshot, _strictness?: RestoreStrictness): Promise<void> {
+    const physical = snap.screens.filter((s) => s.type === "physical");
+    if (physical.length === 0) {
+      await this.enableAllPhysical();
+      return;
+    }
+    for (const s of physical) {
+      if (s.rect.w > 0 && s.rect.h > 0) {
+        const mode: DisplayMode = {
+          width: s.rect.w,
+          height: s.rect.h,
+          refreshHz: s.refreshHz || 60,
+        };
+        await this.runAll(buildXrandrSetModeCommands(s.id, mode, { x: s.rect.x, y: s.rect.y }));
+      } else {
+        await this.runCommand("xrandr", ["--output", s.id, "--auto"]);
+      }
+    }
+  }
 }
 /** Alias. */
 
@@ -1730,6 +1750,454 @@ export interface PrivacyBackend {
   blankPhysical?: (screen: Screen, blanked: boolean) => Promise<void> | void;
   createVirtualDisplay?: (req: CreateVirtualRequest) => Promise<Screen> | Screen;
   removeVirtualDisplay?: (id: string) => Promise<void> | void;
+  setHostMute?: (muted: boolean) => Promise<boolean> | boolean;
+  getCapabilityStatus?: () => PlatformBackendCapability;
+}
+
+export type PlatformBackendKind = "linux" | "windows" | "macos";
+
+export interface PlatformBackendCapability {
+  platform: PlatformBackendKind;
+  backend: string;
+  available: boolean;
+  dryRun: boolean;
+  degraded: boolean;
+  reason: string | null;
+}
+
+export interface Win32NativePrivacyLike {
+  setPrivacyCurtain(enabled: boolean): boolean;
+  setHostMute(muted: boolean): boolean;
+}
+
+export interface Win32NativeModuleLike {
+  NativeWin32Privacy: new () => Win32NativePrivacyLike;
+  setDisplayMode(deviceName: string, width: number, height: number, refreshHz?: number): boolean;
+  restoreDisplayModes(): boolean;
+}
+
+export interface MacOsNativePrivacyLike {
+  setPrivacyCurtain(enabled: boolean): boolean;
+  close?(): boolean;
+}
+
+export interface MacOsNativeModuleLike {
+  NativeMacOsPrivacy: new () => MacOsNativePrivacyLike;
+  setMacOsHostMute(muted: boolean): { ok?: boolean; muted?: boolean } | boolean;
+  setMacOsDisplayMode(displayId: number, width: number, height: number, refreshHz?: number): { ok?: boolean } | boolean;
+  restoreMacOsDisplayModes(): { restored: number };
+}
+
+export function detectDisplayPlatform(platform: string = process.platform): PlatformBackendKind {
+  if (platform === "win32" || platform === "windows") return "windows";
+  if (platform === "darwin" || platform === "macos") return "macos";
+  return "linux";
+}
+
+function parseMacDisplayId(screenId: string): number {
+  const exact = /^\d+$/.exec(screenId.trim());
+  if (exact) return Number(exact[0]);
+  const suffix = /(\d+)$/.exec(screenId.trim());
+  return suffix ? Number(suffix[1]) : 0;
+}
+
+async function defaultWin32Loader(): Promise<Win32NativeModuleLike> {
+  return (await import("../../native-core/win32.ts")) as unknown as Win32NativeModuleLike;
+}
+
+async function defaultMacOsLoader(): Promise<MacOsNativeModuleLike> {
+  return (await import("../../native-core/macos.ts")) as unknown as MacOsNativeModuleLike;
+}
+
+export interface PlatformDisplayBackendOptions {
+  platform?: PlatformBackendKind | NodeJS.Platform;
+  dryRun?: boolean;
+  runner?: CommandRunner;
+  output?: string;
+  win32Loader?: () => Promise<Win32NativeModuleLike> | Win32NativeModuleLike;
+  macosLoader?: () => Promise<MacOsNativeModuleLike> | MacOsNativeModuleLike;
+}
+
+export class Win32DisplayBackend implements OsDisplayBackend {
+  readonly dryRun: boolean;
+  private readonly loader: () => Promise<Win32NativeModuleLike> | Win32NativeModuleLike;
+  private mod: Win32NativeModuleLike | null = null;
+  private loadError: string | null = null;
+  readonly operations: Array<{ op: string; args: unknown[]; dryRun: boolean }> = [];
+
+  constructor(opts: { dryRun?: boolean; win32Loader?: () => Promise<Win32NativeModuleLike> | Win32NativeModuleLike } = {}) {
+    this.dryRun = opts.dryRun ?? true;
+    this.loader = opts.win32Loader ?? defaultWin32Loader;
+  }
+
+  private async getModule(): Promise<Win32NativeModuleLike | null> {
+    if (this.mod) return this.mod;
+    if (this.loadError) return null;
+    try {
+      this.mod = await this.loader();
+      return this.mod;
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+      return null;
+    }
+  }
+
+  getCapabilityStatus(): PlatformBackendCapability {
+    return {
+      platform: "windows",
+      backend: "win32-native-display",
+      available: !this.loadError,
+      dryRun: this.dryRun,
+      degraded: Boolean(this.loadError),
+      reason: this.loadError,
+    };
+  }
+
+  async applyMode(screen: Screen, mode: DisplayMode): Promise<void> {
+    this.operations.push({ op: "setDisplayMode", args: [screen.id, mode.width, mode.height, mode.refreshHz], dryRun: this.dryRun });
+    if (this.dryRun) return;
+    const mod = await this.getModule();
+    if (!mod) return;
+    try {
+      mod.setDisplayMode(screen.id, mode.width, mode.height, mode.refreshHz);
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async setResolution(screen: Screen, mode: DisplayMode): Promise<void> {
+    await this.applyMode(screen, mode);
+  }
+
+  async restoreSnapshot(_snap: TopologySnapshot, _strictness?: RestoreStrictness): Promise<void> {
+    this.operations.push({ op: "restoreDisplayModes", args: [], dryRun: this.dryRun });
+    if (this.dryRun) return;
+    const mod = await this.getModule();
+    if (!mod) return;
+    try {
+      mod.restoreDisplayModes();
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async enableAllPhysical(_screens?: Screen[]): Promise<void> {
+    this.operations.push({ op: "restoreDisplayModes", args: [], dryRun: this.dryRun });
+    if (this.dryRun) return;
+    const mod = await this.getModule();
+    if (!mod) return;
+    try {
+      mod.restoreDisplayModes();
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+}
+
+export class MacOsDisplayBackend implements OsDisplayBackend {
+  readonly dryRun: boolean;
+  private readonly loader: () => Promise<MacOsNativeModuleLike> | MacOsNativeModuleLike;
+  private mod: MacOsNativeModuleLike | null = null;
+  private loadError: string | null = null;
+  readonly operations: Array<{ op: string; args: unknown[]; dryRun: boolean }> = [];
+
+  constructor(opts: { dryRun?: boolean; macosLoader?: () => Promise<MacOsNativeModuleLike> | MacOsNativeModuleLike } = {}) {
+    this.dryRun = opts.dryRun ?? true;
+    this.loader = opts.macosLoader ?? defaultMacOsLoader;
+  }
+
+  private async getModule(): Promise<MacOsNativeModuleLike | null> {
+    if (this.mod) return this.mod;
+    if (this.loadError) return null;
+    try {
+      this.mod = await this.loader();
+      return this.mod;
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+      return null;
+    }
+  }
+
+  getCapabilityStatus(): PlatformBackendCapability {
+    return {
+      platform: "macos",
+      backend: "macos-native-display",
+      available: !this.loadError,
+      dryRun: this.dryRun,
+      degraded: Boolean(this.loadError),
+      reason: this.loadError,
+    };
+  }
+
+  async applyMode(screen: Screen, mode: DisplayMode): Promise<void> {
+    const displayId = parseMacDisplayId(screen.id);
+    this.operations.push({ op: "setMacOsDisplayMode", args: [displayId, mode.width, mode.height, mode.refreshHz], dryRun: this.dryRun });
+    if (this.dryRun) return;
+    const mod = await this.getModule();
+    if (!mod) return;
+    try {
+      mod.setMacOsDisplayMode(displayId, mode.width, mode.height, mode.refreshHz);
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async setResolution(screen: Screen, mode: DisplayMode): Promise<void> {
+    await this.applyMode(screen, mode);
+  }
+
+  async restoreSnapshot(_snap: TopologySnapshot, _strictness?: RestoreStrictness): Promise<void> {
+    this.operations.push({ op: "restoreMacOsDisplayModes", args: [], dryRun: this.dryRun });
+    if (this.dryRun) return;
+    const mod = await this.getModule();
+    if (!mod) return;
+    try {
+      mod.restoreMacOsDisplayModes();
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async enableAllPhysical(_screens?: Screen[]): Promise<void> {
+    this.operations.push({ op: "restoreMacOsDisplayModes", args: [], dryRun: this.dryRun });
+    if (this.dryRun) return;
+    const mod = await this.getModule();
+    if (!mod) return;
+    try {
+      mod.restoreMacOsDisplayModes();
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+}
+
+export function createPlatformDisplayBackend(
+  opts: PlatformDisplayBackendOptions = {},
+): OsDisplayBackend & { getCapabilityStatus?: () => PlatformBackendCapability } {
+  const platform = detectDisplayPlatform(opts.platform);
+  const dryRun = opts.dryRun ?? true;
+  if (platform === "windows") {
+    return new Win32DisplayBackend({ dryRun, win32Loader: opts.win32Loader });
+  }
+  if (platform === "macos") {
+    return new MacOsDisplayBackend({ dryRun, macosLoader: opts.macosLoader });
+  }
+  return new LinuxXrandrBackend({ dryRun, runner: opts.runner, output: opts.output });
+}
+
+export interface PlatformPrivacyBackendOptions {
+  platform?: PlatformBackendKind | NodeJS.Platform;
+  dryRun?: boolean;
+  runner?: CommandRunner;
+  displayBackend?: OsDisplayBackend;
+  win32Loader?: () => Promise<Win32NativeModuleLike> | Win32NativeModuleLike;
+  macosLoader?: () => Promise<MacOsNativeModuleLike> | MacOsNativeModuleLike;
+}
+
+/**
+ * Cross-platform `PrivacyBackend` adapter:
+ * - Windows: delegates to `NativeWin32Privacy` (`WDA_EXCLUDEFROMCAPTURE` curtain + WASAPI mute)
+ * - macOS: delegates to `NativeMacOsPrivacy` (capture-excluded curtain) + `setMacOsHostMute`
+ * - Linux: uses argv-only `xrandr` brightness/CRTC and `xset dpms` controls
+ *
+ * Never throws if a native addon fails to load — degrades cleanly and reports
+ * exact capability status via `getCapabilityStatus()` so remote sessions are
+ * never blocked.
+ */
+export class PlatformPrivacyBackend implements PrivacyBackend {
+  readonly platform: PlatformBackendKind;
+  readonly dryRun: boolean;
+  readonly commands: RecordedCommand[] = [];
+
+  private readonly runnerFn?: CommandRunner;
+  private readonly xrandr?: LinuxXrandrBackend;
+  private readonly win32Loader: () => Promise<Win32NativeModuleLike> | Win32NativeModuleLike;
+  private readonly macosLoader: () => Promise<MacOsNativeModuleLike> | MacOsNativeModuleLike;
+
+  private win32Instance: Win32NativePrivacyLike | null = null;
+  private macosModule: MacOsNativeModuleLike | null = null;
+  private macosInstance: MacOsNativePrivacyLike | null = null;
+  private nativeCurtainActive = false;
+  private loadError: string | null = null;
+
+  constructor(opts: PlatformPrivacyBackendOptions = {}) {
+    this.platform = detectDisplayPlatform(opts.platform);
+    this.dryRun = opts.dryRun ?? true;
+    this.runnerFn = opts.runner;
+    this.xrandr =
+      opts.displayBackend instanceof LinuxXrandrBackend
+        ? opts.displayBackend
+        : this.platform === "linux"
+          ? new LinuxXrandrBackend({ dryRun: this.dryRun, runner: opts.runner })
+          : undefined;
+    this.win32Loader = opts.win32Loader ?? defaultWin32Loader;
+    this.macosLoader = opts.macosLoader ?? defaultMacOsLoader;
+  }
+
+  getCapabilityStatus(): PlatformBackendCapability {
+    const backend =
+      this.platform === "windows"
+        ? "win32-native-privacy"
+        : this.platform === "macos"
+          ? "macos-native-privacy"
+          : "linux-xrandr-dpms";
+    return {
+      platform: this.platform,
+      backend,
+      available: !this.loadError,
+      dryRun: this.dryRun,
+      degraded: Boolean(this.loadError),
+      reason: this.loadError,
+    };
+  }
+
+  private async ensureWin32(): Promise<Win32NativePrivacyLike | null> {
+    if (this.win32Instance) return this.win32Instance;
+    if (this.loadError) return null;
+    try {
+      const mod = await this.win32Loader();
+      this.win32Instance = new mod.NativeWin32Privacy();
+      return this.win32Instance;
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+      return null;
+    }
+  }
+
+  private async ensureMacOs(): Promise<{ mod: MacOsNativeModuleLike; privacy: MacOsNativePrivacyLike } | null> {
+    if (this.macosModule && this.macosInstance) {
+      return { mod: this.macosModule, privacy: this.macosInstance };
+    }
+    if (this.loadError) return null;
+    try {
+      const mod = await this.macosLoader();
+      const privacy = new mod.NativeMacOsPrivacy();
+      this.macosModule = mod;
+      this.macosInstance = privacy;
+      return { mod, privacy };
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+      return null;
+    }
+  }
+
+  private async runLinuxCommand(command: string, args: string[]): Promise<void> {
+    this.commands.push({ command, args: [...args], dryRun: this.dryRun });
+    if (this.dryRun && !this.runnerFn) return;
+    if (this.xrandr) {
+      await this.xrandr.runCommand(command, args);
+      return;
+    }
+    const run = this.runnerFn ?? execFileRunner;
+    await run(command, [...args]);
+  }
+
+  async showOverlay(screen: Screen): Promise<void> {
+    if (this.platform === "windows") {
+      if (this.dryRun || this.nativeCurtainActive) return;
+      const w = await this.ensureWin32();
+      if (!w) return;
+      try {
+        const ok = w.setPrivacyCurtain(true);
+        if (ok) this.nativeCurtainActive = true;
+        else this.loadError = "win32_setPrivacyCurtain_returned_false";
+      } catch (err) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+      }
+      return;
+    }
+    if (this.platform === "macos") {
+      if (this.dryRun || this.nativeCurtainActive) return;
+      const m = await this.ensureMacOs();
+      if (!m) return;
+      try {
+        const ok = m.privacy.setPrivacyCurtain(true);
+        if (ok) this.nativeCurtainActive = true;
+        else this.loadError = "macos_setPrivacyCurtain_returned_false";
+      } catch (err) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+      }
+      return;
+    }
+    // Linux: zero gamma brightness on the physical output so the local panel
+    // appears black while X11 framebuffer capture continues to see the desktop.
+    await this.runLinuxCommand("xrandr", ["--output", screen.id, "--brightness", "0"]);
+  }
+
+  async hideOverlay(screen: Screen): Promise<void> {
+    if (this.platform === "windows") {
+      if (this.dryRun) return;
+      const w = await this.ensureWin32();
+      if (!w) return;
+      try {
+        w.setPrivacyCurtain(false);
+        this.nativeCurtainActive = false;
+      } catch (err) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+      }
+      return;
+    }
+    if (this.platform === "macos") {
+      if (this.dryRun) return;
+      const m = await this.ensureMacOs();
+      if (!m) return;
+      try {
+        m.privacy.setPrivacyCurtain(false);
+        this.nativeCurtainActive = false;
+      } catch (err) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+      }
+      return;
+    }
+    await this.runLinuxCommand("xrandr", ["--output", screen.id, "--brightness", "1"]);
+  }
+
+  async blankPhysical(screen: Screen, blanked: boolean): Promise<void> {
+    if (this.platform === "windows") {
+      if (blanked) await this.showOverlay(screen);
+      else await this.hideOverlay(screen);
+      return;
+    }
+    if (this.platform === "macos") {
+      if (blanked) await this.showOverlay(screen);
+      else await this.hideOverlay(screen);
+      return;
+    }
+    await this.runLinuxCommand("xrandr", ["--output", screen.id, blanked ? "--off" : "--auto"]);
+    await this.runLinuxCommand("xset", ["dpms", "force", blanked ? "off" : "on"]);
+  }
+
+  async setHostMute(muted: boolean): Promise<boolean> {
+    if (this.dryRun) return true;
+    if (this.platform === "windows") {
+      const w = await this.ensureWin32();
+      if (!w) return false;
+      try {
+        return Boolean(w.setHostMute(muted));
+      } catch (err) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+        return false;
+      }
+    }
+    if (this.platform === "macos") {
+      const m = await this.ensureMacOs();
+      if (!m) return false;
+      try {
+        const res = m.mod.setMacOsHostMute(muted);
+        return typeof res === "boolean" ? res : res?.ok !== false;
+      } catch (err) {
+        this.loadError = err instanceof Error ? err.message : String(err);
+        return false;
+      }
+    }
+    return false;
+  }
+}
+
+export function createPlatformPrivacyBackend(
+  opts: PlatformPrivacyBackendOptions = {},
+): PlatformPrivacyBackend {
+  return new PlatformPrivacyBackend(opts);
 }
 
 export interface PrivacyEnterOptions {

@@ -63,7 +63,8 @@ import { QosEngine } from "./qos.ts";
 import { SessionRecorder } from "./recorder.ts";
 import { renderPrivacyCurtain } from "./privacy-renderer.ts";
 import { VirtualDisplayManager } from "./virtual-display.ts";
-import { PlatformOsController } from "./platform-os.ts";
+import { PlatformOsController, createArgvCommandRunner, isOsExecEnabled } from "./platform-os.ts";
+import { HealthdClient, createGracefulShutdownCoordinator, defaultHealthdStateFile } from "./healthd.ts";
 import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
 import {
   buildControlledAbilityMap,
@@ -280,6 +281,9 @@ import {
   WakeOnLanSender,
   PowerActionController,
   LinuxXrandrBackend,
+  createPlatformDisplayBackend,
+  createPlatformPrivacyBackend,
+  type PlatformPrivacyBackend,
   type PrivacyType,
 } from "./v11-display-privacy-wol.ts";
 import {
@@ -1267,6 +1271,7 @@ interface V11SessionEngines {
   qosTracker: FiveStageQosTracker;
   topology: DisplayTopologyManager;
   privacy: PrivacyCurtainController;
+  privacyBackend: PlatformPrivacyBackend;
   healthd: HealthdWatchdog;
   wol: WakeOnLanSender;
   power: PowerActionController;
@@ -1302,8 +1307,17 @@ interface V11SessionEngines {
 }
 
 let v11: V11SessionEngines | null = null;
+let v11TeardownInFlight: Promise<void> | null = null;
 /** Live-power gate: power actions stay dry-run unless explicitly enabled. */
 const V11_ALLOW_LIVE_POWER = process.env.YOYO_ALLOW_LIVE_POWER === "1";
+
+const healthdClient = new HealthdClient({
+  baseUrl: process.env.YOYO_HEALTHD_URL,
+  secret: process.env.YOYO_HEALTHD_SECRET,
+  stateFile:
+    process.env.YOYO_HEALTHD_STATE_FILE ||
+    (isOsExecEnabled() || process.env.YOYO_HEALTHD_URL ? defaultHealthdStateFile() : undefined),
+});
 
 function v11RoomIdOf(msg: Record<string, unknown>): string {
   return roomIdOf(msg, session?.id ?? v11?.roomId ?? "default");
@@ -1332,6 +1346,12 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
   if (v11) v11TeardownSessionEngines("replaced");
   try {
     const displays = listDisplays();
+    const osExecEnabled = isOsExecEnabled();
+    const displayBackend = createPlatformDisplayBackend({ dryRun: !osExecEnabled });
+    const privacyBackend = createPlatformPrivacyBackend({
+      dryRun: !osExecEnabled,
+      displayBackend,
+    });
     const topology = new DisplayTopologyManager({
       screens: displays.map((d, i) => ({
         id: String(d.name ?? `screen-${i}`),
@@ -1342,17 +1362,24 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
         primary: d.primary,
         type: "physical" as const,
       })),
-      // Dry-run xrandr backend: commands are recorded, never spawned.
-      backend: new LinuxXrandrBackend({ dryRun: true }),
+      backend: displayBackend,
     });
     topology.savePreConnectSnapshot();
-    const privacy = new PrivacyCurtainController({ topology });
+    const privacy = new PrivacyCurtainController({ topology, backend: privacyBackend });
     const healthd = new HealthdWatchdog({
       privacyController: privacy,
       topologyManager: topology,
       onTeardown: () => {
         log("[v11-healthd] watchdog teardown: restoring privacy/display state");
       },
+    });
+    void healthdClient.persistAndReport({
+      roomId,
+      source: "lifecycle",
+      privacyActive: false,
+      privacyMode: "off",
+      hostMuted: osController.hostMutedBySession,
+      preConnectSnapshot: topology.getSnapshot(),
     });
     const macro = new MacroComboEngine({
       onEvent: (ev) => v11ApplyMacroEvent(ev),
@@ -1381,6 +1408,7 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       qosTracker: new FiveStageQosTracker(),
       topology,
       privacy,
+      privacyBackend,
       healthd,
       wol: new WakeOnLanSender({ dryRun: !V11_ALLOW_LIVE_POWER }),
       power: new PowerActionController({ dryRun: !V11_ALLOW_LIVE_POWER }),
@@ -1556,6 +1584,14 @@ function v11SendQosStats(eng: V11SessionEngines): void {
     };
     send(msg);
     eng.healthd.heartbeat("streamer", session.framesSent, session.seq);
+    if (healthdClient.baseUrl) {
+      void healthdClient.persistAndReport({
+        roomId: eng.roomId,
+        source: "streamer",
+        tick: session.framesSent,
+        frameSeq: session.seq,
+      });
+    }
     eng.lastQosAtMs = now;
   } catch {
     /* QoS telemetry must never break the session */
@@ -1585,9 +1621,9 @@ function v11StopQosTimer(eng: V11SessionEngines | null): void {
  * and close parallel transfers — so zero handles/state leak into the next
  * session. All steps are best-effort and never throw.
  */
-function v11TeardownSessionEngines(reason: string): void {
+function v11TeardownSessionEngines(reason: string): Promise<void> {
   const eng = v11;
-  if (!eng) return;
+  if (!eng) return v11TeardownInFlight ?? Promise.resolve();
   v11 = null;
   v11StopQosTimer(eng);
   try {
@@ -1605,7 +1641,7 @@ function v11TeardownSessionEngines(reason: string): void {
   } catch {
     /* touch release is best-effort */
   }
-  void (async () => {
+  const teardownPromise = (async () => {
     try {
       await eng.privacy.exit();
     } catch {
@@ -1616,7 +1652,24 @@ function v11TeardownSessionEngines(reason: string): void {
     } catch {
       /* topology restore is best-effort */
     }
-  })();
+    try {
+      await healthdClient.persistAndReport({
+        roomId: null,
+        source: "lifecycle",
+        privacyActive: false,
+        privacyMode: "off",
+        hostMuted: false,
+        preConnectSnapshot: null,
+      });
+    } catch {
+      /* healthd state clear is best-effort */
+    }
+  })().finally(() => {
+    if (v11TeardownInFlight === teardownPromise) {
+      v11TeardownInFlight = null;
+    }
+  });
+  v11TeardownInFlight = teardownPromise;
   try {
     eng.audioRouting.handleDisconnect();
   } catch {
@@ -1627,6 +1680,7 @@ function v11TeardownSessionEngines(reason: string): void {
   } catch {
     /* transfer close is best-effort */
   }
+  return teardownPromise;
 }
 
 function v10LiveCodecOf(codec: string | null | undefined): LiveCodec | null {
@@ -3256,6 +3310,18 @@ function v11HandlePrivacyCurtainSet(msg: Record<string, unknown>): void {
   const mode: PrivacyType = modeRaw === "normal" || modeRaw === "enhanced" ? modeRaw : "off";
   void (async () => {
     try {
+      // Persist active curtain + pre-connect snapshot before entering privacy
+      // mode so out-of-process yoyo-healthd can recover on SIGKILL.
+      if (mode !== "off") {
+        await healthdClient.persistAndReport({
+          roomId: eng.roomId,
+          source: "lifecycle",
+          privacyActive: true,
+          privacyMode: mode,
+          hostMuted: osController.hostMutedBySession,
+          preConnectSnapshot: eng.topology.getSnapshot() ?? eng.topology.savePreConnectSnapshot(),
+        });
+      }
       // v13: 'enhanced' needs a present virtual-display driver; without
       // one, degrade to 'normal' and report it on the wire.
       if (mode === "enhanced") {
@@ -3266,19 +3332,36 @@ function v11HandlePrivacyCurtainSet(msg: Record<string, unknown>): void {
         } catch (err) {
           log(`[v11-privacy] enter(${resolved.effective}) failed: ${err instanceof Error ? err.message : String(err)}`);
         }
+        const cap = eng.privacyBackend.getCapabilityStatus();
         if (resolved.fallback) {
           log(`[v13-driver] privacy 'enhanced' unavailable (${pres.detail}); degraded to 'normal'`);
           v11SendPrivacyState(eng, false, { degraded: true, reason: resolved.reason });
+        } else if (cap.degraded) {
+          v11SendPrivacyState(eng, false, { degraded: true, reason: cap.reason ?? "privacy_backend_degraded" });
         } else {
           v11SendPrivacyState(eng);
         }
         return;
       }
       await eng.privacy.enter(mode);
+      if (mode === "off") {
+        await healthdClient.persistAndReport({
+          roomId: eng.roomId,
+          source: "lifecycle",
+          privacyActive: false,
+          privacyMode: "off",
+          hostMuted: osController.hostMutedBySession,
+        });
+      }
     } catch (err) {
       log(`[v11-privacy] enter(${mode}) failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    v11SendPrivacyState(eng);
+    const cap = eng.privacyBackend.getCapabilityStatus();
+    if (cap.degraded) {
+      v11SendPrivacyState(eng, false, { degraded: true, reason: cap.reason ?? "privacy_backend_degraded" });
+    } else {
+      v11SendPrivacyState(eng);
+    }
   })();
 }
 
@@ -4615,7 +4698,10 @@ function handleV8PluginCommand(msg: Record<string, unknown>): void {
 
 // v6 UU parity engines: SuperScreen virtual display, privacy curtain, cross-platform OS controller
 const virtualDisplay = new VirtualDisplayManager({ hasDisplayServer: Boolean(hostCapabilities.displayServer) });
-const osController = new PlatformOsController({ dryRun: !process.env.YOYO_OS_EXEC });
+const osController = new PlatformOsController({
+  dryRun: !isOsExecEnabled(),
+  runner: createArgvCommandRunner(),
+});
 let privacyConfig = { enabled: false, text: "已开启隐私屏，正在远控中", muteHostAudio: false };
 let lastPrivacyCurtain: Uint8Array | null = null;
 let scheduledPowerTimer: NodeJS.Timeout | null = null;
@@ -5697,10 +5783,25 @@ function handleMessage(msg: Record<string, unknown>) {
           height: Math.min(capture.height, 360),
           title: privacyConfig.text,
         });
-        if (privacyConfig.muteHostAudio) osController.setHostMuted(true);
+        void healthdClient.persistAndReport({
+          roomId: session.id,
+          source: "lifecycle",
+          privacyActive: true,
+          privacyMode: "normal",
+          hostMuted: privacyConfig.muteHostAudio || osController.hostMutedBySession,
+          preConnectSnapshot: v11?.topology.getSnapshot() ?? null,
+        });
+        if (privacyConfig.muteHostAudio) void osController.setHostMuted(true);
       } else {
         lastPrivacyCurtain = null;
-        osController.restoreHostAudio();
+        void osController.restoreHostAudio();
+        void healthdClient.persistAndReport({
+          roomId: session.id,
+          source: "lifecycle",
+          privacyActive: false,
+          privacyMode: "off",
+          hostMuted: false,
+        });
       }
       encoder.forceKeyframe();
       send({
@@ -6932,7 +7033,10 @@ setInterval(() => {
   });
 }, 2000).unref();
 
-function shutdownAgent(): void {
+let shutdownPromise: Promise<void> | null = null;
+
+function shutdownAgent(): Promise<void> {
+  if (shutdownPromise) return shutdownPromise;
   shuttingDown = true;
   if (reconnectTimer) clearTimeout(reconnectTimer);
   releaseAllHeldInput("shutdown");
@@ -6941,8 +7045,9 @@ function shutdownAgent(): void {
   // (stopSession above already stops it when a session exists; idempotent).
   v12StopLiveAudio();
   v12SelectedWindowId = null;
-  // v11: stop the QoS timer even if no session was active (idempotent).
-  v11TeardownSessionEngines("shutdown");
+  // v11: await privacy exit + display topology restore (idempotent even if
+  // stopSession already started teardown above).
+  const v11Done = v11TeardownSessionEngines("shutdown");
   ptyMux.closeAll();
   try {
     ptyMuxV2.closeAll();
@@ -6991,14 +7096,32 @@ function shutdownAgent(): void {
     /* capture teardown is best-effort */
   }
   if (ws) ws.close();
+
+  shutdownPromise = (async () => {
+    try {
+      await v11Done;
+    } catch {
+      /* v11 async teardown is best-effort */
+    }
+    try {
+      await osController.restoreHostAudio();
+    } catch {
+      /* audio restore is best-effort */
+    }
+  })();
+  return shutdownPromise;
 }
 
+const signalShutdown = createGracefulShutdownCoordinator({
+  teardown: async (signal) => {
+    if (signal === "SIGINT") console.log("\n[agent] shutting down");
+    await shutdownAgent();
+  },
+});
+
 process.on("SIGINT", () => {
-  console.log("\n[agent] shutting down");
-  shutdownAgent();
-  process.exit(0);
+  void signalShutdown.handleSignal("SIGINT");
 });
 process.on("SIGTERM", () => {
-  shutdownAgent();
-  process.exit(0);
+  void signalShutdown.handleSignal("SIGTERM");
 });

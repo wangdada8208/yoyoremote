@@ -117,8 +117,30 @@ export interface EnrollResult {
   period: number;
 }
 
+export interface PersistedTotpRecoveryEntry {
+  hash: string;
+  used: boolean;
+  createdAt: number;
+}
+
+export interface PersistedTotpRecord {
+  userId: string;
+  secret: string;
+  account: string;
+  issuer: string;
+  digits: number;
+  period: number;
+  algorithm: TotpAlgorithm;
+  window?: number;
+  recoveryHashes: PersistedTotpRecoveryEntry[];
+  lastUsedStep: number;
+  createdAt: number;
+}
+
 interface TotpUserRecord {
   secret: string;
+  account: string;
+  issuer: string;
   algorithm: TotpAlgorithm;
   digits: number;
   period: number;
@@ -127,6 +149,7 @@ interface TotpUserRecord {
   lastCounter: number;
   /** sha256(normalized recovery code) hex -> usage state. */
   recovery: Map<string, { used: boolean; createdAt: number }>;
+  createdAt: number;
 }
 
 const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -283,14 +306,19 @@ export class TotpEngine {
   enroll(userId: string, options: TotpOptions & { account?: string; secret?: string; recoveryCount?: number } = {}): EnrollResult {
     const algorithm = options.algorithm ?? this.algorithm;
     const secret = options.secret ?? this.generateSecret(algorithm, options.secretBytes);
+    const account = options.account ?? userId;
+    const issuer = options.issuer ?? this.issuer;
     const record: TotpUserRecord = {
       secret,
+      account,
+      issuer,
       algorithm,
       digits: options.digits ?? this.digits,
       period: options.period ?? this.period,
       window: options.window ?? this.window,
       lastCounter: -1,
       recovery: new Map(),
+      createdAt: Date.now(),
     };
     this.users.set(userId, record);
     const recoveryCodes = this.generateRecoveryCodes(userId, options.recoveryCount ?? 8);
@@ -299,8 +327,8 @@ export class TotpEngine {
       secret,
       otpauthUri: this.otpauthUri({
         secret,
-        account: options.account ?? userId,
-        issuer: options.issuer ?? this.issuer,
+        account,
+        issuer,
         algorithm,
         digits: record.digits,
         period: record.period,
@@ -313,15 +341,18 @@ export class TotpEngine {
   }
 
   /** Import a known secret for a user (migration / deterministic tests). */
-  setSecret(userId: string, secretBase32: string, options: TotpOptions = {}): void {
+  setSecret(userId: string, secretBase32: string, options: TotpOptions & { account?: string } = {}): void {
     this.users.set(userId, {
       secret: secretBase32,
+      account: options.account ?? userId,
+      issuer: options.issuer ?? this.issuer,
       algorithm: options.algorithm ?? this.algorithm,
       digits: options.digits ?? this.digits,
       period: options.period ?? this.period,
       window: options.window ?? this.window,
       lastCounter: -1,
       recovery: new Map(),
+      createdAt: Date.now(),
     });
   }
 
@@ -403,6 +434,94 @@ export class TotpEngine {
     let n = 0;
     for (const e of record.recovery.values()) if (!e.used) n++;
     return n;
+  }
+
+  /** Export all enrolled user TOTP records for durable persistence. */
+  exportRecords(): PersistedTotpRecord[] {
+    const out: PersistedTotpRecord[] = [];
+    for (const [userId, rec] of this.users.entries()) {
+      const recoveryHashes: PersistedTotpRecoveryEntry[] = [];
+      for (const [hash, entry] of rec.recovery.entries()) {
+        recoveryHashes.push({
+          hash,
+          used: entry.used,
+          createdAt: entry.createdAt,
+        });
+      }
+      out.push({
+        userId,
+        secret: rec.secret,
+        account: rec.account,
+        issuer: rec.issuer,
+        digits: rec.digits,
+        period: rec.period,
+        algorithm: rec.algorithm,
+        window: rec.window,
+        recoveryHashes,
+        lastUsedStep: rec.lastCounter,
+        createdAt: rec.createdAt,
+      });
+    }
+    return out;
+  }
+
+  /** Replace all enrolled user TOTP records from persisted state. */
+  importRecords(records: PersistedTotpRecord[]): void {
+    this.users.clear();
+    if (!Array.isArray(records)) return;
+    for (const rec of records) {
+      if (!rec || typeof rec !== "object") continue;
+      if (typeof rec.userId !== "string" || !rec.userId || typeof rec.secret !== "string" || !rec.secret) continue;
+      const algorithm: TotpAlgorithm =
+        rec.algorithm === "sha1" || rec.algorithm === "sha256" || rec.algorithm === "sha512"
+          ? rec.algorithm
+          : this.algorithm;
+      const digits =
+        typeof rec.digits === "number" && Number.isInteger(rec.digits) && rec.digits >= 4 && rec.digits <= 10
+          ? rec.digits
+          : this.digits;
+      const period =
+        typeof rec.period === "number" && Number.isFinite(rec.period) && rec.period > 0
+          ? rec.period
+          : this.period;
+      const window =
+        typeof rec.window === "number" && Number.isInteger(rec.window) && rec.window >= 0
+          ? rec.window
+          : this.window;
+      const lastCounter =
+        typeof rec.lastUsedStep === "number" && Number.isFinite(rec.lastUsedStep)
+          ? Math.floor(rec.lastUsedStep)
+          : -1;
+      const createdAt =
+        typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)
+          ? rec.createdAt
+          : Date.now();
+      const recovery = new Map<string, { used: boolean; createdAt: number }>();
+      if (Array.isArray(rec.recoveryHashes)) {
+        for (const item of rec.recoveryHashes as Array<PersistedTotpRecoveryEntry | string>) {
+          if (typeof item === "string" && item) {
+            recovery.set(item, { used: false, createdAt });
+          } else if (item && typeof item === "object" && typeof item.hash === "string" && item.hash) {
+            recovery.set(item.hash, {
+              used: item.used === true,
+              createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : createdAt,
+            });
+          }
+        }
+      }
+      this.users.set(rec.userId, {
+        secret: rec.secret,
+        account: typeof rec.account === "string" && rec.account ? rec.account : rec.userId,
+        issuer: typeof rec.issuer === "string" && rec.issuer ? rec.issuer : this.issuer,
+        algorithm,
+        digits,
+        period,
+        window,
+        lastCounter,
+        recovery,
+        createdAt,
+      });
+    }
   }
 }
 
@@ -846,11 +965,18 @@ export function resolveClientIp(
   return normalizeIp(entries[0]);
 }
 
+export interface PersistedCidrPolicy {
+  allowlist: string[];
+  denylist: string[];
+  trustedProxies: string[];
+  defaultAllow: boolean;
+}
+
 export class CidrAllowlistEngine {
   private allowlist: ParsedCidr[];
   private denylist: ParsedCidr[];
   private trustedProxies: string[];
-  private readonly defaultAllow: boolean;
+  private defaultAllow: boolean;
 
   constructor(options: CidrEngineOptions = {}) {
     this.allowlist = (options.allowlist ?? []).map(parseCidr);
@@ -884,6 +1010,37 @@ export class CidrAllowlistEngine {
 
   getTrustedProxies(): string[] {
     return [...this.trustedProxies];
+  }
+
+  /** Export the current CIDR policy for durable persistence. */
+  exportPolicy(): PersistedCidrPolicy {
+    return {
+      allowlist: this.getAllowlist(),
+      denylist: this.getDenylist(),
+      trustedProxies: this.getTrustedProxies(),
+      defaultAllow: this.defaultAllow,
+    };
+  }
+
+  /** Replace the current CIDR policy from persisted state (validates before mutating). */
+  importPolicy(policy: Partial<PersistedCidrPolicy>): void {
+    if (!policy || typeof policy !== "object") return;
+    const nextAllow = Array.isArray(policy.allowlist)
+      ? policy.allowlist.filter((c): c is string => typeof c === "string").map(parseCidr)
+      : this.allowlist;
+    const nextDeny = Array.isArray(policy.denylist)
+      ? policy.denylist.filter((c): c is string => typeof c === "string").map(parseCidr)
+      : this.denylist;
+    const nextProxies = Array.isArray(policy.trustedProxies)
+      ? policy.trustedProxies.filter((c): c is string => typeof c === "string")
+      : this.trustedProxies;
+    for (const p of nextProxies) parseCidr(p);
+    this.allowlist = nextAllow;
+    this.denylist = nextDeny;
+    this.trustedProxies = [...nextProxies];
+    if (typeof policy.defaultAllow === "boolean") {
+      this.defaultAllow = policy.defaultAllow;
+    }
   }
 
   private matchIn(ipText: string, list: ParsedCidr[]): string | null {
@@ -1567,6 +1724,11 @@ export class WatermarkPolicyEngine {
 // 7. ZeroTrustEngine — facade for server/index.ts & hub.ts wiring
 // ---------------------------------------------------------------------------
 
+export interface PersistedZeroTrustState {
+  totp: PersistedTotpRecord[];
+  cidr: PersistedCidrPolicy;
+}
+
 export interface ZeroTrustOptions {
   serverId?: string;
   totp?: TotpOptions;
@@ -1651,5 +1813,24 @@ export class ZeroTrustEngine {
   /** Build the watermark config to send at room start. */
   watermarkConfig(roomId: string, ctx: WatermarkContext = {}, policy: WatermarkPolicy = {}): SecurityWatermarkConfigMsg {
     return this.watermark.buildConfig(roomId, ctx, policy);
+  }
+
+  /** Export durable Zero-Trust state (TOTP enrollments + CIDR policy). */
+  exportState(): PersistedZeroTrustState {
+    return {
+      totp: this.totp.exportRecords(),
+      cidr: this.cidr.exportPolicy(),
+    };
+  }
+
+  /** Hydrate durable Zero-Trust state (TOTP enrollments + CIDR policy). */
+  importState(state: Partial<PersistedZeroTrustState> | null | undefined): void {
+    if (!state || typeof state !== "object") return;
+    if (Array.isArray(state.totp)) {
+      this.totp.importRecords(state.totp);
+    }
+    if (state.cidr && typeof state.cidr === "object") {
+      this.cidr.importPolicy(state.cidr);
+    }
   }
 }

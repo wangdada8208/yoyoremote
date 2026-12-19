@@ -26,7 +26,7 @@ export interface Migration {
   up(db: DbLike): void;
 }
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const V1_SQL = `
 CREATE TABLE IF NOT EXISTS accounts (
@@ -149,6 +149,31 @@ CREATE TABLE IF NOT EXISTS thumbnails (
 CREATE INDEX IF NOT EXISTS idx_thumbnails_updated ON thumbnails(updated_at DESC);
 `;
 
+const V3_SQL = `
+CREATE TABLE IF NOT EXISTS zero_trust_totp (
+  user_id         TEXT PRIMARY KEY,
+  secret          TEXT NOT NULL,
+  account         TEXT NOT NULL DEFAULT '',
+  issuer          TEXT NOT NULL DEFAULT 'YoYoRemote',
+  digits          INTEGER NOT NULL DEFAULT 6,
+  period          INTEGER NOT NULL DEFAULT 30,
+  algorithm       TEXT NOT NULL DEFAULT 'sha1',
+  window          INTEGER NOT NULL DEFAULT 1,
+  recovery_hashes TEXT NOT NULL DEFAULT '[]',
+  last_used_step  INTEGER NOT NULL DEFAULT -1,
+  created_at      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS zero_trust_cidr (
+  id                   INTEGER PRIMARY KEY CHECK (id = 1),
+  allowlist_json       TEXT NOT NULL DEFAULT '[]',
+  denylist_json        TEXT NOT NULL DEFAULT '[]',
+  trusted_proxies_json TEXT NOT NULL DEFAULT '[]',
+  default_allow        INTEGER NOT NULL DEFAULT 1,
+  updated_at           INTEGER NOT NULL DEFAULT 0
+);
+`;
+
 export const MIGRATIONS: Migration[] = [
   {
     version: 1,
@@ -162,6 +187,13 @@ export const MIGRATIONS: Migration[] = [
     name: "wol-share-thumbnail-tables",
     up(db) {
       db.exec(V2_SQL);
+    },
+  },
+  {
+    version: 3,
+    name: "zero-trust-state",
+    up(db) {
+      db.exec(V3_SQL);
     },
   },
 ];

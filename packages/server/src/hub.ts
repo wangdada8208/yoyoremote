@@ -404,6 +404,7 @@ const V8_RELAY_TYPES = new Set<string>([
   "app.catalog.query",
   "keymap.profile.sync", "keymap.share.code",
   "proc.list.req", "proc.list.res", "proc.kill", "proc.kill.res",
+  "plugin.list", "plugin.list.res", "plugin.command", "plugin.command.res",
 ]);
 
 /** v8 types the agent may originate (replies) in the relay fallback. */
@@ -412,6 +413,7 @@ const V8_AGENT_ORIGIN_TYPES = new Set<string>([
   "input.mouse_mode", "audio.mic.state", "audio.mixer.set",
   "media.codec.offer", "media.codec.answer", "media.fec.config",
   "proc.list.res", "proc.kill.res", "keymap.share.code",
+  "plugin.list.res", "plugin.command.res",
 ]);
 
 /** v8 types the controller may originate in the relay fallback. */
@@ -421,6 +423,7 @@ const V8_CONTROLLER_ORIGIN_TYPES = new Set<string>([
   "pty.capture", "input.mouse_mode", "audio.mic.state", "audio.mixer.set", "media.codec.offer",
   "media.codec.answer", "media.nack", "media.pli", "media.fec.config", "app.catalog.query",
   "keymap.profile.sync", "keymap.share.code", "proc.list.req", "proc.kill",
+  "plugin.list", "plugin.command",
 ]);
 
 /** Controller-originated v8 types that mutate host state (active controller + share perm). */
@@ -428,7 +431,7 @@ const V8_CONTROLLER_ONLY = new Set<string>([
   "fs.mkdir", "fs.rename", "fs.remove", "file.transfer.config",
   "pty.window.new", "pty.window.close", "pty.pane.split", "pty.pane.close", "pty.capture",
   "audio.mixer.set", "media.fec.config", "keymap.profile.sync", "keymap.share.code",
-  "proc.kill", "proc.list.req",
+  "proc.kill", "proc.list.req", "plugin.command",
 ]);
 
 /** v12 latest live thumbnail per device (agent-originated, owner-only fan-out). */
@@ -1082,7 +1085,9 @@ export class RelayHub {
           msgType === "proc.kill.res" ||
           msgType === "ability.v8.report" ||
           msgType === "app.launch.ack" ||
-          msgType === "app.action.ack"
+          msgType === "app.action.ack" ||
+          msgType === "plugin.list.res" ||
+          msgType === "plugin.command.res"
         ) {
           this.onAgentV8Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isAgentV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
@@ -1298,7 +1303,11 @@ export class RelayHub {
           this.onControllerV11Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV9MessageType((msg as { type?: unknown }).type)) {
           this.onControllerV9Message(ws, msg as unknown as Record<string, unknown>);
-        } else if (isV8MessageType((msg as { type?: unknown }).type)) {
+        } else if (
+          isV8MessageType((msg as { type?: unknown }).type) ||
+          (msg as { type?: unknown }).type === "plugin.list" ||
+          (msg as { type?: unknown }).type === "plugin.command"
+        ) {
           this.onV8Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isControllerV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onV2Message(ws, msg as unknown as Record<string, unknown>);

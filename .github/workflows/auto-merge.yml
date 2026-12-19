@@ -1,0 +1,360 @@
+name: Auto-merge PR
+
+# Automatically merges eligible same-repo pull requests once all CI checks pass.
+#
+# Safety guards:
+#   - Same-repo PRs only (fork PRs are never merged and never run with write tokens).
+#   - Skips draft PRs, already-merged/closed PRs, and PRs with opt-out labels
+#     (do-not-merge, no-auto-merge, wip).
+#   - Waits for any in-progress/queued check runs or commit statuses on the PR head
+#     commit (excluding this workflow's own check run) and skips if any check fails.
+#   - Skips PRs with merge conflicts or branch-protection blocks.
+#   - Locks the merge call to the verified head commit SHA to prevent race conditions.
+#   - Does not check out PR code (uses GitHub REST API via built-in Node.js fetch).
+
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+  check_suite:
+    types:
+      - completed
+  status: {}
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to evaluate for auto-merge"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number || inputs.pr_number || github.event.check_suite.head_sha || github.event.sha || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Auto-merge PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    if: >-
+      (github.event_name == 'pull_request' &&
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'check_suite' &&
+        github.event.check_suite.conclusion == 'success') ||
+      (github.event_name == 'status' &&
+        github.event.state == 'success') ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      PR_NUMBER_INPUT: ${{ github.event.pull_request.number || inputs.pr_number || '' }}
+      EVENT_SHA: ${{ github.event.check_suite.head_sha || github.event.sha || '' }}
+      SELF_JOB_NAME: Auto-merge PR
+    steps:
+      - name: Evaluate checks and merge eligible PR
+        run: |
+          node <<'NODE'
+          const API_BASE = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
+          const TOKEN = process.env.GITHUB_TOKEN;
+          const REPO = process.env.GITHUB_REPOSITORY;
+          const RUN_ID = process.env.GITHUB_RUN_ID || '';
+          const SELF_JOB_NAME = process.env.SELF_JOB_NAME || 'Auto-merge PR';
+          const EVENT_NAME = process.env.EVENT_NAME || '';
+          const PR_NUMBER_INPUT = (process.env.PR_NUMBER_INPUT || '').trim();
+          const EVENT_SHA = (process.env.EVENT_SHA || '').trim();
+
+          const SETTLE_SECONDS = Number(process.env.SETTLE_SECONDS ?? (EVENT_NAME === 'pull_request' ? 15 : 0));
+          const POLL_INTERVAL_SECONDS = Number(process.env.POLL_INTERVAL_SECONDS ?? 15);
+          const MAX_WAIT_SECONDS = Number(process.env.MAX_WAIT_SECONDS ?? 1500);
+
+          const OPT_OUT_LABELS = new Set(['do-not-merge', 'no-auto-merge', 'wip']);
+          const PASSING_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+
+          if (!TOKEN || !REPO) {
+            console.error('Missing required GITHUB_TOKEN or GITHUB_REPOSITORY environment variable.');
+            process.exit(1);
+          }
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function ghRequest(method, path, body) {
+            const url = `${API_BASE}${path}`;
+            const headers = {
+              Authorization: `Bearer ${TOKEN}`,
+              Accept: 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'yoyoremote-auto-merge',
+            };
+            if (body !== undefined) {
+              headers['Content-Type'] = 'application/json';
+            }
+            const res = await fetch(url, {
+              method,
+              headers,
+              body: body !== undefined ? JSON.stringify(body) : undefined,
+            });
+            const text = await res.text();
+            let data = null;
+            if (text) {
+              try {
+                data = JSON.parse(text);
+              } catch {
+                data = { message: text };
+              }
+            }
+            return { ok: res.ok, status: res.status, data };
+          }
+
+          async function listAllCheckRuns(sha) {
+            const all = [];
+            for (let page = 1; page <= 10; page += 1) {
+              const res = await ghRequest(
+                'GET',
+                `/repos/${REPO}/commits/${sha}/check-runs?per_page=100&page=${page}`
+              );
+              if (!res.ok) {
+                throw new Error(`Failed to fetch check-runs for ${sha}: HTTP ${res.status} ${res.data?.message || ''}`);
+              }
+              const batch = Array.isArray(res.data?.check_runs) ? res.data.check_runs : [];
+              all.push(...batch);
+              if (batch.length < 100) break;
+            }
+            return all;
+          }
+
+          function isSelfCheckRun(cr) {
+            if (RUN_ID && typeof cr.details_url === 'string' && cr.details_url.includes(`/actions/runs/${RUN_ID}/`)) {
+              return true;
+            }
+            if (cr.name === SELF_JOB_NAME && cr.app?.slug === 'github-actions') {
+              return true;
+            }
+            return false;
+          }
+
+          async function getCombinedStatus(sha) {
+            const res = await ghRequest('GET', `/repos/${REPO}/commits/${sha}/status`);
+            if (!res.ok) {
+              throw new Error(`Failed to fetch commit status for ${sha}: HTTP ${res.status} ${res.data?.message || ''}`);
+            }
+            return res.data || { state: 'pending', total_count: 0, statuses: [] };
+          }
+
+          async function resolveCandidatePrNumbers() {
+            if (PR_NUMBER_INPUT) {
+              const num = Number(PR_NUMBER_INPUT);
+              if (!Number.isInteger(num) || num <= 0) {
+                throw new Error(`Invalid PR number: ${PR_NUMBER_INPUT}`);
+              }
+              return [num];
+            }
+            if (!EVENT_SHA) {
+              console.log('No PR number or commit SHA in event payload; nothing to evaluate.');
+              return [];
+            }
+            const matching = [];
+            for (let page = 1; page <= 10; page += 1) {
+              const res = await ghRequest('GET', `/repos/${REPO}/pulls?state=open&per_page=100&page=${page}`);
+              if (!res.ok) {
+                throw new Error(`Failed to list open PRs: HTTP ${res.status} ${res.data?.message || ''}`);
+              }
+              const batch = Array.isArray(res.data) ? res.data : [];
+              for (const pr of batch) {
+                if (pr.head?.sha === EVENT_SHA) {
+                  matching.push(pr.number);
+                }
+              }
+              if (batch.length < 100) break;
+            }
+            if (matching.length === 0) {
+              console.log(`No open pull requests found for commit ${EVENT_SHA}; skipping.`);
+            }
+            return matching;
+          }
+
+          function checkPrEligibility(pr) {
+            if (!pr) return { eligible: false, reason: 'PR not found' };
+            if (pr.state !== 'open' || pr.merged) {
+              return { eligible: false, reason: `PR #${pr.number} is not open (state=${pr.state}, merged=${Boolean(pr.merged)})` };
+            }
+            if (pr.draft) {
+              return { eligible: false, reason: `PR #${pr.number} is a draft` };
+            }
+            if (!pr.head?.repo || pr.head.repo.full_name !== REPO || !pr.base?.repo || pr.base.repo.full_name !== REPO) {
+              return {
+                eligible: false,
+                reason: `PR #${pr.number} is from a fork or external repo (${pr.head?.repo?.full_name || 'unknown'})`,
+              };
+            }
+            const optOut = (pr.labels || []).find((l) => OPT_OUT_LABELS.has(String(l.name || '').toLowerCase()));
+            if (optOut) {
+              return { eligible: false, reason: `PR #${pr.number} has opt-out label "${optOut.name}"` };
+            }
+            return { eligible: true, reason: '' };
+          }
+
+          async function chooseMergeMethod() {
+            const res = await ghRequest('GET', `/repos/${REPO}`);
+            if (!res.ok) {
+              console.log(`Could not inspect repository merge settings (HTTP ${res.status}); defaulting to "merge".`);
+              return 'merge';
+            }
+            if (res.data?.allow_merge_commit) return 'merge';
+            if (res.data?.allow_squash_merge) return 'squash';
+            if (res.data?.allow_rebase_merge) return 'rebase';
+            return 'merge';
+          }
+
+          async function evaluateAndMergePr(prNumber) {
+            const initialRes = await ghRequest('GET', `/repos/${REPO}/pulls/${prNumber}`);
+            if (!initialRes.ok) {
+              throw new Error(`Failed to fetch PR #${prNumber}: HTTP ${initialRes.status} ${initialRes.data?.message || ''}`);
+            }
+            const initialPr = initialRes.data;
+            const initialGuard = checkPrEligibility(initialPr);
+            if (!initialGuard.eligible) {
+              console.log(`Skipping: ${initialGuard.reason}.`);
+              return;
+            }
+
+            const targetSha = initialPr.head.sha;
+            console.log(`Evaluating PR #${prNumber} (${initialPr.title}) at head SHA ${targetSha}`);
+
+            if (SETTLE_SECONDS > 0) {
+              console.log(`Waiting ${SETTLE_SECONDS}s for sibling CI workflows/checks to register...`);
+              await sleep(SETTLE_SECONDS * 1000);
+            }
+
+            const deadline = Date.now() + MAX_WAIT_SECONDS * 1000;
+            let pr = initialPr;
+
+            while (true) {
+              const prRes = await ghRequest('GET', `/repos/${REPO}/pulls/${prNumber}`);
+              if (!prRes.ok) {
+                throw new Error(`Failed to re-fetch PR #${prNumber}: HTTP ${prRes.status} ${prRes.data?.message || ''}`);
+              }
+              pr = prRes.data;
+
+              const guard = checkPrEligibility(pr);
+              if (!guard.eligible) {
+                console.log(`Skipping: ${guard.reason}.`);
+                return;
+              }
+              if (pr.head.sha !== targetSha) {
+                console.log(`PR #${prNumber} head SHA changed (${targetSha} -> ${pr.head.sha}); deferring to newer run.`);
+                return;
+              }
+
+              const allCheckRuns = await listAllCheckRuns(targetSha);
+              const otherCheckRuns = allCheckRuns.filter((cr) => !isSelfCheckRun(cr));
+              const combinedStatus = await getCombinedStatus(targetSha);
+
+              const failedChecks = otherCheckRuns.filter(
+                (cr) => cr.status === 'completed' && !PASSING_CONCLUSIONS.has(cr.conclusion)
+              );
+              if (failedChecks.length > 0) {
+                const summary = failedChecks.map((cr) => `${cr.name} (${cr.conclusion})`).join(', ');
+                console.log(`Skipping PR #${prNumber}: failing check run(s): ${summary}.`);
+                return;
+              }
+
+              if (combinedStatus.total_count > 0 && (combinedStatus.state === 'failure' || combinedStatus.state === 'error')) {
+                const failedStatuses = (combinedStatus.statuses || [])
+                  .filter((s) => s.state === 'failure' || s.state === 'error')
+                  .map((s) => `${s.context} (${s.state})`)
+                  .join(', ');
+                console.log(`Skipping PR #${prNumber}: failing commit status(es): ${failedStatuses || combinedStatus.state}.`);
+                return;
+              }
+
+              const pendingChecks = otherCheckRuns.filter((cr) => cr.status !== 'completed');
+              const statusPending = combinedStatus.total_count > 0 && combinedStatus.state === 'pending';
+              const mergeabilityPending = pr.mergeable === null || pr.mergeable_state === 'unknown';
+
+              if (pendingChecks.length === 0 && !statusPending && !mergeabilityPending) {
+                console.log(
+                  `All checks passed for PR #${prNumber} (${otherCheckRuns.length} check run(s), ${combinedStatus.total_count} commit status(es)).`
+                );
+                break;
+              }
+
+              if (Date.now() >= deadline) {
+                console.log(
+                  `Timed out after ${MAX_WAIT_SECONDS}s waiting for PR #${prNumber} checks/mergeability ` +
+                    `(pendingChecks=${pendingChecks.length}, statusPending=${statusPending}, mergeable=${pr.mergeable}). Skipping merge.`
+                );
+                return;
+              }
+
+              const waitingReasons = [];
+              if (pendingChecks.length > 0) {
+                waitingReasons.push(`pending checks: ${pendingChecks.map((cr) => `${cr.name} [${cr.status}]`).join(', ')}`);
+              }
+              if (statusPending) {
+                waitingReasons.push('commit status pending');
+              }
+              if (mergeabilityPending) {
+                waitingReasons.push('GitHub computing mergeability');
+              }
+              console.log(`Waiting ${POLL_INTERVAL_SECONDS}s for PR #${prNumber} (${waitingReasons.join('; ')})...`);
+              await sleep(POLL_INTERVAL_SECONDS * 1000);
+            }
+
+            if (pr.mergeable === false || pr.mergeable_state === 'dirty') {
+              console.log(`Skipping PR #${prNumber}: merge conflicts detected (mergeable=${pr.mergeable}, state=${pr.mergeable_state}).`);
+              return;
+            }
+            if (pr.mergeable_state === 'blocked') {
+              console.log(`Skipping PR #${prNumber}: merge is blocked by branch protection rules or required reviews.`);
+              return;
+            }
+            if (pr.mergeable_state === 'behind') {
+              console.log(`Skipping PR #${prNumber}: branch is behind base branch and must be updated before merging.`);
+              return;
+            }
+
+            const mergeMethod = await chooseMergeMethod();
+            console.log(`Merging PR #${prNumber} using method "${mergeMethod}" at SHA ${targetSha}...`);
+            const mergeRes = await ghRequest('PUT', `/repos/${REPO}/pulls/${prNumber}/merge`, {
+              sha: targetSha,
+              merge_method: mergeMethod,
+            });
+
+            if (mergeRes.ok && mergeRes.data?.merged) {
+              console.log(`Successfully auto-merged PR #${prNumber} (merge commit: ${mergeRes.data.sha}).`);
+              return;
+            }
+
+            if (mergeRes.status === 405 || mergeRes.status === 409) {
+              console.log(
+                `Did not merge PR #${prNumber} (HTTP ${mergeRes.status}): ${mergeRes.data?.message || 'not mergeable or head modified'}.`
+              );
+              return;
+            }
+
+            throw new Error(
+              `Failed to merge PR #${prNumber}: HTTP ${mergeRes.status} ${mergeRes.data?.message || ''}`
+            );
+          }
+
+          (async () => {
+            const prNumbers = await resolveCandidatePrNumbers();
+            for (const prNumber of prNumbers) {
+              await evaluateAndMergePr(prNumber);
+            }
+          })().catch((err) => {
+            console.error(err?.stack || String(err));
+            process.exit(1);
+          });
+          NODE

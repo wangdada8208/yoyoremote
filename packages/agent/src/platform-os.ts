@@ -16,6 +16,8 @@
  * Zero external dependencies.
  */
 
+import { execFileSync } from "node:child_process";
+
 export type PlatformKind = "linux" | "windows" | "macos";
 
 export type CommandSpec = {
@@ -28,9 +30,82 @@ export type CommandRunResult = {
   ok: boolean;
   stdout?: string;
   stderr?: string;
+  exitCode?: number;
 };
 
 export type CommandRunner = (spec: CommandSpec) => CommandRunResult;
+
+export interface ArgvCommandRunnerOptions {
+  /** Override `execFileSync` for deterministic unit testing. */
+  execFileSyncFn?: typeof execFileSync;
+  /** Per-command execution timeout in ms (default 10000). */
+  timeoutMs?: number;
+}
+
+/**
+ * Gate for live OS command execution. Defaults to false (dry-run) whenever
+ * `YOYO_OS_EXEC` is unset or not `"1"`, so CI and tests never spawn real OS
+ * commands.
+ */
+export function isOsExecEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.YOYO_OS_EXEC === "1";
+}
+
+/**
+ * Create a safe argv-only `CommandRunner` backed by `execFileSync` with
+ * `shell: false`. Never interpolates commands through a shell, and returns
+ * real stdout/stderr/exitCode without throwing.
+ */
+export function createArgvCommandRunner(
+  opts: ArgvCommandRunnerOptions = {},
+): CommandRunner {
+  const execFn = opts.execFileSyncFn ?? execFileSync;
+  const timeoutMs = opts.timeoutMs ?? 10_000;
+  return (spec: CommandSpec): CommandRunResult => {
+    try {
+      const out = execFn(spec.cmd, [...spec.args], {
+        shell: false,
+        encoding: "utf8",
+        timeout: timeoutMs,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return {
+        ok: true,
+        stdout: typeof out === "string" ? out : String(out ?? ""),
+        stderr: "",
+        exitCode: 0,
+      };
+    } catch (err) {
+      const e = err as {
+        status?: number | null;
+        code?: string | number;
+        stdout?: string | Buffer;
+        stderr?: string | Buffer;
+        message?: string;
+      };
+      const stdout =
+        typeof e.stdout === "string"
+          ? e.stdout
+          : Buffer.isBuffer(e.stdout)
+            ? e.stdout.toString("utf8")
+            : "";
+      const stderrRaw =
+        typeof e.stderr === "string"
+          ? e.stderr
+          : Buffer.isBuffer(e.stderr)
+            ? e.stderr.toString("utf8")
+            : "";
+      const stderr = stderrRaw || e.message || String(err);
+      const exitCode = typeof e.status === "number" ? e.status : 1;
+      return {
+        ok: false,
+        stdout,
+        stderr,
+        exitCode,
+      };
+    }
+  };
+}
 
 export type ScheduledPower = {
   action: "shutdown" | "restart" | "sleep";

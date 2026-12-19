@@ -26,25 +26,30 @@ function sha(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+/** Isolated in-memory Clipboard instance (never invokes host xclip/xsel/wl-copy). */
+function createIsolatedClipboard(): Clipboard {
+  return new Clipboard({ hasCommand: () => false });
+}
+
 // ---------------------------------------------------------------------------
 // Backward compatibility: text clipboard API must remain intact
 // ---------------------------------------------------------------------------
 
 test("text clipboard write/read round-trips (backward compat)", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   assert.equal(clip.write("hello world"), true);
   assert.equal(clip.read(), "hello world");
 });
 
 test("text clipboard isEcho detects echoed text only (backward compat)", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   clip.write("secret-token");
   assert.equal(clip.isEcho("secret-token"), true);
   assert.equal(clip.isEcho("different text"), false);
 });
 
 test("text clipboard resetEcho clears echo guard (backward compat)", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   clip.write("abc");
   assert.equal(clip.isEcho("abc"), true);
   clip.resetEcho();
@@ -52,7 +57,7 @@ test("text clipboard resetEcho clears echo guard (backward compat)", () => {
 });
 
 test("text read on fresh instance returns null (backward compat)", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   assert.equal(clip.read(), null);
 });
 
@@ -86,7 +91,7 @@ test("sha256Hex matches node:crypto over raw bytes", () => {
 // ---------------------------------------------------------------------------
 
 test("writeImage stores image and readImage returns identical bytes & mime", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   const result = clip.writeImage("image/png", PNG_BYTES);
   assert.equal(result.ok, true);
   assert.equal(result.sha256, sha(PNG_BYTES));
@@ -100,7 +105,7 @@ test("writeImage stores image and readImage returns identical bytes & mime", () 
 });
 
 test("writeImage computes accurate SHA-256 for jpeg and webp too", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   assert.equal(clip.writeImage("image/jpeg", JPEG_BYTES).sha256, createHash("sha256").update(JPEG_BYTES).digest("hex"));
   assert.equal(clip.readImage()?.mime, "image/jpeg");
   assert.equal(clip.writeImage("image/webp", WEBP_BYTES).sha256, createHash("sha256").update(WEBP_BYTES).digest("hex"));
@@ -110,7 +115,7 @@ test("writeImage computes accurate SHA-256 for jpeg and webp too", () => {
 });
 
 test("writeImage accepts Uint8Array input", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   const view = new Uint8Array(PNG_BYTES);
   const result = clip.writeImage("image/png", view);
   assert.equal(result.ok, true);
@@ -118,7 +123,7 @@ test("writeImage accepts Uint8Array input", () => {
 });
 
 test("writeImage rejects oversized payload (> 10 MiB) cleanly", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   const huge = Buffer.alloc(MAX_CLIPBOARD_IMAGE_BYTES + 1, 0x41);
   const result = clip.writeImage("image/png", huge);
   assert.equal(result.ok, false);
@@ -129,14 +134,14 @@ test("writeImage rejects oversized payload (> 10 MiB) cleanly", () => {
 });
 
 test("writeImage accepts payload exactly at the 10 MiB cap", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   const exact = Buffer.alloc(MAX_CLIPBOARD_IMAGE_BYTES, 0x42);
   const result = clip.writeImage("image/png", exact);
   assert.equal(result.ok, true);
 });
 
 test("writeImage rejects disallowed mime cleanly", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   const result = clip.writeImage("application/x-msdownload" as "image/png", PNG_BYTES);
   assert.equal(result.ok, false);
   assert.ok(typeof result.error === "string" && result.error.length > 0);
@@ -152,14 +157,14 @@ test("writeImage rejects disallowed mime cleanly", () => {
 // ---------------------------------------------------------------------------
 
 test("isImageEcho detects identical image bytes", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   clip.writeImage("image/png", PNG_BYTES);
   assert.equal(clip.isImageEcho(PNG_BYTES), true);
   assert.equal(clip.isImageEcho(Buffer.from(PNG_BYTES)), true);
 });
 
 test("isImageEcho returns false for modified bytes", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   clip.writeImage("image/png", PNG_BYTES);
   const modified = Buffer.from(PNG_BYTES);
   modified[modified.length - 1] ^= 0xff;
@@ -168,7 +173,7 @@ test("isImageEcho returns false for modified bytes", () => {
 });
 
 test("isImageEcho resets after resetEcho clears both text and image guards", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   clip.write("text-payload");
   clip.writeImage("image/png", PNG_BYTES);
   assert.equal(clip.isEcho("text-payload"), true);
@@ -181,6 +186,6 @@ test("isImageEcho resets after resetEcho clears both text and image guards", () 
 });
 
 test("isImageEcho is false before any image has been written", () => {
-  const clip = new Clipboard();
+  const clip = createIsolatedClipboard();
   assert.equal(clip.isImageEcho(PNG_BYTES), false);
 });

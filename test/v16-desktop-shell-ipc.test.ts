@@ -450,14 +450,24 @@ describe("v16 desktop shell: tray menu controls & live hostd supervisor health",
     assert.equal(hostdItem.enabled, false);
     assert.match(hostdItem.label, /Unknown/);
 
+    const waitForLaunchAtLoginChecked = async (expected: boolean, timeoutMs = 200) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (findItem("Launch at Login")?.checked === expected) {
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+    };
+
     // Clicking "Launch at Login" toggles autostart and updates the checkbox
     loginItem.click();
-    await new Promise((r) => setImmediate(r));
+    await waitForLaunchAtLoginChecked(true);
     assert.equal(enabled, true);
     assert.equal(findItem("Launch at Login").checked, true);
 
     findItem("Launch at Login").click();
-    await new Promise((r) => setImmediate(r));
+    await waitForLaunchAtLoginChecked(false);
     assert.equal(enabled, false);
     assert.equal(findItem("Launch at Login").checked, false);
 

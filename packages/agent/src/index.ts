@@ -222,6 +222,7 @@ import {
   BidirectionalAudioMixer,
   EdidDisplayProfileManager,
   PeripheralRedirectBroker,
+  selectEdidBackend,
 } from "./v8-audio-edid-hw.ts";
 import { RemoteProcessManager, RedactedCrashReporter } from "./v8-host-daemon.ts";
 import { PluginHost } from "./v8-plugin-sdk.ts";
@@ -1151,7 +1152,9 @@ const virtualGamepad = new VirtualGamepadInjector({
   log,
 });
 const audioMixer = new BidirectionalAudioMixer();
-const edidManager = new EdidDisplayProfileManager({ backend: "synthetic" });
+const edidManager = new EdidDisplayProfileManager({
+  backend: selectEdidBackend({ osExecEnabled: isOsExecEnabled(), platform: process.platform }),
+});
 const peripheralBroker = new PeripheralRedirectBroker({ defaultPolicy: "deny" });
 const remoteProcessManager = new RemoteProcessManager();
 const crashReporter = new RedactedCrashReporter();
@@ -1233,9 +1236,9 @@ let v9FecAdaptiveK = true;
 
 /** v9 native input bridge: dry-run unless `--native-io` / YOYO_NATIVE_IO=1. */
 const v9NativeInput = new NativeInputBridge({ dryRun: !NATIVE_IO_ENABLED });
-/** v9 native audio/display bridges: dry-run (record specs, never spawn). */
+/** v9 native audio bridge: dry-run; display bridge gated on isOsExecEnabled(). */
 const v9NativeAudio = new NativeAudioBridge({ dryRun: true });
-const v9NativeDisplay = new NativeDisplayBridge({ dryRun: true });
+const v9NativeDisplay = new NativeDisplayBridge({ dryRun: !isOsExecEnabled() });
 
 /** v9 native capture manager: detected lazily (see ensureV9CaptureDetected). */
 const v9NativeCapture = new NativeCaptureManager({
@@ -4667,8 +4670,12 @@ function handleV8PluginCommand(msg: Record<string, unknown>): void {
   });
 }
 
-// v6 UU parity engines: SuperScreen virtual display, privacy curtain, cross-platform OS controller
-const virtualDisplay = new VirtualDisplayManager({ hasDisplayServer: Boolean(hostCapabilities.displayServer) });
+// v6/v15 UU parity engines: SuperScreen virtual display, privacy curtain, cross-platform OS controller
+const virtualDisplay = new VirtualDisplayManager({
+  hasDisplayServer: Boolean(hostCapabilities.displayServer),
+  platform: process.platform,
+  osExecEnabled: isOsExecEnabled(),
+});
 const osController = new PlatformOsController({
   dryRun: !isOsExecEnabled(),
   runner: createArgvCommandRunner(),
@@ -7060,6 +7067,13 @@ function shutdownAgent(): Promise<void> {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   releaseAllHeldInput("shutdown");
   stopSession("shutdown");
+  try {
+    if (virtualDisplay.state.active) {
+      virtualDisplay.disable();
+    }
+  } catch {
+    /* virtual display teardown is best-effort */
+  }
   // v12: stop the live audio capture even when no session was active
   // (stopSession above already stops it when a session exists; idempotent).
   v12StopLiveAudio();

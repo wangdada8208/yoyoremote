@@ -234,6 +234,11 @@ import {
 } from "./v8-audio-edid-hw.ts";
 import { RemoteProcessManager, RedactedCrashReporter } from "./v8-host-daemon.ts";
 import { PluginHost } from "./v8-plugin-sdk.ts";
+import {
+  buildPluginListRecords,
+  loadPluginsFromDir,
+  parsePluginTrustKey,
+} from "./plugin-loader.ts";
 // ---------------------------------------------------------------------------
 // v9 Wave 2C engines (additive; every v1..v8 path above/below is preserved)
 // ---------------------------------------------------------------------------
@@ -488,6 +493,7 @@ const V13_LEGACY_MUTATING_TYPES = new Set([
   "tunnel.open",
   "proc.kill",
   "host.unlock",
+  "plugin.command",
 ]);
 
 export function v13IsViewOnlyBlockedType(type: string): boolean {
@@ -999,6 +1005,8 @@ const ALLOW_LAN_TUNNEL = process.argv.includes("--allow-lan-tunnel");
 const NATIVE_IO_ENABLED = process.argv.includes("--native-io") || process.env.YOYO_NATIVE_IO === "1";
 const FILE_ROOT = arg("file-root", process.cwd());
 const RECORD_DIR = arg("record-dir", join(tmpdir(), "yoyoremote-recordings"));
+const PLUGINS_DIR = arg("plugins-dir", (process.env.YOYO_PLUGINS_DIR ?? "").trim()).trim();
+const PLUGIN_TRUST_KEY = (process.env.YOYO_PLUGIN_TRUST_KEY ?? "").trim();
 
 function osName(): string {
   const p = process.platform;
@@ -1171,9 +1179,21 @@ const codecDetectorProbe = new CodecDetectorProbe({ impl: "software" });
 const rtxRing = new RtxPacketRing();
 const xorFec = new XorFecEngine();
 const abrV2 = new BitrateAbrV2();
-const pluginHost = new PluginHost({
-  onError: (info) => log(`[plugin] hook ${info.hook} failed for ${info.pluginId}: ${info.message}`),
-});
+const pluginHost = (() => {
+  try {
+    return new PluginHost({
+      ...parsePluginTrustKey(PLUGIN_TRUST_KEY),
+      onError: (info) => log(`[plugin] hook ${info.hook} failed for ${info.pluginId}: ${info.message}`),
+    });
+  } catch (err) {
+    log(`[plugin] invalid YOYO_PLUGIN_TRUST_KEY (failing closed): ${err instanceof Error ? err.message : String(err)}`);
+    return new PluginHost({
+      requireSignature: true,
+      requireContentDigest: true,
+      onError: (info) => log(`[plugin] hook ${info.hook} failed for ${info.pluginId}: ${info.message}`),
+    });
+  }
+})();
 
 // Room-scoped v8 runtime state. Created lazily per room because
 // CursorShapeChannel / GamepadRumbleRouter bind a roomId at construction.
@@ -4787,8 +4807,29 @@ function handleV8PluginCommand(msg: Record<string, unknown>): void {
     const report = await pluginHost.dispatchCommand({ name, params: msg.params ?? msg });
     const roomId = String(msg.roomId ?? session?.id ?? "");
     if (roomId) {
-      send({ v: PROTOCOL_VERSION, type: "plugin.command.res", roomId, name, ok: report.ok, results: report.results.length });
+      send({
+        v: PROTOCOL_VERSION,
+        type: "plugin.command.res",
+        roomId,
+        name,
+        ok: report.ok,
+        results: report.results.length,
+        ...(report.pluginId !== undefined ? { pluginId: report.pluginId } : {}),
+        ...(report.value !== undefined ? { value: report.value } : {}),
+        ...(report.error !== undefined ? { error: report.error } : {}),
+      });
     }
+  });
+}
+
+function handleV8PluginList(msg: Record<string, unknown>): void {
+  const roomId = String(msg.roomId ?? session?.id ?? "");
+  if (!roomId) return;
+  send({
+    v: PROTOCOL_VERSION,
+    type: "plugin.list.res",
+    roomId,
+    plugins: buildPluginListRecords(pluginHost),
   });
 }
 
@@ -5146,7 +5187,28 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
 }
 
-connect();
+async function initPluginsAndConnect() {
+  if (PLUGINS_DIR) {
+    try {
+      const summary = await loadPluginsFromDir(pluginHost, {
+        pluginsDir: PLUGINS_DIR,
+        trustKey: PLUGIN_TRUST_KEY || undefined,
+        log,
+      });
+      const loadedIds = summary.loaded.map((p) => p.id).join(", ") || "none";
+      const failedSummary =
+        summary.failed.length > 0
+          ? ` failed=${summary.failed.length} (${summary.failed.map((f) => `${f.id ?? f.dir}: ${f.error}`).join("; ")})`
+          : " failed=0";
+      log(`[plugin-loader] dir=${summary.pluginsDir} loaded=${summary.loaded.length} [${loadedIds}]${failedSummary}`);
+    } catch (err) {
+      log(`[plugin-loader] unexpected startup error (continuing): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  connect();
+}
+
+void initPluginsAndConnect();
 
 // ---------------------------------------------------------------------------
 // Inbound binary (FILE_CHUNK uploads from controller)
@@ -6197,6 +6259,10 @@ function handleMessage(msg: Record<string, unknown>) {
     }
     case "plugin.command": {
       handleV8PluginCommand(msg);
+      break;
+    }
+    case "plugin.list": {
+      handleV8PluginList(msg);
       break;
     }
 

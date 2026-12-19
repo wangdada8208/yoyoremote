@@ -22,6 +22,7 @@
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -52,16 +53,26 @@ export interface NativeOpusAddon {
 }
 
 export interface BuildOpusAddonOptions {
-  /** Override the gcc binary (default: "gcc"). */
+  /** Override the C compiler binary (default: "clang" on macOS, "gcc" on Linux, "cl.exe"/"gcc" on Windows). */
   gcc?: string;
   /** Override the Node include directory (default: detected from process.execPath). */
   includeDir?: string;
+  /** Override Windows `node.lib` path when compiling with MSVC `cl.exe`. */
+  nodeLib?: string;
+  /** Override target platform (default: `process.platform`; useful for tests). */
+  platform?: NodeJS.Platform;
   /** Force a rebuild even if `build/yoyo_opus.node` already exists. */
   force?: boolean;
   /** Directory the `.node` is written to (default: `<pkg>/build`). */
   buildDir?: string;
   /** Source `.c` file (default: `<pkg>/src/opus_bridge.c`). */
   sourcePath?: string;
+}
+
+export interface OpusCompileSpec {
+  compiler: string;
+  args: string[];
+  platform: NodeJS.Platform;
 }
 
 export interface NativeOpusEncoderOptions {
@@ -84,29 +95,171 @@ const ADDON_NAME = "yoyo_opus.node";
 /**
  * Locate the Node headers for the *running* Node binary so the addon is
  * built against the exact ABI it will be loaded into:
- * `<node-root>/include/node`.
+ * `<node-root>/include/node` (plus `NODE_INCLUDE_DIR`, node-gyp cache, and
+ * Homebrew/system paths).
  */
 export function findNodeIncludeDir(): string {
+  const version = process.versions?.node;
   const candidates = [
+    process.env.NODE_INCLUDE_DIR ?? "",
     // <root>/bin/node -> <root>/include/node
     join(dirname(process.execPath), "..", "include", "node"),
     // <root>/lib/node_modules/... style layouts
     join(dirname(process.execPath), "..", "include"),
-  ];
+    ...(version
+      ? [
+          ...(process.env.LOCALAPPDATA
+            ? [join(process.env.LOCALAPPDATA, "node-gyp", version, "include", "node")]
+            : []),
+          join(homedir(), ".cache", "node-gyp", version, "include", "node"),
+          join(homedir(), "AppData", "Local", "node-gyp", version, "include", "node"),
+        ]
+      : []),
+    "/opt/homebrew/include/node",
+    "/usr/local/include/node",
+    "/usr/include/node",
+  ].filter(Boolean);
   for (const dir of candidates) {
     if (existsSync(join(dir, "node_api.h"))) return dir;
   }
-  return candidates[0];
+  return candidates[0] ?? join(dirname(process.execPath), "..", "include", "node");
 }
 
-function addonNodeArchFlags(): string[] {
-  // Node addons must not link libnode on Linux; symbols resolve at load.
-  return [];
+function findWindowsNodeLib(includeDir: string): string | null {
+  const version = process.versions?.node;
+  const archDir = process.arch === "arm64" ? "arm64" : process.arch === "ia32" ? "x86" : "x64";
+  const exeDir = dirname(process.execPath);
+  const candidates = [
+    process.env.NODE_LIB ?? "",
+    join(exeDir, "node.lib"),
+    join(exeDir, "lib", "node.lib"),
+    join(dirname(dirname(includeDir)), "node.lib"),
+    join(includeDir, "..", "..", archDir, "node.lib"),
+    ...(version && process.env.LOCALAPPDATA
+      ? [
+          join(process.env.LOCALAPPDATA, "node-gyp", version, archDir, "node.lib"),
+          join(process.env.LOCALAPPDATA, "node-gyp", version, "include", "node", "node.lib"),
+        ]
+      : []),
+    ...(version ? [join(homedir(), ".cache", "node-gyp", version, archDir, "node.lib")] : []),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+function isMsvcCompiler(compiler: string): boolean {
+  return /(^|[\\/])cl(\.exe)?$/i.test(compiler);
 }
 
 /**
- * Compile `src/opus_bridge.c` -> `build/yoyo_opus.node` with
- * `gcc -O3 -fPIC -shared -I<noderoot>/include/node -D NAPI_VERSION=8 ... -ldl`.
+ * Pure helper constructing the cross-platform compiler invocation for
+ * `src/opus_bridge.c` -> `build/yoyo_opus.node` across Linux, macOS, and
+ * Windows (MSVC `cl.exe` or MinGW `gcc`).
+ */
+export function buildOpusCompileSpec(opts: {
+  platform?: NodeJS.Platform;
+  compiler?: string;
+  includeDir: string;
+  sourcePath: string;
+  outPath: string;
+  nodeLib?: string | null;
+}): OpusCompileSpec {
+  const platform = opts.platform ?? process.platform;
+  const defaultCompiler =
+    platform === "darwin" ? "clang" : platform === "win32" ? "gcc" : "gcc";
+  const compiler = opts.compiler ?? process.env.CC ?? defaultCompiler;
+
+  if (platform === "win32" && isMsvcCompiler(compiler)) {
+    const args = [
+      "/nologo",
+      "/O2",
+      "/LD",
+      "/TC",
+      "/std:c11",
+      "/W3",
+      `/I${opts.includeDir}`,
+      "/DNAPI_VERSION=8",
+      "/DNODE_GYP_MODULE_NAME=yoyo_opus",
+      opts.sourcePath,
+      `/Fe:${opts.outPath}`,
+    ];
+    if (opts.nodeLib) {
+      args.push("/link", opts.nodeLib);
+    }
+    return { compiler, args, platform };
+  }
+
+  if (platform === "darwin") {
+    return {
+      compiler,
+      platform,
+      args: [
+        "-O3",
+        "-fPIC",
+        "-shared",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-undefined",
+        "dynamic_lookup",
+        `-I${opts.includeDir}`,
+        "-DNAPI_VERSION=8",
+        "-DNODE_GYP_MODULE_NAME=yoyo_opus",
+        opts.sourcePath,
+        "-o",
+        opts.outPath,
+      ],
+    };
+  }
+
+  if (platform === "win32") {
+    return {
+      compiler,
+      platform,
+      args: [
+        "-O3",
+        "-shared",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        `-I${opts.includeDir}`,
+        "-DNAPI_VERSION=8",
+        "-DNODE_GYP_MODULE_NAME=yoyo_opus",
+        opts.sourcePath,
+        "-o",
+        opts.outPath,
+      ],
+    };
+  }
+
+  // Linux / other POSIX: dlopen/dlsym via -ldl.
+  return {
+    compiler,
+    platform,
+    args: [
+      "-O3",
+      "-fPIC",
+      "-shared",
+      "-std=c11",
+      "-Wall",
+      "-Wextra",
+      `-I${opts.includeDir}`,
+      "-DNAPI_VERSION=8",
+      "-DNODE_GYP_MODULE_NAME=yoyo_opus",
+      opts.sourcePath,
+      "-o",
+      opts.outPath,
+      "-ldl",
+    ],
+  };
+}
+
+/**
+ * Compile `src/opus_bridge.c` -> `build/yoyo_opus.node` using the host
+ * platform's C11 toolchain (gcc on Linux, clang with `-undefined dynamic_lookup`
+ * on macOS, MSVC `cl.exe` or MinGW `gcc` on Windows).
  *
  * Idempotent: a no-op (returns the existing path) when the addon already
  * exists and is newer than the source, unless `force` is set.
@@ -115,7 +268,7 @@ export function buildOpusAddon(opts: BuildOpusAddonOptions = {}): string {
   const buildDir = opts.buildDir ?? DEFAULT_BUILD_DIR;
   const sourcePath = opts.sourcePath ?? DEFAULT_SOURCE;
   const outPath = join(buildDir, ADDON_NAME);
-  const gcc = opts.gcc ?? process.env.CC ?? "gcc";
+  const platform = opts.platform ?? process.platform;
   const includeDir = opts.includeDir ?? findNodeIncludeDir();
 
   if (!opts.force && existsSync(outPath)) {
@@ -137,31 +290,24 @@ export function buildOpusAddon(opts: BuildOpusAddonOptions = {}): string {
   }
   mkdirSync(buildDir, { recursive: true });
 
-  const args = [
-    "-O3",
-    "-fPIC",
-    "-shared",
-    "-std=c11",
-    "-Wall",
-    "-Wextra",
-    `-I${includeDir}`,
-    "-DNAPI_VERSION=8",
-    "-DNODE_GYP_MODULE_NAME=yoyo_opus",
+  const nodeLib =
+    opts.nodeLib ?? (platform === "win32" ? findWindowsNodeLib(includeDir) : null);
+  const spec = buildOpusCompileSpec({
+    platform,
+    compiler: opts.gcc,
+    includeDir,
     sourcePath,
-    "-o",
     outPath,
-    ...addonNodeArchFlags(),
-    // dlopen/dlsym for the runtime libopus load; harmless on newer glibc.
-    "-ldl",
-  ];
+    nodeLib,
+  });
 
-  const result = spawnSync(gcc, args, { encoding: "utf8", timeout: 120_000 });
+  const result = spawnSync(spec.compiler, spec.args, { encoding: "utf8", timeout: 120_000 });
   if (result.error) {
-    throw new Error(`failed to run ${gcc}: ${result.error.message}`);
+    throw new Error(`failed to run ${spec.compiler}: ${result.error.message}`);
   }
   if (result.status !== 0) {
     throw new Error(
-      `gcc failed to build yoyo_opus.node (exit ${result.status}):\n${result.stderr ?? ""}`,
+      `${spec.compiler} failed to build yoyo_opus.node (exit ${result.status}):\n${result.stderr ?? ""}`,
     );
   }
   return outPath;

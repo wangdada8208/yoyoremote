@@ -20,7 +20,16 @@
 
 #include <node_api.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef HMODULE yoyo_lib_handle_t;
+#else
 #include <dlfcn.h>
+typedef void *yoyo_lib_handle_t;
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -57,7 +66,7 @@ typedef int (*opus_decode_fn)(OpusDecoder *st, const unsigned char *data, int32_
 typedef void (*opus_decoder_destroy_fn)(OpusDecoder *st);
 typedef const char *(*opus_get_version_string_fn)(void);
 
-static void *g_libopus = NULL;
+static yoyo_lib_handle_t g_libopus = NULL;
 static bool g_tried_load = false;
 static char g_load_error[256];
 
@@ -70,6 +79,37 @@ static opus_decode_fn p_opus_decode = NULL;
 static opus_decoder_destroy_fn p_opus_decoder_destroy = NULL;
 static opus_get_version_string_fn p_opus_get_version_string = NULL;
 
+static yoyo_lib_handle_t yoyo_open_lib(const char *path) {
+#if defined(_WIN32)
+  return LoadLibraryA(path);
+#else
+  return dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+#endif
+}
+
+static void *yoyo_get_sym(yoyo_lib_handle_t lib, const char *name) {
+#if defined(_WIN32)
+  FARPROC sym = GetProcAddress(lib, name);
+  void *ptr = NULL;
+  memcpy(&ptr, &sym, sizeof(ptr));
+  return ptr;
+#else
+  return dlsym(lib, name);
+#endif
+}
+
+static void yoyo_record_load_error(void) {
+#if defined(_WIN32)
+  DWORD code = GetLastError();
+  snprintf(g_load_error, sizeof(g_load_error),
+           "LoadLibraryA(libopus) failed (win32 error=%lu)", (unsigned long)code);
+#else
+  const char *err = dlerror();
+  snprintf(g_load_error, sizeof(g_load_error),
+           "dlopen(libopus) failed: %s", err != NULL ? err : "unknown error");
+#endif
+}
+
 static bool load_libopus(void) {
   if (g_tried_load) {
     return p_opus_encoder_create != NULL && p_opus_encode != NULL && p_opus_decode != NULL;
@@ -77,35 +117,64 @@ static bool load_libopus(void) {
   g_tried_load = true;
   g_load_error[0] = '\0';
 
+  const char *env_path = getenv("YOYO_LIBOPUS_PATH");
+  if (env_path != NULL && env_path[0] != '\0') {
+    g_libopus = yoyo_open_lib(env_path);
+  }
+
+#if defined(_WIN32)
+  static const char *candidates[] = {
+      "opus.dll",
+      "libopus-0.dll",
+      "libopus.dll",
+      "opus-0.dll",
+      NULL,
+  };
+#elif defined(__APPLE__)
+  static const char *candidates[] = {
+      "libopus.0.dylib",
+      "libopus.dylib",
+      "/opt/homebrew/lib/libopus.0.dylib",
+      "/opt/homebrew/lib/libopus.dylib",
+      "/opt/homebrew/opt/opus/lib/libopus.0.dylib",
+      "/usr/local/lib/libopus.0.dylib",
+      "/usr/local/lib/libopus.dylib",
+      "/usr/local/opt/opus/lib/libopus.0.dylib",
+      "/usr/lib/libopus.0.dylib",
+      NULL,
+  };
+#else
   static const char *candidates[] = {
       "libopus.so.0",
       "libopus.so",
       "/usr/lib/x86_64-linux-gnu/libopus.so.0",
+      "/usr/lib/aarch64-linux-gnu/libopus.so.0",
       "/usr/lib/libopus.so.0",
       "/usr/local/lib/libopus.so.0",
       "libopus.so.1",
       NULL,
   };
+#endif
 
-  for (int i = 0; candidates[i] != NULL; i++) {
-    g_libopus = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
-    if (g_libopus != NULL) break;
+  if (g_libopus == NULL) {
+    for (int i = 0; candidates[i] != NULL; i++) {
+      g_libopus = yoyo_open_lib(candidates[i]);
+      if (g_libopus != NULL) break;
+    }
   }
   if (g_libopus == NULL) {
-    const char *err = dlerror();
-    snprintf(g_load_error, sizeof(g_load_error),
-             "dlopen(libopus) failed: %s", err != NULL ? err : "unknown error");
+    yoyo_record_load_error();
     return false;
   }
 
-  p_opus_encoder_create = (opus_encoder_create_fn)dlsym(g_libopus, "opus_encoder_create");
-  p_opus_encoder_ctl = (opus_encoder_ctl_fn)dlsym(g_libopus, "opus_encoder_ctl");
-  p_opus_encode = (opus_encode_fn)dlsym(g_libopus, "opus_encode");
-  p_opus_encoder_destroy = (opus_encoder_destroy_fn)dlsym(g_libopus, "opus_encoder_destroy");
-  p_opus_decoder_create = (opus_decoder_create_fn)dlsym(g_libopus, "opus_decoder_create");
-  p_opus_decode = (opus_decode_fn)dlsym(g_libopus, "opus_decode");
-  p_opus_decoder_destroy = (opus_decoder_destroy_fn)dlsym(g_libopus, "opus_decoder_destroy");
-  p_opus_get_version_string = (opus_get_version_string_fn)dlsym(g_libopus, "opus_get_version_string");
+  p_opus_encoder_create = (opus_encoder_create_fn)yoyo_get_sym(g_libopus, "opus_encoder_create");
+  p_opus_encoder_ctl = (opus_encoder_ctl_fn)yoyo_get_sym(g_libopus, "opus_encoder_ctl");
+  p_opus_encode = (opus_encode_fn)yoyo_get_sym(g_libopus, "opus_encode");
+  p_opus_encoder_destroy = (opus_encoder_destroy_fn)yoyo_get_sym(g_libopus, "opus_encoder_destroy");
+  p_opus_decoder_create = (opus_decoder_create_fn)yoyo_get_sym(g_libopus, "opus_decoder_create");
+  p_opus_decode = (opus_decode_fn)yoyo_get_sym(g_libopus, "opus_decode");
+  p_opus_decoder_destroy = (opus_decoder_destroy_fn)yoyo_get_sym(g_libopus, "opus_decoder_destroy");
+  p_opus_get_version_string = (opus_get_version_string_fn)yoyo_get_sym(g_libopus, "opus_get_version_string");
 
   if (p_opus_encoder_create == NULL || p_opus_encode == NULL || p_opus_decoder_create == NULL ||
       p_opus_decode == NULL || p_opus_encoder_destroy == NULL || p_opus_decoder_destroy == NULL ||

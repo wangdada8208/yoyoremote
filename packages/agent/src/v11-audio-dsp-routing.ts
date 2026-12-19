@@ -1913,8 +1913,12 @@ export class AudioRoutingManager {
     const physicalId = this.snapshot?.physicalRenderId ?? null;
     if (physicalId && this.backend?.setChannelVolume) {
       try {
-        this.backend.setChannelVolume(physicalId, this.snapshot?.speakerVolume ?? 1, false);
-        this.physicalSpeakersMutedNow = false;
+        const ok = this.backend.setChannelVolume(physicalId, this.snapshot?.speakerVolume ?? 1, false);
+        if (ok) {
+          this.physicalSpeakersMutedNow = false;
+        } else if (errors.length === 0) {
+          errors.push("force-unmute: backend returned false");
+        }
       } catch (err) {
         errors.push(`force-unmute: ${err instanceof Error ? err.message : String(err)}`);
       }

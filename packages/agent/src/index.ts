@@ -312,6 +312,7 @@ import {
   AudioDspPipeline,
   AudioRoutingManager,
 } from "./v11-audio-dsp-routing.ts";
+import { createPlatformAudioRoutingBackend } from "./v11-audio-routing-backends.ts";
 import {
   PROTOCOL_VERSION as V11_PROTOCOL_VERSION,
   isV11MessageType,
@@ -1379,6 +1380,9 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       dryRun: !osExecEnabled,
       displayBackend,
     });
+    const audioRoutingBackend = createPlatformAudioRoutingBackend({
+      dryRun: !osExecEnabled,
+    });
     const topology = new DisplayTopologyManager({
       screens: displays.map((d, i) => ({
         id: String(d.name ?? `screen-${i}`),
@@ -1447,8 +1451,17 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       touch: new MultiTouchDispatcher({ maxContacts: 16 }),
       richClip,
       parallelXfer: new ParallelChunkedTransferEngine({ root: FILE_ROOT }),
-      audioDsp: new AudioDspPipeline({ sampleRateHz: audioSampleRate, channels: audioChannels }),
-      audioRouting: new AudioRoutingManager(),
+      audioDsp: new AudioDspPipeline({
+        sampleRateHz: audioSampleRate,
+        channels: audioChannels,
+        hpfEnabled: true,
+        aecEnabled: false,
+        ansEnabled: false,
+        agcEnabled: false,
+        vadEnabled: false,
+        dtxEnabled: false,
+      }),
+      audioRouting: new AudioRoutingManager({ backend: audioRoutingBackend }),
       negotiated: null,
       vkPlan: null,
       vkPlanRevision: 0,
@@ -1948,11 +1961,13 @@ function v12StartLiveAudio(roomId: string): void {
   v12StopLiveAudio();
   let src: LiveAudioCaptureSource;
   try {
+    const eng = v11EnsureSessionEngines(roomId);
     src = new LiveAudioCaptureSource({
       roomId,
       sampleRate: audioSampleRate,
       channels: audioChannels,
       bitrateKbps: audioBitrateKbps,
+      ...(eng ? { pipeline: eng.audioDsp } : {}),
     });
   } catch (err) {
     log(`[v12-audio] live capture unavailable (${err instanceof Error ? err.message : String(err)}); legacy audio path stays active`);
@@ -3633,6 +3648,18 @@ function v11HandleAudioRouteSet(msg: Record<string, unknown>): void {
   if (msg.scene === "privacy") partial.playoutToVirtualMic = true;
   if (Object.keys(partial).length > 0) {
     eng.audioRouting.setRouting(partial as never);
+  }
+  if (typeof msg.playbackDeviceId === "string" && msg.playbackDeviceId.length > 0) {
+    const res = eng.audioRouting.switchDefaultDevice("render", "multimedia", msg.playbackDeviceId);
+    if (!res.success) {
+      log(`[v11-audio] route render switch failed: ${res.error ?? "unknown error"}`);
+    }
+  }
+  if (typeof msg.captureDeviceId === "string" && msg.captureDeviceId.length > 0) {
+    const res = eng.audioRouting.switchDefaultDevice("capture", "communications", msg.captureDeviceId);
+    if (!res.success) {
+      log(`[v11-audio] route capture switch failed: ${res.error ?? "unknown error"}`);
+    }
   }
   if (typeof msg.muteHostSpeakers === "boolean") {
     try {

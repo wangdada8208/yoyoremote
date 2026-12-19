@@ -265,6 +265,7 @@ import {
   GccRateController,
   FiveStageQosTracker,
   DEFAULT_HDR_META,
+  type GccDecision,
   type NegotiatedColorPipeline,
   type DeviceFacts,
 } from "./v11-chroma444-abr.ts";
@@ -1181,7 +1182,7 @@ const v9HwPipeline = new MultiCodecHwPipeline({
 });
 
 /** v9 interleaved FEC codec (GF(2) multi-parity). Rebuilt on depth change. */
-let v9FecCodec = new InterleavedFecCodec({ interleaveDepth: 4, groupSize: 10 });
+let v9FecCodec = new InterleavedFecCodec({ interleaveDepth: 4, groupSize: xorFec.groupSize, engine: xorFec });
 let v9FecDepth = 4;
 let v9FecAdaptiveK = true;
 
@@ -1288,6 +1289,12 @@ interface V11SessionEngines {
   lastQosAtMs: number;
   /** Live-encoder frame seq last reported to the QoS tracker. */
   lastLiveSeq: number;
+  /** Latest GCC rate decision applied to encoder + capture timer. */
+  lastGccDecision: GccDecision | null;
+  /** Last GCC target bitrate (kbps) applied to live encoder. */
+  lastAppliedBitrateKbps: number | null;
+  /** Last GCC target FPS applied to capture timer. */
+  lastAppliedFps: number | null;
 }
 
 let v11: V11SessionEngines | null = null;
@@ -1390,6 +1397,9 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       lastStages: { captureMs: 0, encodeMs: 0 },
       lastLiveSeq: -1,
       lastQosAtMs: 0,
+      lastGccDecision: null,
+      lastAppliedBitrateKbps: null,
+      lastAppliedFps: null,
     };
     // Seed the rich clipboard from the legacy system clipboard so a
     // remote Ask can be answered without a local watcher.
@@ -1452,18 +1462,86 @@ function v11SendQuirksReport(eng: V11SessionEngines): void {
   }
 }
 
+/** Apply a GccDecision to the live encoder, capture timer, and keyframe state. */
+function v11ApplyGccDecision(eng: V11SessionEngines, decision: GccDecision): void {
+  if (!session || session.id !== eng.roomId) return;
+  const targetBitrateKbps = Math.max(200, Math.round(decision.targetBps / 1000));
+  const prevBitrateKbps = eng.lastAppliedBitrateKbps ?? session.customBitrateKbps ?? Math.max(200, Math.round(eng.gcc.getBitRate().start_bps / 1000));
+  const bitrateDelta = Math.abs(targetBitrateKbps - prevBitrateKbps);
+  if (eng.lastAppliedBitrateKbps === null || bitrateDelta >= Math.max(50, Math.round(prevBitrateKbps * 0.05))) {
+    eng.lastAppliedBitrateKbps = targetBitrateKbps;
+    session.customBitrateKbps = targetBitrateKbps;
+    if (v10LiveEncoder) {
+      // Keep v10LiveEncoderKey aligned so captureAndSend does not respawn twice.
+      if (v10LiveEncoderKey) {
+        const parts = v10LiveEncoderKey.split("|");
+        if (parts.length >= 4) {
+          parts[3] = String(targetBitrateKbps);
+          v10LiveEncoderKey = parts.join("|");
+        }
+      }
+      void v10LiveEncoder
+        .reconfigure({
+          ...(eng.negotiated
+            ? {
+                chromaSampling: eng.negotiated.chromaSampling,
+                bitDepthMinus8: eng.negotiated.bitDepthMinus8,
+                hdr: eng.negotiated.hdr,
+              }
+            : {}),
+          bitrateKbps: targetBitrateKbps,
+        })
+        .catch(() => {
+          /* encoder reconfigure is best-effort; capture loop rebuilds anyway */
+        });
+    }
+  }
+
+  const targetFps = Math.max(5, Math.min(144, Math.round(decision.targetFps)));
+  if (eng.lastAppliedFps !== targetFps) {
+    eng.lastAppliedFps = targetFps;
+    if (session.customFps !== targetFps) {
+      session.customFps = targetFps;
+      restartCaptureTimer();
+    }
+  }
+
+  if (decision.keyframeDue) {
+    encoder.forceKeyframe();
+    try {
+      rtxRing.noteKeyframeSent();
+    } catch {
+      /* throttle bookkeeping only */
+    }
+    eng.gcc.onFrameSent(decision.atMs, true);
+  }
+}
+
 /** Emit one media.qos.stats sample (FiveStage snapshot -> v11 wire shape). */
 function v11SendQosStats(eng: V11SessionEngines): void {
   if (!session || session.id !== eng.roomId) return;
   try {
-    const rep = qos.report() as unknown as Record<string, number>;
+    const now = Date.now();
+    const interval = qos.consumeInterval(now);
+    const rep = qos.report(now);
     const gcc = eng.gcc.getBitRate();
+    const measuredSentBps = interval.sentBps > 0 ? interval.sentBps : (eng.lastGccDecision?.targetBps ?? gcc.start_bps);
+    const decision = eng.gcc.onFeedback({
+      atMs: now,
+      sentBps: measuredSentBps,
+      lostPackets: interval.packetsLost,
+      totalPackets: interval.totalPackets,
+      rttMs: typeof rep.rttMs === "number" && rep.rttMs > 0 ? rep.rttMs : null,
+    });
+    eng.lastGccDecision = decision;
+    v11ApplyGccDecision(eng, decision);
+
     const json = eng.qosTracker.toQosStatsJson({
-      timestampMs: Date.now(),
+      timestampMs: now,
       codec: session.codec ?? CODEC,
       transport: v10Peer && v10PeerRoomId === eng.roomId ? "webrtc_dc" : "ws_relay",
-      bitrateBps: gcc.start_bps,
-      jitterMs: typeof rep.jitterMs === "number" ? rep.jitterMs : undefined,
+      bitrateBps: decision.targetBps,
+      jitterMs: undefined,
       rttMs: typeof rep.rttMs === "number" ? rep.rttMs : undefined,
     });
     const msg = {
@@ -1473,17 +1551,8 @@ function v11SendQosStats(eng: V11SessionEngines): void {
       roomId: eng.roomId,
     };
     send(msg);
-    // Feed the GCC controller a hardware-free feedback sample: the legacy
-    // QoS counters are the only measurements this host actually has.
-    eng.gcc.onFeedback({
-      atMs: Date.now(),
-      sentBps: gcc.start_bps,
-      lostPackets: typeof rep.packetsLost === "number" ? rep.packetsLost : 0,
-      totalPackets: typeof rep.packetsReceived === "number" ? rep.packetsReceived : 0,
-      rttMs: typeof rep.rttMs === "number" ? rep.rttMs : null,
-    });
     eng.healthd.heartbeat("streamer", session.framesSent, session.seq);
-    eng.lastQosAtMs = Date.now();
+    eng.lastQosAtMs = now;
   } catch {
     /* QoS telemetry must never break the session */
   }
@@ -2053,7 +2122,7 @@ function handleV9DataChannelConfig(msg: MediaDataChannelConfigMsg): void {
     const depth = Math.max(1, Math.min(16, depthRaw));
     if (depth !== v9FecDepth) {
       v9FecDepth = depth;
-      v9FecCodec = new InterleavedFecCodec({ interleaveDepth: depth, groupSize: v9FecCodec.currentK });
+      v9FecCodec = new InterleavedFecCodec({ interleaveDepth: depth, groupSize: v9FecCodec.currentK, engine: xorFec });
     }
   }
   if (typeof msg.adaptiveK === "boolean") v9FecAdaptiveK = msg.adaptiveK;
@@ -2569,12 +2638,13 @@ function v11ApplyMacroEvent(ev: MacroEventV11): void {
 function v11ApplyColorToEncoder(eng: V11SessionEngines): void {
   const neg = eng.negotiated;
   if (!neg || !v10LiveEncoder) return;
+  const targetBps = eng.lastGccDecision?.targetBps ?? eng.gcc.getBitRate().start_bps;
   void v10LiveEncoder
     .reconfigure({
       chromaSampling: neg.chromaSampling,
       bitDepthMinus8: neg.bitDepthMinus8,
       hdr: neg.hdr,
-      bitrateKbps: Math.max(200, Math.round(eng.gcc.getBitRate().start_bps / 1000)),
+      bitrateKbps: Math.max(200, Math.round(targetBps / 1000)),
     })
     .catch(() => {
       /* encoder reconfigure is best-effort; capture loop rebuilds anyway */
@@ -4217,6 +4287,11 @@ function handleV8Pli(msg: MediaPliMsg): void {
   const roomId = msg.roomId;
   if (!roomId) return;
   try {
+    const now = Date.now();
+    if (v11 && v11.roomId === roomId) {
+      const gccAllowed = v11.gcc.requestKeyframe(now, "pli");
+      if (!gccAllowed) return; // respects GCC 600 ms keyframe floor
+    }
     const decision = rtxRing.requestKeyframe("pli");
     if (!decision.send) return; // throttled — loss bursts must not flood IDRs
     encoder.forceKeyframe();
@@ -4224,6 +4299,9 @@ function handleV8Pli(msg: MediaPliMsg): void {
       rtxRing.noteKeyframeSent();
     } catch {
       /* throttle bookkeeping only */
+    }
+    if (v11 && v11.roomId === roomId) {
+      v11.gcc.onFrameSent(now, true);
     }
     restartCaptureTimer();
   } catch (err) {
@@ -4248,6 +4326,7 @@ function handleV8FecConfig(msg: MediaFecConfigMsg): void {
       room.fecGroupSize = Math.min(65535, Math.floor(msg.groupSize));
       room.fecBuffer = [];
       room.lastFecBaseSeq = null;
+      v9FecCodec = new InterleavedFecCodec({ interleaveDepth: v9FecDepth, groupSize: room.fecGroupSize, engine: xorFec });
     }
     const ack = xorFec.toFecConfigMsg(roomId, { groupSize: room.fecGroupSize });
     send(ack);
@@ -4262,28 +4341,35 @@ function storeFrameForRtxFec(seq: number, payload: Buffer, isKeyframe: boolean):
   } catch {
     /* ring bookkeeping must never break capture */
   }
-  if (!v8Room) return;
-  const room = v8Room;
+  const roomId = v8Room?.roomId ?? session?.id;
+  if (!roomId) return;
   try {
-    const groupSize = Math.max(1, room.fecGroupSize);
-    if (room.lastFecBaseSeq === null || seq !== room.lastFecBaseSeq + room.fecBuffer.length) {
-      // Non-consecutive seq (keyframe jump / RTX resend): restart grouping.
-      room.fecBuffer = [];
-      room.lastFecBaseSeq = seq >>> 0;
-    }
-    room.fecBuffer.push({ seq: seq >>> 0, data: Buffer.from(payload) });
-    if (room.fecBuffer.length >= groupSize) {
-      const group = room.fecBuffer.slice(0, groupSize);
-      room.fecBuffer = room.fecBuffer.slice(groupSize);
-      room.lastFecBaseSeq = room.fecBuffer.length > 0 ? room.fecBuffer[0]!.seq >>> 0 : null;
-      try {
-        const repair = xorFec.encodeGroup(group);
-        if (repair) {
-          const frame = xorFec.encodeRepairFrame(repair, { seq: (Date.now() & 0x7fffffff), timestampMs: Date.now() % 0x100000000, roomId: room.roomId });
+    // Unified FEC pipeline: v9FecCodec shares `xorFec` as its underlying engine
+    // (single governor, single parity stream — no duplicate FEC_REPAIR frames).
+    const repairs = v9FecCodec.encodePackets([{ seq: seq >>> 0, data: Buffer.from(payload) }]);
+    if (repairs.length > 0) {
+      const stride = v9FecCodec.interleaveDepth > 1 ? v9FecCodec.interleaveDepth : 0;
+      const nowMs = Date.now();
+      for (const rec of repairs) {
+        try {
+          const wireRepair = {
+            baseSeq: rec.baseSeq,
+            groupSize: rec.groupSize,
+            repairIdx: rec.repair.repairIdx,
+            parity: rec.repair.parity,
+            lengths: rec.repair.lengths,
+            maxLen: rec.repair.maxLen,
+          };
+          const frame = xorFec.encodeRepairFrame(wireRepair, {
+            seq: (nowMs & 0x7fffffff),
+            timestampMs: nowMs % 0x100000000,
+            roomId,
+            extra: stride,
+          });
           sendBinary(frame);
+        } catch {
+          /* FEC frame transmit is best-effort */
         }
-      } catch {
-        /* FEC encode is best-effort */
       }
     }
   } catch {
@@ -5016,7 +5102,21 @@ function handleMessage(msg: Record<string, unknown>) {
       const decodeMs = typeof msg.decodeMs === "number" ? msg.decodeMs : undefined;
       const lossRate = typeof msg.lossRate === "number" ? msg.lossRate : undefined;
       const fps = typeof msg.fps === "number" ? msg.fps : undefined;
-      qos.feed({ rttMs, decodeMs, lossRate, fps });
+      const lostPackets = typeof msg.lostPackets === "number" && Number.isFinite(msg.lostPackets) ? msg.lostPackets : undefined;
+      const totalPackets = typeof msg.totalPackets === "number" && Number.isFinite(msg.totalPackets) ? msg.totalPackets : undefined;
+      const packetsReceived =
+        totalPackets !== undefined && lostPackets !== undefined
+          ? Math.max(0, totalPackets - lostPackets)
+          : undefined;
+      qos.feed({
+        rttMs,
+        decodeMs,
+        lossRate,
+        fps,
+        packetsLost: lostPackets,
+        packetsReceived,
+        totalPackets,
+      });
       const changed = abr.feed(
         {
           rttMs,
@@ -5032,7 +5132,8 @@ function handleMessage(msg: Record<string, unknown>) {
       // capture timer above — ABR v2 is advisory/degraded-safe).
       try {
         const est = abrV2.feed({ rttMs, decodeMs, lossRate });
-        xorFec.updateHeadroom({ estimatedKbps: est.bitrateKbps, currentKbps: Math.max(1, Math.round((qos.report().bytesSent * 8) / 1000)), lossRate });
+        const currentKbps = Math.max(1, Math.round(qos.report().sentBps / 1000));
+        xorFec.updateHeadroom({ estimatedKbps: est.bitrateKbps, currentKbps, lossRate });
       } catch {
         /* advisory + governor bookkeeping only */
       }
@@ -6441,7 +6542,10 @@ function captureAndSend() {
         v13HwSelection && v13HwSelection.roomId === session.id && v13HwSelection.codec === liveCodec
           ? v13HwSelection
           : null;
-      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${session.customBitrateKbps ?? ""}${colorKey}|${hwSel?.candidate.ffmpegEncoder ?? ""}`;
+      const effectiveBitrateKbps =
+        session.customBitrateKbps ??
+        (v11?.lastGccDecision ? Math.max(200, Math.round(v11.lastGccDecision.targetBps / 1000)) : 2500);
+      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${effectiveBitrateKbps}${colorKey}|${hwSel?.candidate.ffmpegEncoder ?? ""}`;
       if (!v10LiveEncoder || v10LiveEncoderKey !== key) {
         void v10StopLiveEncoder();
         const enc = new LiveVideoStreamEncoder({
@@ -6449,7 +6553,7 @@ function captureAndSend() {
           width: w,
           height: h,
           fps,
-          bitrateKbps: session.customBitrateKbps ?? 2500,
+          bitrateKbps: effectiveBitrateKbps,
           roomId: session.id,
           vendor: hwSel?.liveOptions.vendor,
           encoder: hwSel?.liveOptions.encoder,
@@ -6588,13 +6692,12 @@ function captureAndSend() {
     /* v9 mirror must never break the live capture loop */
   }
   try {
-    v9FecCodec.encodePackets([{ seq, data: wireBuf }]);
     if (v9FecAdaptiveK) {
       const qNow = qos.report();
       v9FecCodec.updateLossRate(Math.min(1, Math.max(0, qNow.lossRate)));
     }
   } catch {
-    /* FEC bookkeeping is best-effort */
+    /* FEC adaptive-K bookkeeping is best-effort */
   }
   session.framesSent++;
   // v9: periodic glass-to-glass telemetry (every 30 frames).

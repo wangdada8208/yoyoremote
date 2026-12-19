@@ -1458,6 +1458,35 @@ function initV2SessionTools(roomId) {
       },
       onMediaFeedback: (fb) => {
         state.v8LastMediaFeedback = fb;
+        if (
+          fb &&
+          window.YoYoDecoder &&
+          fb.kind === window.YoYoDecoder.MediaFeedbackKind.FEC_REPAIR &&
+          state.decoder &&
+          typeof state.decoder.recoverFromFecRepair === "function"
+        ) {
+          try {
+            state.decoder.recoverFromFecRepair(fb);
+          } catch {}
+        }
+      },
+      onNackNeeded: (seqs) => {
+        if (!state.roomId || !Array.isArray(seqs) || seqs.length === 0) return;
+        send({
+          v: 1,
+          type: "media.nack",
+          roomId: state.roomId,
+          seqs,
+        });
+      },
+      onPliNeeded: (info) => {
+        if (!state.roomId) return;
+        send({
+          v: 1,
+          type: "media.pli",
+          roomId: state.roomId,
+          seq: info && typeof info.seq === "number" ? info.seq : undefined,
+        });
       },
       onTunnelChunk: (chunk) => {
         if (window.YoYoV3 && window.YoYoV3.onTunnelChunk) window.YoYoV3.onTunnelChunk(chunk);
@@ -1504,12 +1533,18 @@ function initV2SessionTools(roomId) {
   if (state.feedbackTimer) clearInterval(state.feedbackTimer);
   state.feedbackTimer = setInterval(() => {
     if (!state.roomId) return;
+    const lossStats =
+      state.decoder && typeof state.decoder.consumeLossStats === "function"
+        ? state.decoder.consumeLossStats()
+        : { lossRate: 0, lostPackets: 0, totalPackets: 0 };
     send({
       v: 1,
       type: "media.feedback",
       roomId: state.roomId,
       rttMs: state.lastRtt >= 0 ? state.lastRtt : 10,
-      lossRate: 0,
+      lossRate: lossStats.lossRate,
+      lostPackets: lossStats.lostPackets,
+      totalPackets: lossStats.totalPackets,
       decodeMs: state.lastDecodeMs,
       fps: state.fpsWindow.length,
     });

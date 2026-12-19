@@ -489,7 +489,7 @@ export class RelayHub {
    * Never-drop frame types keep the legacy direct fanout below.
    */
   readonly relayEngine: RelayEngine = createRelayEngine();
-  /** roomId -> engine viewer ids currently registered (lazily synced per frame). */
+  /** roomId -> engine viewer ids currently registered (updated on join/leave/close). */
   private relayEngineViewers = new Map<string, Set<string>>();
   /** v13 ops handle attached via attachOps() (null until attached). */
   private opsHandle: HubOps | null = null;
@@ -925,10 +925,16 @@ export class RelayHub {
             this.store.markOffline(prevDevice.id);
           } catch {}
           for (const oldRoom of this.rooms.roomsOfAgent(ws)) {
-            if (oldRoom.deviceId !== device.id) this.rooms.end(oldRoom.id, "agent re-hello: previous device session replaced");
+            if (oldRoom.deviceId !== device.id) {
+              this.rooms.end(oldRoom.id, "agent re-hello: previous device session replaced");
+              this.unregisterRelayRoom(oldRoom.id);
+            }
           }
           const prevRoomByDevice = this.rooms.getByDevice(prevDevice.id);
-          if (prevRoomByDevice) this.rooms.end(prevRoomByDevice.id, "agent re-hello: previous device session replaced");
+          if (prevRoomByDevice) {
+            this.rooms.end(prevRoomByDevice.id, "agent re-hello: previous device session replaced");
+            this.unregisterRelayRoom(prevRoomByDevice.id);
+          }
           this.agentHealth.delete(prevDevice.id);
           this.agentUpdateStatus.delete(prevDevice.id);
           this.hostServiceStatus.delete(prevDevice.id);
@@ -1006,7 +1012,10 @@ export class RelayHub {
       }
       case "room.ended": {
         const endedRoomId = asStr(msg.roomId);
-        if (endedRoomId) this.rooms.end(endedRoomId, asStr(msg.reason) ?? "");
+        if (endedRoomId) {
+          this.rooms.end(endedRoomId, asStr(msg.reason) ?? "");
+          this.unregisterRelayRoom(endedRoomId);
+        }
         break;
       }
       case "room.command.ack": {
@@ -1147,6 +1156,7 @@ export class RelayHub {
         // Multi-viewer join: if joinExisting is requested and room exists, attach as viewer.
         if (msg.joinExisting && existingRoom) {
           const member = this.rooms.addViewer(existingRoom, ws, state.memberName);
+          this.registerRelayViewer(existingRoom, member);
           state.roomId = existingRoom.id;
           state.memberId = member.id;
           this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(existingRoom, 0, 0) });
@@ -1157,13 +1167,18 @@ export class RelayHub {
         if (hasLiveExisting && existingRoom && wantsTakeover) {
           this.store.audit("room.takeover", state.username, { deviceId: device.id, detail: `prevRoom=${existingRoom.id}` });
           this.rooms.end(existingRoom.id, "taken over by another controller");
+          this.unregisterRelayRoom(existingRoom.id);
         }
 
-        if (state.roomId) this.rooms.end(state.roomId, "replaced by new room");
+        if (state.roomId) {
+          this.rooms.end(state.roomId, "replaced by new room");
+          this.unregisterRelayRoom(state.roomId);
+        }
         const quality = msg.quality && isQuality(msg.quality) ? msg.quality : "hd";
         const room = this.rooms.create(device.id, device.name, state.username, quality);
         this.registerRoomHash(room);
         const member = this.rooms.addController(room, ws, state.memberName);
+        this.registerRelayViewer(room, member);
         this.rooms.attachAgent(room, agentWs);
         state.roomId = room.id;
         state.memberId = member.id;
@@ -1216,6 +1231,7 @@ export class RelayHub {
           this.maybeLockOnDisconnect(room, state?.username ?? "-");
           this.store.audit("room.end", state?.username ?? "-", { deviceId: room.deviceId, detail: `room=${room.id}` });
           this.rooms.end(room.id, "ended by controller");
+          this.unregisterRelayRoom(room.id);
           if (state) {
             state.roomId = null;
             state.memberId = null;
@@ -1720,6 +1736,7 @@ export class RelayHub {
       this.controllers.set(ws, state);
     }
     const member = room.controller === null ? this.rooms.addController(room, ws, guestName) : this.rooms.addViewer(room, ws, guestName);
+    this.registerRelayViewer(room, member);
     state.roomId = room.id;
     state.memberId = member.id;
     state.memberName = guestName;
@@ -1825,7 +1842,6 @@ export class RelayHub {
       // v14 relay engine (Arena #2): zero-copy shared-buffer fanout with
       // two-tier watermark backpressure. Over-hard slow readers are evicted
       // (close 1013) by the engine after consecutive over-hard frames.
-      this.syncRelayEngineViewers(room);
       const routed = this.relayEngine.routeBinaryFrame(room.id, buf);
       if (!routed.invalid) {
         delivered = routed.delivered;
@@ -1930,10 +1946,7 @@ export class RelayHub {
     for (const r of affected) {
       const member = this.rooms.memberOf(r, ws);
       if (member?.wsId) {
-        try {
-          this.relayEngine.removeViewer(r.id, member.wsId);
-        } catch {}
-        this.relayEngineViewers.get(r.id)?.delete(member.wsId);
+        this.unregisterRelayViewer(r.id, member.wsId);
       }
     }
     for (const [gid, entry] of [...this.pendingGuestSockets]) {
@@ -1956,6 +1969,7 @@ export class RelayHub {
     this.rooms.detachController(ws);
     for (const r of affected) {
       if (this.rooms.get(r.id)) this.broadcastMembers(r);
+      else this.unregisterRelayRoom(r.id);
     }
     try {
       ws.close(4001, "session_revoked");
@@ -2073,6 +2087,7 @@ export class RelayHub {
     const room = this.rooms.get(roomId);
     if (!room) return false;
     const member = this.rooms.addViewer(room, ws, name);
+    this.registerRelayViewer(room, member);
     const state = this.controllers.get(ws);
     if (state) {
       state.roomId = room.id;
@@ -2284,15 +2299,13 @@ export class RelayHub {
       for (const r of affected) {
         const member = this.rooms.memberOf(r, sock);
         if (member?.wsId) {
-          try {
-            this.relayEngine.removeViewer(r.id, member.wsId);
-          } catch {}
-          this.relayEngineViewers.get(r.id)?.delete(member.wsId);
+          this.unregisterRelayViewer(r.id, member.wsId);
         }
       }
       this.rooms.detachController(sock);
       for (const r of affected) {
         if (this.rooms.get(r.id)) this.broadcastMembers(r);
+        else this.unregisterRelayRoom(r.id);
       }
       this.syncOpsGauges();
       return;
@@ -2304,7 +2317,11 @@ export class RelayHub {
       this.store.markOffline(device.id);
       const fresh = this.store.getDeviceById(device.id);
       if (fresh) this.broadcastDeviceStatus(fresh);
+      const agentRooms = this.rooms.roomsOfAgent(sock);
       this.rooms.detachAgent(sock);
+      for (const r of agentRooms) {
+        if (!this.rooms.get(r.id)) this.unregisterRelayRoom(r.id);
+      }
       console.log(`[hub] agent offline: ${device.name}`);
     }
     this.syncOpsGauges();
@@ -2908,6 +2925,7 @@ export class RelayHub {
     const member = controlMode === "control" && room.controller === null
       ? this.rooms.addController(room, ws, guestName)
       : this.rooms.addViewer(room, ws, guestName);
+    this.registerRelayViewer(room, member);
     state.roomId = room.id;
     state.memberId = member.id;
     state.memberName = guestName;
@@ -3132,53 +3150,57 @@ export class RelayHub {
   }
 
   /**
-   * Lazily sync relay-engine viewers to the room's current membership
-   * (add new members, drop departed ones), registering the room hash so
-   * the engine's zero-copy header validation rejects cross-room spoofs.
-   * Existing viewers are NOT re-added: the engine would reset their
-   * over-hard streak on re-registration, defeating slow-reader eviction.
+   * Register a newly joined room member with the v14 relay engine.
+   * Existing viewers are NOT re-added: re-registration in the engine resets
+   * `overHardStreak`, which would defeat slow-reader eviction. Transport
+   * errors from `sock.send` propagate directly to `routeBinaryFrame` so the
+   * engine counts failed sends as `dropped` without stalling healthy viewers.
    */
-  private syncRelayEngineViewers(room: Room): void {
+  private registerRelayViewer(room: Room, member: { wsId: string; ws: WebSocket }): void {
     try {
-      this.relayEngine.registerRoom(room.id, roomIdHash(room.id));
       let tracked = this.relayEngineViewers.get(room.id);
       if (!tracked) {
+        this.relayEngine.registerRoom(room.id, roomIdHash(room.id));
         tracked = new Set<string>();
         this.relayEngineViewers.set(room.id, tracked);
       }
-      for (const [viewerId, member] of room.members) {
-        if (tracked.has(viewerId)) continue;
-        const sock = member.ws as RoleSocket;
-        this.relayEngine.addViewer(room.id, {
-          id: viewerId,
-          send: (b) => {
-            try {
-              sock.send(b as Buffer, { binary: true });
-            } catch {}
-          },
-          getBufferedAmount: () => {
-            try {
-              return sock.bufferedAmount ?? 0;
-            } catch {
-              return 0;
-            }
-          },
-          isOpen: () => this.isOpen(sock),
-          close: (code, reason) => {
-            try {
-              sock.close(code, reason);
-            } catch {}
-          },
-        });
-        tracked.add(viewerId);
-      }
-      for (const viewerId of [...tracked]) {
-        if (!room.members.has(viewerId)) {
-          this.relayEngine.removeViewer(room.id, viewerId);
-          tracked.delete(viewerId);
-        }
-      }
+      if (tracked.has(member.wsId)) return;
+      const sock = member.ws as RoleSocket;
+      this.relayEngine.addViewer(room.id, {
+        id: member.wsId,
+        send: (b) => {
+          sock.send(b as Buffer, { binary: true });
+        },
+        getBufferedAmount: () => {
+          try {
+            return sock.bufferedAmount ?? 0;
+          } catch {
+            return 0;
+          }
+        },
+        isOpen: () => this.isOpen(sock),
+        close: (code, reason) => {
+          try {
+            sock.close(code, reason);
+          } catch {}
+        },
+      });
+      tracked.add(member.wsId);
     } catch {}
+  }
+
+  private unregisterRelayViewer(roomId: string, viewerId: string): void {
+    try {
+      this.relayEngine.removeViewer(roomId, viewerId);
+    } catch {}
+    this.relayEngineViewers.get(roomId)?.delete(viewerId);
+  }
+
+  private unregisterRelayRoom(roomId: string): void {
+    try {
+      this.relayEngine.unregisterRoom(roomId);
+    } catch {}
+    this.relayEngineViewers.delete(roomId);
   }
 
   private registerRoomHash(room: Room) {

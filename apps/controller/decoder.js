@@ -251,6 +251,35 @@
   }
 
   /**
+   * Decode an XorFecEngine parity blob (`[u32be maxLen][u32be len0..lenK-1][parity]`)
+   * from a decoded `MEDIA_FEEDBACK` `FEC_REPAIR` object. Returns null if malformed.
+   */
+  function decodeFecRepairBlob(fb) {
+    if (!fb || fb.kind !== MediaFeedbackKind.FEC_REPAIR || !fb.parity) return null;
+    var blob = fb.parity;
+    var groupSize = fb.groupSize >>> 0;
+    if (groupSize < 1 || groupSize > 65535) return null;
+    var headerLen = 4 + groupSize * 4;
+    if (blob.byteLength < headerLen) return null;
+    var view = new DataView(blob.buffer, blob.byteOffset, blob.byteLength);
+    var maxLen = view.getUint32(0, false);
+    if (maxLen === 0 || blob.byteLength - headerLen !== maxLen) return null;
+    var lengths = [];
+    for (var i = 0; i < groupSize; i++) {
+      lengths.push(view.getUint32(4 + i * 4, false));
+    }
+    return {
+      baseSeq: fb.baseSeq >>> 0,
+      groupSize: groupSize,
+      repairIdx: (fb.repairIdx || 0) >>> 0,
+      stride: fb.extra && fb.extra > 1 ? (fb.extra >>> 0) : 1,
+      maxLen: maxLen,
+      lengths: lengths,
+      parity: blob.subarray(headerLen, headerLen + maxLen),
+    };
+  }
+
+  /**
    * Decode an AUDIO_MIC_OPUS frame (type 13, controller->agent mic audio).
    * Header width = channels, height = sampleRateHz, payload = one Opus
    * packet. Returns `{ channels, sampleRateHz, opusPacket }` or null.
@@ -647,6 +676,8 @@
     // legacy decodeAudioData player below stays as the fallback). Hosts
     // inject a player instance or let the decoder construct one lazily.
     this.onAudioOpus = typeof opts.onAudioOpus === "function" ? opts.onAudioOpus : null;
+    this.onNackNeeded = typeof opts.onNackNeeded === "function" ? opts.onNackNeeded : null;
+    this.onPliNeeded = typeof opts.onPliNeeded === "function" ? opts.onPliNeeded : null;
     this._opusPlayer = opts.opusPlayer || null;
     this._opusPlayerTried = !!this._opusPlayer;
     this.e2ee = opts.e2ee || null;
@@ -671,6 +702,24 @@
     this.lastCodec = "RGBA";
     this._lastSeq = -1;
     this._dsSupported = typeof DecompressionStream === "function";
+
+    // Sequence gap tracking, rolling loss telemetry, NACK/PLI throttling, and
+    // raw wire-frame ring buffer for FEC_REPAIR reconstruction (E2EE-safe).
+    this._highestSeq = -1;
+    this._missingSeqs = new Map();
+    this._intervalReceived = 0;
+    this._intervalLost = 0;
+    this._totalReceived = 0;
+    this._totalLost = 0;
+    this.fecRecovered = 0;
+    this._nackMinIntervalMs = typeof opts.nackMinIntervalMs === "number" ? opts.nackMinIntervalMs : 100;
+    this._pliMinIntervalMs = typeof opts.pliMinIntervalMs === "number" ? opts.pliMinIntervalMs : 600;
+    this._maxRecoveryWindow = typeof opts.maxRecoveryWindow === "number" ? opts.maxRecoveryWindow : 32;
+    this._maxWireBuffer = typeof opts.maxWireBuffer === "number" ? opts.maxWireBuffer : 128;
+    this._lastNackAt = 0;
+    this._lastPliAt = 0;
+    this._wireFrameBuffer = new Map();
+    this._pendingRepairs = [];
   }
 
   FrameDecoder.prototype.reset = function (width, height) {
@@ -747,6 +796,7 @@
     }
 
     if (frame.type === FrameType.VIDEO_H265 || frame.type === FrameType.VIDEO_AV1) {
+      this._trackVideoWireFrame(frame.seq, buf);
       this.lastCodec = frame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
       this.frames++;
       if (this.onVideoCodecFrame) {
@@ -765,6 +815,7 @@
     }
 
     if (frame.type === FrameType.E2EE_WRAPPED) {
+      this._trackVideoWireFrame(frame.seq, buf);
       if (!this.e2ee || !this.e2ee.ready) return null;
       var self = this;
       var wireLen = buf.byteLength;
@@ -774,7 +825,250 @@
       return frame;
     }
 
+    this._trackVideoWireFrame(frame.seq, buf);
     return this._decodeVideo(frame, buf.byteLength, false);
+  };
+
+  FrameDecoder.prototype._storeWireFrame = function (seq, buf) {
+    if (!buf || seq === undefined || seq === null) return;
+    var u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+    var copy = new Uint8Array(u8.byteLength);
+    copy.set(u8);
+    if (this._wireFrameBuffer.has(seq)) this._wireFrameBuffer.delete(seq);
+    this._wireFrameBuffer.set(seq, copy);
+    while (this._wireFrameBuffer.size > this._maxWireBuffer) {
+      var oldest = this._wireFrameBuffer.keys().next().value;
+      this._wireFrameBuffer.delete(oldest);
+    }
+  };
+
+  FrameDecoder.prototype._trackVideoWireFrame = function (seq, buf) {
+    var tNow = Date.now();
+    this._storeWireFrame(seq, buf);
+
+    // Stream restart / wrap (e.g. new session starting back at low seq)
+    if (this._highestSeq >= 0 && seq !== 0 && seq + 1000 < this._highestSeq) {
+      this._highestSeq = seq;
+      this._missingSeqs.clear();
+      this._intervalReceived++;
+      this._totalReceived++;
+      this._tryPendingRepairs();
+      return;
+    }
+
+    if (this._highestSeq < 0) {
+      this._highestSeq = seq;
+      this._intervalReceived++;
+      this._totalReceived++;
+      this._tryPendingRepairs();
+      return;
+    }
+
+    // Legacy tests sending repeated seq === 0 frames should not look like gaps.
+    if (seq === 0 && this._highestSeq === 0) {
+      this._intervalReceived++;
+      this._totalReceived++;
+      return;
+    }
+
+    if (seq > this._highestSeq) {
+      var gap = seq - this._highestSeq - 1;
+      this._intervalReceived++;
+      this._totalReceived++;
+      if (gap > 0) {
+        this._intervalLost += gap;
+        this._totalLost += gap;
+        if (gap > this._maxRecoveryWindow) {
+          this._missingSeqs.clear();
+          this._highestSeq = seq;
+          if (this.onPliNeeded && (tNow - this._lastPliAt >= this._pliMinIntervalMs)) {
+            this._lastPliAt = tNow;
+            try {
+              this.onPliNeeded({ gap: gap, highestSeq: seq - gap - 1, seq: seq });
+            } catch (e) { /* consumer bugs must not break decoding */ }
+          }
+        } else {
+          for (var s = this._highestSeq + 1; s < seq; s++) {
+            if (!this._wireFrameBuffer.has(s)) {
+              this._missingSeqs.set(s, { firstSeenAt: tNow, lastNackAt: 0, nackCount: 0 });
+            }
+          }
+          this._highestSeq = seq;
+          this._emitThrottledNack(tNow);
+        }
+      } else {
+        this._highestSeq = seq;
+      }
+    } else if (this._missingSeqs.has(seq)) {
+      this._missingSeqs.delete(seq);
+      this._intervalReceived++;
+      this._totalReceived++;
+    } else {
+      // Duplicate or older out-of-order frame already accounted for.
+    }
+
+    // Prune stale missing entries beyond the recovery window.
+    if (this._missingSeqs.size > 0) {
+      var cutoffSeq = this._highestSeq - Math.max(this._maxRecoveryWindow * 2, 64);
+      var stale = [];
+      this._missingSeqs.forEach(function (entry, mSeq) {
+        if (mSeq < cutoffSeq || (tNow - entry.firstSeenAt) > 2000) stale.push(mSeq);
+      });
+      for (var i = 0; i < stale.length; i++) this._missingSeqs.delete(stale[i]);
+    }
+
+    this._tryPendingRepairs();
+  };
+
+  FrameDecoder.prototype._emitThrottledNack = function (tNow) {
+    if (!this.onNackNeeded || this._missingSeqs.size === 0) return;
+    if (tNow - this._lastNackAt < this._nackMinIntervalMs) return;
+    var toRequest = [];
+    var minRetryMs = this._nackMinIntervalMs;
+    this._missingSeqs.forEach(function (entry, mSeq) {
+      if (entry.nackCount < 4 && (entry.lastNackAt === 0 || (tNow - entry.lastNackAt) >= minRetryMs)) {
+        toRequest.push(mSeq);
+      }
+    });
+    if (toRequest.length === 0) return;
+    toRequest.sort(function (a, b) { return a - b; });
+    if (toRequest.length > 64) toRequest = toRequest.slice(0, 64);
+    this._lastNackAt = tNow;
+    for (var i = 0; i < toRequest.length; i++) {
+      var e = this._missingSeqs.get(toRequest[i]);
+      if (e) {
+        e.lastNackAt = tNow;
+        e.nackCount++;
+      }
+    }
+    try {
+      this.onNackNeeded(toRequest);
+    } catch (err) { /* consumer bugs must not break decoding */ }
+  };
+
+  FrameDecoder.prototype.getLossStats = function (reset) {
+    var received = this._intervalReceived;
+    var lost = this._intervalLost;
+    var total = received + lost;
+    var lossRate = total > 0 ? Math.min(1, Math.max(0, lost / total)) : 0;
+    if (reset) {
+      this._intervalReceived = 0;
+      this._intervalLost = 0;
+    }
+    return {
+      lossRate: lossRate,
+      lostPackets: lost,
+      receivedPackets: received,
+      totalPackets: total,
+      fecRecovered: this.fecRecovered,
+      pendingMissing: this._missingSeqs.size,
+    };
+  };
+
+  FrameDecoder.prototype.consumeLossStats = function () {
+    return this.getLossStats(true);
+  };
+
+  FrameDecoder.prototype._reinjectRecoveredWireFrame = function (recoveredBuf) {
+    var recFrame = decodeHeader(recoveredBuf);
+    if (!recFrame) return false;
+    if (recFrame.type === FrameType.E2EE_WRAPPED) {
+      if (!this.e2ee || !this.e2ee.ready) return false;
+      var self = this;
+      var wireLen = recoveredBuf.byteLength;
+      this.e2ee.unwrap(recFrame.payload).then(function (inner) {
+        if (inner) self._decodeVideo(decodeHeader(inner), wireLen, true);
+      });
+      return true;
+    }
+    if (recFrame.type === FrameType.VIDEO_H265 || recFrame.type === FrameType.VIDEO_AV1) {
+      this.lastCodec = recFrame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
+      this.frames++;
+      if (this.onVideoCodecFrame) {
+        try {
+          this.onVideoCodecFrame({
+            codec: this.lastCodec,
+            type: recFrame.type,
+            width: recFrame.width,
+            height: recFrame.height,
+            keyframe: (recFrame.flags & FrameFlags.KEYFRAME) !== 0,
+            payload: recFrame.payload,
+          });
+        } catch (e) { /* consumer bugs must not break decoding */ }
+      }
+      return true;
+    }
+    return this._decodeVideo(recFrame, recoveredBuf.byteLength, false) !== null;
+  };
+
+  FrameDecoder.prototype._attemptRepair = function (parsed) {
+    if (!parsed || parsed.repairIdx !== 0) return null;
+    var missing = [];
+    for (var i = 0; i < parsed.groupSize; i++) {
+      var seq = (parsed.baseSeq + i * parsed.stride) >>> 0;
+      if (!this._wireFrameBuffer.has(seq)) missing.push({ idx: i, seq: seq });
+    }
+    if (missing.length !== 1) return null;
+    var target = missing[0];
+    var exactLen = parsed.lengths[target.idx];
+    if (!exactLen || exactLen > parsed.maxLen) return null;
+
+    var recovered = new Uint8Array(parsed.maxLen);
+    recovered.set(parsed.parity);
+    for (var j = 0; j < parsed.groupSize; j++) {
+      if (j === target.idx) continue;
+      var memberSeq = (parsed.baseSeq + j * parsed.stride) >>> 0;
+      var memberBuf = this._wireFrameBuffer.get(memberSeq);
+      if (!memberBuf) return null;
+      var len = Math.min(recovered.length, memberBuf.length);
+      for (var k = 0; k < len; k++) {
+        recovered[k] ^= memberBuf[k];
+      }
+    }
+    var payload = recovered.subarray(0, exactLen);
+    this._storeWireFrame(target.seq, payload);
+    this._missingSeqs.delete(target.seq);
+    this.fecRecovered++;
+    this._reinjectRecoveredWireFrame(payload);
+    return { seq: target.seq, payload: payload };
+  };
+
+  FrameDecoder.prototype._tryPendingRepairs = function () {
+    if (!this._pendingRepairs || this._pendingRepairs.length === 0) return;
+    var remaining = [];
+    for (var i = 0; i < this._pendingRepairs.length; i++) {
+      var p = this._pendingRepairs[i];
+      var missingCount = 0;
+      for (var j = 0; j < p.groupSize; j++) {
+        var seq = (p.baseSeq + j * p.stride) >>> 0;
+        if (!this._wireFrameBuffer.has(seq)) missingCount++;
+      }
+      if (missingCount === 0) continue;
+      if (missingCount === 1) {
+        this._attemptRepair(p);
+        continue;
+      }
+      remaining.push(p);
+    }
+    this._pendingRepairs = remaining;
+  };
+
+  FrameDecoder.prototype.recoverFromFecRepair = function (fb) {
+    var parsed = decodeFecRepairBlob(fb);
+    if (!parsed || parsed.repairIdx !== 0) return null;
+    var result = this._attemptRepair(parsed);
+    if (result) return result;
+    // Buffer repair briefly in case the final member of the group arrives right after.
+    var missingCount = 0;
+    for (var i = 0; i < parsed.groupSize; i++) {
+      var seq = (parsed.baseSeq + i * parsed.stride) >>> 0;
+      if (!this._wireFrameBuffer.has(seq)) missingCount++;
+    }
+    if (missingCount > 1) {
+      this._pendingRepairs.push(parsed);
+      if (this._pendingRepairs.length > 32) this._pendingRepairs.shift();
+    }
+    return null;
   };
 
   FrameDecoder.prototype._decodeVideo = function (frame, wireBytes, wasEncrypted) {
@@ -1005,6 +1299,7 @@
     decodeTunnelChunk: decodeTunnelChunk,
     decodeCursorShape: decodeCursorShape,
     decodeMediaFeedback: decodeMediaFeedback,
+    decodeFecRepairBlob: decodeFecRepairBlob,
     decodeMicOpus: decodeMicOpus,
     FrameDecoder: FrameDecoder,
     E2eeSession: E2eeSession,

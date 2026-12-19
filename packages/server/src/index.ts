@@ -745,23 +745,41 @@ function embeddedStunUrl(): string | null {
 let turnServer: EmbeddedTurnServer | null = null;
 let turnStartError: string | null = null;
 
-function embeddedTurnUrl(): string | null {
-  if (!turnServer || !turnServer.isListening) return null;
-  const host = process.env.YOYO_TURN_HOST?.trim() || "127.0.0.1";
-  return `turn:${host}:${turnServer.port}`;
+function embeddedTurnUrls(): string[] {
+  if (!turnServer || !turnServer.isListening) return [];
+  const host =
+    process.env.YOYO_TURN_HOST?.trim() ||
+    process.env.YOYO_TURN_RELAY_IP?.trim() ||
+    "127.0.0.1";
+  const urls: string[] = [`turn:${host}:${turnServer.port}`];
+  if (turnServer.isTcpListening && turnServer.tcpPort > 0) {
+    urls.push(`turn:${host}:${turnServer.tcpPort}?transport=tcp`);
+  }
+  if (turnServer.isTlsListening && turnServer.tlsPort > 0) {
+    urls.push(`turns:${host}:${turnServer.tlsPort}`);
+  }
+  return urls;
 }
 
-/** Inject the live embedded TURN URL into an iceServers list (idempotent). */
+function embeddedTurnUrl(): string | null {
+  return embeddedTurnUrls()[0] ?? null;
+}
+
+/** Inject the live embedded TURN URLs (UDP, TCP, TLS/turns:) into an iceServers list (idempotent). */
 function injectEmbeddedTurnUrl<T extends { urls: string[] }>(iceServers: T[]): void {
-  const live = embeddedTurnUrl();
-  if (!live) return;
+  const liveUrls = embeddedTurnUrls();
+  if (liveUrls.length === 0) return;
   // Append to the first TURN entry when one exists (preserving any
   // externally configured YOYO_TURN_URLS); otherwise add a TURN entry.
-  const turnEntry = iceServers.find((s) => s.urls.some((u) => u.startsWith("turn:")));
+  const turnEntry = iceServers.find((s) =>
+    s.urls.some((u) => u.startsWith("turn:") || u.startsWith("turns:")),
+  );
   if (turnEntry) {
-    if (!turnEntry.urls.includes(live)) turnEntry.urls.push(live);
+    for (const live of liveUrls) {
+      if (!turnEntry.urls.includes(live)) turnEntry.urls.push(live);
+    }
   } else {
-    iceServers.push({ urls: [live] } as T);
+    iceServers.push({ urls: [...liveUrls] } as T);
   }
 }
 
@@ -815,21 +833,60 @@ async function closeTurn(): Promise<void> {
   }
 }
 
+function readTurnPem(val: string | undefined): string | undefined {
+  if (!val) return undefined;
+  const trimmed = val.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes("-----BEGIN")) return trimmed;
+  if (existsSync(trimmed)) return readFileSync(trimmed, "utf8");
+  return undefined;
+}
+
+function parseOptionalPort(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 0 && n <= 65535 ? n : undefined;
+}
+
 // Start the embedded TURN server when YOYO_TURN_PORT is set (0 = ephemeral).
 // Failure to bind must not take down the HTTP/WS server (log + health reports
 // turnPort=null). The broker option is `broker` per EmbeddedTurnServerOptions.
 if (process.env.YOYO_TURN_PORT !== undefined && process.env.YOYO_TURN_PORT !== "") {
   const turnPortNum = Number(process.env.YOYO_TURN_PORT);
   if (Number.isInteger(turnPortNum) && turnPortNum >= 0 && turnPortNum <= 65535) {
+    const relayAddress =
+      process.env.YOYO_TURN_RELAY_IP?.trim() ||
+      process.env.YOYO_TURN_HOST?.trim() ||
+      undefined;
+    const tcpPort = parseOptionalPort(process.env.YOYO_TURN_TCP_PORT);
+    const tlsPort = parseOptionalPort(process.env.YOYO_TURN_TLS_PORT);
+    const tlsCert = readTurnPem(process.env.YOYO_TURN_TLS_CERT);
+    const tlsKey = readTurnPem(process.env.YOYO_TURN_TLS_KEY);
+    const maxAllocRaw = Number(process.env.YOYO_TURN_MAX_ALLOCS_PER_USER);
+    const maxAllocationsPerUser =
+      Number.isInteger(maxAllocRaw) && maxAllocRaw > 0 ? maxAllocRaw : undefined;
+
     turnServer = new EmbeddedTurnServer({
       port: turnPortNum,
       address: process.env.YOYO_TURN_BIND?.trim() || "0.0.0.0",
+      relayAddress,
       realm: process.env.YOYO_TURN_REALM || "yoyoremote",
       broker: hub.turnBroker,
+      tcpPort,
+      tlsPort: tlsPort !== undefined && tlsCert && tlsKey ? tlsPort : undefined,
+      tlsOptions: tlsCert && tlsKey ? { cert: tlsCert, key: tlsKey } : undefined,
+      maxAllocationsPerUser,
     });
     turnServer.listen().then(
       (port) => {
-        console.log(`[yoyoremote] embedded TURN listening on udp://${process.env.YOYO_TURN_BIND || "0.0.0.0"}:${port}`);
+        const bind = process.env.YOYO_TURN_BIND || "0.0.0.0";
+        const extras: string[] = [];
+        if (turnServer?.isTcpListening) extras.push(`tcp://${bind}:${turnServer.tcpPort}`);
+        if (turnServer?.isTlsListening) extras.push(`tls://${bind}:${turnServer.tlsPort}`);
+        const extraStr = extras.length > 0 ? ` (${extras.join(", ")})` : "";
+        console.log(
+          `[yoyoremote] embedded TURN listening on udp://${bind}:${port}${extraStr} relayIp=${turnServer?.relayAddress ?? "127.0.0.1"}`,
+        );
       },
       (err) => {
         turnStartError = err instanceof Error ? err.message : String(err);
@@ -868,6 +925,8 @@ async function handleApi(
       stunPort: stunServer?.isListening ? stunServer.port : null,
       v10: true,
       turnPort: turnServer?.isListening ? turnServer.port : null,
+      turnTcpPort: turnServer?.isTcpListening ? turnServer.tcpPort : null,
+      turnTlsPort: turnServer?.isTlsListening ? turnServer.tlsPort : null,
       v11: true,
       v12: true,
       v13: true,

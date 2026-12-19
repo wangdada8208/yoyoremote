@@ -40,6 +40,8 @@
   var CTRL_CHANNEL = "yoyo-ctrl";
 
   var DEFAULT_STATS_INTERVAL_MS = 500;
+  var DEFAULT_HEARTBEAT_INTERVAL_MS = 20;
+  var DEFAULT_HEARTBEAT_TIMEOUT_MS = 60;
   var DEFAULT_LOSS_THRESHOLD_PCT = 15;
   var DEFAULT_RTT_THRESHOLD_MS = 1000;
   var DEFAULT_FLAP_COOLDOWN_MS = 5000;
@@ -260,6 +262,10 @@
 
     this.autoFailover = opts.autoFailover !== false;
     this.statsIntervalMs = numOr(opts.statsIntervalMs, DEFAULT_STATS_INTERVAL_MS);
+    this.heartbeatIntervalMs = numOr(opts.heartbeatIntervalMs, DEFAULT_HEARTBEAT_INTERVAL_MS);
+    this.heartbeatTimeoutMs = numOr(opts.heartbeatTimeoutMs, DEFAULT_HEARTBEAT_TIMEOUT_MS);
+    this._heartbeatEnabled = opts.heartbeatEnabled !== false;
+    this.enableTurnStandby = !!opts.enableTurnStandby;
     this.lossThresholdPct = numOr(opts.lossThresholdPct, DEFAULT_LOSS_THRESHOLD_PCT);
     this.rttThresholdMs = numOr(opts.rttThresholdMs, DEFAULT_RTT_THRESHOLD_MS);
     this.flapCooldownMs = numOr(opts.flapCooldownMs, DEFAULT_FLAP_COOLDOWN_MS);
@@ -289,10 +295,38 @@
     this.dataChannels = { media: null, ctrl: null };
     this.channels = this.dataChannels;
 
+    // Pre-connected TURN standby RTCPeerConnection (iceTransportPolicy:"relay")
+    this.standbyPc = null;
+    this._standbyPcGen = 0;
+    this.standbyMediaChannel = null;
+    this.standbyCtrlChannel = null;
+    this.standbyState = "idle";
+    this.standbyReady = false;
+    this.usingStandby = false;
+    this._standbyRemoteDescriptionSet = false;
+    this._standbyPendingCandidates = [];
+    this._standbyMediaAssembly = new Map();
+    this._standbyCtrlAssembly = new Map();
+
+    // 20ms heartbeat state (primary + standby)
+    this._heartbeatTimer = null;
+    this._hbSeq = 0;
+    this._primaryHbLastSentAt = 0;
+    this._primaryHbLastPongAt = 0;
+    this._primaryHbPendingSeq = 0;
+    this._primaryHbMissed = 0;
+    this._standbyHbLastSentAt = 0;
+    this._standbyHbLastPongAt = 0;
+    this._standbyHbPendingSeq = 0;
+    this._standbyHbMissed = 0;
+    this._seenCtrlSeqs = new Set();
+    this._seenCtrlSeqOrder = [];
+
     this.activePath = "ws_relay";
     this.p2pActive = false;
     this.state = "new";
     this.destroyed = false;
+    this.flapLatched = false;
 
     this.sentSignals = [];
     this._pendingCandidates = [];
@@ -546,9 +580,328 @@
 
     this._emitState("gathering", this.activePath, null);
     if (this._statsPollingEnabled) this.startStatsPolling();
+    if (this._shouldAutoStartStandby()) {
+      this.startStandby(targetRoom);
+    }
     this._badge();
     // createOffer is async; callers needing completion use the signal.
     return started || true;
+  };
+
+  WebRtcP2pClient.prototype._hasTurnServers = function () {
+    for (var i = 0; i < this._iceServers.length; i++) {
+      var s = this._iceServers[i];
+      if (!s || !s.urls) continue;
+      var urls = Array.isArray(s.urls) ? s.urls : [s.urls];
+      for (var j = 0; j < urls.length; j++) {
+        if (typeof urls[j] === "string" && (urls[j].indexOf("turn:") === 0 || urls[j].indexOf("turns:") === 0)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  WebRtcP2pClient.prototype._shouldAutoStartStandby = function () {
+    if (!this.supported || this.destroyed) return false;
+    if (!this.enableTurnStandby) return false;
+    if (this.iceTransportPolicy === "relay") return false;
+    return this._hasTurnServers();
+  };
+
+  WebRtcP2pClient.prototype.isStandbyReady = function () {
+    if (!this.standbyPc) return false;
+    if (this.standbyReady) return true;
+    var conn = this.standbyPc.connectionState;
+    var ctrlOpen = !!(this.standbyCtrlChannel && this.standbyCtrlChannel.readyState === "open");
+    var mediaOpen = !!(this.standbyMediaChannel && this.standbyMediaChannel.readyState === "open");
+    return (conn === "connected" || conn === "completed") || (ctrlOpen && mediaOpen) || ctrlOpen;
+  };
+
+  WebRtcP2pClient.prototype.startStandby = function (roomId) {
+    if (!this.supported || this.destroyed) return false;
+    if (roomId) this.roomId = roomId;
+    this.closeStandbyPcOnly();
+    var self = this;
+    var spc = null;
+    try {
+      spc = this._createPC(this.buildRtcConfig("relay"));
+    } catch (e) {
+      spc = null;
+    }
+    if (!spc) return false;
+    this.standbyPc = spc;
+    this._standbyPcGen += 1;
+    var sgen = this._standbyPcGen;
+    this.standbyState = "gathering";
+    this.standbyReady = false;
+    this._standbyRemoteDescriptionSet = false;
+    this._wireStandbyPc(spc, sgen, this._room());
+
+    try {
+      this.standbyMediaChannel = spc.createDataChannel(MEDIA_CHANNEL, { ordered: false, maxRetransmits: 0 });
+    } catch (e) { this.standbyMediaChannel = null; }
+    try {
+      this.standbyCtrlChannel = spc.createDataChannel(CTRL_CHANNEL, { ordered: true });
+    } catch (e) { this.standbyCtrlChannel = null; }
+    if (this.standbyMediaChannel) this._wireStandbyChannel(this.standbyMediaChannel, "media", spc, sgen);
+    if (this.standbyCtrlChannel) this._wireStandbyChannel(this.standbyCtrlChannel, "ctrl", spc, sgen);
+
+    var offerPromise = null;
+    try { offerPromise = spc.createOffer(); } catch (e) { offerPromise = null; }
+    Promise.resolve(offerPromise)
+      .then(function (offer) {
+        if (self.destroyed || self.standbyPc !== spc || self._standbyPcGen !== sgen) return undefined;
+        return spc.setLocalDescription(offer);
+      })
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc || self._standbyPcGen !== sgen) return;
+        var desc = spc.localDescription || null;
+        var sdp = desc && desc.sdp ? desc.sdp : "";
+        self._sendSignal({
+          type: "rtc.standby.offer",
+          roomId: self._room(),
+          sdp: sdp,
+          transportPref: "webrtc_dc",
+          mediaUnordered: true,
+        });
+      })
+      .catch(function (err) {
+        if (!self.destroyed && self.standbyPc === spc && self._standbyPcGen === sgen) {
+          warnStale("standby createOffer failed", sgen, err);
+        }
+      });
+    return true;
+  };
+
+  WebRtcP2pClient.prototype._wireStandbyPc = function (spc, sgen, roomId) {
+    var self = this;
+    var isCurrent = function () { return !self.destroyed && self.standbyPc === spc && self._standbyPcGen === sgen; };
+    spc.onicecandidate = function (e) {
+      if (!e || !isCurrent()) return;
+      if (e.candidate) {
+        var c = e.candidate;
+        self._sendSignal({
+          type: "rtc.standby.candidate",
+          roomId: self._room() || roomId || "",
+          candidate: c.candidate || "",
+          sdpMid: c.sdpMid != null ? String(c.sdpMid) : "0",
+          sdpMLineIndex: isNum(c.sdpMLineIndex) ? c.sdpMLineIndex : 0,
+          candidateType: parseCandidateType(c.candidate) || "relay",
+        });
+      } else {
+        self._sendSignal({
+          type: "rtc.standby.candidate",
+          roomId: self._room() || roomId || "",
+          candidate: "",
+          sdpMid: "0",
+          sdpMLineIndex: 0,
+        });
+      }
+    };
+    spc.onconnectionstatechange = function () {
+      if (!isCurrent()) return;
+      self._handleStandbyPcState(spc.connectionState);
+    };
+    spc.oniceconnectionstatechange = function () {
+      if (!isCurrent()) return;
+      var st = spc.iceConnectionState;
+      if (st === "connected" || st === "completed") self._handleStandbyPcState("connected");
+      else if (st === "disconnected") self._handleStandbyPcState("disconnected");
+      else if (st === "failed") self._handleStandbyPcState("failed");
+    };
+    spc.ondatachannel = function (ev) {
+      if (!ev || !ev.channel || !isCurrent()) return;
+      self._wireStandbyChannel(ev.channel, self._planeForLabel(ev.channel.label), spc, sgen);
+    };
+  };
+
+  WebRtcP2pClient.prototype._handleStandbyPcState = function (st) {
+    if (!st || this.destroyed) return;
+    if (st === "connected" || st === "completed") {
+      this.standbyState = "connected";
+      this.standbyReady = true;
+      if (this._heartbeatEnabled) this.startHeartbeat();
+    } else if (st === "disconnected" || st === "failed" || st === "closed") {
+      this.standbyState = st;
+      this.standbyReady = false;
+      if (this.usingStandby && this.activePath === "turn_relay") {
+        // Standby TURN itself failed while active: fall back to WS relay.
+        this._autoFailover("ice_failed");
+      }
+    } else {
+      this.standbyState = st;
+    }
+  };
+
+  WebRtcP2pClient.prototype._wireStandbyChannel = function (ch, plane, spc, sgen) {
+    var self = this;
+    if (!ch) return;
+    var isStale = function () { return self.destroyed || self.standbyPc !== spc || self._standbyPcGen !== sgen; };
+    if (plane === "media") {
+      this.standbyMediaChannel = ch;
+      try { ch.binaryType = "arraybuffer"; } catch (e) {}
+    } else {
+      this.standbyCtrlChannel = ch;
+      try { ch.binaryType = "arraybuffer"; } catch (e) {}
+    }
+    ch.onopen = function () {
+      if (isStale()) return;
+      if (self.standbyCtrlChannel && self.standbyCtrlChannel.readyState === "open") {
+        self.standbyReady = true;
+        self.standbyState = "connected";
+      }
+      if (self._heartbeatEnabled) self.startHeartbeat();
+      if (self.usingStandby) self._flushControlQueue();
+    };
+    ch.onclose = function () {
+      if (isStale()) return;
+      if (plane === "ctrl") self.standbyReady = false;
+    };
+    ch.onmessage = function (ev) {
+      if (isStale()) return;
+      var data = ev ? ev.data : undefined;
+      if (plane === "ctrl") {
+        if (self._handleHeartbeatMessage(data, "standby", ch)) return;
+        if (!self.usingStandby) return;
+        var cu8 = toU8(data);
+        if (cu8 && isYcChunk(cu8)) {
+          var cassette = self._reassemble(self._standbyCtrlAssembly, cu8);
+          if (cassette === null || cassette === undefined) return;
+          var ctext = null;
+          try { ctext = decodeUtf8(cassette); } catch (e) { ctext = null; }
+          if (self._isDuplicateControl(ctext)) return;
+          try { self.onControl(ctext !== null ? ctext : cassette, ch.label); } catch (e) {}
+          try { self.onMessage(ctext !== null ? ctext : cassette, ch.label); } catch (e) {}
+          return;
+        }
+        if (self._isDuplicateControl(data)) return;
+        try { self.onControl(data, ch.label); } catch (e) {}
+        try { self.onMessage(data, ch.label); } catch (e) {}
+        return;
+      }
+      if (!self.usingStandby) return;
+      var u8 = toU8(data);
+      var assembled = u8 ? self._reassemble(self._standbyMediaAssembly, u8) : null;
+      if (assembled !== null && assembled !== undefined) {
+        try { self.onMedia(assembled, ch.label); } catch (e) {}
+        try { self.onMessage(assembled, ch.label); } catch (e) {}
+        return;
+      }
+      if (u8 && isYcChunk(u8)) return;
+      try { self.onMedia(data, ch.label); } catch (e) {}
+      try { self.onMessage(data, ch.label); } catch (e) {}
+    };
+  };
+
+  WebRtcP2pClient.prototype._isDuplicateControl = function (data) {
+    var obj = null;
+    if (typeof data === "string") {
+      if (data.indexOf("__yoyoCtrlSeq") === -1) return false;
+      try { obj = JSON.parse(data); } catch (e) { return false; }
+    } else if (data && typeof data === "object") {
+      obj = data;
+    }
+    if (!obj || !isNum(obj.__yoyoCtrlSeq)) return false;
+    var seq = obj.__yoyoCtrlSeq;
+    if (this._seenCtrlSeqs.has(seq)) return true;
+    this._seenCtrlSeqs.add(seq);
+    this._seenCtrlSeqOrder.push(seq);
+    if (this._seenCtrlSeqOrder.length > 512) {
+      var oldest = this._seenCtrlSeqOrder.shift();
+      this._seenCtrlSeqs.delete(oldest);
+    }
+    return false;
+  };
+
+  WebRtcP2pClient.prototype._handleHeartbeatMessage = function (data, which, ch) {
+    var text = typeof data === "string" ? data : null;
+    if (!text) return false;
+    if (text.indexOf("__yoyoHb") === -1) return false;
+    var obj = null;
+    try { obj = JSON.parse(text); } catch (e) { return false; }
+    if (!obj || typeof obj.__yoyoHb !== "string") return false;
+    var now = this._now();
+    if (obj.__yoyoHb === "ping") {
+      try {
+        if (ch && ch.readyState === "open") {
+          ch.send(JSON.stringify({ __yoyoHb: "pong", seq: obj.seq, ts: obj.ts }));
+        }
+      } catch (e) {}
+      return true;
+    }
+    if (obj.__yoyoHb === "pong") {
+      if (which === "standby") {
+        this._standbyHbLastPongAt = now;
+        this._standbyHbPendingSeq = 0;
+        this._standbyHbMissed = 0;
+      } else {
+        this._primaryHbLastPongAt = now;
+        this._primaryHbPendingSeq = 0;
+        this._primaryHbMissed = 0;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  WebRtcP2pClient.prototype.startHeartbeat = function (intervalMs) {
+    if (this._heartbeatTimer !== null || this.destroyed) return true;
+    var self = this;
+    var ms = numOr(intervalMs, this.heartbeatIntervalMs);
+    this._heartbeatTimer = this._setInterval(function () {
+      self.checkHeartbeat();
+    }, ms);
+    if (this._heartbeatTimer && typeof this._heartbeatTimer.unref === "function") this._heartbeatTimer.unref();
+    return true;
+  };
+
+  WebRtcP2pClient.prototype.stopHeartbeat = function () {
+    if (this._heartbeatTimer !== null) {
+      try { this._clearInterval(this._heartbeatTimer); } catch (e) {}
+      this._heartbeatTimer = null;
+    }
+  };
+
+  WebRtcP2pClient.prototype.checkHeartbeat = function () {
+    if (this.destroyed) return;
+    var now = this._now();
+    // Check primary heartbeat when primary is active
+    if (isP2pPath(this.activePath) && !this.usingStandby && this.ctrlChannel && this.ctrlChannel.readyState === "open") {
+      if (this._primaryHbPendingSeq > 0 && this._primaryHbLastSentAt > 0 &&
+          (now - this._primaryHbLastSentAt) >= this.heartbeatTimeoutMs) {
+        this._primaryHbMissed += 1;
+        this._primaryHbPendingSeq = 0;
+        if (this.autoFailover) {
+          this._autoFailover("ice_failed");
+        }
+      } else if (this._primaryHbPendingSeq === 0) {
+        this._hbSeq += 1;
+        this._primaryHbPendingSeq = this._hbSeq;
+        this._primaryHbLastSentAt = now;
+        try {
+          this.ctrlChannel.send(JSON.stringify({ __yoyoHb: "ping", seq: this._hbSeq, ts: now }));
+        } catch (e) {}
+      }
+    }
+    // Keep standby heartbeat warm when standby channel is open
+    if (this.standbyCtrlChannel && this.standbyCtrlChannel.readyState === "open") {
+      if (this._standbyHbPendingSeq > 0 && this._standbyHbLastSentAt > 0 &&
+          (now - this._standbyHbLastSentAt) >= this.heartbeatTimeoutMs) {
+        this._standbyHbMissed += 1;
+        this._standbyHbPendingSeq = 0;
+        if (this.usingStandby && this.activePath === "turn_relay" && this.autoFailover) {
+          this._autoFailover("ice_failed");
+        }
+      } else if (this._standbyHbPendingSeq === 0) {
+        this._hbSeq += 1;
+        this._standbyHbPendingSeq = this._hbSeq;
+        this._standbyHbLastSentAt = now;
+        try {
+          this.standbyCtrlChannel.send(JSON.stringify({ __yoyoHb: "ping", seq: this._hbSeq, ts: now }));
+        } catch (e) {}
+      }
+    }
   };
 
   // Alias matching the older transport's vocabulary.
@@ -688,6 +1041,9 @@
       if (isStaleChannel()) return;
       self._flushControlQueue();
       self._maybeMarkP2pConnected();
+      if (plane === "ctrl" && self._heartbeatEnabled && self._shouldAutoStartStandby()) {
+        self.startHeartbeat();
+      }
       try {
         self.onState({
           type: "rtc.state",
@@ -709,6 +1065,7 @@
       if (isStaleChannel()) return;
       var data = ev ? ev.data : undefined;
       if (plane === "media") {
+        if (self.usingStandby) return;
         // v10: reassemble YC chunked frames (idx 0 / non-YC pass through
         // untouched); incomplete chunks are held until the set completes.
         var u8 = toU8(data);
@@ -721,6 +1078,9 @@
         if (u8 && isYcChunk(u8)) return; // incomplete chunk: hold, no callback
         try { self.onMedia(data, ch.label); } catch (e) {}
       } else {
+        // Intercept internal 20ms heartbeat pings/pongs before app callbacks.
+        if (self._handleHeartbeatMessage(data, "primary", ch)) return;
+        if (self.usingStandby) return;
         // Ctrl plane: JSON text passes through; YC chunked JSON reassembles.
         var cu8 = toU8(data);
         if (cu8 && isYcChunk(cu8)) {
@@ -728,18 +1088,28 @@
           if (cassette === null || cassette === undefined) return;
           var ctext = null;
           try { ctext = decodeUtf8(cassette); } catch (e) { ctext = null; }
+          if (self._isDuplicateControl(ctext)) return;
           try { self.onControl(ctext !== null ? ctext : cassette, ch.label); } catch (e) {}
           try { self.onMessage(ctext !== null ? ctext : cassette, ch.label); } catch (e) {}
           return;
         }
+        if (self._isDuplicateControl(data)) return;
         try { self.onControl(data, ch.label); } catch (e) {}
       }
       try { self.onMessage(data, ch.label); } catch (e) {}
     };
   };
 
+  WebRtcP2pClient.prototype._activeMediaChannel = function () {
+    return this.usingStandby ? this.standbyMediaChannel : this.mediaChannel;
+  };
+
+  WebRtcP2pClient.prototype._activeCtrlChannel = function () {
+    return this.usingStandby ? this.standbyCtrlChannel : this.ctrlChannel;
+  };
+
   WebRtcP2pClient.prototype._activeChannel = function () {
-    return isP2pPath(this.activePath) ? this.ctrlChannel : null;
+    return isP2pPath(this.activePath) ? this._activeCtrlChannel() : null;
   };
 
   WebRtcP2pClient.prototype._handlePcState = function (st, pc) {
@@ -815,7 +1185,115 @@
     if (type === "rtc.offer") { return this._acceptOffer(msg); }
     if (type === "rtc.answer") { return this._acceptAnswer(msg); }
     if (type === "rtc.candidate" || type === "rtc.ice") { return this._acceptCandidate(msg); }
+    if (type === "rtc.standby.offer") { return this._acceptStandbyOffer(msg); }
+    if (type === "rtc.standby.answer") { return this._acceptStandbyAnswer(msg); }
+    if (type === "rtc.standby.candidate") { return this._acceptStandbyCandidate(msg); }
     return false;
+  };
+
+  WebRtcP2pClient.prototype._acceptStandbyOffer = function (msg) {
+    if (!msg || !msg.sdp) return true;
+    if (!this.standbyPc) {
+      var spc = null;
+      try { spc = this._createPC(this.buildRtcConfig("relay")); } catch (e) { spc = null; }
+      if (!spc) return true;
+      this.standbyPc = spc;
+      this._standbyPcGen += 1;
+      this._standbyRemoteDescriptionSet = false;
+      this._wireStandbyPc(spc, this._standbyPcGen, msg.roomId || this._room());
+    }
+    var self = this;
+    var spc2 = this.standbyPc;
+    var sgen = this._standbyPcGen;
+    Promise.resolve()
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc2 || self._standbyPcGen !== sgen) return undefined;
+        return spc2.setRemoteDescription(self._descFrom(msg, "offer") || { type: "offer", sdp: String(msg.sdp) });
+      })
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc2 || self._standbyPcGen !== sgen) return undefined;
+        self._standbyRemoteDescriptionSet = true;
+        return self._flushStandbyCandidates(spc2, sgen);
+      })
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc2 || self._standbyPcGen !== sgen) return undefined;
+        return spc2.createAnswer();
+      })
+      .then(function (ans) {
+        if (self.destroyed || self.standbyPc !== spc2 || self._standbyPcGen !== sgen) return undefined;
+        return spc2.setLocalDescription(ans);
+      })
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc2 || self._standbyPcGen !== sgen) return;
+        var desc = spc2.localDescription || null;
+        self._sendSignal({
+          type: "rtc.standby.answer",
+          roomId: msg.roomId !== undefined ? msg.roomId : self._room(),
+          sdp: desc && desc.sdp ? desc.sdp : "",
+          acceptedTransport: "webrtc_dc",
+        });
+      })
+      .catch(function (err) {
+        if (!self.destroyed && self.standbyPc === spc2 && self._standbyPcGen === sgen) {
+          warnStale("rtc.standby.offer handling failed", sgen, err);
+        }
+      });
+    return true;
+  };
+
+  WebRtcP2pClient.prototype._acceptStandbyAnswer = function (msg) {
+    if (!msg || !msg.sdp || !this.standbyPc) return true;
+    var self = this;
+    var spc = this.standbyPc;
+    var sgen = this._standbyPcGen;
+    Promise.resolve()
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc || self._standbyPcGen !== sgen) return undefined;
+        return spc.setRemoteDescription(self._descFrom(msg, "answer") || { type: "answer", sdp: String(msg.sdp) });
+      })
+      .then(function () {
+        if (self.destroyed || self.standbyPc !== spc || self._standbyPcGen !== sgen) return undefined;
+        self._standbyRemoteDescriptionSet = true;
+        return self._flushStandbyCandidates(spc, sgen);
+      })
+      .catch(function (err) {
+        if (!self.destroyed && self.standbyPc === spc && self._standbyPcGen === sgen) {
+          warnStale("rtc.standby.answer rejected", sgen, err);
+        }
+      });
+    return true;
+  };
+
+  WebRtcP2pClient.prototype._acceptStandbyCandidate = function (msg) {
+    if (!msg) return true;
+    var raw = msg.candidate;
+    var candStr = typeof raw === "string" ? raw : raw && typeof raw.candidate === "string" ? raw.candidate : null;
+    if (candStr === null) return true;
+    var cand = {
+      candidate: candStr,
+      sdpMid: msg.sdpMid != null ? String(msg.sdpMid) : raw && raw.sdpMid != null ? String(raw.sdpMid) : null,
+      sdpMLineIndex: isNum(msg.sdpMLineIndex) ? msg.sdpMLineIndex : raw && isNum(raw.sdpMLineIndex) ? raw.sdpMLineIndex : null,
+    };
+    if (this.standbyPc && (this._standbyRemoteDescriptionSet || this.standbyPc.remoteDescription)) {
+      try { Promise.resolve(this.standbyPc.addIceCandidate(cand)).catch(function () {}); } catch (e) {}
+    } else {
+      this._standbyPendingCandidates.push(cand);
+    }
+    return true;
+  };
+
+  WebRtcP2pClient.prototype._flushStandbyCandidates = function (spc, sgen) {
+    var self = this;
+    var queued = this._standbyPendingCandidates;
+    this._standbyPendingCandidates = [];
+    var chain = Promise.resolve();
+    queued.forEach(function (cand) {
+      chain = chain.then(function () {
+        if (self.destroyed || self.standbyPc !== spc || self._standbyPcGen !== sgen) return undefined;
+        try { return Promise.resolve(spc.addIceCandidate(cand)).catch(function () {}); } catch (e) { return undefined; }
+      });
+    });
+    return chain;
   };
 
   WebRtcP2pClient.prototype._ensurePc = function (roomId) {
@@ -1242,7 +1720,11 @@
       if (this.switchTimestamps[i] > cutoff) recent.push(this.switchTimestamps[i]);
     }
     this.switchTimestamps = recent;
-    if (recent.length >= this.maxSwitchesPerWindow) return false;
+    if (recent.length >= this.maxSwitchesPerWindow) {
+      this.flapLatched = true;
+      return false;
+    }
+    this.flapLatched = false;
     if (recent.length > 0 && this.lastSwitchAt > 0 && now - this.lastSwitchAt < this.flapCooldownMs) return false;
     return true;
   };
@@ -1256,15 +1738,20 @@
     if (!isP2pPath(this.activePath)) return false;
     this.counters.attempted_auto_switch_cnt += 1;
     this.counters.attempted_switch_cnt += 1;
+    // Prefer pre-connected TURN standby PC over WS relay when primary P2P fails.
+    if (!this.usingStandby && this.activePath !== "turn_relay" && this.isStandbyReady()) {
+      return this._switchTo("turn_relay", reason, false, true);
+    }
     return this._switchTo("ws_relay", reason, false, true);
   };
 
   /**
    * Make-before-break switch. The target transport must already be warm
-   * (WS socket open, or PC connected with channels open) BEFORE the flip;
-   * the flip itself is a synchronous pointer swap, so switchoverMs is the
-   * local flip cost (budget 50ms) — no renegotiation on the hot path.
-   * Queued control messages are flushed onto the new path.
+   * (pre-connected TURN standby PC, WS socket open, or primary PC connected
+   * with channels open) BEFORE the flip; the flip itself is a synchronous
+   * pointer swap, so switchoverMs is the local flip cost (budget 50ms) —
+   * no renegotiation on the hot path. Queued control messages are flushed
+   * onto the new path.
    */
   WebRtcP2pClient.prototype._switchTo = function (toPath, reason, force, isAuto) {
     var fromPath = this.activePath;
@@ -1272,16 +1759,20 @@
 
     var now0 = this._now();
     var targetWarm;
+    var activateStandby = false;
     if (toPath === "ws_relay") {
       targetWarm = this.isWsRelayWarm();
       this.wsStandbyWarm = targetWarm;
+    } else if (toPath === "turn_relay" && this.isStandbyReady()) {
+      targetWarm = true;
+      activateStandby = true;
     } else {
       targetWarm = !!(this.pc && (this.pc.connectionState === "connected" ||
         (this.ctrlChannel && this.ctrlChannel.readyState === "open")));
     }
     // For an auto failover away from a dead P2P path we still flip to WS
     // even if the socket check races; the queue holds control traffic
-    // until the socket is usable. For a switch *to* P2P a cold PC is useless.
+    // until the socket is usable. For a switch *to* P2P/TURN a cold PC is useless.
     if (toPath !== "ws_relay" && !targetWarm) return false;
 
     if (!force && !this._flapGuardAllows(now0)) {
@@ -1292,6 +1783,7 @@
 
     var makeBeforeBreak = toPath === "ws_relay" ? this.isWsRelayWarm() : targetWarm;
 
+    this.usingStandby = activateStandby;
     this.activePath = toPath;
     this.p2pActive = isP2pPath(toPath);
     this.state = toPath === "ws_relay" ? "relay_fallback" : "connected";
@@ -1303,6 +1795,9 @@
     this.failoverCount += 1;
     this.lastSwitchAt = now0;
     this.switchTimestamps.push(now0);
+    if (this.switchTimestamps.length >= this.maxSwitchesPerWindow) {
+      this.flapLatched = true;
+    }
 
     var msg = {
       v: 1,
@@ -1322,8 +1817,9 @@
     // Flush anything queued while the old path was dying onto the new one.
     this._flushControlQueue();
 
-    // Slow path: try to revive the failed PC in the background.
-    if (toPath === "ws_relay" && (reason === "ice_failed" || reason === "loss_spike" || reason === "rtt_spike")) {
+    // Slow path: try to revive the failed primary PC in the background.
+    if ((toPath === "ws_relay" || toPath === "turn_relay") &&
+        (reason === "ice_failed" || reason === "loss_spike" || reason === "rtt_spike")) {
       this.restartIce();
     }
     return true;
@@ -1374,16 +1870,17 @@
     while (this.pendingControlQueue.length > 0) {
       var data = this.pendingControlQueue[0];
       var ok = false;
-      if (isP2pPath(this.activePath) && this.ctrlChannel && this.ctrlChannel.readyState === "open") {
+      var ctrlCh = this._activeCtrlChannel();
+      if (isP2pPath(this.activePath) && ctrlCh && ctrlCh.readyState === "open") {
         try {
           var wire = typeof data === "string" ? data : JSON.stringify(data);
           var wu8 = encodeUtf8(wire);
           if (wu8.length > MEDIA_DIRECT_MAX) {
             var holder = { value: this._ctrlFrameSeqOut };
-            this._sendChunked(this.ctrlChannel, wu8, holder);
+            this._sendChunked(ctrlCh, wu8, holder);
             this._ctrlFrameSeqOut = holder.value;
           } else {
-            this.ctrlChannel.send(wire);
+            ctrlCh.send(wire);
           }
           ok = true;
         } catch (e) { ok = false; }
@@ -1402,16 +1899,17 @@
    * failover — never silently dropped. Returns true iff handed to a
    * transport immediately. */
   WebRtcP2pClient.prototype.sendControl = function (data) {
-    if (this.ctrlChannel && this.ctrlChannel.readyState === "open") {
+    var ctrlCh = this._activeCtrlChannel();
+    if (isP2pPath(this.activePath) && ctrlCh && ctrlCh.readyState === "open") {
       try {
         var wire = typeof data === "string" ? data : JSON.stringify(data);
         var wu8 = encodeUtf8(wire);
         if (wu8.length > MEDIA_DIRECT_MAX) {
           var holder = { value: this._ctrlFrameSeqOut };
-          this._sendChunked(this.ctrlChannel, wu8, holder);
+          this._sendChunked(ctrlCh, wu8, holder);
           this._ctrlFrameSeqOut = holder.value;
         } else {
-          this.ctrlChannel.send(wire);
+          ctrlCh.send(wire);
         }
         return true;
       } catch (e) { /* fall through to queue */ }
@@ -1425,15 +1923,16 @@
   /* Media plane: best-effort. Unordered/unreliable by design, so a frame
    * with no open path is dropped and counted rather than stalling control. */
   WebRtcP2pClient.prototype.sendMedia = function (data) {
-    if (this.mediaChannel && this.mediaChannel.readyState === "open") {
+    var mediaCh = this._activeMediaChannel();
+    if (isP2pPath(this.activePath) && mediaCh && mediaCh.readyState === "open") {
       try {
         var u8 = toU8(data);
         if (u8) {
           var holder = { value: this._mediaFrameSeqOut };
-          this._sendChunked(this.mediaChannel, u8, holder);
+          this._sendChunked(mediaCh, u8, holder);
           this._mediaFrameSeqOut = holder.value;
         } else {
-          this.mediaChannel.send(data);
+          mediaCh.send(data);
         }
         return true;
       } catch (e) { /* count below */ }
@@ -1488,8 +1987,27 @@
     } catch (e) {}
   };
 
+  WebRtcP2pClient.prototype.closeStandbyPcOnly = function () {
+    try { if (this.standbyMediaChannel) this.standbyMediaChannel.close(); } catch (e) {}
+    try { if (this.standbyCtrlChannel) this.standbyCtrlChannel.close(); } catch (e) {}
+    try { if (this.standbyPc) this.standbyPc.close(); } catch (e) {}
+    this.standbyPc = null;
+    this._standbyPcGen += 1;
+    this.standbyMediaChannel = null;
+    this.standbyCtrlChannel = null;
+    this.standbyState = "idle";
+    this.standbyReady = false;
+    this.usingStandby = false;
+    this._standbyRemoteDescriptionSet = false;
+    this._standbyPendingCandidates = [];
+    if (this._standbyMediaAssembly) this._standbyMediaAssembly.clear();
+    if (this._standbyCtrlAssembly) this._standbyCtrlAssembly.clear();
+  };
+
   WebRtcP2pClient.prototype.closePcOnly = function () {
     this.stopStatsPolling();
+    this.stopHeartbeat();
+    this.closeStandbyPcOnly();
     try { if (this.mediaChannel) this.mediaChannel.close(); } catch (e) {}
     try { if (this.ctrlChannel) this.ctrlChannel.close(); } catch (e) {}
     try { if (this.pc) this.pc.close(); } catch (e) {}
@@ -1544,6 +2062,8 @@
     MEDIA_CHANNEL: MEDIA_CHANNEL,
     CTRL_CHANNEL: CTRL_CHANNEL,
     DEFAULT_STATS_INTERVAL_MS: DEFAULT_STATS_INTERVAL_MS,
+    DEFAULT_HEARTBEAT_INTERVAL_MS: DEFAULT_HEARTBEAT_INTERVAL_MS,
+    DEFAULT_HEARTBEAT_TIMEOUT_MS: DEFAULT_HEARTBEAT_TIMEOUT_MS,
     DEFAULT_LOSS_THRESHOLD_PCT: DEFAULT_LOSS_THRESHOLD_PCT,
     DEFAULT_RTT_THRESHOLD_MS: DEFAULT_RTT_THRESHOLD_MS,
     DEFAULT_FLAP_COOLDOWN_MS: DEFAULT_FLAP_COOLDOWN_MS,

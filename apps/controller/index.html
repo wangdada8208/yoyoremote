@@ -729,11 +729,11 @@
   <script type="module" src="/v8-guest-assist.js"></script>
   <script type="module" src="/v8-watermark.js"></script>
   <script type="module" src="/v8-keymap-studio.js"></script>
-  <!-- v9 UMD studios (classic scripts, defer): window.YoYoWebCodecsV9 /
-       YoYoWebRtcV9 / YoYoMediaP2pV9. Deferred scripts execute after the
-       classic app.js below, so app.js binds them lazily (bindV9Features). -->
+  <!-- v9 UMD studios (classic scripts): v9-webrtc-client.js loads synchronously
+       (no defer) so window.YoYoWebRtcV9 is available before app.js and never
+       races legacy rtc.js; webcodecs/HUD remain deferred and bind lazily. -->
   <script defer src="/v9-webcodecs.js"></script>
-  <script defer src="/v9-webrtc-client.js"></script>
+  <script src="/v9-webrtc-client.js"></script>
   <script defer src="/v9-media-p2p-ui.js"></script>
   <!-- v10 UMD studios (classic scripts): window.YoYoAudioOpusV10 /
        YoYoWebGl2V10 / YoYoMobileGamepadV10. Plain classic scripts (no

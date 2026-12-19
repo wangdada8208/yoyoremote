@@ -95,6 +95,10 @@ export interface LiveVideoStreamOptions {
    * tags and implies a 10-bit pixel format. Default false.
    */
   hdr?: boolean;
+  /** Optional VAAPI render node path (defaults to `/dev/dri/renderD128`). */
+  vaapiDevice?: string;
+  /** Optional spawn override for deterministic unit/concurrency tests. */
+  spawnFn?: typeof spawn;
 }
 
 /** Alias matching the v11 task naming (same options object). */
@@ -134,25 +138,43 @@ export function ffmpegEncoderForLive(codec: LiveCodec, vendor: LiveVendor): stri
 }
 
 /**
+ * Determine whether a hardware `(codec, vendor, is444, is10)` tuple is
+ * supported directly by FFmpeg's hardware encoder; unsupported tuples are
+ * explicitly downgraded to software encoding (`libx264`/`libx265`/`libsvtav1`)
+ * rather than spawning FFmpeg with invalid flags or silently stripping color.
+ */
+function isHwColorTupleSupported(
+  codec: LiveCodec,
+  vendor: LiveVendor,
+  is444: boolean,
+  is10: boolean,
+): boolean {
+  if (vendor === "software") return true;
+  if (codec === "h264") {
+    // Hardware H.264 does not support 10-bit/HDR; only NVENC supports 8-bit 4:4:4.
+    if (is10) return false;
+    if (is444 && vendor !== "nvenc") return false;
+    return true;
+  }
+  if (codec === "h265") {
+    // NVENC supports 4:4:4 HEVC (rext) and 10-bit; other HW vendors support 4:2:0 (8-bit & 10-bit).
+    if (is444 && vendor !== "nvenc") return false;
+    return true;
+  }
+  // AV1: VideoToolbox has no AV1 encoder; HW AV1 encoders do not support 4:4:4.
+  if (vendor === "videotoolbox") return false;
+  if (is444) return false;
+  return true;
+}
+
+/**
  * Exact ffmpeg argv for the persistent live encode of one codec generation.
- * Raw RGBA in on pipe:0, muxed elementary stream out on pipe:1.
+ * Raw 8-bit RGBA in on pipe:0, muxed elementary stream out on pipe:1.
  *
- * v11 colour axes (all optional; omitting them yields the exact v10 argv):
- *   - `chromaSampling: "444"` (software H.264/H.265): `-pix_fmt yuv444p`
- *     (`yuv444p10le` when also 10-bit) and `-profile:v high444` (libx264)
- *     / `main444-8|main444-10` (libx265) — mirroring
- *     `buildChromaHdrFfmpegArgs` in v11-chroma444-abr.ts.
- *   - `bitDepthMinus8: 2` (or `hdr: true`, which implies 10-bit):
- *     `-pix_fmt yuv420p10le` with `-profile:v high10` (libx264) /
- *     `main10` (libx265) on software encoders.
- *   - `hdr: true`: the exact HDR10 tags `-color_primaries bt2020
- *     -color_trc smpte2084 -colorspace bt2020nc`.
- * Colour axes are scoped to the software encoders (libx264/libx265/
- * libsvtav1, incl. explicit overrides of those names); the HW vendor
- * branches keep their v10 argv (HW surfaces derive format/profile from
- * the driver, and HW H.264 4:4:4 is pruned at negotiation time).
- * Software AV1 (SVT) has no 4:4:4 encode, so 444 is ignored there while
- * 10-bit/HDR (`yuv420p10le` + tags) still applies.
+ * Extension point for future native 10-bit OS desktop capture:
+ * When the capture backend supplies 10-bit raw frames (e.g. `p010le` or
+ * `rgba64le` / `gbrp10le`), replace the `-pix_fmt rgba` input flag with the
+ * matching raw input format and keep the downstream surface/VUI flags intact.
  */
 export function buildLiveFfmpegArgs(opts: {
   codec: LiveCodec;
@@ -166,21 +188,50 @@ export function buildLiveFfmpegArgs(opts: {
   chromaSampling?: LiveChromaSampling;
   bitDepthMinus8?: LiveBitDepthMinus8;
   hdr?: boolean;
+  vaapiDevice?: string;
 }): string[] {
-  const { codec, vendor, width, height, fps, bitrateKbps, gop } = opts;
-  const enc = opts.encoder ?? ffmpegEncoderForLive(codec, vendor);
+  const { codec, width, height, fps, bitrateKbps, gop } = opts;
   const is444 = opts.chromaSampling === "444";
   const is10 = opts.bitDepthMinus8 === 2 || opts.hdr === true;
   const hdrTags: string[] = opts.hdr === true
     ? ["-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc"]
     : [];
-  const args: string[] = [
-    "-hide_banner", "-loglevel", "error",
+
+  // Explicitly downgrade unsupported hardware color tuples to software encoding.
+  let effectiveVendor: LiveVendor = opts.vendor;
+  let enc = opts.encoder ?? ffmpegEncoderForLive(codec, effectiveVendor);
+  const isSoftwareEnc = enc === "libx264" || enc === "libx265" || enc === "libsvtav1";
+  if (!isSoftwareEnc && !isHwColorTupleSupported(codec, effectiveVendor, is444, is10)) {
+    effectiveVendor = "software";
+    enc = ffmpegEncoderForLive(codec, "software");
+  }
+
+  const outFmt = codec === "h264" ? "h264" : codec === "h265" ? "hevc" : "ivf";
+  const args: string[] = ["-hide_banner", "-loglevel", "error"];
+
+  // Hardware device init flags MUST precede the rawvideo input (`-i pipe:0`),
+  // mirroring `buildHwProbeArgs` in `v13-hw-fallback.ts`.
+  if (effectiveVendor === "vaapi") {
+    args.push("-vaapi_device", opts.vaapiDevice ?? "/dev/dri/renderD128");
+  } else if (effectiveVendor === "vulkan") {
+    args.push("-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk");
+  }
+
+  // Raw 8-bit RGBA input (10-bit capture extension point: swap `rgba` here).
+  args.push(
     "-f", "rawvideo", "-pix_fmt", "rgba",
     "-s", `${width}x${height}`, "-r", String(fps),
     "-i", "pipe:0",
-    "-an", "-c:v", enc,
-  ];
+    "-an",
+  );
+
+  // VAAPI and Vulkan require explicit software->hardware surface upload.
+  if (effectiveVendor === "vaapi" || effectiveVendor === "vulkan") {
+    const surfaceFmt = is10 ? "p010" : "nv12";
+    args.push("-vf", `format=${surfaceFmt},hwupload`);
+  }
+
+  args.push("-c:v", enc);
 
   if (enc === "libx264") {
     const profile = is444 ? "high444" : is10 ? "high10" : "baseline";
@@ -224,21 +275,56 @@ export function buildLiveFfmpegArgs(opts: {
       ...hdrTags,
       "-f", "ivf", "pipe:1",
     );
-  } else if (vendor === "nvenc") {
-    args.push("-preset", "p1", "-tune", "ull", "-rc", "cbr",
+  } else if (effectiveVendor === "nvenc") {
+    const profile = is444
+      ? codec === "h264" ? "high444p" : "rext"
+      : is10 && codec === "h265" ? "main10" : null;
+    const pixFmt = is444
+      ? is10 ? "yuv444p16le" : "yuv444p"
+      : is10 ? "p010le" : "yuv420p";
+    args.push(
+      "-preset", "p1", "-tune", "ull", "-rc", "cbr",
+      ...(profile ? ["-profile:v", profile] : []),
       "-g", String(gop), "-bf", "0",
       "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
-      "-pix_fmt", "yuv420p", "-f", codec === "av1" ? "ivf" : codec, "pipe:1");
-  } else if (vendor === "vaapi") {
-    args.push("-rc_mode", "CBR", "-async_depth", "1",
+      "-pix_fmt", pixFmt,
+      ...hdrTags,
+      "-f", outFmt, "pipe:1",
+    );
+  } else if (effectiveVendor === "vaapi") {
+    const profile = is10 && codec === "h265" ? "main10" : null;
+    args.push(
+      "-rc_mode", "CBR", "-async_depth", "1",
+      ...(profile ? ["-profile:v", profile] : []),
       "-g", String(gop), "-bf", "0",
       "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
-      "-pix_fmt", "yuv420p", "-f", codec === "av1" ? "ivf" : codec, "pipe:1");
-  } else if (vendor === "qsv" || vendor === "vulkan" || vendor === "amf" || vendor === "videotoolbox") {
-    args.push("-preset", "veryfast",
+      ...hdrTags,
+      "-f", outFmt, "pipe:1",
+    );
+  } else if (effectiveVendor === "vulkan") {
+    const profile = is10 && codec === "h265" ? "main10" : null;
+    args.push(
+      "-preset", "veryfast",
+      ...(profile ? ["-profile:v", profile] : []),
       "-g", String(gop), "-bf", "0",
       "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
-      "-pix_fmt", "yuv420p", "-f", codec === "av1" ? "ivf" : codec, "pipe:1");
+      ...hdrTags,
+      "-f", outFmt, "pipe:1",
+    );
+  } else if (effectiveVendor === "qsv" || effectiveVendor === "amf" || effectiveVendor === "videotoolbox") {
+    const profile = is10 && codec === "h265" ? "main10" : null;
+    const pixFmt = is10 ? "p010le" : "yuv420p";
+    args.push(
+      ...(effectiveVendor === "amf"
+        ? ["-quality", "speed", "-usage", "ultralowlatency", "-rc", "cbr"]
+        : ["-preset", "veryfast"]),
+      ...(profile ? ["-profile:v", profile] : []),
+      "-g", String(gop), "-bf", "0",
+      "-b:v", `${bitrateKbps}k`, "-maxrate", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
+      "-pix_fmt", pixFmt,
+      ...hdrTags,
+      "-f", outFmt, "pipe:1",
+    );
   } else {
     throw new Error(`no live ffmpeg args for encoder "${enc}"`);
   }
@@ -349,6 +435,8 @@ export class LiveVideoStreamEncoder {
   private encoderOverride?: string;
   private readonly gop: number;
   private readonly ffmpegPath: string;
+  private readonly vaapiDevice?: string;
+  private readonly spawnFn: typeof spawn;
 
   private proc: ChildProcess | null = null;
   private splitter: AnnexBFrameSplitter | HevcAnnexBFrameSplitter | IvfAv1FrameSplitter | null = null;
@@ -363,6 +451,9 @@ export class LiveVideoStreamEncoder {
   private framesEmitted = 0;
   private keyframesEmitted = 0;
   private stopped = false;
+  private switching = false;
+  private pendingSwitches = 0;
+  private switchChain: Promise<void> = Promise.resolve();
   private stopPromise: Promise<void> | null = null;
   lastError: string | null = null;
 
@@ -377,6 +468,8 @@ export class LiveVideoStreamEncoder {
     this.roomId = opts.roomId ?? "v10-live-codec-room";
     this.gop = opts.gop ?? this.fps;
     this.ffmpegPath = opts.ffmpegPath ?? "ffmpeg";
+    this.vaapiDevice = opts.vaapiDevice;
+    this.spawnFn = opts.spawnFn ?? spawn;
     this.chromaSampling = opts.chromaSampling === "444" ? "444" : "420";
     this.bitDepthMinus8 = opts.bitDepthMinus8 === 2 ? 2 : 0;
     this.hdr = opts.hdr === true;
@@ -446,9 +539,10 @@ export class LiveVideoStreamEncoder {
       chromaSampling: this.chromaSampling,
       bitDepthMinus8: this.bitDepthMinus8,
       hdr: this.hdr,
+      vaapiDevice: this.vaapiDevice,
     });
     try {
-      this.proc = spawn(this.ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"] });
+      this.proc = this.spawnFn(this.ffmpegPath, args, { stdio: ["pipe", "pipe", "pipe"] });
     } catch (e) {
       this.lastError = e instanceof Error ? e.message : String(e);
       this.proc = null;
@@ -502,6 +596,9 @@ export class LiveVideoStreamEncoder {
         `pushRgbaFrame: expected ${this.width * this.height * 4} bytes ` +
         `(${this.width}x${this.height} RGBA), got ${rgba.length}`);
     }
+    // Hold incoming frames while switchCodec is queued or draining the previous
+    // child so pushRgbaFrame can never spawn a child with stale codec/vendor.
+    if (this.switching || this.pendingSwitches > 0) return false;
     if (this.stopped) this.stopped = false;
     if (!this.ensureProc() || !this.proc?.stdin) return false;
     this.framesPushed++;
@@ -515,11 +612,13 @@ export class LiveVideoStreamEncoder {
   }
 
   /**
-   * Hot-switch codec: drains the old generation (its final AUs still emit
-   * under the old codec), ends its stdin, waits for exit, then respawns
-   * with the new codec so its first AU is a fresh bundled keyframe.
+   * Hot-switch codec: serialized so overlapping switchCodec calls run in
+   * order and concurrent pushRgbaFrame calls cannot respawn a child while
+   * draining. Drains the old generation (emitting its final AUs under the
+   * old codec), commits the next codec/vendor/encoder/colour tuple, then
+   * spawns the new generation so its first AU is a fresh bundled keyframe.
    */
-  async switchCodec(
+  switchCodec(
     codec: LiveCodec | string,
     opts: {
       vendor?: LiveVendor | string;
@@ -530,6 +629,27 @@ export class LiveVideoStreamEncoder {
       hdr?: boolean;
       bitrateKbps?: number;
     } = {},
+  ): Promise<void> {
+    this.pendingSwitches++;
+    const run = this.switchChain
+      .then(() => this.performSwitchCodec(codec, opts))
+      .finally(() => {
+        this.pendingSwitches = Math.max(0, this.pendingSwitches - 1);
+      });
+    this.switchChain = run.catch(() => {});
+    return run;
+  }
+
+  private async performSwitchCodec(
+    codec: LiveCodec | string,
+    opts: {
+      vendor?: LiveVendor | string;
+      encoder?: string;
+      chromaSampling?: LiveChromaSampling;
+      bitDepthMinus8?: LiveBitDepthMinus8;
+      hdr?: boolean;
+      bitrateKbps?: number;
+    },
   ): Promise<void> {
     const next = normCodec(codec);
     const nextVendor = opts.vendor ? normVendor(String(opts.vendor)) : this.vendor;
@@ -543,43 +663,47 @@ export class LiveVideoStreamEncoder {
         nextHdr === this.hdr && nextBitrate === this.bitrateKbps && this.proc) {
       return;
     }
-    // Capture the old generation's splitter so its tail AU still emits
-    // under the OLD codec, not the new one.
-    const oldCodec = this.codec;
-    const oldSplitter = this.splitter;
-    // Publish the new tuple BEFORE draining: a frame pushed mid-drain
-    // respawns via ensureProc() and must already see the new settings.
-    this.chromaSampling = nextChroma;
-    this.bitDepthMinus8 = nextDepth;
-    this.hdr = nextHdr;
-    this.bitrateKbps = nextBitrate;
-    await this.drainAndStopChild();
-    this.codec = next;
-    this.vendor = nextVendor;
-    this.encoderOverride = nextEncoder;
-    this.stopped = false;
-    // ensureProc() installs the new splitter; flush old tail first.
-    {
-      const tail = oldSplitter?.flush();
-      if (tail) {
-        const type = oldCodec === "h264" ? FrameType.VIDEO_H264
-          : oldCodec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
-        const frame = encodeMediaFrame({
-          type, payload: tail.data,
-          seq: this.seq, timestampMs: Math.round((this.seq * 1000) / this.fps),
-          roomId: this.roomId, width: this.width, height: this.height,
-          keyframe: tail.keyframe, lowLatency: true,
-        });
-        const out: LiveEncodedFrame = {
-          codec: oldCodec, data: tail.data, frame, keyframe: tail.keyframe,
-          seq: this.seq, payloadBytes: tail.data.length,
-        };
-        this.seq++; this.framesEmitted++;
-        if (tail.keyframe) this.keyframesEmitted++;
-        this.emitFrame(out);
+    this.switching = true;
+    try {
+      // Capture the old generation's splitter so its tail AU still emits
+      // under the OLD codec, not the new one.
+      const oldCodec = this.codec;
+      const oldSplitter = this.splitter;
+      await this.drainAndStopChild();
+      // Flush old tail under oldCodec before committing the new generation.
+      {
+        const tail = oldSplitter?.flush();
+        if (tail) {
+          const type = oldCodec === "h264" ? FrameType.VIDEO_H264
+            : oldCodec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
+          const frame = encodeMediaFrame({
+            type, payload: tail.data,
+            seq: this.seq, timestampMs: Math.round((this.seq * 1000) / this.fps),
+            roomId: this.roomId, width: this.width, height: this.height,
+            keyframe: tail.keyframe, lowLatency: true,
+          });
+          const out: LiveEncodedFrame = {
+            codec: oldCodec, data: tail.data, frame, keyframe: tail.keyframe,
+            seq: this.seq, payloadBytes: tail.data.length,
+          };
+          this.seq++; this.framesEmitted++;
+          if (tail.keyframe) this.keyframesEmitted++;
+          this.emitFrame(out);
+        }
       }
+      // Commit the full next tuple BEFORE ensureProc() runs.
+      this.codec = next;
+      this.vendor = nextVendor;
+      this.encoderOverride = nextEncoder;
+      this.chromaSampling = nextChroma;
+      this.bitDepthMinus8 = nextDepth;
+      this.hdr = nextHdr;
+      this.bitrateKbps = nextBitrate;
+      this.stopped = false;
+      this.ensureProc();
+    } finally {
+      this.switching = false;
     }
-    this.ensureProc();
   }
 
   /**

@@ -986,12 +986,21 @@
   WebCodecsPipeline.prototype._render = function (frame, width, height) {
     if (!frame) return;
     if (this._gl) {
-      // Zero-copy WebGL2 path: upload the VideoFrame to a texture; the
-      // host draws its quad (onGlFrame fires before close()).
+      // Zero-copy WebGL2 path with caller-supplied GL context: upload the
+      // VideoFrame to a texture; the host draws its quad before close().
       var gl = this._gl;
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
       safeCall(this.onGlFrame, frame);
       return;
+    }
+    if (typeof this.onGlFrame === "function") {
+      // External WebGL2 renderer path (e.g. v10 WebGl2VideoRenderer): renderer
+      // owns its own GL context and performs the single zero-copy upload.
+      // Return false from onGlFrame to fall back to Canvas2D drawImage.
+      // Errors propagate to _handleOutput so renderErrors increments while
+      // VideoFrame.close() still runs unconditionally.
+      var handled = this.onGlFrame(frame);
+      if (handled !== false) return;
     }
     var ctx = this._ctx;
     if (!ctx || typeof ctx.drawImage !== "function") return;

@@ -118,7 +118,21 @@ jobs:
             "targets": [
               { "target_name": "yoyo_native", "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] },
               { "target_name": "yoyo_opus",   "sources": ["${SRC}/opus_bridge.c"] },
-              { "target_name": "yoyo_macos",  "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] }
+              {
+                "target_name": "yoyo_macos",
+                "sources": ["${SRC}/mac_capture_hid.m"],
+                "xcode_settings": {
+                  "OTHER_CFLAGS": ["-ObjC"]
+                },
+                "libraries": [
+                  "-framework CoreGraphics",
+                  "-framework CoreFoundation",
+                  "-framework ApplicationServices",
+                  "-framework AppKit",
+                  "-framework CoreAudio",
+                  "-framework AudioToolbox"
+                ]
+              }
             ]
           }
           EOF
@@ -130,7 +144,28 @@ jobs:
           {
             "targets": [
               { "target_name": "yoyo_native", "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] },
-              { "target_name": "yoyo_win32",  "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] }
+              {
+                "target_name": "yoyo_win32",
+                "sources": ["${SRC}/win_capture_hid.c"],
+                "libraries": [
+                  "user32.lib",
+                  "gdi32.lib",
+                  "ole32.lib",
+                  "uuid.lib",
+                  "dxgi.lib",
+                  "d3d11.lib",
+                  "dwmapi.lib",
+                  "delayimp.lib"
+                ],
+                "msvs_settings": {
+                  "VCCLCompilerTool": {
+                    "AdditionalOptions": ["/TC", "/std:c11"]
+                  },
+                  "VCLinkerTool": {
+                    "AdditionalOptions": ["/DELAYLOAD:dxgi.dll", "/DELAYLOAD:d3d11.dll"]
+                  }
+                }
+              }
             ]
           }
           EOF

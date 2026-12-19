@@ -13,8 +13,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -325,5 +326,98 @@ describe("v13 entitlements, docs and manifest", () => {
     assert.ok(pkg.scripts.smoke.includes("--smoke"));
     // v12 contract preserved:
     for (const s of ["dist:win", "dist:mac", "dist:linux"]) assert.ok(pkg.scripts[s].includes("--publish never"), s);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Native dir redirect (packages/agent/src/index.ts)                   */
+/* ------------------------------------------------------------------ */
+
+describe("v13 agent installNativeDirRedirect: Module._resolveFilename patching", () => {
+  it("patches Module._resolveFilename idempotently and redirects every KNOWN_NATIVE_ADDONS entry", () => {
+    const nativeDir = mkdtempSync(join(tmpdir(), "yoyo-native-redirect-"));
+    const knownAddons = [
+      "yoyo_native.node",
+      "yoyo_opus.node",
+      "yoyo_x11_hid.node",
+      "yoyo_win32.node",
+      "yoyo_macos.node",
+    ];
+    try {
+      // Create 4 of the 5 addons so we also test fallback when an addon is absent.
+      for (const name of knownAddons.slice(0, 4)) {
+        writeFileSync(join(nativeDir, name), "");
+      }
+
+      const script = `
+        import { Module, createRequire } from "node:module";
+        const mod = await import("./packages/agent/src/index.ts");
+        const req = createRequire(import.meta.url);
+        const fnAfterInit = Module._resolveFilename;
+        const flagged = Boolean(fnAfterInit && fnAfterInit.__yoyoNativeDirRedirect);
+        // Repeated call must remain idempotent.
+        mod.installNativeDirRedirect(process.env.YOYO_NATIVE_DIR);
+        const idempotent = Module._resolveFilename === fnAfterInit;
+        const resolved = {};
+        for (const name of ${JSON.stringify(knownAddons.slice(0, 4))}) {
+          resolved[name] = req.resolve("/nonexistent/build/" + name);
+        }
+        let missingThrew = false;
+        try {
+          req.resolve("/nonexistent/build/yoyo_macos.node");
+        } catch {
+          missingThrew = true;
+        }
+        // Normal module resolution still works.
+        const normalResolved = req.resolve("./package.json");
+        console.log(JSON.stringify({ flagged, idempotent, resolved, missingThrew, normalResolved }));
+        process.exit(0);
+      `;
+
+      const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+        cwd: ROOT,
+        env: { ...process.env, YOYO_NATIVE_DIR: nativeDir },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      const jsonLine = out.trim().split(/\r?\n/).pop() ?? "";
+      const res = JSON.parse(jsonLine) as {
+        flagged: boolean;
+        idempotent: boolean;
+        resolved: Record<string, string>;
+        missingThrew: boolean;
+        normalResolved: string;
+      };
+
+      assert.equal(res.flagged, true, "Module._resolveFilename should carry __yoyoNativeDirRedirect");
+      assert.equal(res.idempotent, true, "repeated installNativeDirRedirect calls should be idempotent");
+      for (const name of knownAddons.slice(0, 4)) {
+        assert.equal(res.resolved[name], join(nativeDir, name), `redirects ${name} to YOYO_NATIVE_DIR`);
+      }
+      assert.equal(res.missingThrew, true, "falls back to original resolver when addon is absent in YOYO_NATIVE_DIR");
+      assert.ok(res.normalResolved.endsWith("package.json"), "normal resolution remains intact");
+    } finally {
+      rmSync(nativeDir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves Module._resolveFilename untouched when YOYO_NATIVE_DIR is unset", () => {
+    const script = `
+      import { Module } from "node:module";
+      await import("./packages/agent/src/index.ts");
+      console.log(JSON.stringify({ flagged: Boolean(Module._resolveFilename && Module._resolveFilename.__yoyoNativeDirRedirect) }));
+      process.exit(0);
+    `;
+    const env = { ...process.env };
+    delete env.YOYO_NATIVE_DIR;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      cwd: ROOT,
+      env,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    const jsonLine = out.trim().split(/\r?\n/).pop() ?? "";
+    const res = JSON.parse(jsonLine) as { flagged: boolean };
+    assert.equal(res.flagged, false, "should not patch Module._resolveFilename when YOYO_NATIVE_DIR is unset");
   });
 });

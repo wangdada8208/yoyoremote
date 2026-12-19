@@ -563,9 +563,45 @@
     return bytes;
   }
 
+  function hexToBytes(hex) {
+    var s = typeof hex === "string" ? hex : "";
+    if (/^[0-9a-fA-F]*$/.test(s) && s.length % 2 === 0) {
+      var out = new Uint8Array(s.length / 2);
+      for (var i = 0; i < out.length; i++) {
+        out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    }
+    return new TextEncoder().encode(s);
+  }
+
+  function bytesToHex(bytes) {
+    var arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    var out = "";
+    for (var i = 0; i < arr.length; i++) {
+      var h = arr[i].toString(16);
+      out += h.length === 1 ? "0" + h : h;
+    }
+    return out;
+  }
+
+  function compareBytes(a, b) {
+    var len = Math.min(a.length, b.length);
+    for (var i = 0; i < len; i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return a.length - b.length;
+  }
+
   function E2eeSession() {
     this.keyPair = null;
     this.aesKey = null;
+    this.prevKey = null;
+    this.sharedSecret = null;
+    this.localPubDer = null;
+    this.peerPubDer = null;
+    this.peerPublicKeyBase64 = null;
+    this.epoch = 0;
     this.ready = false;
     this.publicKeyBase64 = null;
     this.sessionId = "e2ee-" + Date.now().toString(36);
@@ -581,7 +617,8 @@
         return subtle.exportKey("spki", kp.publicKey);
       })
       .then(function (spki) {
-        self.publicKeyBase64 = b64enc(spki);
+        self.localPubDer = new Uint8Array(spki);
+        self.publicKeyBase64 = b64enc(self.localPubDer);
         return { pubKey: self.publicKeyBase64, sessionId: self.sessionId };
       })
       .catch(function () {
@@ -593,6 +630,8 @@
     if (!ack || !ack.pubKey || !subtle || !this.keyPair) return Promise.resolve(false);
     var self = this;
     var spkiBytes = b64dec(ack.pubKey);
+    self.peerPubDer = spkiBytes;
+    self.peerPublicKeyBase64 = ack.pubKey;
     return subtle
       .importKey("spki", spkiBytes, { name: "ECDH", namedCurve: "P-256" }, false, [])
       .then(function (peerPub) {
@@ -600,6 +639,7 @@
       })
       .then(function (bits) {
         var secret = new Uint8Array(bits);
+        self.sharedSecret = secret;
         var info = new TextEncoder().encode("yoyoremote-e2ee-v1");
         var combined = new Uint8Array(secret.length + info.length);
         combined.set(secret, 0);
@@ -611,12 +651,97 @@
       })
       .then(function (aesKey) {
         self.aesKey = aesKey;
+        self.prevKey = null;
+        self.epoch = 0;
         self.ready = true;
         return true;
       })
       .catch(function () {
         return false;
       });
+  };
+
+  /**
+   * Deterministically ratchet the active AES-256-GCM traffic key to `epoch` via HKDF-SHA256.
+   * Mirrors `packages/agent/src/e2ee.ts` byte-for-byte, keeping `prevKey` for 1-epoch grace.
+   */
+  E2eeSession.prototype.rekey = function (epoch, saltHex, hkdfInfo) {
+    if (!this.ready || !this.sharedSecret || !subtle) {
+      return Promise.reject(new Error("E2EE session not ready"));
+    }
+    if (typeof epoch !== "number" || !Number.isInteger(epoch) || epoch <= this.epoch) {
+      return Promise.reject(new Error("stale epoch " + epoch + " (current " + this.epoch + ")"));
+    }
+    var self = this;
+    var salt = hexToBytes(saltHex);
+    var label = typeof hkdfInfo === "string" && hkdfInfo.length > 0 ? hkdfInfo : "yoyoremote-e2ee-rekey";
+    var encoder = new TextEncoder();
+    var info = encoder.encode(label + ":epoch=" + epoch);
+    var confirmInfo = encoder.encode(label + ":epoch=" + epoch + ":confirm");
+    return subtle
+      .importKey("raw", self.sharedSecret, "HKDF", false, ["deriveKey", "deriveBits"])
+      .then(function (baseKey) {
+        return Promise.all([
+          subtle.deriveKey(
+            { name: "HKDF", hash: "SHA-256", salt: salt, info: info },
+            baseKey,
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["decrypt", "encrypt"]
+          ),
+          subtle.deriveBits(
+            { name: "HKDF", hash: "SHA-256", salt: salt, info: confirmInfo },
+            baseKey,
+            128
+          ),
+        ]);
+      })
+      .then(function (results) {
+        var nextKey = results[0];
+        var confirmBits = results[1];
+        self.prevKey = self.aesKey;
+        self.aesKey = nextKey;
+        self.epoch = epoch;
+        return {
+          epoch: self.epoch,
+          confirmTagHex: bytesToHex(new Uint8Array(confirmBits)),
+        };
+      });
+  };
+
+  /**
+   * Compute Short Authentication String (SAS) safety code and 4-group hex fingerprint:
+   *   SHA-256(sharedSecret || sorted(pubKeyA, pubKeyB) || "yoyoremote-sas-v1")
+   * Mirrors `packages/agent/src/e2ee.ts` byte-for-byte.
+   */
+  E2eeSession.prototype.computeSasFingerprint = function () {
+    if (!this.ready || !this.sharedSecret || !this.localPubDer || !this.peerPubDer || !subtle) {
+      return Promise.resolve(null);
+    }
+    var firstPub = compareBytes(this.localPubDer, this.peerPubDer) <= 0 ? this.localPubDer : this.peerPubDer;
+    var secondPub = firstPub === this.localPubDer ? this.peerPubDer : this.localPubDer;
+    var sasInfo = new TextEncoder().encode("yoyoremote-sas-v1");
+    var combined = new Uint8Array(
+      this.sharedSecret.length + firstPub.length + secondPub.length + sasInfo.length
+    );
+    var off = 0;
+    combined.set(this.sharedSecret, off);
+    off += this.sharedSecret.length;
+    combined.set(firstPub, off);
+    off += firstPub.length;
+    combined.set(secondPub, off);
+    off += secondPub.length;
+    combined.set(sasInfo, off);
+    return subtle.digest("SHA-256", combined).then(function (buf) {
+      var bytes = new Uint8Array(buf);
+      var dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      var num = dv.getUint32(0, false) % 1000000;
+      var code = String(num);
+      while (code.length < 6) code = "0" + code;
+      var h = bytesToHex(bytes.subarray(0, 8));
+      var hex = h.slice(0, 4) + "-" + h.slice(4, 8) + "-" + h.slice(8, 12) + "-" + h.slice(12, 16);
+      return { code: code, hex: hex };
+    });
   };
 
   /** Unwrap E2EE_WRAPPED payload: [ver=1][u16 ivLen][iv][u16 tagLen][tag][ciphertext]. */
@@ -642,13 +767,23 @@
     var ctWithTag = new Uint8Array(ct.length + tag.length);
     ctWithTag.set(ct, 0);
     ctWithTag.set(tag, ct.length);
+    var self = this;
+    var algo = { name: "AES-GCM", iv: iv, tagLength: tagLen * 8 };
     return subtle
-      .decrypt({ name: "AES-GCM", iv: iv, tagLength: tagLen * 8 }, this.aesKey, ctWithTag)
+      .decrypt(algo, this.aesKey, ctWithTag)
       .then(function (plain) {
         return new Uint8Array(plain);
       })
       .catch(function () {
-        return null;
+        if (!self.prevKey) return null;
+        return subtle
+          .decrypt(algo, self.prevKey, ctWithTag)
+          .then(function (plain) {
+            return new Uint8Array(plain);
+          })
+          .catch(function () {
+            return null;
+          });
       });
   };
 

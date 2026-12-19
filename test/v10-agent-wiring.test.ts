@@ -24,6 +24,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { execSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // --- encoder / native core -------------------------------------------------
@@ -344,11 +345,22 @@ describe("v10 wiring: X11 capture/input factories", () => {
       t.skip("Xvfb not available");
       return;
     }
-    const display = ":99";
-    xvfb = spawn("Xvfb", [display, "-screen", "0", "640x480x24"], { stdio: "ignore" });
+    const reserved = new Set([97, 187, 199]);
+    let displayNum = 99;
+    while (
+      reserved.has(displayNum) ||
+      existsSync(`/tmp/.X${displayNum}-lock`) ||
+      existsSync(`/tmp/.X11-unix/X${displayNum}`)
+    ) {
+      displayNum++;
+    }
+    const display = `:${displayNum}`;
+    xvfb = spawn("Xvfb", [display, "-screen", "0", "640x480x24", "-nolisten", "tcp"], { stdio: "ignore" });
     await sleep(1500);
     const prevDisplay = process.env.DISPLAY;
+    const prevXauth = process.env.XAUTHORITY;
     process.env.DISPLAY = display;
+    delete process.env.XAUTHORITY;
     try {
       const cap = createCapture("x11");
       assert.equal(cap.width, 640, "native capture reports Xvfb root size");
@@ -370,6 +382,8 @@ describe("v10 wiring: X11 capture/input factories", () => {
     } finally {
       if (prevDisplay === undefined) delete process.env.DISPLAY;
       else process.env.DISPLAY = prevDisplay;
+      if (prevXauth === undefined) delete process.env.XAUTHORITY;
+      else process.env.XAUTHORITY = prevXauth;
       try {
         xvfb?.kill("SIGKILL");
       } catch {

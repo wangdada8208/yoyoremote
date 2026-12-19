@@ -519,10 +519,12 @@ describe("Native addon implementations & agent wiring verification", () => {
     const out = buildX11HidAddon();
     if (!existsSync(out)) {
       const incCandidates = [
+        process.env.NODE_INCLUDE_DIR ?? "",
+        join(dirname(process.execPath), "..", "include", "node"),
         join(process.env.HOME ?? "", ".cache", "node-gyp", process.version, "include", "node"),
         "/usr/local/include/node",
         "/usr/include/node",
-      ];
+      ].filter(Boolean);
       const inc = incCandidates.find((c) => existsSync(join(c, "node_api.h")));
       if (!inc) {
         t.skip("node_api.h unavailable to compile yoyo_x11_hid.node");

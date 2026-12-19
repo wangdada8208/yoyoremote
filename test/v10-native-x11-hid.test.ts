@@ -13,7 +13,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -30,11 +30,13 @@ const HEIGHT = 720;
 
 function nodeIncludeDir(): string {
   const candidates = [
+    process.env.NODE_INCLUDE_DIR ?? "",
+    join(dirname(process.execPath), "..", "include", "node"),
     join(process.env.HOME ?? "", ".cache", "node-gyp", process.version, "include", "node"),
     "/opt/memoh/toolkit/node-glibc/include/node",
     "/usr/local/include/node",
     "/usr/include/node",
-  ];
+  ].filter(Boolean);
   for (const c of candidates) {
     if (existsSync(join(c, "node_api.h"))) return c;
   }
@@ -47,11 +49,18 @@ function compileAddon(): void {
   const src = join(root, "packages/native-core/src/x11_hid.c");
   const out = buildX11HidAddon();
   const inc = nodeIncludeDir();
-  execFileSync(
-    "gcc",
-    ["-O3", "-fPIC", "-shared", "-std=c11", `-I${inc}`, src, "-o", out, "-ldl"],
-    { stdio: "pipe" },
-  );
+  const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    execFileSync(
+      "gcc",
+      ["-O3", "-fPIC", "-shared", "-std=c11", `-I${inc}`, src, "-o", tmp, "-ldl"],
+      { stdio: "pipe" },
+    );
+    renameSync(tmp, out);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
   assert.ok(existsSync(out), `compiled addon missing at ${out}`);
 }
 

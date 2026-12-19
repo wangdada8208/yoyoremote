@@ -22,7 +22,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,11 +64,18 @@ function compileAddon(): void {
   const src = join(root, "packages/native-core/src/x11_hid.c");
   const out = buildX11HidAddon();
   const inc = nodeIncludeDir();
-  execFileSync(
-    "gcc",
-    ["-O3", "-fPIC", "-shared", "-std=c11", `-I${inc}`, src, "-o", out, "-ldl"],
-    { stdio: "pipe" },
-  );
+  const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    execFileSync(
+      "gcc",
+      ["-O3", "-fPIC", "-shared", "-std=c11", `-I${inc}`, src, "-o", tmp, "-ldl"],
+      { stdio: "pipe" },
+    );
+    renameSync(tmp, out);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
   assert.ok(existsSync(out), `compiled addon missing at ${out}`);
 }
 

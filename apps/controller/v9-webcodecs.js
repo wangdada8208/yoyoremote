@@ -123,6 +123,52 @@
     } catch (e) { /* consumer bugs must not break decoding */ }
   }
 
+  /**
+   * Detect Capacitor's native YoYoNativeMedia plugin at runtime.
+   * Returns the plugin object when running inside the Android APK (or when
+   * explicitly injected for tests), and null on desktop web with zero errors.
+   */
+  function detectCapacitorNativeMedia(explicitPlugin) {
+    if (explicitPlugin && typeof explicitPlugin === "object") {
+      if (typeof explicitPlugin.configure === "function" && typeof explicitPlugin.decodeFrame === "function") {
+        return explicitPlugin;
+      }
+      return null;
+    }
+    try {
+      var cap = lookupCtor("Capacitor");
+      if (!cap || typeof cap !== "object") return null;
+      if (typeof cap.isNativePlatform === "function" && !cap.isNativePlatform()) return null;
+      var plugins = cap.Plugins;
+      var plugin = plugins && plugins.YoYoNativeMedia ? plugins.YoYoNativeMedia : null;
+      if (plugin && typeof plugin.configure === "function" && typeof plugin.decodeFrame === "function") {
+        return plugin;
+      }
+    } catch (e) { /* non-Capacitor browser */ }
+    return null;
+  }
+
+  var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+  /** Pure-JS Uint8Array -> base64 encoder (classic-script & Node safe). */
+  function uint8ToBase64(bytes) {
+    var u8 = toUint8(bytes);
+    if (!u8 || u8.length === 0) return "";
+    var out = "";
+    var len = u8.length;
+    for (var i = 0; i < len; i += 3) {
+      var b0 = u8[i];
+      var b1 = i + 1 < len ? u8[i + 1] : 0;
+      var b2 = i + 2 < len ? u8[i + 2] : 0;
+      var triplet = (b0 << 16) | (b1 << 8) | b2;
+      out += B64_CHARS[(triplet >> 18) & 0x3f];
+      out += B64_CHARS[(triplet >> 12) & 0x3f];
+      out += i + 1 < len ? B64_CHARS[(triplet >> 6) & 0x3f] : "=";
+      out += i + 2 < len ? B64_CHARS[triplet & 0x3f] : "=";
+    }
+    return out;
+  }
+
   /** Codec family ("h264" | "h265" | "av1" | "vp9" | "vp8" | null) from a codec string. */
   function codecNameFromCodecString(codecString) {
     if (typeof codecString !== "string") return null;
@@ -516,6 +562,12 @@
       "VideoDecoder" in options ? options.VideoDecoder : lookupCtor("VideoDecoder");
     this._EncodedVideoChunkCtor =
       "EncodedVideoChunk" in options ? options.EncodedVideoChunk : lookupCtor("EncodedVideoChunk");
+    this._nativeMedia =
+      "nativeMedia" in options
+        ? (options.nativeMedia ? detectCapacitorNativeMedia(options.nativeMedia) : null)
+        : detectCapacitorNativeMedia(null);
+    this._nativeConfigured = false;
+    this._nativeListeners = [];
     this._hardwareAcceleration =
       typeof options.hardwareAcceleration === "string" ? options.hardwareAcceleration : "prefer-hardware";
     this._now = typeof options.now === "function" ? options.now : defaultNow;
@@ -561,13 +613,20 @@
       this._height = options.height || 0;
     }
     if (options.hdr) this.setHdrConfig(options.hdr);
+    if (this._nativeMedia) this._attachNativeListeners();
     if (options.config) this.configure(options.config);
   }
 
+  Object.defineProperty(WebCodecsPipeline.prototype, "usingNativeMedia", {
+    enumerable: true,
+    get: function () {
+      return !!this._nativeMedia && !this._destroyed;
+    },
+  });
   Object.defineProperty(WebCodecsPipeline.prototype, "available", {
     enumerable: true,
     get: function () {
-      return !!this._VideoDecoderCtor && !this._destroyed;
+      return (!!this._nativeMedia || !!this._VideoDecoderCtor) && !this._destroyed;
     },
   });
   Object.defineProperty(WebCodecsPipeline.prototype, "awaitingKeyframe", {
@@ -579,9 +638,55 @@
   Object.defineProperty(WebCodecsPipeline.prototype, "configured", {
     enumerable: true,
     get: function () {
-      return !!this._decoder && !!this._config;
+      return (this._nativeConfigured || !!this._decoder) && !!this._config;
     },
   });
+
+  WebCodecsPipeline.prototype._attachNativeListeners = function () {
+    var plugin = this._nativeMedia;
+    if (!plugin || typeof plugin.addListener !== "function") return;
+    var self = this;
+    try {
+      var h1 = plugin.addListener("needKeyframe", function (ev) {
+        if (self._destroyed) return;
+        self._awaitingKeyframe = true;
+        self._requestKeyframe(
+          (ev && ev.reason) || "native-need-keyframe",
+          { codec: (ev && ev.codec) || self._codec }
+        );
+      });
+      if (h1) this._nativeListeners.push(h1);
+    } catch (e) { /* listener optional */ }
+    try {
+      var h2 = plugin.addListener("decodeError", function (ev) {
+        if (self._destroyed) return;
+        self.decodeErrors++;
+        self._awaitingKeyframe = true;
+        var msg = ev && ev.message ? ev.message : "native-decode-error";
+        self._emitError(new Error(msg), "native-decoder");
+        self._requestKeyframe("decoder-error", { codec: self._codec, error: msg });
+      });
+      if (h2) this._nativeListeners.push(h2);
+    } catch (e) { /* listener optional */ }
+  };
+
+  WebCodecsPipeline.prototype._detachNativeListeners = function () {
+    var list = this._nativeListeners;
+    this._nativeListeners = [];
+    for (var i = 0; i < list.length; i++) {
+      var h = list[i];
+      if (!h) continue;
+      try {
+        if (typeof h.remove === "function") {
+          h.remove();
+        } else if (typeof h.then === "function") {
+          h.then(function (resolved) {
+            if (resolved && typeof resolved.remove === "function") resolved.remove();
+          }, function () {});
+        }
+      } catch (e) { /* ignore teardown error */ }
+    }
+  };
 
   /* -- codec/config resolution --------------------------------------- */
 
@@ -748,6 +853,50 @@
     };
     this._pendingConfig = normalized;
 
+    if (this._nativeMedia) {
+      var self = this;
+      try {
+        var nativeRes = this._nativeMedia.configure({
+          codec: normalized.codec,
+          frameType: frameTypeForCodec(normalized.codec),
+          codecString: codecString,
+          width: normalized.width || 1920,
+          height: normalized.height || 1080,
+          lowLatency: normalized.optimizeForLatency !== false,
+          hdr: !!(this._hdrInfo && this._hdrInfo.isHdr),
+        });
+        if (nativeRes && typeof nativeRes.then === "function") {
+          nativeRes.then(undefined, function (err) {
+            if (self._destroyed) return;
+            self.decodeErrors++;
+            self._awaitingKeyframe = true;
+            self._emitError(err, "native-configure");
+            self._requestKeyframe("configure-error", { codec: normalized.codec, error: errMessage(err) });
+          });
+        }
+        this._nativeConfigured = true;
+        this._config = normalized;
+        this._codec = normalized.codec;
+        this._codecString = codecString;
+        this._width = normalized.width;
+        this._height = normalized.height;
+        this._awaitingKeyframe = true;
+        this._lastSeq = -1;
+        this._applyTonemapHints();
+        this._emitStatus("ready");
+        return true;
+      } catch (err) {
+        this._nativeConfigured = false;
+        this.decodeErrors++;
+        this._emitError(err, "native-configure");
+        if (!this._VideoDecoderCtor) {
+          this._requestKeyframe("configure-error", { codec: normalized.codec, error: errMessage(err) });
+          return false;
+        }
+        /* fall through to browser WebCodecs if available */
+      }
+    }
+
     if (!this._VideoDecoderCtor) {
       this._config = normalized;
       this._codec = normalized.codec;
@@ -864,10 +1013,10 @@
     }
 
     // Lazy auto-configure from constructor opts on the first keyframe.
-    if (!this._decoder && !this._config && this._pendingConfig && norm.isKey) {
+    if (!this._decoder && !this._nativeConfigured && !this._config && this._pendingConfig && norm.isKey) {
       this.configure(this._pendingConfig);
     }
-    if (!this._decoder || !this._config) {
+    if ((!this._decoder && !this._nativeConfigured) || !this._config) {
       this.droppedFrames++;
       if (this._awaitingKeyframe && !norm.isKey) {
         this._requestKeyframe("awaiting-keyframe", { seq: norm.seq, codec: norm.codec });
@@ -912,6 +1061,76 @@
       this.droppedFrames++;
       this._requestKeyframe("awaiting-keyframe", { seq: norm.seq, codec: norm.codec });
       return false;
+    }
+
+    if (this._nativeMedia && this._nativeConfigured) {
+      var submitAt = this._now();
+      var frameCodec = norm.codec || this._codec;
+      var self = this;
+      try {
+        var b64 = uint8ToBase64(payload);
+        var res = this._nativeMedia.decodeFrame({
+          data: b64,
+          frameType: frameTypeForCodec(frameCodec),
+          codec: frameCodec,
+          keyframe: norm.isKey,
+          timestampUs: norm.timestampUs,
+          seq: norm.seq,
+          width: norm.width || this._width,
+          height: norm.height || this._height,
+        });
+        this.enqueuedFrames++;
+        if (norm.isKey) this._awaitingKeyframe = false;
+        if (res && typeof res.then === "function") {
+          res.then(
+            function (info) {
+              if (self._destroyed) return;
+              if (info && info.queued === false) {
+                self.droppedFrames++;
+                return;
+              }
+              self.decodedFrames++;
+              self.decodeMs = info && typeof info.decodeMs === "number"
+                ? info.decodeMs
+                : Math.max(0, self._now() - submitAt);
+              self.renderMs = 0;
+              safeCall(self.onFrame, {
+                decodedFrames: self.decodedFrames,
+                decodeMs: self.decodeMs,
+                renderMs: 0,
+                width: norm.width || self._width,
+                height: norm.height || self._height,
+              });
+            },
+            function (err) {
+              if (self._destroyed) return;
+              self.droppedFrames++;
+              self.decodeErrors++;
+              self._awaitingKeyframe = true;
+              self._emitError(err, "native-decode");
+              self._requestKeyframe("decode-error", { seq: norm.seq, codec: frameCodec, error: errMessage(err) });
+            }
+          );
+        } else {
+          this.decodedFrames++;
+          this.decodeMs = Math.max(0, this._now() - submitAt);
+          safeCall(this.onFrame, {
+            decodedFrames: this.decodedFrames,
+            decodeMs: this.decodeMs,
+            renderMs: 0,
+            width: norm.width || this._width,
+            height: norm.height || this._height,
+          });
+        }
+        return true;
+      } catch (err) {
+        this.droppedFrames++;
+        this.decodeErrors++;
+        this._awaitingKeyframe = true;
+        this._emitError(err, "native-decode");
+        this._requestKeyframe("decode-error", { seq: norm.seq, codec: frameCodec, error: errMessage(err) });
+        return false;
+      }
     }
 
     if (!this._EncodedVideoChunkCtor) {
@@ -1040,6 +1259,11 @@
     this._awaitingKeyframe = true;
     this._lastSeq = -1;
     this._submitTimes.length = 0;
+    if (this._nativeMedia && typeof this._nativeMedia.reset === "function") {
+      try {
+        this._nativeMedia.reset();
+      } catch (e) { /* native plugin already released */ }
+    }
     if (!this._decoder) return;
     try {
       this._decoder.reset();
@@ -1071,6 +1295,13 @@
     if (this._destroyed) return;
     this._destroyed = true;
     this._submitTimes.length = 0;
+    this._nativeConfigured = false;
+    this._detachNativeListeners();
+    if (this._nativeMedia && typeof this._nativeMedia.destroy === "function") {
+      try {
+        this._nativeMedia.destroy();
+      } catch (e) { /* native plugin already released */ }
+    }
     if (this._decoder) {
       try {
         this._decoder.close();
@@ -1099,6 +1330,7 @@
       awaitingKeyframe: this._awaitingKeyframe,
       configured: this.configured,
       available: this.available,
+      usingNativeMedia: this.usingNativeMedia,
       lastSeq: this._lastSeq,
       hdr: this._hdrInfo
         ? {
@@ -1135,6 +1367,8 @@
     probeWebCodecsSupport: probeWebCodecsSupport,
     buildCodecOfferEntries: buildCodecOfferEntries,
     codecOfferFromReport: codecOfferFromReport,
+    detectCapacitorNativeMedia: detectCapacitorNativeMedia,
+    uint8ToBase64: uint8ToBase64,
     WebCodecsPipeline: WebCodecsPipeline,
   };
 

@@ -94,3 +94,36 @@ accordingly (including possible rejections and manual follow-ups):
 
 Until (1)–(3) exist, iOS support should be described externally as
 "Android first; iOS planned" — never as available or imminent.
+
+## Capacitor iOS workspace scaffold checklist
+
+When a Mac and Apple Developer account are provisioned, use the following
+checklist to bring up the iOS target reusing the exact same `apps/controller/`
+web shell, `capacitor.config.json`, and native plugin JS interface:
+
+- [ ] **Shared identity & web shell**: Keep bundle identifier
+  `com.yoyoremote.controller` and `webDir: "www"` synced from
+  `apps/controller/` (matching Android's `capacitor.config.json`).
+- [ ] **Capacitor iOS bootstrap**: Install `@capacitor/ios@^7.0.0`, run
+  `npx cap add ios && npx cap sync ios`, and commit `ios/App/App.xcodeproj`
+  and `ios/App/Podfile` (never commit `.p12`, `.mobileprovision`, or API keys).
+- [ ] **Info.plist minimal permissions**:
+  - Declare `NSMicrophoneUsageDescription` (user-initiated microphone audio only).
+  - Declare `GCSupportedGameControllers` for MFi / DualSense / Xbox controllers.
+  - Do **not** declare `NSCameraUsageDescription`, location, or photo library keys.
+- [ ] **Native plugin interface parity** (matching `apps/controller/v9-webcodecs.js`
+  and `apps/controller/v10-mobile-gamepad.js`):
+  - `YoYoNativeMedia`: implement Swift `@objc(YoYoNativeMediaPlugin)` backed by
+    VideoToolbox (`VTDecompressionSession`) + `AVSampleBufferDisplayLayer`
+    positioned behind the transparent `WKWebView` for YRM1 H.264 (4), H.265 (9),
+    and AV1 (10, A17 Pro+ hardware decode).
+  - `YoYoNativeHid`: implement Swift `@objc(YoYoNativeHidPlugin)` backed by
+    `GCController` (gamepad buttons/axes), `CoreMotion` (`CMMotionManager`
+    gyroscope), and `CoreHaptics` (`CHHapticEngine` dual-rumble).
+- [ ] **Manual CI stub**: Enable `.github/workflows/ios-scaffold-stub.yml` via
+  `workflow_dispatch` with `enable_ios_build=true` (disabled by default so no
+  macOS runner minutes are consumed until signing secrets are ready).
+- [ ] **Device & TestFlight validation**: Verify hardware decode, Bluetooth
+  gamepad, gyroscope aiming, and graceful fallback to WebCodecs/WebGL2 on a
+  physical iPhone/iPad via TestFlight before App Store review submission.
+

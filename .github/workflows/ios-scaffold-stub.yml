@@ -1,0 +1,62 @@
+name: iOS Scaffold Stub (Manual / Disabled by Default)
+
+# Manual, disabled-by-default macOS CI stub aligned with docs/mobile/IOS-PLAN.md.
+# Never runs on push or pull_request. Requires explicit workflow_dispatch opt-in
+# (`enable_ios_build: true`) once a macOS runner and Apple Developer Program
+# credentials are provisioned.
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_ios_build:
+        description: "Explicitly enable the macOS Capacitor iOS scaffold build (disabled by default)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  ios-scaffold:
+    name: Capacitor iOS Workspace Scaffold (macOS stub)
+    if: ${{ inputs.enable_ios_build == true }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify shared web shell and Capacitor config
+        run: |
+          set -euo pipefail
+          bash apps/mobile-android/build-apk.sh --dry-run
+
+      - name: Install Capacitor CLI and iOS platform (scaffold)
+        run: |
+          set -euo pipefail
+          cd apps/mobile-android
+          npm install --no-audit --no-fund
+          npm install --no-save @capacitor/ios@^7.0.0 --no-audit --no-fund
+          rm -rf www
+          cp -R ../controller www
+          if [ ! -d ios ]; then
+            npx cap add ios
+          fi
+          npx cap sync ios
+
+      - name: Verify Xcode workspace compiles (unsigned simulator build)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -workspace apps/mobile-android/ios/App/App.xcworkspace \
+            -scheme App \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            CODE_SIGNING_ALLOWED=NO \
+            build

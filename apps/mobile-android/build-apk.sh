@@ -180,6 +180,16 @@ if [[ ! -d "${ANDROID_DIR}" ]]; then
   exit 1
 fi
 
+if [[ ! -d "${SCRIPT_DIR}/node_modules/@capacitor/android" ]]; then
+  if command -v npm >/dev/null 2>&1; then
+    echo "build-apk.sh: installing Capacitor Android dependencies in ${SCRIPT_DIR}..."
+    (cd "${SCRIPT_DIR}" && npm install --no-audit --no-fund)
+  else
+    echo "build-apk.sh: @capacitor/android not installed and npm not found" >&2
+    exit 1
+  fi
+fi
+
 if command -v npx >/dev/null 2>&1; then
   (cd "${SCRIPT_DIR}" && npx cap sync android)
 else

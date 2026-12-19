@@ -137,13 +137,22 @@ jobs:
           }
           EOF
           else
-            # Windows: opus_bridge.c/x11_hid.c are dlopen/X11-based POSIX addons and
-            # are not built here (JS fallback on Windows); yoyo_win32 is the native core.
-            TARGETS='"yoyo_native","yoyo_win32"'
+            # Windows: x11_hid.c is X11-only; yoyo_native, yoyo_opus (LoadLibraryA),
+            # and yoyo_win32 are all built natively against Electron headers.
+            TARGETS='"yoyo_native","yoyo_opus","yoyo_win32"'
             cat > apps/desktop-shell/native-build/binding.gyp <<EOF
           {
             "targets": [
               { "target_name": "yoyo_native", "sources": ["${SRC}/simd_core.c", "${SRC}/addon.c"] },
+              {
+                "target_name": "yoyo_opus",
+                "sources": ["${SRC}/opus_bridge.c"],
+                "msvs_settings": {
+                  "VCCLCompilerTool": {
+                    "AdditionalOptions": ["/TC", "/std:c11"]
+                  }
+                }
+              },
               {
                 "target_name": "yoyo_win32",
                 "sources": ["${SRC}/win_capture_hid.c"],
@@ -180,6 +189,7 @@ jobs:
           ls -l apps/desktop-shell/native-addons
           test -f "apps/desktop-shell/native-addons/yoyo_${PLATFORM_ADDON}.node"
           test -f "apps/desktop-shell/native-addons/yoyo_native.node"
+          test -f "apps/desktop-shell/native-addons/yoyo_opus.node"
 
       - name: Generate macOS hardened-runtime entitlements
         if: matrix.platform == 'mac'

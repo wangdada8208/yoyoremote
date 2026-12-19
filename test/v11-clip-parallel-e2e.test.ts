@@ -370,8 +370,9 @@ describe("Rich clipboard handshake end-to-end", () => {
   it("keeps clipboard and file transfer on separate TokenBucketLimiter instances", () => {
     const tmp = makeTempDir("yoyo-clip-buckets-");
     try {
-      const clipLimiter = new TokenBucketLimiter({ bytesPerSec: 100_000, burstBytes: 100_000 });
-      const fileLimiter = new TokenBucketLimiter({ bytesPerSec: 100_000, burstBytes: 100_000 });
+      const fixedNow = () => 1_000_000;
+      const clipLimiter = new TokenBucketLimiter({ bytesPerSec: 100_000, burstBytes: 100_000, now: fixedNow });
+      const fileLimiter = new TokenBucketLimiter({ bytesPerSec: 100_000, burstBytes: 100_000, now: fixedNow });
       const agent = makeAgentHarness({
         root: tmp,
         clipLimiter,

@@ -80,6 +80,7 @@ import { SessionRecorder } from "./recorder.ts";
 import { renderPrivacyCurtain } from "./privacy-renderer.ts";
 import { VirtualDisplayManager } from "./virtual-display.ts";
 import { PlatformOsController, createArgvCommandRunner, isOsExecEnabled } from "./platform-os.ts";
+import { RemoteAppRunner } from "./remoteapp-runner.ts";
 import { HealthdClient, createGracefulShutdownCoordinator, defaultHealthdStateFile } from "./healthd.ts";
 import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
 import {
@@ -140,6 +141,8 @@ import {
   type AppCatalogQueryMsg,
   type AppCatalogReportMsg,
   type AppCatalogEntry,
+  type AppLaunchMsg,
+  type AppActionMsg,
   type E2eeRekeyMsg,
   type E2eeRekeyAckMsg,
   type CursorShapeMetaMsg,
@@ -4530,7 +4533,10 @@ function detectLocalApps(query?: string): AppCatalogEntry[] {
     /* desktop scan is best-effort */
   }
   const pinned = v8Room?.pinnedApps ?? [];
-  for (const a of apps) a.pinned = pinned.includes(a.appId);
+  for (const a of apps) {
+    a.pinned = pinned.includes(a.appId);
+    a.running = remoteAppRunner.isRunning(a.appId);
+  }
   if (query && query.trim()) {
     const q = query.trim().toLowerCase();
     return apps.filter((a) => a.name.toLowerCase().includes(q) || a.appId.toLowerCase().includes(q));
@@ -4538,14 +4544,124 @@ function detectLocalApps(query?: string): AppCatalogEntry[] {
   return apps;
 }
 
+const remoteAppRunner = new RemoteAppRunner({
+  getCatalog: () => detectLocalApps(),
+  osExecEnabled: () => isOsExecEnabled(),
+});
+
+function emitAppCatalogReport(deviceId: string, query?: string): void {
+  const apps = detectLocalApps(query);
+  const report: AppCatalogReportMsg = { v: 1, type: "app.catalog.report", deviceId, apps, checkedAt: Date.now() };
+  send(report);
+}
+
 function handleV8AppCatalogQuery(msg: AppCatalogQueryMsg): void {
   const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : currentDeviceId;
   try {
-    const apps = detectLocalApps(typeof msg.query === "string" ? msg.query : undefined);
-    const report: AppCatalogReportMsg = { v: 1, type: "app.catalog.report", deviceId, apps, checkedAt: Date.now() };
-    send(report);
+    emitAppCatalogReport(deviceId, typeof msg.query === "string" ? msg.query : undefined);
   } catch (err) {
     log(`[v8-app] catalog failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function handleV8AppLaunch(msg: AppLaunchMsg): void {
+  const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : session?.id ?? "";
+  const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : currentDeviceId;
+  const appId = typeof msg.appId === "string" ? msg.appId : "";
+  if (session?.viewOnly) {
+    send({
+      v: PROTOCOL_VERSION,
+      type: "app.launch.ack",
+      roomId,
+      deviceId,
+      appId,
+      ok: false,
+      pid: null,
+      state: "failed",
+      error: "view_only",
+    } as unknown as Record<string, unknown>);
+    return;
+  }
+  try {
+    const res = remoteAppRunner.launch(appId, {
+      ...(Array.isArray(msg.args) ? { args: msg.args } : {}),
+      ...(typeof msg.cwd === "string" ? { cwd: msg.cwd } : {}),
+    });
+    send({
+      v: PROTOCOL_VERSION,
+      type: "app.launch.ack",
+      roomId,
+      deviceId,
+      appId: res.appId,
+      ok: res.ok,
+      pid: res.pid,
+      state: res.state,
+      ...(res.error ? { error: res.error } : {}),
+    } as unknown as Record<string, unknown>);
+    emitAppCatalogReport(deviceId);
+  } catch (err) {
+    send({
+      v: PROTOCOL_VERSION,
+      type: "app.launch.ack",
+      roomId,
+      deviceId,
+      appId,
+      ok: false,
+      pid: null,
+      state: "failed",
+      error: err instanceof Error ? err.message : String(err),
+    } as unknown as Record<string, unknown>);
+  }
+}
+
+function handleV8AppAction(msg: AppActionMsg): void {
+  const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : session?.id ?? "";
+  const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : currentDeviceId;
+  const appId = typeof msg.appId === "string" ? msg.appId : "";
+  const action = typeof msg.action === "string" ? msg.action : "";
+  if (session?.viewOnly) {
+    send({
+      v: PROTOCOL_VERSION,
+      type: "app.action.ack",
+      roomId,
+      deviceId,
+      appId,
+      action,
+      ok: false,
+      pid: null,
+      state: "failed",
+      error: "view_only",
+    } as unknown as Record<string, unknown>);
+    return;
+  }
+  try {
+    const res = remoteAppRunner.action(appId, action);
+    send({
+      v: PROTOCOL_VERSION,
+      type: "app.action.ack",
+      roomId,
+      deviceId,
+      appId: res.appId,
+      action,
+      ok: res.ok,
+      pid: res.pid,
+      state: res.state,
+      ...(res.error ? { error: res.error } : {}),
+    } as unknown as Record<string, unknown>);
+    emitAppCatalogReport(deviceId);
+  } catch (err) {
+    send({
+      v: PROTOCOL_VERSION,
+      type: "app.action.ack",
+      roomId,
+      deviceId,
+      appId,
+      action,
+      ok: false,
+      pid: null,
+      state: "failed",
+      error: err instanceof Error ? err.message : String(err),
+    } as unknown as Record<string, unknown>);
   }
 }
 
@@ -6145,6 +6261,14 @@ function handleMessage(msg: Record<string, unknown>) {
       }
       break;
     }
+    case "app.launch": {
+      handleV8AppLaunch(msg as unknown as AppLaunchMsg);
+      break;
+    }
+    case "app.action": {
+      handleV8AppAction(msg as unknown as AppActionMsg);
+      break;
+    }
     case "e2ee.rekey": {
       if (!session) break;
       handleV8E2eeRekey(msg as unknown as E2eeRekeyMsg);
@@ -7091,6 +7215,11 @@ function shutdownAgent(): Promise<void> {
     v8ParallelTransfer.closeAll();
   } catch {
     /* transfer teardown is best-effort */
+  }
+  try {
+    remoteAppRunner.closeAll();
+  } catch {
+    /* remoteapp teardown is best-effort */
   }
   // v9: release held native input + tear down bridges/transport (all dry-run
   // specs by default, so this never spawns or unloads anything unexpected).

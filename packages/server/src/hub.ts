@@ -1077,7 +1077,13 @@ export class RelayHub {
           this.onAgentV11Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isV9MessageType(msgType)) {
           this.onAgentV9Message(ws, msg as unknown as Record<string, unknown>);
-        } else if (isV8MessageType(msgType) || msgType === "proc.kill.res" || msgType === "ability.v8.report") {
+        } else if (
+          isV8MessageType(msgType) ||
+          msgType === "proc.kill.res" ||
+          msgType === "ability.v8.report" ||
+          msgType === "app.launch.ack" ||
+          msgType === "app.action.ack"
+        ) {
           this.onAgentV8Message(ws, msg as unknown as Record<string, unknown>);
         } else if (isAgentV2Message(msg) || isV6Message(msg) || isV7MessageType((msg as { type?: unknown }).type)) {
           this.onAgentV2Message(ws, msg as unknown as Record<string, unknown>);

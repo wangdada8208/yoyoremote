@@ -243,7 +243,11 @@ import { RealBidirectionalAudioEngine } from "./v10-real-audio.ts";
 // live audio capture are constructed lazily so importing this module never
 // touches a display, spawns a capture process, or starts a timer)
 // ---------------------------------------------------------------------------
-import { DeviceThumbnailPublisher } from "./v12-device-thumbnail.ts";
+import {
+  DeviceThumbnailPublisher,
+  IdleThumbnailScheduler,
+  V12_IDLE_THUMB_DEFAULT_INTERVAL_MS,
+} from "./v12-device-thumbnail.ts";
 import { LiveAudioCaptureSource, type CapturedAudioFrame } from "./v12-live-audio-capture.ts";
 import {
   RealWebRtcPeer,
@@ -1668,6 +1672,25 @@ function v10TeardownSessionEngines(): void {
 const v12DeviceThumbnail = new DeviceThumbnailPublisher({ intervalMs: 5000 });
 /** Last thumbnail attempt (ms); gates the publisher so full frames are hashed at most every 5 s. */
 let v12LastThumbnailAttemptMs = 0;
+/** Low-frequency idle thumbnail timer: publishes while connected with no active session or privacy curtain. */
+const v12IdleThumbnailIntervalMs = (() => {
+  const raw = Number(process.env.YOYO_IDLE_THUMB_INTERVAL_MS ?? V12_IDLE_THUMB_DEFAULT_INTERVAL_MS);
+  return Number.isFinite(raw) && raw >= 1000 ? Math.floor(raw) : V12_IDLE_THUMB_DEFAULT_INTERVAL_MS;
+})();
+const v12IdleThumbnails = new IdleThumbnailScheduler({
+  intervalMs: v12IdleThumbnailIntervalMs,
+  isConnected: () => Boolean(ws && ws.readyState === WebSocket.OPEN && (currentDeviceId || DEVICE_NAME)),
+  hasActiveSession: () => Boolean(session),
+  isPrivacyCurtainActive: () => Boolean(session?.privacyScreen || v11?.privacy?.getState?.().active),
+  captureFrame: () => {
+    const rgba = capture.grab();
+    return { rgba, width: capture.width, height: capture.height };
+  },
+  publish: (rgba, width, height) => {
+    v12MaybePublishThumbnail(rgba, width, height);
+  },
+  onLog: (msg) => log(msg),
+});
 /** Native window id selected via session.window.capture (null = full desktop). */
 let v12SelectedWindowId: number | null = null;
 /** Active LiveAudioCaptureSource (null = legacy/v10 audio path owns outbound). */
@@ -4717,6 +4740,7 @@ function connect() {
 
   ws.on("close", (code, reason) => {
     ws = null;
+    v12IdleThumbnails.stop();
     console.error(`[agent] disconnected (${code}): ${reason.toString() || "no reason"}`);
     // v8: disconnect must release held keys even if no session is active
     // (stopSession below also releases when a session exists).
@@ -4861,6 +4885,7 @@ function handleMessage(msg: Record<string, unknown>) {
       if (typeof msg.deviceId === "string" && msg.deviceId) {
         initV7DeviceServices(msg.deviceId);
         healthTelemetry?.tick().catch(() => {});
+        v12IdleThumbnails.start(true);
       }
       break;
     case "auth.fail":
@@ -6737,6 +6762,7 @@ function shutdownAgent(): void {
     /* capture manager teardown is best-effort */
   }
   // v10: close realtime engines + X11 adapters cleanly on shutdown.
+  v12IdleThumbnails.stop();
   v10TeardownSessionEngines();
   try {
     input.close();

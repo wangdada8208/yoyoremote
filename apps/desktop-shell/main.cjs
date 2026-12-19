@@ -19,6 +19,7 @@
 
 const path = require('node:path');
 const fs = require('node:fs');
+const net = require('node:net');
 const { spawn: defaultSpawn } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 const { randomInt } = require('node:crypto');
@@ -76,6 +77,7 @@ const IPC_CHANNELS = Object.freeze({
   AGENT_STATUS: 'yoyo:agent-status',
   PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
   DISPLAYS_CHANGED: 'yoyo:displays-changed',
+  POPOUT_CLOSED: 'yoyo:monitor-popout-closed',
 });
 
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -83,6 +85,8 @@ const ASSIST_CODE_RE = /^\d{9}$/;
 const DEFAULT_AGENT_GRACE_MS = 3000;
 const SMOKE_FLAG = '--smoke';
 const DEFAULT_SERVER_PORT = 8787;
+const DEFAULT_LOOPBACK_HOST = '127.0.0.1';
+const DISABLE_AUTOSTART_ENV = 'YOYO_DISABLE_EMBEDDED_AUTOSTART';
 
 /* ------------------------------------------------------------------ */
 /* Pure helpers                                                        */
@@ -197,6 +201,20 @@ function sanitizePopoutRequest(payload = {}) {
       throw new RangeError('popout displayIndex must be a non-negative integer');
     }
   }
+  let screenId = null;
+  if (payload.screenId !== undefined && payload.screenId !== null && payload.screenId !== '') {
+    screenId = String(payload.screenId);
+    if (screenId.length > 128 || /[\u0000-\u001f\u007f]/.test(screenId)) {
+      throw new TypeError('popout screenId is malformed');
+    }
+  }
+  let roomId = null;
+  if (payload.roomId !== undefined && payload.roomId !== null && payload.roomId !== '') {
+    roomId = String(payload.roomId);
+    if (roomId.length > 128 || /[\u0000-\u001f\u007f]/.test(roomId)) {
+      throw new TypeError('popout roomId is malformed');
+    }
+  }
   const mode = payload.mode === undefined ? 'popout' : String(payload.mode);
   if (!['popout', 'fullscreen', 'window', 'kiosk'].includes(mode)) {
     throw new TypeError(`unknown popout mode: ${mode}`);
@@ -210,6 +228,8 @@ function sanitizePopoutRequest(payload = {}) {
   return Object.freeze({
     displayId,
     displayIndex,
+    screenId,
+    roomId,
     mode,
     fullscreen: mode === 'fullscreen' || mode === 'kiosk' || payload.fullscreen === true,
     kiosk: mode === 'kiosk' || payload.kiosk === true,
@@ -244,11 +264,73 @@ function isLoopbackHost(hostname) {
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.localhost');
 }
 
+function isEmbeddedAutoStartDisabled(env = process.env, opts = {}) {
+  if (opts && opts.autoStart === false) return true;
+  const raw = env && env[DISABLE_AUTOSTART_ENV];
+  if (raw === undefined || raw === null) return false;
+  const norm = String(raw).trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes';
+}
+
+function probePort(port, host = DEFAULT_LOOPBACK_HOST) {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref?.();
+    srv.once('error', (err) => {
+      try { srv.close(); } catch { /* noop */ }
+      reject(err);
+    });
+    srv.listen(port, host, () => {
+      const addr = srv.address();
+      const boundPort = addr && typeof addr === 'object' ? addr.port : port;
+      srv.close(() => resolve(boundPort));
+    });
+  });
+}
+
+/**
+ * Pick an available loopback TCP port, preferring `preferredPort` and falling
+ * back to an OS-assigned ephemeral port when busy.
+ */
+async function findAvailableLoopbackPort(preferredPort = DEFAULT_SERVER_PORT, host = DEFAULT_LOOPBACK_HOST) {
+  const preferred = Number(preferredPort);
+  if (Number.isInteger(preferred) && preferred > 0 && preferred <= 65535) {
+    try {
+      return await probePort(preferred, host);
+    } catch {
+      /* busy or unavailable — fall back to ephemeral port */
+    }
+  }
+  return probePort(0, host);
+}
+
+/** Build the dedicated popout viewer URL from the base controller URL. */
+function buildPopoutUrl(baseUrl, meta = {}) {
+  const url = new URL(baseUrl);
+  url.searchParams.set('popout', '1');
+  if (meta.displayId !== undefined && meta.displayId !== null && meta.displayId !== '') {
+    url.searchParams.set('displayId', String(meta.displayId));
+  }
+  if (meta.screenId !== undefined && meta.screenId !== null && meta.screenId !== '') {
+    url.searchParams.set('screenId', String(meta.screenId));
+  }
+  if (meta.roomId !== undefined && meta.roomId !== null && meta.roomId !== '') {
+    url.searchParams.set('roomId', String(meta.roomId));
+  }
+  if (meta.label !== undefined && meta.label !== null && meta.label !== '') {
+    url.searchParams.set('label', String(meta.label));
+  }
+  if (meta.mode !== undefined && meta.mode !== null && meta.mode !== '') {
+    url.searchParams.set('mode', String(meta.mode));
+  }
+  return url.toString();
+}
+
 /**
  * Resolve where the main window loads from:
  *  1. `$YOYO_CONTROLLER_URL` (https anywhere, http only on loopback — operator-trusted env)
- *  2. packaged: `<resourcesPath>/controller/index.html` (extraResources)
- *  3. dev: `<appDir>/../controller/index.html` (the repo `apps/controller` web app)
+ *  2. packaged or embedded loopback server: `http://127.0.0.1:<port>/`
+ *  3. dev (without embedded server port): `<appDir>/../controller/index.html`
  */
 function resolveControllerUrl(opts = {}) {
   const env = opts.env || process.env;
@@ -265,10 +347,16 @@ function resolveControllerUrl(opts = {}) {
     }
     throw new TypeError('YOYO_CONTROLLER_URL must be https (or http on loopback)');
   }
+  const hasExplicitPort = Number.isInteger(opts.port) && opts.port > 0;
+  if (opts.isPackaged || hasExplicitPort) {
+    const envPort = env && env.PORT ? Number(env.PORT) : NaN;
+    const port = hasExplicitPort
+      ? opts.port
+      : (Number.isInteger(envPort) && envPort > 0 ? envPort : DEFAULT_SERVER_PORT);
+    return `http://${DEFAULT_LOOPBACK_HOST}:${port}/`;
+  }
   const appPath = opts.appPath || __dirname;
-  const file = opts.isPackaged && opts.resourcesPath
-    ? path.join(opts.resourcesPath, 'controller', 'index.html')
-    : path.join(appPath, '..', 'controller', 'index.html');
+  const file = path.join(appPath, '..', 'controller', 'index.html');
   return pathToFileURL(file).href;
 }
 
@@ -456,6 +544,17 @@ function buildChildEnv(opts = {}) {
   if (opts.resourcesPath) {
     env.YOYO_WEB_ROOT = env.YOYO_WEB_ROOT || path.join(opts.resourcesPath, 'controller');
     env.YOYO_NATIVE_DIR = env.YOYO_NATIVE_DIR || path.join(opts.resourcesPath, 'runtime', 'native');
+  } else if (opts.appPath) {
+    env.YOYO_WEB_ROOT = env.YOYO_WEB_ROOT || path.join(opts.appPath, '..', 'controller');
+  }
+  if (opts.host) {
+    env.HOST = env.HOST || String(opts.host);
+  } else if (opts.loopbackOnly) {
+    env.HOST = env.HOST || DEFAULT_LOOPBACK_HOST;
+  }
+  if (Number.isInteger(opts.port) && opts.port > 0) {
+    env.PORT = String(opts.port);
+    if (!env.SERVER) env.SERVER = `ws://${env.HOST || DEFAULT_LOOPBACK_HOST}:${opts.port}`;
   }
   if (opts.updateUrl) env.YOYO_UPDATE_URL = env.YOYO_UPDATE_URL || opts.updateUrl;
   return env;
@@ -729,6 +828,15 @@ class DesktopShell {
       ? deps.allowedExternalHosts
       : DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS;
 
+    this._controllerUrlExplicit = Boolean(deps.controllerUrl || (this.env && this.env.YOYO_CONTROLLER_URL));
+    this.serverPort = null;
+    this._findAvailablePort = typeof deps.findAvailablePort === 'function'
+      ? deps.findAvailablePort
+      : findAvailableLoopbackPort;
+    this._fetchImpl = typeof deps.fetchImpl === 'function' ? deps.fetchImpl : undefined;
+    this._healthDeadlineMs = typeof deps.healthDeadlineMs === 'number' ? deps.healthDeadlineMs : undefined;
+    this._healthIntervalMs = typeof deps.healthIntervalMs === 'number' ? deps.healthIntervalMs : undefined;
+
     this.controllerUrl = deps.controllerUrl || resolveControllerUrl({
       env: this.env,
       appPath: this.appPath,
@@ -765,6 +873,7 @@ class DesktopShell {
     this.mainWindow = null;
     this.tray = null;
     this.popouts = new Map(); // displayId -> BrowserWindow
+    this._popoutMeta = new Map(); // displayId -> { displayId, screenId, roomId }
     this._windows = new Set();
     this._ipcRegistered = false;
     this._shutdownPromise = null;
@@ -819,10 +928,47 @@ class DesktopShell {
     const coldLink = findDeepLinkInArgv(process.argv);
     if (coldLink) this.handleDeepLink(`${PROTOCOL_PREFIX}connect/${coldLink.deviceId}?code=${coldLink.code}`);
 
+    if (!isEmbeddedAutoStartDisabled(this.env, opts)) {
+      const preferredPort = typeof opts.port === 'number'
+        ? opts.port
+        : Number(this.env && this.env.PORT) || DEFAULT_SERVER_PORT;
+      const port = await this._findAvailablePort(preferredPort, DEFAULT_LOOPBACK_HOST);
+      this.serverPort = port;
+      const embeddedEnv = buildChildEnv({
+        env: this.agentManager._env || this.env,
+        resourcesPath: this.resourcesPath,
+        appPath: this.appPath,
+        host: DEFAULT_LOOPBACK_HOST,
+        port,
+        loopbackOnly: true,
+      });
+      this.agentManager._env = embeddedEnv;
+      if (!this._controllerUrlExplicit) {
+        this.controllerUrl = resolveControllerUrl({
+          env: this.env,
+          appPath: this.appPath,
+          resourcesPath: this.resourcesPath,
+          isPackaged: this.isPackaged,
+          port,
+        });
+      }
+      try {
+        this.agentManager.startAll();
+        await pollHealth(smokeHealthUrl(port), {
+          deadlineMs: typeof opts.healthDeadlineMs === 'number' ? opts.healthDeadlineMs : this._healthDeadlineMs,
+          intervalMs: typeof opts.healthIntervalMs === 'number' ? opts.healthIntervalMs : this._healthIntervalMs,
+          fetchImpl: typeof opts.fetchImpl === 'function' ? opts.fetchImpl : this._fetchImpl,
+        });
+      } catch (err) {
+        await this.agentManager.stopAll().catch(() => {});
+        throw err;
+      }
+    }
+
     if (opts.createWindow !== false) this.createMainWindow();
     this.state.ready = true;
     this.updateTray();
-    return Object.freeze({ started: true, reason: null });
+    return Object.freeze({ started: true, reason: null, serverPort: this.serverPort, controllerUrl: this.controllerUrl });
   }
 
   _onBeforeQuit(event) {
@@ -851,6 +997,7 @@ class DesktopShell {
         try { win.destroy ? win.destroy() : win.close?.(); } catch { /* noop */ }
       }
       this.popouts.clear();
+      this._popoutMeta.clear();
       try { await this.agentManager.stopAll(); } catch (err) {
         this.logger.error?.(`[yoyo-shell] agent stop failed: ${err && err.message ? err.message : err}`);
       }
@@ -883,7 +1030,18 @@ class DesktopShell {
       win.on('closed', () => {
         this._windows.delete(win);
         if (this.mainWindow === win) this.mainWindow = null;
-        for (const [id, w] of this.popouts) if (w === win) this.popouts.delete(id);
+        for (const [id, w] of this.popouts) {
+          if (w === win) {
+            this.popouts.delete(id);
+            const meta = this._popoutMeta.get(id) || { displayId: id, screenId: null, roomId: null };
+            this._popoutMeta.delete(id);
+            this._sendToAllWindows(IPC_CHANNELS.POPOUT_CLOSED, Object.freeze({
+              displayId: meta.displayId,
+              screenId: meta.screenId,
+              roomId: meta.roomId,
+            }));
+          }
+        }
       });
     }
     return win;
@@ -1010,13 +1168,38 @@ class DesktopShell {
       title: `${APP_NAME} — ${display.label}`,
     }));
     this._trackWindow(win);
+    const popoutUrl = buildPopoutUrl(this.controllerUrl, {
+      displayId: display.id,
+      screenId: request.screenId || display.id,
+      roomId: request.roomId || '',
+      label: display.label,
+      mode: request.mode,
+    });
+    const popoutMeta = Object.freeze({
+      displayId: display.id,
+      screenId: request.screenId || display.id,
+      roomId: request.roomId || null,
+      label: display.label,
+      bounds: display.bounds,
+      mode: request.mode,
+      popoutUrl,
+    });
     this.popouts.set(display.id, win);
-    if (typeof win.loadURL === 'function') void win.loadURL(this.controllerUrl);
-    const openedPayload = Object.freeze({ displayId: display.id, label: display.label, bounds: display.bounds });
-    if (win.webContents && typeof win.webContents.on === 'function') {
-      win.webContents.on('did-finish-load', () => this._sendToWindow(win, IPC_CHANNELS.POPOUT_MONITOR, openedPayload));
+    this._popoutMeta.set(display.id, popoutMeta);
+    const contents = win.webContents;
+    if (contents && typeof contents.setWindowOpenHandler === 'function') {
+      contents.setWindowOpenHandler(({ url }) => {
+        if (isAllowlistedExternalUrl(url, this.allowedExternalHosts)) {
+          void this.openExternal(url);
+        }
+        return { action: 'deny' };
+      });
     }
-    return Object.freeze({ ok: true, reused: false, display, bounds: area, window: win });
+    if (typeof win.loadURL === 'function') void win.loadURL(popoutUrl);
+    if (contents && typeof contents.on === 'function') {
+      contents.on('did-finish-load', () => this._sendToWindow(win, IPC_CHANNELS.POPOUT_MONITOR, popoutMeta));
+    }
+    return Object.freeze({ ok: true, reused: false, display, bounds: area, popoutUrl, window: win });
   }
 
   closeMonitorPopout(payload = {}) {
@@ -1026,12 +1209,27 @@ class DesktopShell {
       const displays = this.getDisplays();
       targetId = displays[request.displayIndex]?.id || null;
     }
+    if (!targetId && request.screenId) {
+      for (const [id, meta] of this._popoutMeta) {
+        if (meta && meta.screenId === request.screenId) {
+          targetId = id;
+          break;
+        }
+      }
+    }
     if (!targetId) return Object.freeze({ ok: true, closed: false, reason: 'no-display-specified' });
     const win = this.popouts.get(targetId);
     if (!win) return Object.freeze({ ok: true, closed: false, displayId: targetId });
-    try { win.destroy ? win.destroy() : win.close?.(); } catch { /* noop */ }
+    const meta = this._popoutMeta.get(targetId) || { displayId: targetId, screenId: request.screenId || null, roomId: request.roomId || null };
     this.popouts.delete(targetId);
-    return Object.freeze({ ok: true, closed: true, displayId: targetId });
+    this._popoutMeta.delete(targetId);
+    try { win.destroy ? win.destroy() : win.close?.(); } catch { /* noop */ }
+    this._sendToAllWindows(IPC_CHANNELS.POPOUT_CLOSED, Object.freeze({
+      displayId: meta.displayId,
+      screenId: meta.screenId,
+      roomId: meta.roomId,
+    }));
+    return Object.freeze({ ok: true, closed: true, displayId: targetId, screenId: meta.screenId });
   }
 
   /** Native fullscreen + kiosk (keyboard-lock approximation) on the main window. */
@@ -1473,6 +1671,11 @@ module.exports = {
   buildChildEnv,
   SMOKE_FLAG,
   DEFAULT_SERVER_PORT,
+  DEFAULT_LOOPBACK_HOST,
+  DISABLE_AUTOSTART_ENV,
+  isEmbeddedAutoStartDisabled,
+  findAvailableLoopbackPort,
+  buildPopoutUrl,
   smokeHealthUrl,
   pollHealth,
   runSmoke,

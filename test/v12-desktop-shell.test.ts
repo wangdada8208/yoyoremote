@@ -12,6 +12,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import net from "node:net";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -356,7 +357,7 @@ function makeShell(electronMock: AnyObj, extra: AnyObj = {}): AnyObj {
     electron: electronMock,
     spawnImpl: fake.spawnImpl,
     platform: extra.platform || "linux",
-    env: {},
+    env: { YOYO_DISABLE_EMBEDDED_AUTOSTART: "1" },
     controllerUrl: "file:///controller/index.html",
     appPath: DESKTOP_DIR,
     logger: quietLogger,
@@ -594,7 +595,11 @@ describe("v12 desktop shell: controller URL & window hardening", () => {
     const packaged = mainMod.resolveControllerUrl({
       env: {}, appPath: "/irrelevant", isPackaged: true, resourcesPath: "/opt/YoYoRemote/resources",
     });
-    assert.ok(packaged.endsWith("/opt/YoYoRemote/resources/controller/index.html"), packaged);
+    assert.equal(packaged, "http://127.0.0.1:8787/");
+    const packagedCustomPort = mainMod.resolveControllerUrl({
+      env: {}, appPath: "/irrelevant", isPackaged: true, resourcesPath: "/opt/YoYoRemote/resources", port: 9123,
+    });
+    assert.equal(packagedCustomPort, "http://127.0.0.1:9123/");
   });
 
   it("buildWindowOptions cannot be weakened by caller overrides", () => {
@@ -887,7 +892,7 @@ describe("v12 desktop shell: displays & monitor popouts", () => {
     assert.match(win.options.title, /External 4K/);
     assert.equal(win.options.webPreferences.contextIsolation, true);
     assert.equal(win.options.webPreferences.sandbox, true);
-    assert.equal(win.loadedUrl, "file:///controller/index.html");
+    assert.match(win.loadedUrl, /^file:\/\/\/controller\/index\.html\?popout=1&displayId=2/);
 
     const second = shell.openMonitorPopout({ displayId: 2 });
     assert.equal(second.reused, true);
@@ -1082,6 +1087,144 @@ describe("v12 desktop shell: preload bridge", () => {
     assert.deepEqual(clean, { displayId: "7", mode: "kiosk", width: 1920 });
     assert.throws(() => pre.sanitizePopoutRequest(null), TypeError);
     assert.throws(() => pre.sanitizePopoutRequest({ width: "wide" }), TypeError);
+  });
+
+  it("onMonitorPopout and onMonitorPopoutClosed sanitize payloads and unsubscribe cleanly", () => {
+    const ipc = makeFakeIpcRenderer();
+    const bridge = loadPreload(makeMockElectron()).createDesktopShellBridge(ipc);
+    const opened: AnyObj[] = [];
+    const closed: AnyObj[] = [];
+    const unsubOpen = bridge.onMonitorPopout((p: AnyObj) => opened.push(p));
+    const unsubClose = bridge.onMonitorPopoutClosed((p: AnyObj) => closed.push(p));
+
+    ipc._emit("yoyo:popout-monitor", {
+      displayId: 2,
+      screenId: "s2",
+      roomId: "room-42",
+      label: "External 4K",
+      mode: "fullscreen",
+      bounds: { x: 1920, y: 0, width: 2560, height: 1440 },
+      extra: "dropped",
+    });
+    ipc._emit("yoyo:popout-monitor", null);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].displayId, "2");
+    assert.equal(opened[0].screenId, "s2");
+    assert.equal(opened[0].roomId, "room-42");
+    assert.equal(opened[0].extra, undefined);
+
+    ipc._emit("yoyo:monitor-popout-closed", { displayId: 2, screenId: "s2", roomId: "room-42" });
+    assert.equal(closed.length, 1);
+    assert.deepEqual({ ...closed[0] }, { displayId: "2", screenId: "s2", roomId: "room-42" });
+
+    unsubOpen();
+    unsubClose();
+    assert.equal(ipc._listenerCount("yoyo:popout-monitor"), 0);
+    assert.equal(ipc._listenerCount("yoyo:monitor-popout-closed"), 0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Embedded auto-start, loopback port selection & popout routing       */
+/* ------------------------------------------------------------------ */
+
+describe("v12 desktop shell: embedded auto-start & loopback port selection", () => {
+  it("findAvailableLoopbackPort falls back to an ephemeral port when preferred port is busy", async () => {
+    const blocker = net.createServer();
+    await new Promise<void>((resolve) => blocker.listen(0, "127.0.0.1", () => resolve()));
+    const busyPort = (blocker.address() as net.AddressInfo).port;
+    try {
+      const chosen = await mainMod.findAvailableLoopbackPort(busyPort, "127.0.0.1");
+      assert.ok(Number.isInteger(chosen) && chosen > 0 && chosen !== busyPort, `expected fallback port != ${busyPort}, got ${chosen}`);
+    } finally {
+      await new Promise<void>((resolve) => blocker.close(() => resolve()));
+    }
+  });
+
+  it("DesktopShell.init auto-starts server+agent on loopback, polls /api/health, and loads loopback HTTP URL", async () => {
+    const electronMock = makeMockElectron();
+    const fake = makeFakeSpawn();
+    const healthUrls: string[] = [];
+    const shell = new mainMod.DesktopShell({
+      electron: electronMock,
+      spawnImpl: fake.spawnImpl,
+      platform: "linux",
+      isPackaged: true,
+      resourcesPath: "/opt/YoYoRemote/resources",
+      env: {},
+      appPath: DESKTOP_DIR,
+      logger: quietLogger,
+      findAvailablePort: async () => 18787,
+      fetchImpl: async (url: string) => {
+        healthUrls.push(url);
+        return { status: 200, json: async () => ({ ok: true }) };
+      },
+      healthDeadlineMs: 1000,
+      healthIntervalMs: 10,
+    });
+
+    const res = await shell.init();
+    assert.equal(res.started, true);
+    assert.equal(res.serverPort, 18787);
+    assert.equal(shell.controllerUrl, "http://127.0.0.1:18787/");
+    assert.equal(fake.calls.length, 2, "server and agent both spawned");
+    assert.equal(fake.calls[0].options.env.HOST, "127.0.0.1");
+    assert.equal(fake.calls[0].options.env.PORT, "18787");
+    assert.equal(fake.calls[1].options.env.SERVER, "ws://127.0.0.1:18787");
+    assert.deepEqual(healthUrls, ["http://127.0.0.1:18787/api/health"]);
+    assert.equal(electronMock._test.windows[0].loadedUrl, "http://127.0.0.1:18787/");
+
+    // Popout window loads the dedicated popout query route and enforces setWindowOpenHandler.
+    const pop = shell.openMonitorPopout({ displayId: "2", screenId: "s2", roomId: "room-9" });
+    assert.equal(pop.ok, true);
+    const popUrl = new URL(pop.window.loadedUrl);
+    assert.equal(popUrl.origin, "http://127.0.0.1:18787");
+    assert.equal(popUrl.searchParams.get("popout"), "1");
+    assert.equal(popUrl.searchParams.get("displayId"), "2");
+    assert.equal(popUrl.searchParams.get("screenId"), "s2");
+    assert.equal(popUrl.searchParams.get("roomId"), "room-9");
+    assert.deepEqual(pop.window.webContents._openHandler({ url: "https://evil.example/" }), { action: "deny" });
+
+    // did-finish-load delivers popout metadata; closing notifies main window.
+    pop.window.webContents._emit("did-finish-load");
+    const popSent = pop.window.webContents.sent.filter((s: AnyObj) => s.channel === "yoyo:popout-monitor");
+    assert.equal(popSent.length, 1);
+    assert.equal(popSent[0].payload.screenId, "s2");
+    assert.equal(popSent[0].payload.roomId, "room-9");
+
+    shell.closeMonitorPopout({ screenId: "s2" });
+    const mainClosedEvts = electronMock._test.windows[0].webContents.sent.filter(
+      (s: AnyObj) => s.channel === "yoyo:monitor-popout-closed",
+    );
+    assert.equal(mainClosedEvts.length, 1);
+    assert.equal(mainClosedEvts[0].payload.screenId, "s2");
+
+    await shell.shutdown();
+    assert.equal(shell.agentManager.children.size, 0);
+  });
+
+  it("DesktopShell.init reaps both child processes if /api/health fails", async () => {
+    const electronMock = makeMockElectron();
+    const fake = makeFakeSpawn();
+    const shell = new mainMod.DesktopShell({
+      electron: electronMock,
+      spawnImpl: fake.spawnImpl,
+      platform: "linux",
+      isPackaged: true,
+      resourcesPath: "/opt/YoYoRemote/resources",
+      env: {},
+      appPath: DESKTOP_DIR,
+      logger: quietLogger,
+      findAvailablePort: async () => 18788,
+      fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+      healthDeadlineMs: 40,
+      healthIntervalMs: 10,
+    });
+
+    await assert.rejects(() => shell.init(), /ECONNREFUSED|timed out/);
+    assert.equal(fake.calls.length, 2);
+    assert.equal(shell.agentManager.children.size, 0, "all spawned children reaped on startup failure");
+    assert.equal(electronMock._test.windows.length, 0, "main window not opened after startup failure");
   });
 });
 

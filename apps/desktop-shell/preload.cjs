@@ -37,6 +37,7 @@ const IPC_CHANNELS = Object.freeze({
   AGENT_STATUS: 'yoyo:agent-status',
   PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
   DISPLAYS_CHANGED: 'yoyo:displays-changed',
+  POPOUT_CLOSED: 'yoyo:monitor-popout-closed',
 });
 
 /** Must mirror `DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS` in main.cjs. */
@@ -91,6 +92,20 @@ function sanitizePopoutRequest(payload = {}) {
     }
     out.displayIndex = displayIndex;
   }
+  if (payload.screenId !== undefined && payload.screenId !== null && payload.screenId !== '') {
+    const screenId = String(payload.screenId);
+    if (screenId.length > 128 || /[\u0000-\u001f\u007f]/.test(screenId)) {
+      throw new TypeError('popout screenId is malformed');
+    }
+    out.screenId = screenId;
+  }
+  if (payload.roomId !== undefined && payload.roomId !== null && payload.roomId !== '') {
+    const roomId = String(payload.roomId);
+    if (roomId.length > 128 || /[\u0000-\u001f\u007f]/.test(roomId)) {
+      throw new TypeError('popout roomId is malformed');
+    }
+    out.roomId = roomId;
+  }
   if (payload.mode !== undefined) {
     const mode = String(payload.mode);
     if (!['popout', 'fullscreen', 'window', 'kiosk'].includes(mode)) {
@@ -115,6 +130,35 @@ function sanitizeDeepLink(payload) {
   if (typeof payload.deviceId !== 'string' || !DEVICE_ID_RE.test(payload.deviceId)) return null;
   if (typeof payload.code !== 'string' || !ASSIST_CODE_RE.test(payload.code)) return null;
   return Object.freeze({ deviceId: payload.deviceId, code: payload.code });
+}
+
+function sanitizePopoutEvent(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const displayId = payload.displayId !== undefined && payload.displayId !== null ? String(payload.displayId) : null;
+  const screenId = payload.screenId !== undefined && payload.screenId !== null ? String(payload.screenId) : displayId;
+  if (!displayId && !screenId) return null;
+  const bounds = payload.bounds && typeof payload.bounds === 'object' ? { ...payload.bounds } : null;
+  return Object.freeze({
+    displayId,
+    screenId,
+    roomId: typeof payload.roomId === 'string' ? payload.roomId : null,
+    label: typeof payload.label === 'string' ? payload.label : '',
+    mode: typeof payload.mode === 'string' ? payload.mode : 'popout',
+    bounds,
+    popoutUrl: typeof payload.popoutUrl === 'string' ? payload.popoutUrl : null,
+  });
+}
+
+function sanitizePopoutClosedEvent(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  const displayId = payload.displayId !== undefined && payload.displayId !== null ? String(payload.displayId) : null;
+  const screenId = payload.screenId !== undefined && payload.screenId !== null ? String(payload.screenId) : null;
+  if (!displayId && !screenId) return null;
+  return Object.freeze({
+    displayId,
+    screenId,
+    roomId: typeof payload.roomId === 'string' ? payload.roomId : null,
+  });
 }
 
 /**
@@ -196,6 +240,10 @@ function createDesktopShellBridge(ipcRendererImpl, opts = {}) {
     onPrivacyCurtain: subscribe(IPC_CHANNELS.PRIVACY_CURTAIN, (p) =>
       p && typeof p.enabled === 'boolean' ? Object.freeze({ enabled: p.enabled }) : null),
     onDisplaysChanged: subscribe(IPC_CHANNELS.DISPLAYS_CHANGED, (p) => (Array.isArray(p) ? p : null)),
+    /** Subscribe to native popout metadata delivered when a popout window finishes loading. */
+    onMonitorPopout: subscribe(IPC_CHANNELS.POPOUT_MONITOR, sanitizePopoutEvent),
+    /** Subscribe to native popout window close notifications for renderer state cleanup. */
+    onMonitorPopoutClosed: subscribe(IPC_CHANNELS.POPOUT_CLOSED, sanitizePopoutClosedEvent),
     /** Frozen channel map (diagnostics/tests; not an IPC escape hatch). */
     channels: IPC_CHANNELS,
   };
@@ -227,6 +275,8 @@ module.exports = {
   hasCredentials,
   sanitizePopoutRequest,
   sanitizeDeepLink,
+  sanitizePopoutEvent,
+  sanitizePopoutClosedEvent,
   createDesktopShellBridge,
   exposeDesktopShellBridge,
   // Convenience alias matching the window global name.

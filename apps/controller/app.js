@@ -1831,8 +1831,10 @@ els.btnEndSessionBottom.addEventListener("click", endSession);
 els.btnSessionBack.addEventListener("click", endSession);
 
 els.btnFullscreen.addEventListener("click", () => {
+  const next = !document.fullscreenElement;
   if (document.fullscreenElement) document.exitFullscreen();
   else els.canvasWrap.requestFullscreen?.();
+  syncDesktopShellFullscreenLock(next);
 });
 
 document.addEventListener("fullscreenchange", () => {
@@ -1841,6 +1843,7 @@ document.addEventListener("fullscreenchange", () => {
   for (const b of els.displayModeSeg.querySelectorAll(".seg-btn")) {
     b.classList.toggle("active", b.dataset.mode === (on ? "fullscreen" : "fit"));
   }
+  syncDesktopShellFullscreenLock(on);
 });
 
 for (const b of els.displayModeSeg.querySelectorAll(".seg-btn")) {
@@ -1850,8 +1853,12 @@ for (const b of els.displayModeSeg.querySelectorAll(".seg-btn")) {
     }
     if (b.dataset.mode === "fullscreen") {
       if (!document.fullscreenElement) els.canvasWrap.requestFullscreen?.();
+      syncDesktopShellFullscreenLock(true);
     } else if (document.fullscreenElement) {
       document.exitFullscreen();
+      syncDesktopShellFullscreenLock(false);
+    } else {
+      syncDesktopShellFullscreenLock(false);
     }
   });
 }
@@ -2033,8 +2040,11 @@ function openDrawer(name) {
 
 // 隐私屏：切换远端显示器熄灭
 els.btnPrivacy.addEventListener("click", () => {
-  if (!state.roomId) return;
-  sendCommand({ kind: "privacy_screen", on: !state.privacyOn });
+  const next = !state.privacyOn;
+  if (state.roomId) {
+    sendCommand({ kind: "privacy_screen", on: next });
+  }
+  syncDesktopShellPrivacyCurtain(next);
 });
 
 // 锁屏：一次性指令
@@ -4744,8 +4754,12 @@ function bindV11MultiMonPip() {
   const roomId = state.roomId || "";
   if (typeof api.MultiMonitorPopoutManagerV11 === "function" && !v11.multiMon) {
     try {
+      const desktopShell = typeof window !== "undefined" ? (window.yoyoDesktopShell || null) : null;
+      const isPopoutViewer = Boolean(state.popoutMode && state.popoutMode.active);
       v11.multiMon = new api.MultiMonitorPopoutManagerV11({
-        roomId,
+        roomId: (isPopoutViewer && state.popoutMode.roomId) || roomId,
+        isSecondary: isPopoutViewer,
+        desktopShell,
         send: (msg) => sendV11(msg),
         onSend: (msg) => sendV11(msg),
         onEvent: () => {},
@@ -5646,7 +5660,311 @@ function bindV12Features() {
   } catch {}
 }
 
+// ---------------------------------------------------------------------------
+// Electron Desktop Shell Preload Bridge (`window.yoyoDesktopShell`)
+// ---------------------------------------------------------------------------
+
+function getDesktopShellBridge() {
+  return typeof window !== "undefined" && window.yoyoDesktopShell && typeof window.yoyoDesktopShell === "object"
+    ? window.yoyoDesktopShell
+    : null;
+}
+
+function parsePopoutQueryParams() {
+  try {
+    const search = typeof window !== "undefined" && window.location && typeof window.location.search === "string"
+      ? window.location.search
+      : "";
+    if (!search) return null;
+    const params = new URLSearchParams(search);
+    if (params.get("popout") !== "1") return null;
+    return {
+      active: true,
+      displayId: params.get("displayId") || null,
+      screenId: params.get("screenId") || params.get("displayId") || null,
+      roomId: params.get("roomId") || null,
+      label: params.get("label") || "",
+      mode: params.get("mode") || "popout",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function ensureDesktopShellState() {
+  if (!state.desktopShell) {
+    state.desktopShell = {
+      available: false,
+      bound: false,
+      platformInfo: null,
+      displays: [],
+      agentStatus: null,
+      privacyCurtain: false,
+      fullscreenLock: false,
+      lastDeepLink: null,
+      popoutMeta: null,
+      unsubscribers: [],
+    };
+  }
+  return state.desktopShell;
+}
+
+function exposeDesktopShellState() {
+  try {
+    if (typeof window !== "undefined") {
+      window.__yoyoDesktopShellState = ensureDesktopShellState();
+    }
+  } catch {}
+}
+
+function applyPopoutViewerMode(meta) {
+  if (!meta || typeof meta !== "object") return;
+  state.popoutMode = {
+    active: true,
+    displayId: meta.displayId != null ? String(meta.displayId) : (state.popoutMode && state.popoutMode.displayId) || null,
+    screenId: meta.screenId != null ? String(meta.screenId) : (state.popoutMode && state.popoutMode.screenId) || null,
+    roomId: meta.roomId != null ? String(meta.roomId) : (state.popoutMode && state.popoutMode.roomId) || null,
+    label: typeof meta.label === "string" ? meta.label : ((state.popoutMode && state.popoutMode.label) || ""),
+    mode: typeof meta.mode === "string" ? meta.mode : "popout",
+    bounds: meta.bounds || null,
+  };
+  const ds = ensureDesktopShellState();
+  ds.popoutMeta = state.popoutMode;
+  try {
+    if (typeof document !== "undefined") {
+      if (document.body) {
+        document.body.dataset.popoutMode = "1";
+        if (state.popoutMode.screenId) document.body.dataset.popoutScreenId = state.popoutMode.screenId;
+        if (state.popoutMode.displayId) document.body.dataset.popoutDisplayId = state.popoutMode.displayId;
+      }
+      if (state.popoutMode.label) {
+        document.title = `YoYo Remote — ${state.popoutMode.label}`;
+      }
+    }
+  } catch {}
+  exposeDesktopShellState();
+}
+
+function syncDesktopShellPrivacyCurtain(enabled) {
+  const shell = getDesktopShellBridge();
+  const ds = ensureDesktopShellState();
+  ds.privacyCurtain = Boolean(enabled);
+  if (!shell || typeof shell.setPrivacyCurtain !== "function") return;
+  try {
+    Promise.resolve(shell.setPrivacyCurtain(Boolean(enabled))).catch(() => {});
+  } catch {}
+}
+
+function syncDesktopShellFullscreenLock(enabled) {
+  const shell = getDesktopShellBridge();
+  const ds = ensureDesktopShellState();
+  ds.fullscreenLock = Boolean(enabled);
+  if (!shell || typeof shell.setFullscreenLock !== "function") return;
+  try {
+    const payload = {
+      fullscreen: Boolean(enabled),
+      kiosk: false,
+      lockKeyboard: Boolean(enabled),
+    };
+    if (state.popoutMode && state.popoutMode.active && state.popoutMode.displayId) {
+      payload.displayId = state.popoutMode.displayId;
+    }
+    Promise.resolve(shell.setFullscreenLock(payload)).catch(() => {});
+  } catch {}
+}
+
+function handleDesktopShellDeepLink(link) {
+  if (!link || typeof link !== "object" || !link.deviceId) return false;
+  const ds = ensureDesktopShellState();
+  ds.lastDeepLink = { deviceId: String(link.deviceId), code: link.code ? String(link.code) : "" };
+  exposeDesktopShellState();
+  try {
+    if (typeof toast === "function") {
+      toast(`收到深链连接请求: ${ds.lastDeepLink.deviceId}`);
+    }
+  } catch {}
+  try {
+    if (state.token) {
+      if (ds.lastDeepLink.code) {
+        send({
+          v: 1,
+          type: "quick-assist.connect",
+          deviceId: ds.lastDeepLink.deviceId,
+          code: ds.lastDeepLink.code,
+          guestName: state.username || null,
+        });
+      }
+      startSession(ds.lastDeepLink.deviceId);
+    }
+  } catch {}
+  return true;
+}
+
+function renderDesktopShellAgentControl() {
+  try {
+    if (typeof document === "undefined") return;
+    const ds = ensureDesktopShellState();
+    if (!ds.available) return;
+    const foot = document.querySelector(".sidebar-foot");
+    if (!foot) return;
+    let bar = document.getElementById("desktop-shell-agent-bar");
+    if (!bar) {
+      bar = document.createElement("div");
+      bar.id = "desktop-shell-agent-bar";
+      bar.className = "desktop-shell-agent-bar";
+      bar.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:6px;font-size:11px;";
+      const label = document.createElement("span");
+      label.id = "desktop-shell-agent-status";
+      const btn = document.createElement("button");
+      btn.id = "btn-desktop-toggle-agent";
+      btn.type = "button";
+      btn.className = "btn small ghost";
+      btn.addEventListener("click", () => {
+        const shell = getDesktopShellBridge();
+        if (!shell || typeof shell.toggleAgent !== "function") return;
+        Promise.resolve(shell.toggleAgent())
+          .then((status) => {
+            if (status && typeof status === "object") {
+              ds.agentStatus = status;
+              renderDesktopShellAgentControl();
+              exposeDesktopShellState();
+            }
+          })
+          .catch(() => {});
+      });
+      bar.appendChild(label);
+      bar.appendChild(btn);
+      foot.appendChild(bar);
+    }
+    const statusEl = document.getElementById("desktop-shell-agent-status");
+    const btnEl = document.getElementById("btn-desktop-toggle-agent");
+    const running = Boolean(ds.agentStatus && ds.agentStatus.agentRunning);
+    if (statusEl) statusEl.textContent = running ? "本地 Agent: 运行中" : "本地 Agent: 已停止";
+    if (btnEl) btnEl.textContent = running ? "停止" : "启动";
+  } catch {}
+}
+
+function openExternalViaDesktopShell(url) {
+  const shell = getDesktopShellBridge();
+  if (!shell || typeof shell.openExternal !== "function") return false;
+  try {
+    Promise.resolve(shell.openExternal(url)).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function bindDesktopShellBridge() {
+  const ds = ensureDesktopShellState();
+  const popoutQuery = parsePopoutQueryParams();
+  if (popoutQuery) applyPopoutViewerMode(popoutQuery);
+
+  const shell = getDesktopShellBridge();
+  if (!shell) {
+    ds.available = false;
+    exposeDesktopShellState();
+    return false;
+  }
+  ds.available = true;
+  if (ds.bound) {
+    exposeDesktopShellState();
+    return true;
+  }
+  ds.bound = true;
+
+  // Platform info
+  if (typeof shell.getPlatformInfo === "function") {
+    Promise.resolve(shell.getPlatformInfo())
+      .then((info) => { ds.platformInfo = info || null; exposeDesktopShellState(); })
+      .catch(() => {});
+  }
+
+  // Displays list + hot-plug updates
+  const applyDisplays = (displays) => {
+    if (!Array.isArray(displays)) return;
+    ds.displays = displays.slice();
+    exposeDesktopShellState();
+  };
+  if (typeof shell.getDisplays === "function") {
+    Promise.resolve(shell.getDisplays()).then(applyDisplays).catch(() => {});
+  }
+  if (typeof shell.onDisplaysChanged === "function") {
+    try { ds.unsubscribers.push(shell.onDisplaysChanged(applyDisplays)); } catch {}
+  }
+
+  // Local embedded agent status + live updates
+  const applyAgentStatus = (status) => {
+    if (!status || typeof status !== "object") return;
+    ds.agentStatus = status;
+    renderDesktopShellAgentControl();
+    exposeDesktopShellState();
+  };
+  if (typeof shell.getAgentStatus === "function") {
+    Promise.resolve(shell.getAgentStatus()).then(applyAgentStatus).catch(() => {});
+  }
+  if (typeof shell.onAgentStatus === "function") {
+    try { ds.unsubscribers.push(shell.onAgentStatus(applyAgentStatus)); } catch {}
+  }
+
+  // Deep links (`yoyoremote://connect/<deviceId>?code=<9digit>`)
+  if (typeof shell.getDeepLink === "function") {
+    Promise.resolve(shell.getDeepLink())
+      .then((link) => { if (link) handleDesktopShellDeepLink(link); })
+      .catch(() => {});
+  }
+  if (typeof shell.onDeepLink === "function") {
+    try { ds.unsubscribers.push(shell.onDeepLink((link) => handleDesktopShellDeepLink(link))); } catch {}
+  }
+
+  // Privacy curtain sync (main <-> renderer)
+  const applyPrivacyCurtain = (payload) => {
+    if (!payload || typeof payload.enabled !== "boolean") return;
+    ds.privacyCurtain = payload.enabled;
+    state.privacyOn = payload.enabled;
+    try {
+      if (els.btnPrivacy) els.btnPrivacy.classList.toggle("active", payload.enabled);
+    } catch {}
+    exposeDesktopShellState();
+  };
+  if (typeof shell.getPrivacyCurtain === "function") {
+    Promise.resolve(shell.getPrivacyCurtain()).then(applyPrivacyCurtain).catch(() => {});
+  }
+  if (typeof shell.onPrivacyCurtain === "function") {
+    try { ds.unsubscribers.push(shell.onPrivacyCurtain(applyPrivacyCurtain)); } catch {}
+  }
+
+  // Native popout metadata listener (delivered to popout BrowserWindows on did-finish-load)
+  if (typeof shell.onMonitorPopout === "function") {
+    try { ds.unsubscribers.push(shell.onMonitorPopout((meta) => applyPopoutViewerMode(meta))); } catch {}
+  }
+
+  // External links delegation: route allowlisted https links through shell.openExternal()
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("click", (ev) => {
+      try {
+        const target = ev && ev.target && typeof ev.target.closest === "function"
+          ? ev.target.closest("a[href]")
+          : null;
+        if (!target) return;
+        const href = target.getAttribute("href") || "";
+        if (!href.startsWith("https://")) return;
+        if (target.target === "_blank" || target.hasAttribute("data-external")) {
+          if (openExternalViaDesktopShell(href)) {
+            ev.preventDefault();
+          }
+        }
+      } catch {}
+    });
+  }
+
+  renderDesktopShellAgentControl();
+  exposeDesktopShellState();
+  return true;
+}
+
 initDeviceGroupsBar();
+bindDesktopShellBridge();
 bindV3Features();
 bindV6Features();
 bindV7Features();

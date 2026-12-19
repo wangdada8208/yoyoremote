@@ -39,6 +39,13 @@ import {
 import { normalizeMac } from "./wol.ts";
 import { runMigrations, SCHEMA_VERSION, type DbLike } from "./v13-migrations.ts";
 import type { DeviceShareGrant, SharePermissions } from "./device-share.ts";
+import type {
+  PersistedCidrPolicy,
+  PersistedTotpRecord,
+  PersistedTotpRecoveryEntry,
+  PersistedZeroTrustState,
+  TotpAlgorithm,
+} from "./v8-zero-trust.ts";
 
 export type {
   Account,
@@ -51,6 +58,7 @@ export type {
   KeymapProfile,
 } from "./store.ts";
 export type { DeviceShareGrant, SharePermissions } from "./device-share.ts";
+export type { PersistedZeroTrustState } from "./v8-zero-trust.ts";
 
 /** QR login ticket (in-memory only in every backend, as in the legacy store). */
 export interface QrTicket {
@@ -203,6 +211,10 @@ export interface V13Store {
   getThumbnail(deviceId: string): DeviceThumbnailRecord | null;
   deleteThumbnail(deviceId: string): boolean;
   listThumbnails(): Array<{ deviceId: string; thumbnail: DeviceThumbnailRecord }>;
+
+  // v17: persistent Zero-Trust state (TOTP enrollments + CIDR policy)
+  getZeroTrustState(): PersistedZeroTrustState | null;
+  saveZeroTrustState(state: PersistedZeroTrustState): void;
 
   // v13: durability / maintenance
   /** Flush pending writes (JSON) or checkpoint the WAL (SQLite). */
@@ -434,10 +446,66 @@ interface LegacyShape {
   wolHistory: WolHistoryEntry[];
   shareGrants: DeviceShareGrant[];
   thumbnails: Array<{ deviceId: string; thumbnail: DeviceThumbnailRecord }>;
+  zeroTrust?: PersistedZeroTrustState | null;
 }
 
 function emptyLegacyShape(): LegacyShape {
-  return { accounts: [], devices: [], deviceGroups: [], keymaps: [], guestInvites: [], audit: [], wolHistory: [], shareGrants: [], thumbnails: [] };
+  return { accounts: [], devices: [], deviceGroups: [], keymaps: [], guestInvites: [], audit: [], wolHistory: [], shareGrants: [], thumbnails: [], zeroTrust: null };
+}
+
+function normalizeZeroTrustState(raw: unknown): PersistedZeroTrustState | null {
+  if (!isObj(raw)) return null;
+  const rawTotp = Array.isArray(raw.totp) ? raw.totp : [];
+  const totp: PersistedTotpRecord[] = [];
+  for (const item of rawTotp) {
+    if (!isObj(item)) continue;
+    if (typeof item.userId !== "string" || !item.userId || typeof item.secret !== "string" || !item.secret) continue;
+    const algorithm: TotpAlgorithm =
+      item.algorithm === "sha1" || item.algorithm === "sha256" || item.algorithm === "sha512"
+        ? item.algorithm
+        : "sha1";
+    const digits = isFinNum(item.digits) && Number.isInteger(item.digits) && item.digits >= 4 && item.digits <= 10 ? item.digits : 6;
+    const period = isFinNum(item.period) && item.period > 0 ? item.period : 30;
+    const window = isFinNum(item.window) && Number.isInteger(item.window) && item.window >= 0 ? item.window : 1;
+    const lastUsedStep = isFinNum(item.lastUsedStep) ? Math.floor(item.lastUsedStep) : -1;
+    const createdAt = isFinNum(item.createdAt) ? item.createdAt : 0;
+    const recoveryHashes: PersistedTotpRecoveryEntry[] = [];
+    if (Array.isArray(item.recoveryHashes)) {
+      for (const h of item.recoveryHashes) {
+        if (typeof h === "string" && h) {
+          recoveryHashes.push({ hash: h, used: false, createdAt });
+        } else if (isObj(h) && typeof h.hash === "string" && h.hash) {
+          recoveryHashes.push({
+            hash: h.hash,
+            used: h.used === true,
+            createdAt: isFinNum(h.createdAt) ? h.createdAt : createdAt,
+          });
+        }
+      }
+    }
+    totp.push({
+      userId: item.userId,
+      secret: item.secret,
+      account: typeof item.account === "string" && item.account ? item.account : item.userId,
+      issuer: typeof item.issuer === "string" && item.issuer ? item.issuer : "YoYoRemote",
+      digits,
+      period,
+      algorithm,
+      window,
+      recoveryHashes,
+      lastUsedStep,
+      createdAt,
+    });
+  }
+  const rawCidr = isObj(raw.cidr) ? raw.cidr : {};
+  const strArr = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+  const cidr: PersistedCidrPolicy = {
+    allowlist: strArr(rawCidr.allowlist),
+    denylist: strArr(rawCidr.denylist),
+    trustedProxies: strArr(rawCidr.trustedProxies),
+    defaultAllow: typeof rawCidr.defaultAllow === "boolean" ? rawCidr.defaultAllow : true,
+  };
+  return { totp, cidr };
 }
 
 function normalizeLegacyDevice(raw: Record<string, unknown>): DeviceRecord {
@@ -496,6 +564,9 @@ function normalizeLegacyShape(parsed: Record<string, unknown>): LegacyShape {
       out.thumbnails.push({ deviceId, thumbnail });
     }
   }
+  if (parsed.zeroTrust !== undefined && parsed.zeroTrust !== null) {
+    out.zeroTrust = normalizeZeroTrustState(parsed.zeroTrust);
+  }
   return out;
 }
 
@@ -518,7 +589,7 @@ interface JsonShape extends LegacyShape {
 
 class JsonFileStore implements V13Store {
   readonly backendKind: "json" | "memory";
-  private data: JsonShape = { version: 2, ...emptyLegacyShape() };
+  private data: JsonShape = { version: SCHEMA_VERSION, ...emptyLegacyShape() };
   private thumbnailsMap = new Map<string, DeviceThumbnailRecord>();
   private qr = new QrTicketJar();
   private file: string | null;
@@ -532,7 +603,7 @@ class JsonFileStore implements V13Store {
       try {
         const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
         const shape = normalizeLegacyShape(parsed);
-        this.data = { version: 2, ...shape };
+        this.data = { version: SCHEMA_VERSION, ...shape };
       } catch {
         try {
           renameSync(file, `${file}.corrupt.${Date.now()}`);
@@ -567,7 +638,7 @@ class JsonFileStore implements V13Store {
     }
     try {
       const payload: JsonShape = {
-        version: 2,
+        version: SCHEMA_VERSION,
         accounts: this.data.accounts,
         devices: this.data.devices,
         deviceGroups: this.data.deviceGroups,
@@ -577,6 +648,7 @@ class JsonFileStore implements V13Store {
         wolHistory: this.data.wolHistory,
         shareGrants: this.data.shareGrants,
         thumbnails: [...this.thumbnailsMap.entries()].map(([deviceId, thumbnail]) => ({ deviceId, thumbnail })),
+        ...(this.data.zeroTrust ? { zeroTrust: this.data.zeroTrust } : {}),
       };
       mkdirSync(dirname(this.file), { recursive: true });
       const tmp = `${this.file}.tmp-${process.pid}`;
@@ -625,7 +697,7 @@ class JsonFileStore implements V13Store {
   }
 
   getSchemaVersion(): number {
-    return 2;
+    return SCHEMA_VERSION;
   }
 
   pruneRetention(opts: RetentionOptions = {}): PruneResult {
@@ -722,6 +794,9 @@ class JsonFileStore implements V13Store {
     for (const t of shape.thumbnails) {
       if (!deviceIds.has(t.deviceId) || this.thumbnailsMap.has(t.deviceId)) skipped.thumbnails++;
       else { this.thumbnailsMap.set(t.deviceId, clone(t.thumbnail)); imported.thumbnails++; }
+    }
+    if (shape.zeroTrust && !this.data.zeroTrust) {
+      this.data.zeroTrust = clone(shape.zeroTrust);
     }
     this.scheduleSave();
     return { imported, skipped };
@@ -1075,6 +1150,17 @@ class JsonFileStore implements V13Store {
       .map(([deviceId, thumbnail]) => ({ deviceId, thumbnail: clone(thumbnail) }))
       .sort((a, b) => b.thumbnail.updatedAt - a.thumbnail.updatedAt);
   }
+
+  getZeroTrustState(): PersistedZeroTrustState | null {
+    return this.data.zeroTrust ? clone(this.data.zeroTrust) : null;
+  }
+
+  saveZeroTrustState(state: PersistedZeroTrustState): void {
+    const normalized = normalizeZeroTrustState(state);
+    if (!normalized) return;
+    this.data.zeroTrust = clone(normalized);
+    this.scheduleSave();
+  }
 }
 
 // --- SQLite backend ------------------------------------------------------------
@@ -1358,6 +1444,9 @@ class SqliteStore implements V13Store {
           t.deviceId, t.thumbnail.dataUrl, t.thumbnail.width, t.thumbnail.height, t.thumbnail.sha256, t.thumbnail.updatedAt,
         );
         if (r.changes > 0) imported.thumbnails++; else skipped.thumbnails++;
+      }
+      if (shape.zeroTrust && this.getZeroTrustState() === null) {
+        this.saveZeroTrustState(shape.zeroTrust);
       }
     });
     return { imported, skipped };
@@ -1887,6 +1976,95 @@ class SqliteStore implements V13Store {
         deviceId: str(r, "device_id"),
         thumbnail: { dataUrl: str(r, "data_url"), width: num(r, "width"), height: num(r, "height"), sha256: str(r, "sha256"), updatedAt: num(r, "updated_at") },
       }));
+  }
+
+  getZeroTrustState(): PersistedZeroTrustState | null {
+    const totpRows = this.all(
+      "SELECT user_id, secret, account, issuer, digits, period, algorithm, window, recovery_hashes, last_used_step, created_at FROM zero_trust_totp ORDER BY created_at ASC, user_id ASC",
+    );
+    const cidrRow = this.get(
+      "SELECT allowlist_json, denylist_json, trusted_proxies_json, default_allow FROM zero_trust_cidr WHERE id = 1",
+    );
+    if (totpRows.length === 0 && !cidrRow) return null;
+
+    const totp: PersistedTotpRecord[] = totpRows.map((row) => {
+      const algoRaw = str(row, "algorithm");
+      const algorithm: TotpAlgorithm = algoRaw === "sha256" || algoRaw === "sha512" ? algoRaw : "sha1";
+      const parsedRecovery = parseJsonSafe(str(row, "recovery_hashes") || "[]", []);
+      const recoveryHashes: PersistedTotpRecoveryEntry[] = [];
+      const createdAt = num(row, "created_at");
+      if (Array.isArray(parsedRecovery)) {
+        for (const h of parsedRecovery) {
+          if (typeof h === "string" && h) {
+            recoveryHashes.push({ hash: h, used: false, createdAt });
+          } else if (isObj(h) && typeof h.hash === "string" && h.hash) {
+            recoveryHashes.push({
+              hash: h.hash,
+              used: h.used === true,
+              createdAt: isFinNum(h.createdAt) ? h.createdAt : createdAt,
+            });
+          }
+        }
+      }
+      return {
+        userId: str(row, "user_id"),
+        secret: str(row, "secret"),
+        account: str(row, "account") || str(row, "user_id"),
+        issuer: str(row, "issuer") || "YoYoRemote",
+        digits: num(row, "digits") || 6,
+        period: num(row, "period") || 30,
+        algorithm,
+        window: num(row, "window"),
+        recoveryHashes,
+        lastUsedStep: num(row, "last_used_step"),
+        createdAt,
+      };
+    });
+
+    const strList = (raw: unknown): string[] => (Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : []);
+    const cidr: PersistedCidrPolicy = cidrRow
+      ? {
+          allowlist: strList(parseJsonSafe(str(cidrRow, "allowlist_json") || "[]", [])),
+          denylist: strList(parseJsonSafe(str(cidrRow, "denylist_json") || "[]", [])),
+          trustedProxies: strList(parseJsonSafe(str(cidrRow, "trusted_proxies_json") || "[]", [])),
+          defaultAllow: num(cidrRow, "default_allow") !== 0,
+        }
+      : { allowlist: [], denylist: [], trustedProxies: [], defaultAllow: true };
+
+    return { totp, cidr };
+  }
+
+  saveZeroTrustState(state: PersistedZeroTrustState): void {
+    const normalized = normalizeZeroTrustState(state);
+    if (!normalized) return;
+    this.withTx(() => {
+      this.run("DELETE FROM zero_trust_totp");
+      for (const rec of normalized.totp) {
+        this.run(
+          "INSERT INTO zero_trust_totp (user_id, secret, account, issuer, digits, period, algorithm, window, recovery_hashes, last_used_step, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          rec.userId,
+          rec.secret,
+          rec.account,
+          rec.issuer,
+          rec.digits,
+          rec.period,
+          rec.algorithm,
+          rec.window ?? 1,
+          JSON.stringify(rec.recoveryHashes ?? []),
+          rec.lastUsedStep,
+          rec.createdAt,
+        );
+      }
+      this.run(
+        "INSERT INTO zero_trust_cidr (id, allowlist_json, denylist_json, trusted_proxies_json, default_allow, updated_at) VALUES (1, ?, ?, ?, ?, ?) " +
+          "ON CONFLICT(id) DO UPDATE SET allowlist_json=excluded.allowlist_json, denylist_json=excluded.denylist_json, trusted_proxies_json=excluded.trusted_proxies_json, default_allow=excluded.default_allow, updated_at=excluded.updated_at",
+        JSON.stringify(normalized.cidr.allowlist),
+        JSON.stringify(normalized.cidr.denylist),
+        JSON.stringify(normalized.cidr.trustedProxies),
+        normalized.cidr.defaultAllow ? 1 : 0,
+        Date.now(),
+      );
+    });
   }
 }
 

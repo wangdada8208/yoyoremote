@@ -724,6 +724,32 @@ const hub = new Hub(server, store, auth, rooms, relayPool, {
   },
 });
 
+// v17: Hydrate persisted Zero-Trust state (TOTP enrollments + CIDR policy) on startup.
+const persistedZeroTrust = store.getZeroTrustState?.();
+if (persistedZeroTrust) {
+  try {
+    hub.zeroTrust.importState(persistedZeroTrust);
+    if (hub.zeroTrust.cidr.getTrustedProxies().length === 0 && TRUSTED_PROXIES.length > 0) {
+      hub.zeroTrust.cidr.setTrustedProxies(TRUSTED_PROXIES);
+    }
+  } catch (err) {
+    console.error(
+      `[yoyoremote] failed to hydrate persisted Zero-Trust state: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function persistZeroTrustState(): void {
+  try {
+    store.saveZeroTrustState?.(hub.zeroTrust.exportState());
+    store.flush?.();
+  } catch (err) {
+    console.error(
+      `[yoyoremote] failed to persist Zero-Trust state: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
 // v13 wiring: hand ops to the hub (WS metrics/socket tracking/lockout live
 // there; optional-chain because the hub author lands attachOps in parallel)
 // and route process signals through the graceful-shutdown coordinator.
@@ -1530,7 +1556,9 @@ async function handleApi(
           ? body.totp
           : typeof body?.code === "string"
             ? body.code
-            : "";
+            : typeof body?.recoveryCode === "string"
+              ? body.recoveryCode
+              : "";
       const totpCode = rawTotp.trim();
       if (!totpCode) {
         authRevokeToken(r.token);
@@ -1541,7 +1569,10 @@ async function handleApi(
         store.audit("account.login.totp_required", loginName);
         return json(res, 401, { ok: false, totpRequired: true, error: "需要动态验证码 (TOTP)" });
       }
-      if (!hub.zeroTrust.totp.verify(loginName, totpCode)) {
+      const totpVerified =
+        hub.zeroTrust.totp.verify(loginName, totpCode) ||
+        hub.zeroTrust.totp.verifyRecoveryCode(loginName, totpCode);
+      if (!totpVerified) {
         authRevokeToken(r.token);
         loginLockout().recordFailure(loginName, loginIp);
         try { ops.metrics.yoyo.authFailure("login"); } catch { /* metrics best-effort */ }
@@ -1552,6 +1583,7 @@ async function handleApi(
         store.audit("account.login.totp_failed", loginName);
         return json(res, 401, { ok: false, totpRequired: true, error: "动态验证码无效" });
       }
+      persistZeroTrustState();
       loginLockout().recordSuccess(loginName, loginIp);
       store.audit("account.login", loginName, { detail: "totp=verified" });
       hub.zeroTrust.auditEvent("account.login", loginName, {
@@ -2214,6 +2246,7 @@ async function handleApi(
     const body = (await readJson(req)) ?? {};
     const account = typeof body.account === "string" && body.account ? body.account : username;
     const enrolled = hub.zeroTrust.totp.enroll(username, { account });
+    persistZeroTrustState();
     hub.zeroTrust.auditEvent("security.totp.setup", username, { ip: clientIp(req, TRUSTED_PROXIES), result: "enrolled" });
     store.audit("security.totp.setup", username);
     hub.mirrorAudit("security.totp.setup", username);
@@ -2232,8 +2265,18 @@ async function handleApi(
     const username = requireAuth(req, res);
     if (!username) return;
     const body = (await readJson(req)) ?? {};
-    const code = typeof body.code === "string" ? body.code : typeof body.totp === "string" ? body.totp : "";
-    const ok = hub.zeroTrust.totp.verify(username, code);
+    const code =
+      typeof body.code === "string"
+        ? body.code
+        : typeof body.totp === "string"
+          ? body.totp
+          : typeof body.recoveryCode === "string"
+            ? body.recoveryCode
+            : "";
+    const ok =
+      hub.zeroTrust.totp.verify(username, code) ||
+      hub.zeroTrust.totp.verifyRecoveryCode(username, code);
+    if (ok) persistZeroTrustState();
     hub.zeroTrust.auditEvent("security.totp.verify", username, { ip: clientIp(req, TRUSTED_PROXIES), result: ok ? "ok" : "fail" });
     if (!ok) return json(res, 401, { ok: false, error: "验证码错误" });
     return json(res, 200, { ok: true, verified: true });
@@ -2285,7 +2328,7 @@ async function handleApi(
         trustedProxies: hub.zeroTrust.cidr.getTrustedProxies(),
       });
     }
-    if (req.method === "POST") {
+    if (req.method === "POST" || req.method === "PUT") {
       const body = (await readJson(req)) ?? {};
       const toList = (v: unknown): string[] | undefined => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : undefined);
       try {
@@ -2298,6 +2341,7 @@ async function handleApi(
       } catch (err) {
         return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
+      persistZeroTrustState();
       hub.zeroTrust.auditEvent("security.cidr.update", username, { ip: clientIp(req, TRUSTED_PROXIES) });
       store.audit("security.cidr.update", username);
       return json(res, 200, {

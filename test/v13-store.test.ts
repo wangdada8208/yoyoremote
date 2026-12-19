@@ -28,7 +28,7 @@ import {
   resolveStoreUrl,
   type V13Store,
 } from "../packages/server/src/v13-store.ts";
-import { runMigrations, getSchemaVersion } from "../packages/server/src/v13-migrations.ts";
+import { runMigrations, getSchemaVersion, SCHEMA_VERSION } from "../packages/server/src/v13-migrations.ts";
 import { DEFAULT_DEVICE_PREFERENCES } from "../packages/server/src/store.ts";
 
 function tempDir(prefix: string): string {
@@ -357,7 +357,7 @@ test("sqlite file backend persists across reopen (WAL checkpointed on close)", (
     const s = openStore({ url });
     assert.equal(s.backendKind, "sqlite");
     assert.equal(s.persistent, true);
-    assert.equal(s.getSchemaVersion(), 2);
+    assert.equal(s.getSchemaVersion(), SCHEMA_VERSION);
     s.createAccount("alice", "secret1");
     const dev = s.registerDevice("alice", "pc", "Linux");
     s.audit("login", "alice", { deviceId: dev.id });
@@ -387,11 +387,11 @@ test("migrations: empty DB reaches v2; v1 DB upgrades forward-only and idempoten
     // from empty
     const emptyPath = join(dir, "empty.db");
     const emptyDb = new DatabaseSync(emptyPath);
-    assert.equal(runMigrations(emptyDb), 2);
-    assert.equal(getSchemaVersion(emptyDb), 2);
-    assert.equal(runMigrations(emptyDb), 2); // idempotent re-run
+    assert.equal(runMigrations(emptyDb), SCHEMA_VERSION);
+    assert.equal(getSchemaVersion(emptyDb), SCHEMA_VERSION);
+    assert.equal(runMigrations(emptyDb), SCHEMA_VERSION); // idempotent re-run
     const v2Tables = emptyDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r: any) => r.name);
-    for (const t of ["accounts", "devices", "device_groups", "group_devices", "keymaps", "guest_invites", "audit_log", "wol_history", "share_grants", "thumbnails", "schema_version"]) {
+    for (const t of ["accounts", "devices", "device_groups", "group_devices", "keymaps", "guest_invites", "audit_log", "wol_history", "share_grants", "thumbnails", "zero_trust_totp", "zero_trust_cidr", "schema_version"]) {
       assert.ok(v2Tables.includes(t), `missing table ${t}`);
     }
     emptyDb.close();
@@ -407,7 +407,7 @@ test("migrations: empty DB reaches v2; v1 DB upgrades forward-only and idempoten
 
     const s = openStore({ url: `sqlite://${v1Path}` });
     try {
-      assert.equal(s.getSchemaVersion(), 2);
+      assert.equal(s.getSchemaVersion(), SCHEMA_VERSION);
       s.createAccount("alice", "secret1");
       const dev = s.registerDevice("alice", "pc", "Linux");
       s.recordWol(dev.id);

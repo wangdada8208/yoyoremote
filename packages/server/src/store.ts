@@ -33,6 +33,7 @@ import {
   type V13Store,
   type WolHistoryEntry,
 } from "./v13-store.ts";
+import type { PersistedZeroTrustState } from "./v8-zero-trust.ts";
 
 export interface Account {
   username: string;
@@ -245,6 +246,9 @@ export interface StoreLike {
   pruneRetention?(opts?: RetentionOptions): PruneResult;
   getSchemaVersion?(): number;
   importLegacyJson?(dir: string): LegacyImportResult;
+  // v17: persistent Zero-Trust state (TOTP enrollments + CIDR policy)
+  getZeroTrustState?(): PersistedZeroTrustState | null;
+  saveZeroTrustState?(state: PersistedZeroTrustState): void;
 }
 
 interface StoreShape {
@@ -255,6 +259,7 @@ interface StoreShape {
   audit: AuditEvent[];
   deviceGroups: DeviceGroup[];
   keymaps: KeymapProfile[];
+  zeroTrust?: PersistedZeroTrustState | null;
 }
 
 const GUEST_TTL_MS = 30 * 60 * 1000;
@@ -286,7 +291,7 @@ function sanitizeAuditQuery(q: unknown): AuditQuery {
 }
 
 export class Store {
-  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [], deviceGroups: [], keymaps: [] };
+  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [], deviceGroups: [], keymaps: [], zeroTrust: null };
   /** QR login tickets live in memory only (short TTL, never persisted). */
   private qrTickets = new Map<string, QrTicket>();
   private saveTimer: NodeJS.Timeout | null = null;
@@ -309,6 +314,7 @@ export class Store {
             audit: parsed.audit ?? [],
             deviceGroups: parsed.deviceGroups ?? [],
             keymaps: parsed.keymaps ?? [],
+            zeroTrust: parsed.zeroTrust ?? null,
           };
           // migrate legacy device records
           for (const d of this.data.devices) {
@@ -731,6 +737,27 @@ export class Store {
     return rows.slice(-limit).reverse(); // newest first
   }
 
+  // --- v17: Zero-Trust state (TOTP + CIDR) ----------------------------------
+
+  getZeroTrustState(): PersistedZeroTrustState | null {
+    if (!this.data.zeroTrust) return null;
+    try {
+      return JSON.parse(JSON.stringify(this.data.zeroTrust)) as PersistedZeroTrustState;
+    } catch {
+      return null;
+    }
+  }
+
+  saveZeroTrustState(state: PersistedZeroTrustState): void {
+    if (!isObj(state)) return;
+    try {
+      this.data.zeroTrust = JSON.parse(JSON.stringify(state)) as PersistedZeroTrustState;
+    } catch {
+      return;
+    }
+    this.scheduleSave();
+  }
+
   // --- persistence ----------------------------------------------------------
 
   private scheduleSave() {
@@ -914,6 +941,8 @@ function wrapV13Store(base: V13Store, seedFirstUsername: string | null = null): 
       }
       return base.importLegacyJson(dir);
     },
+    getZeroTrustState: () => base.getZeroTrustState(),
+    saveZeroTrustState: (state) => base.saveZeroTrustState(state),
   };
 }
 

@@ -225,6 +225,7 @@ export interface ClipboardConfirmMessage {
   blockCount: number;
   totalBytes: number;
   sha256: string;
+  chunkSize?: number;
   err?: "CB_FAILED";
 }
 
@@ -637,13 +638,30 @@ export class RichClipboardEngine {
       this.counters.blockErrors++;
       return { ok: false, error: `duplicate blockKey: ${confirm.blockKey}` };
     }
+    if (!Number.isFinite(confirm.totalBytes) || confirm.totalBytes < 0 || confirm.totalBytes > this.maxBytes) {
+      this.counters.blockErrors++;
+      return { ok: false, error: `payload exceeds maxBytes (${this.maxBytes})` };
+    }
     const formatName = this.pendingAskFormats.get(confirm.blockKey) ?? this.offeredFormats[0] ?? "application/octet-stream";
+    if (
+      formatName.startsWith("image/") &&
+      formatName !== "image/png" &&
+      formatName !== "image/jpeg" &&
+      formatName !== "image/webp"
+    ) {
+      this.counters.blockErrors++;
+      return { ok: false, error: `unsupported image mime: ${formatName}` };
+    }
+    const negotiatedChunkSize =
+      typeof confirm.chunkSize === "number" && Number.isFinite(confirm.chunkSize) && confirm.chunkSize > 0
+        ? clampClipboardBlockSize(confirm.chunkSize)
+        : this.chunkSize;
     this.inbound.set(confirm.blockKey, {
       formatName,
       blockCount: confirm.blockCount,
       totalBytes: confirm.totalBytes,
       sha256: confirm.sha256.toLowerCase(),
-      chunkSize: this.chunkSize,
+      chunkSize: negotiatedChunkSize,
       chunks: new Map<number, Buffer>(),
       complete: false,
       failed: false,

@@ -51,7 +51,21 @@ import {
 import { TileDiffEncoder, downscaleRgbaFast } from "./encoder.ts";
 import { AbrController } from "./abr.ts";
 import { listDisplays, selectDisplay, activeIndexGet } from "./displays.ts";
-import { Clipboard } from "./clipboard.ts";
+import { Clipboard, isSupportedImageMime } from "./clipboard.ts";
+import {
+  v11ClipMimeOf,
+  handleV11ClipFormatList,
+  handleV11ClipAsk,
+  handleV11ClipConfirm,
+  handleV11ClipBlock,
+  handleV11ClipBlockConfirm,
+  handleV11ClipTextChange,
+  handleV11OleDrop,
+  handleV11ParallelInit,
+  handleV11ParallelChunk,
+  handleV11ParallelResume,
+  type V11ClipTransferContext,
+} from "./v11-clip-transfer-handlers.ts";
 import { FileTransferManager, CHUNK_SIZE } from "./files.ts";
 import { PtyMuxManager } from "./pty-mux.ts";
 import { E2eeSession } from "./e2ee.ts";
@@ -413,6 +427,8 @@ const V13_V11_MUTATING_TYPES = new Set([
   "clip.format_list",
   "clip.ask",
   "clip.confirm",
+  "clip.block",
+  "clip.block_confirm",
   "clip.text_change",
   "file.ole_drop",
   "file.parallel.init",
@@ -1421,10 +1437,8 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
         // sync with remotely applied rich content, best-effort.
         try {
           if (formatName === "text/plain") clipboard.write(data.toString("utf8"));
-          else if (formatName.startsWith("image/")) {
-            const mime: "image/png" | "image/jpeg" | "image/webp" =
-              formatName === "image/jpeg" ? "image/jpeg" : formatName === "image/webp" ? "image/webp" : "image/png";
-            clipboard.writeImage(mime, data);
+          else if (isSupportedImageMime(formatName)) {
+            clipboard.writeImage(formatName, data);
           }
         } catch {
           /* legacy clipboard mirror is best-effort */
@@ -3011,242 +3025,79 @@ function v11HandleVkplanSync(msg: Record<string, unknown>): void {
   }
 }
 
-function v11ClipMimeOf(fmt: unknown): string {
-  if (typeof fmt === "string") return fmt.length > 0 ? fmt : "text/plain";
-  if (fmt && typeof fmt === "object") {
-    const m = (fmt as Record<string, unknown>).mime;
-    if (typeof m === "string" && m.length > 0) return m;
-  }
-  return "text/plain";
-}
-
-function v11SendClipAsk(roomId: string, transferId: string, mime: string): void {
-  send({ v: V11_PROTOCOL_VERSION, type: "clip.ask", roomId, transferId, mime });
+function v11ClipTransferCtx(eng: V11SessionEngines): V11ClipTransferContext {
+  return {
+    roomId: eng.roomId,
+    richClip: eng.richClip,
+    parallelXfer: eng.parallelXfer,
+    clipboard,
+    captureWidth: capture.width,
+    captureHeight: capture.height,
+    send,
+    log,
+  };
 }
 
 function v11HandleClipFormatList(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const formats = Array.isArray(msg.formats) ? msg.formats : [];
-  const mimes = formats.map(v11ClipMimeOf);
-  const transferId = typeof msg.transferId === "string" && msg.transferId ? msg.transferId : `v11-clip-${eng.richClip.stats.blocksReceived + 1}`;
-  eng.richClip.handleFormatList(
-    { kind: "FormatList", formats: mimes },
-    mimes.includes("text/plain") ? "text/plain" : mimes[0],
-  );
-  if (mimes.length > 0) {
-    v11SendClipAsk(roomId, transferId, mimes[0]!);
-  }
+  handleV11ClipFormatList(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleClipAsk(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const transferId = String(msg.transferId ?? "");
-  const mime = typeof msg.mime === "string" && msg.mime ? msg.mime : "text/plain";
-  const confirm = eng.richClip.handleAsk({ kind: "Ask", formatName: mime, blockKey: transferId });
-  send({
-    v: V11_PROTOCOL_VERSION,
-    type: "clip.confirm",
-    roomId,
-    transferId,
-    accepted: confirm.err === undefined,
-    blockCount: confirm.blockCount,
-    totalBytes: confirm.totalBytes,
-    sha256: confirm.sha256 || undefined,
-  });
-  if (confirm.err === undefined && confirm.blockCount > 0) {
-    for (const block of eng.richClip.getAllBlocks(transferId)) {
-      send({
-        v: V11_PROTOCOL_VERSION,
-        type: "clip.block",
-        roomId,
-        transferId,
-        index: block.blockId,
-        mime,
-        dataB64: block.data.toString("base64"),
-        sha256: createHash("sha256").update(block.data).digest("hex"),
-      });
-    }
-  }
+  handleV11ClipAsk(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleClipConfirm(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const transferId = String(msg.transferId ?? "");
-  const accepted = msg.accepted === true;
-  const blockCount = typeof msg.blockCount === "number" ? msg.blockCount : 0;
-  const totalBytes = typeof msg.totalBytes === "number" ? msg.totalBytes : 0;
-  const sha256 = typeof msg.sha256 === "string" ? msg.sha256 : "";
-  const res = eng.richClip.handleConfirm({
-    kind: "Confirm",
-    blockKey: transferId,
-    blockCount,
-    totalBytes,
-    sha256,
-    ...(accepted ? {} : { err: "CB_FAILED" as const }),
-  });
-  if (!res.ok) {
-    log(`[v11-clip] confirm ${transferId} rejected: ${res.error ?? "unknown"}`);
-  }
+  handleV11ClipConfirm(v11ClipTransferCtx(eng), msg);
+}
+
+function v11HandleClipBlock(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  handleV11ClipBlock(v11ClipTransferCtx(eng), msg);
+}
+
+function v11HandleClipBlockConfirm(msg: Record<string, unknown>): void {
+  const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
+  if (!eng) return;
+  handleV11ClipBlockConfirm(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleClipTextChange(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const text = typeof msg.text === "string" ? msg.text : "";
-  const res = eng.richClip.receiveTextChange({ kind: "TextChangeRequest", formatId: 13, text });
-  if (res.applied) {
-    try {
-      clipboard.write(text);
-    } catch {
-      /* legacy mirror is best-effort */
-    }
-    log(`[v11-clip] text_change applied (${text.length} chars)`);
-  }
+  handleV11ClipTextChange(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleOleDrop(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const transferId = String(msg.transferId ?? "v11-ole-drop");
-  const filesIn = Array.isArray(msg.files) ? msg.files : [];
-  const names = filesIn.map((f) => {
-    const o = f as Record<string, unknown>;
-    return typeof o.name === "string" ? o.name : "";
-  }).filter((n) => n.length > 0);
-  if (names.length === 0) return;
-  const x = typeof msg.x === "number" ? Math.round(msg.x) : Math.round(capture.width / 2);
-  const y = typeof msg.y === "number" ? Math.round(msg.y) : Math.round(capture.height / 2);
-  eng.richClip.handleFormatList(
-    {
-      kind: "FormatList",
-      formats: names,
-      hasAction: true,
-      oleDrop: {
-        targetX: x,
-        targetY: y,
-        screenId: typeof msg.screenId === "string" ? Number(msg.screenId) || 0 : 0,
-      },
-    },
-    names[0],
-  );
-  v11SendClipAsk(roomId, transferId, names[0]!);
-  log(`[v11-clip] ole_drop ${transferId}: ${names.length} file(s) at ${x},${y}`);
+  handleV11OleDrop(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleParallelInit(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const transferId = String(msg.transferId ?? "");
-  const fileName = String(msg.fileName ?? "");
-  const sizeBytes = typeof msg.sizeBytes === "number" ? msg.sizeBytes : 0;
-  const chunkSize = typeof msg.chunkSize === "number" && msg.chunkSize > 0 ? Math.round(msg.chunkSize) : undefined;
-  const parallelism = typeof msg.parallelism === "number" ? Math.round(msg.parallelism) : undefined;
-  try {
-    const begun = eng.parallelXfer.beginTransfer(
-      {
-        destPath: fileName,
-        size: sizeBytes,
-        sha256: typeof msg.sha256 === "string" ? msg.sha256 : undefined,
-      },
-      { transferId, chunkSize, concurrency: parallelism },
-    );
-    send({
-      v: V11_PROTOCOL_VERSION,
-      type: "file.parallel.ack",
-      roomId,
-      transferId: begun.transferId,
-      index: -1,
-      receivedBytes: begun.resumeOffset,
-      ok: true,
-      missingChunks: begun.missingChunks,
-      resumed: begun.resumed,
-      totalChunks: begun.totalChunks,
-      chunkSize: begun.chunkSize,
-    });
-  } catch (err) {
-    log(`[v11-file] parallel.init ${transferId} failed: ${err instanceof Error ? err.message : String(err)}`);
-    send({
-      v: V11_PROTOCOL_VERSION,
-      type: "file.parallel.ack",
-      roomId,
-      transferId,
-      index: -1,
-      receivedBytes: 0,
-      ok: false,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
+  handleV11ParallelInit(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleParallelChunk(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const transferId = String(msg.transferId ?? "");
-  const index = typeof msg.index === "number" ? Math.round(msg.index) : 0;
-  const dataB64 = typeof msg.dataB64 === "string" ? msg.dataB64 : "";
-  const data = Buffer.from(dataB64, "base64");
-  const res = eng.parallelXfer.receiveChunk(
-    transferId,
-    index,
-    data,
-    typeof msg.sha256 === "string" ? msg.sha256 : undefined,
-  );
-  send({
-    v: V11_PROTOCOL_VERSION,
-    type: "file.parallel.ack",
-    roomId,
-    transferId,
-    index,
-    receivedBytes: res.ok ? res.offset + res.length : 0,
-    ok: res.ok,
-    ...(res.ok ? {} : { error: res.error ?? "chunk rejected" }),
-  });
-  if (res.ok && res.complete) {
-    const done = eng.parallelXfer.completeTransfer(transferId);
-    send({
-      v: V11_PROTOCOL_VERSION,
-      type: "file.parallel.ack",
-      roomId,
-      transferId,
-      index: -1,
-      receivedBytes: done.size ?? 0,
-      ok: done.ok,
-      complete: true,
-      sha256: done.sha256,
-      destPath: done.destPath,
-      ...(done.ok ? {} : { error: done.error ?? "complete failed" }),
-    });
-    log(`[v11-file] parallel transfer ${transferId} complete=${done.ok} dest=${done.destPath ?? ""}`);
-  }
+  handleV11ParallelChunk(v11ClipTransferCtx(eng), msg);
 }
 
 function v11HandleParallelResume(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
-  const roomId = eng.roomId;
-  const transferId = String(msg.transferId ?? "");
-  const state = eng.parallelXfer.getTransferState(transferId);
-  send({
-    v: V11_PROTOCOL_VERSION,
-    type: "file.parallel.resume",
-    roomId,
-    transferId,
-    receivedIndexes: state ? Array.from(state.bitmap).flatMap((b, i) => (b ? [i] : [])) : [],
-    receivedBytes: typeof msg.receivedBytes === "number" ? msg.receivedBytes : 0,
-    nextIndex: state ? (state.missingChunks[0] ?? state.totalChunks) : 0,
-    missingChunks: state?.missingChunks ?? [],
-    totalChunks: state?.totalChunks ?? 0,
-  });
+  handleV11ParallelResume(v11ClipTransferCtx(eng), msg);
 }
+void v11ClipMimeOf;
 
 function v11HandleWindowList(msg: Record<string, unknown>): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
@@ -3675,7 +3526,7 @@ function v11HandleAudioRouteSet(msg: Record<string, unknown>): void {
 /** Returns true when the message was a v11 control message and was handled. */
 function handleV11Message(msg: Record<string, unknown>): boolean {
   const type = String(msg.type ?? "");
-  if (!isV11MessageType(type)) return false;
+  if (!isV11MessageType(type) && type !== "clip.block_confirm") return false;
   // Agent receives only the inbound subset; outbound-only types
   // (media.qos.stats, media.quirks.report, privacy.curtain.state,
   // session.window.list.res, file.parallel.ack) are produced, not consumed.
@@ -3758,6 +3609,10 @@ function handleV11Message(msg: Record<string, unknown>): boolean {
         v11HandleClipConfirm(msg);
         break;
       case "clip.block":
+        v11HandleClipBlock(msg);
+        break;
+      case "clip.block_confirm":
+        v11HandleClipBlockConfirm(msg);
         break;
       case "clip.text_change":
         v11HandleClipTextChange(msg);

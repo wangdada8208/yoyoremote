@@ -1093,6 +1093,15 @@ export function isV11ClipBlockMsg(v: unknown): v is V11ClipBlockMsg {
   return true;
 }
 
+export function isV11ClipBlockConfirmMsg(v: unknown): boolean {
+  if (!isPlainObject(v) || !hasV1(v) || v.type !== "clip.block_confirm") return false;
+  if (!isNonEmptyString(v.transferId) && !isNonEmptyString(v.blockKey)) return false;
+  const idx = v.index !== undefined ? v.index : v.blockId;
+  if (!isIntInRange(idx, 0, MAX_SAFE_INT)) return false;
+  if (!optBool(v.ok) || !optBool(v.complete)) return false;
+  return true;
+}
+
 export function isV11ClipTextChangeMsg(v: unknown): v is V11ClipTextChangeMsg {
   if (!isPlainObject(v) || !hasV1(v) || v.type !== "clip.text_change") return false;
   if (!isString(v.text)) return false;
@@ -1136,7 +1145,7 @@ export function isV11FileParallelChunkMsg(v: unknown): v is V11FileParallelChunk
 export function isV11FileParallelAckMsg(v: unknown): v is V11FileParallelAckMsg {
   if (!isPlainObject(v) || !hasV1(v) || v.type !== "file.parallel.ack") return false;
   if (!isNonEmptyString(v.transferId)) return false;
-  if (!isIntInRange(v.index, 0, MAX_SAFE_INT)) return false;
+  if (!isIntInRange(v.index, -1, MAX_SAFE_INT)) return false;
   if (!optIntInRange(v.receivedBytes, 0, MAX_SAFE_INT)) return false;
   if (!optBool(v.ok)) return false;
   return true;

@@ -4861,8 +4861,20 @@ function bindV11MultiMonPip() {
         target: v11CanvasEl(),
         container: els.canvasWrap || v11SessionEl(),
         roomId,
+        clipHandshake: true,
+        waitForInitAck: true,
         send: (msg) => sendV11(msg),
         onSend: (msg) => sendV11(msg),
+        onProgress: (evt) => {
+          try {
+            if (typeof showToast === "function" && evt && evt.fileName) {
+              const pct = Math.round((evt.percent || 0) * 100);
+              if (evt.done) showToast(`已传输 ${evt.fileName} (100%)`);
+              else if (evt.ok === false) showToast(`传输失败 ${evt.fileName}: ${evt.error || "error"}`);
+              else if (evt.verified) showToast(`传输 ${evt.fileName}: ${pct}%`);
+            }
+          } catch {}
+        },
         onEvent: () => {},
       });
       const canvas = v11CanvasEl();
@@ -5123,10 +5135,12 @@ function routeV11Message(msg) {
         lossPct: v11FirstNum(msg.lossPct),
         codec: msg.codec,
       });
-    } else if (t.startsWith("clip.")) {
+    } else if (t.startsWith("clip.") || t === "file.parallel.ack" || t === "file.parallel.resume") {
       handled = true;
       try {
-        if (v11.dropPaste && typeof v11.dropPaste.noteRemoteContent === "function") {
+        if (v11.dropPaste && typeof v11.dropPaste.handleRemoteMessage === "function") {
+          v11.dropPaste.handleRemoteMessage(msg);
+        } else if (t.startsWith("clip.") && v11.dropPaste && typeof v11.dropPaste.noteRemoteContent === "function") {
           v11.dropPaste.noteRemoteContent(msg);
         }
       } catch {}

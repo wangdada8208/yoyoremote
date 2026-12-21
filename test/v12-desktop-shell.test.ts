@@ -127,9 +127,16 @@ function makeMockElectron(opts: AnyObj = {}): AnyObj {
       const contentsHandlers = new Map<string, AnyObj[]>();
       this.webContents = {
         sent: [] as AnyObj[],
+        reloads: 0,
         _openHandler: null as AnyObj,
         send(channel: string, payload: AnyObj) {
           this.sent.push({ channel, payload });
+        },
+        reload() {
+          this.reloads++;
+        },
+        reloadIgnoringCache() {
+          this.reloads++;
         },
         setWindowOpenHandler(fn: AnyObj) {
           this._openHandler = fn;
@@ -233,6 +240,16 @@ function makeMockElectron(opts: AnyObj = {}): AnyObj {
     },
   };
 
+  const dialogCalls: AnyObj[] = [];
+  let dialogResponse = typeof opts.dialogResponse === "number" ? opts.dialogResponse : 0;
+  const dialogObj: AnyObj = {
+    showMessageBox(...args: AnyObj[]) {
+      const boxOpts = args.length > 1 ? args[1] : args[0];
+      dialogCalls.push(boxOpts);
+      return Promise.resolve({ response: dialogResponse });
+    },
+  };
+
   const electron: AnyObj = {
     app,
     BrowserWindow: FakeBrowserWindow,
@@ -249,6 +266,7 @@ function makeMockElectron(opts: AnyObj = {}): AnyObj {
     screen,
     ipcMain,
     shell: shellObj,
+    dialog: dialogObj,
     contextBridge,
     ipcRenderer: {
       invoke: () => Promise.resolve({ ok: true }),
@@ -257,7 +275,8 @@ function makeMockElectron(opts: AnyObj = {}): AnyObj {
     },
     process: { versions: { electron: "36.4.0" } },
     _test: {
-      switches, protocolCalls, appHandlers, ipcHandlers, openedExternal, exposed, events,
+      switches, protocolCalls, appHandlers, ipcHandlers, openedExternal, exposed, events, dialogCalls,
+      setDialogResponse(idx: number) { dialogResponse = idx; },
       get quitCalls() { return quitCalls; },
       get lockCalls() { return lockCalls; },
       setDisplays(next: AnyObj[]) { displays = next; },
@@ -1240,6 +1259,8 @@ describe("v12 desktop shell: packaging schema", () => {
   it("package.json is a complete Electron app manifest", () => {
     assert.equal(pkg.name, "@yoyoremote/desktop-shell");
     assert.equal(pkg.main, "main.cjs");
+    assert.match(pkg.dependencies["electron-updater"], /^\^?\d+\.\d+\.\d+$/, "electron-updater in runtime dependencies");
+    assert.equal(pkg.devDependencies["electron-updater"], undefined, "electron-updater not in devDependencies");
     assert.match(pkg.devDependencies.electron, /^\^?\d+\.\d+\.\d+$/);
     assert.match(pkg.devDependencies["electron-builder"], /^\^?\d+\.\d+\.\d+$/);
     assert.ok(pkg.scripts.start.includes("electron"));
@@ -1390,5 +1411,382 @@ describe("v12 desktop shell: packaging schema", () => {
     assert.ok(!rootPkg.workspaces.includes("apps/*"), "root package.json excludes apps/*");
     assert.ok(workflowYml.includes("npm ci --ignore-scripts --workspaces=false"));
     assert.ok(workflowYml.includes("npm install --prefix apps/desktop-shell"));
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Auto-updater lifecycle, IPC, preload & tray transitions             */
+/* ------------------------------------------------------------------ */
+
+describe("v12 desktop shell: auto-updater lifecycle, IPC & tray actions", () => {
+  function makeFakeAutoUpdater() {
+    const emitter: AnyObj = new EventEmitter();
+    emitter.autoDownload = true;
+    emitter.feedConfigs = [] as AnyObj[];
+    emitter.checkCalls = 0;
+    emitter.downloadCalls = 0;
+    emitter.quitAndInstallCalls = [] as AnyObj[];
+    emitter.setFeedURL = (cfg: AnyObj) => { emitter.feedConfigs.push(cfg); };
+    emitter.checkForUpdates = async () => {
+      emitter.checkCalls += 1;
+      emitter.emit("checking-for-update");
+      const updateInfo = { version: "0.2.0", releaseName: "v0.2.0", releaseDate: "2026-12-21T00:00:00Z" };
+      emitter.emit("update-available", updateInfo);
+      return { updateInfo };
+    };
+    emitter.downloadUpdate = async () => {
+      emitter.downloadCalls += 1;
+      emitter.emit("download-progress", { percent: 42.4, bytesPerSecond: 1024000, transferred: 424000, total: 1000000 });
+      emitter.emit("update-downloaded", { version: "0.2.0", releaseName: "v0.2.0" });
+      return ["/tmp/yoyoremote-0.2.0.AppImage"];
+    };
+    emitter.quitAndInstall = (isSilent: boolean, isForceRunAfter: boolean) => {
+      emitter.quitAndInstallCalls.push({ isSilent, isForceRunAfter });
+    };
+    return emitter;
+  }
+
+  it("wires check -> download -> progress -> downloaded -> quitAndInstall over IPC and tray, reaping children", async () => {
+    const electronMock = makeMockElectron();
+    const fake = makeFakeSpawn();
+    const fakeUpdater = makeFakeAutoUpdater();
+    const { shell } = makeShell(electronMock, {
+      fake,
+      deps: {
+        env: { YOYO_DISABLE_EMBEDDED_AUTOSTART: "1", YOYO_UPDATE_URL: "https://updates.yoyoremote.app/releases/" },
+        autoUpdater: fakeUpdater,
+      },
+    });
+    await shell.init();
+    shell.agentManager.startAll();
+    const pop = shell.openMonitorPopout({ displayIndex: 1 });
+    const mainWin = electronMock._test.windows[0];
+
+    // 1. Check for updates via IPC
+    const checkRes = await invokeIpc(electronMock, "yoyo:check-for-updates");
+    assert.equal(checkRes.reason, "ok");
+    assert.equal(checkRes.updateAvailable, true);
+    assert.equal(checkRes.latestVersion, "0.2.0");
+    assert.equal(fakeUpdater.autoDownload, false, "autoDownload stays false by default");
+    assert.equal(fakeUpdater.feedConfigs[0].provider, "generic");
+    assert.equal(fakeUpdater.feedConfigs[0].url, "https://updates.yoyoremote.app/releases/");
+
+    // Tray offers Download Update (0.2.0)
+    const trayAvail = shell.getTrayMenuTemplate();
+    assert.ok(trayAvail.some((i: AnyObj) => String(i.label || "").includes("Download Update (0.2.0)")));
+
+    // quitAndInstall before download is rejected cleanly
+    const earlyInstall = await invokeIpc(electronMock, "yoyo:quit-and-install");
+    assert.equal(earlyInstall.ok, false);
+    assert.equal(earlyInstall.reason, "update-not-downloaded");
+
+    // 2. Download update via IPC
+    const dlRes = await invokeIpc(electronMock, "yoyo:download-update");
+    assert.equal(dlRes.ok, true);
+    assert.equal(dlRes.status, "downloaded");
+    assert.equal(fakeUpdater.downloadCalls, 1);
+
+    // Both main and popout windows received sanitized yoyo:update-status broadcasts
+    const mainEvents = mainWin.webContents.sent.filter((s: AnyObj) => s.channel === "yoyo:update-status");
+    const popEvents = pop.window.webContents.sent.filter((s: AnyObj) => s.channel === "yoyo:update-status");
+    assert.ok(mainEvents.some((e: AnyObj) => e.payload.status === "checking"));
+    assert.ok(mainEvents.some((e: AnyObj) => e.payload.status === "available" && e.payload.latestVersion === "0.2.0"));
+    assert.ok(mainEvents.some((e: AnyObj) => e.payload.status === "downloading" && e.payload.percent === 42.4));
+    assert.ok(mainEvents.some((e: AnyObj) => e.payload.status === "downloaded" && e.payload.percent === 100));
+    assert.equal(popEvents.length, mainEvents.length, "all renderer windows receive update status");
+
+    // Tray offers Restart to Install (0.2.0)
+    const trayReady = shell.getTrayMenuTemplate();
+    assert.ok(trayReady.some((i: AnyObj) => String(i.label || "").includes("Restart to Install (0.2.0)")));
+
+    // getUpdateStatus IPC reflects downloaded state
+    const curStatus = await invokeIpc(electronMock, "yoyo:get-update-status");
+    assert.equal(curStatus.status, "downloaded");
+    assert.equal(curStatus.latestVersion, "0.2.0");
+
+    // 3. Quit and install via IPC reaps children before calling updater.quitAndInstall
+    const installRes = await invokeIpc(electronMock, "yoyo:quit-and-install");
+    assert.equal(installRes.ok, true);
+    assert.equal(installRes.installing, true);
+    assert.equal(shell.agentManager.children.size, 0, "embedded children reaped before install");
+    assert.equal(fakeUpdater.quitAndInstallCalls.length, 1);
+  });
+
+  it("enforces sender-origin validation on downloadUpdate, quitAndInstall, and getUpdateStatus IPC", async () => {
+    const electronMock = makeMockElectron();
+    const { shell } = makeShell(electronMock, { deps: { controllerUrl: "https://control.example.com/app/index.html" } });
+    await shell.init();
+    const evilEvent = { senderFrame: { url: "https://evil.example/hijack" } };
+    for (const channel of ["yoyo:download-update", "yoyo:quit-and-install", "yoyo:get-update-status"]) {
+      await assert.rejects(() => invokeIpc(electronMock, channel, undefined, evilEvent), TypeError, `rejects untrusted ${channel}`);
+    }
+  });
+
+  it("preload exposes downloadUpdate, quitAndInstall, getUpdateStatus, and sanitized onUpdateStatus", async () => {
+    const ipc = makeFakeIpcRenderer({
+      "yoyo:download-update": { ok: true, status: "downloading" },
+      "yoyo:quit-and-install": { ok: true, installing: true },
+      "yoyo:get-update-status": { status: "idle" },
+    });
+    const bridge = loadPreload(makeMockElectron()).createDesktopShellBridge(ipc);
+    assert.equal(Object.isFrozen(bridge), true);
+    await bridge.downloadUpdate();
+    await bridge.quitAndInstall();
+    await bridge.getUpdateStatus();
+    assert.deepEqual(
+      ipc.invokes.map((i: AnyObj) => i.channel),
+      ["yoyo:download-update", "yoyo:quit-and-install", "yoyo:get-update-status"],
+    );
+
+    const seen: AnyObj[] = [];
+    const unsub = bridge.onUpdateStatus((s: AnyObj) => seen.push(s));
+    ipc._emit("yoyo:update-status", { status: "downloading", percent: 150, latestVersion: "0.2.0", evil: "drop" });
+    ipc._emit("yoyo:update-status", { status: "bogus-state" });
+    ipc._emit("yoyo:update-status", null);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].status, "downloading");
+    assert.equal(seen[0].percent, 100, "percent clamped to 100");
+    assert.equal(seen[0].latestVersion, "0.2.0");
+    assert.equal(seen[0].evil, undefined);
+    unsub();
+    assert.equal(ipc._listenerCount("yoyo:update-status"), 0);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Child process exponential-backoff supervision & circuit breaker     */
+/* ------------------------------------------------------------------ */
+
+describe("v12 desktop shell: child restart backoff & crash circuit breaker", () => {
+  function makeFakeTimers() {
+    let nextId = 1;
+    const scheduled: Array<{ id: number; fn: () => void; delayMs: number; cleared: boolean }> = [];
+    const setTimeoutImpl = (fn: () => void, delayMs: number) => {
+      const entry = { id: nextId++, fn, delayMs, cleared: false };
+      scheduled.push(entry);
+      return { id: entry.id, unref() {} };
+    };
+    const clearTimeoutImpl = (handle: AnyObj) => {
+      const found = scheduled.find((s) => s.id === handle?.id);
+      if (found) found.cleared = true;
+    };
+    return {
+      scheduled,
+      setTimeoutImpl,
+      clearTimeoutImpl,
+      runNext() {
+        const next = scheduled.find((s) => !s.cleared);
+        if (!next) return false;
+        next.cleared = true;
+        next.fn();
+        return true;
+      },
+    };
+  }
+
+  it("restarts crashed children with exponential backoff and trips circuit breaker on repeated failures", async () => {
+    const fake = makeFakeSpawn();
+    const timers = makeFakeTimers();
+    let clock = 1000;
+    const mgr = new mainMod.AgentProcessManager({
+      spawnImpl: fake.spawnImpl,
+      env: {},
+      platform: "linux",
+      logger: quietLogger,
+      restartBaseDelayMs: 100,
+      restartMaxDelayMs: 500,
+      crashMaxRestarts: 4,
+      crashWindowMs: 60000,
+      now: () => clock,
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+
+    mgr.startAgent();
+    assert.equal(fake.children.length, 1);
+
+    // Crash 1 -> delay 100ms
+    fake.children[0].exitCode = 1;
+    fake.children[0].emit("exit", 1, null);
+    assert.equal(mgr.isRunning("agent"), false);
+    assert.equal(timers.scheduled.length, 1);
+    assert.equal(timers.scheduled[0].delayMs, 100);
+    assert.equal(mgr.status().agentCircuitOpen, false);
+
+    clock += 100;
+    assert.equal(timers.runNext(), true);
+    assert.equal(fake.children.length, 2);
+    assert.equal(mgr.isRunning("agent"), true);
+
+    // Crash 2 -> delay 200ms
+    fake.children[1].exitCode = 1;
+    fake.children[1].emit("exit", 1, null);
+    assert.equal(timers.scheduled[1].delayMs, 200);
+    clock += 200;
+    assert.equal(timers.runNext(), true);
+    assert.equal(fake.children.length, 3);
+
+    // Crash 3 -> delay 400ms
+    fake.children[2].exitCode = 1;
+    fake.children[2].emit("exit", 1, null);
+    assert.equal(timers.scheduled[2].delayMs, 400);
+    clock += 400;
+    assert.equal(timers.runNext(), true);
+    assert.equal(fake.children.length, 4);
+
+    // Crash 4 within 60s window -> trips circuit breaker, no further restart scheduled
+    fake.children[3].exitCode = 1;
+    fake.children[3].emit("exit", 1, null);
+    assert.equal(timers.scheduled.length, 3, "no restart scheduled once circuit breaker trips");
+    const st = mgr.status();
+    assert.equal(st.agentRunning, false);
+    assert.equal(st.agentCircuitOpen, true);
+    assert.equal(st.degraded, true);
+
+    // Manual start clears circuit breaker and resumes
+    mgr.startAgent();
+    assert.equal(mgr.isRunning("agent"), true);
+    assert.equal(mgr.status().agentCircuitOpen, false);
+    assert.equal(mgr.status().degraded, false);
+  });
+
+  it("prunes crashes outside the sliding window and suppresses restarts on intentional stopRole/stopAll", async () => {
+    const fake = makeFakeSpawn();
+    const timers = makeFakeTimers();
+    let clock = 1000;
+    const mgr = new mainMod.AgentProcessManager({
+      spawnImpl: fake.spawnImpl,
+      env: {},
+      platform: "linux",
+      logger: quietLogger,
+      restartBaseDelayMs: 50,
+      restartMaxDelayMs: 500,
+      crashMaxRestarts: 3,
+      crashWindowMs: 10000,
+      now: () => clock,
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+
+    mgr.startServer();
+    // Crash 1 at t=1000
+    fake.children[0].exitCode = 1;
+    fake.children[0].emit("exit", 1, null);
+    clock += 50;
+    timers.runNext();
+    // Crash 2 at t=1050
+    fake.children[1].exitCode = 1;
+    fake.children[1].emit("exit", 1, null);
+    // Advance beyond 10s sliding window before crash 3
+    clock += 15000;
+    timers.runNext();
+    fake.children[2].exitCode = 1;
+    fake.children[2].emit("exit", 1, null);
+    assert.equal(mgr.status().serverCircuitOpen, false, "old crashes outside sliding window pruned");
+    assert.equal(timers.scheduled.length, 3, "still scheduled restart");
+
+    // Intentional stopRole cancels pending restart timer and does not respawn
+    await mgr.stopRole("server");
+    assert.equal(timers.scheduled[2].cleared, true, "pending restart timer cleared by stopRole");
+    assert.equal(timers.runNext(), false);
+
+    // Intentional stopAll on running processes suppresses restarts
+    mgr.startAll();
+    const countBeforeStop = fake.children.length;
+    await mgr.stopAll();
+    assert.equal(fake.children.length, countBeforeStop, "stopAll did not trigger restarts");
+    assert.equal(timers.runNext(), false, "no restart timers scheduled after stopAll");
+  });
+
+  it("surfaces degraded circuit-breaker status in tray menu and tooltip", async () => {
+    const electronMock = makeMockElectron();
+    const fake = makeFakeSpawn();
+    const timers = makeFakeTimers();
+    const mgr = new mainMod.AgentProcessManager({
+      spawnImpl: fake.spawnImpl,
+      env: {},
+      platform: "linux",
+      logger: quietLogger,
+      crashMaxRestarts: 1,
+      setTimeoutImpl: timers.setTimeoutImpl,
+      clearTimeoutImpl: timers.clearTimeoutImpl,
+    });
+    const { shell } = makeShell(electronMock, { deps: { agentManager: mgr } });
+    await shell.init();
+    mgr.startAgent();
+    fake.children[0].exitCode = 1;
+    fake.children[0].emit("exit", 1, null);
+
+    const template = shell.getTrayMenuTemplate();
+    assert.ok(template.some((i: AnyObj) => String(i.label || "").includes("Degraded (Restart Paused)")));
+    assert.match(electronMock._test.trays[0].tooltip, /degraded/);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Renderer crash (render-process-gone) & hang (unresponsive) recovery */
+/* ------------------------------------------------------------------ */
+
+describe("v12 desktop shell: renderer crash & hang recovery", () => {
+  it("auto-reloads main window up to limit, ignores clean-exit, and shows recovery prompt with Reload/Quit", async () => {
+    const electronMock = makeMockElectron({ dialogResponse: 0 });
+    const { shell } = makeShell(electronMock, { deps: { rendererMaxReloads: 2, rendererReloadWindowMs: 60000 } });
+    await shell.init();
+    const win = electronMock._test.windows[0];
+
+    // clean-exit is ignored
+    win.webContents._emit("render-process-gone", {}, { reason: "clean-exit" });
+    assert.equal(win.webContents.reloads, 0);
+
+    // 1st crash -> auto-reload
+    win.webContents._emit("render-process-gone", {}, { reason: "crashed" });
+    assert.equal(win.webContents.reloads, 1);
+
+    // 2nd hang (unresponsive) -> auto-reload (hits limit of 2)
+    win.webContents._emit("unresponsive");
+    assert.equal(win.webContents.reloads, 2);
+    assert.equal(electronMock._test.dialogCalls.length, 0);
+
+    // 3rd crash -> exceeds limit, shows recovery dialog; Reload (response 0) resets and reloads
+    win.webContents._emit("render-process-gone", {}, { reason: "oom" });
+    await flush();
+    assert.equal(electronMock._test.dialogCalls.length, 1);
+    assert.deepEqual(electronMock._test.dialogCalls[0].buttons, ["Reload", "Quit"]);
+    assert.equal(win.webContents.reloads, 3, "dialog Reload button triggered reload");
+
+    // Exhaust again and choose Quit (response 1)
+    electronMock._test.setDialogResponse(1);
+    win.webContents._emit("render-process-gone", {}, { reason: "crashed" });
+    win.webContents._emit("render-process-gone", {}, { reason: "crashed" });
+    win.webContents._emit("render-process-gone", {}, { reason: "crashed" });
+    assert.ok(await waitFor(() => electronMock._test.quitCalls >= 1), "dialog Quit button triggered app quit");
+  });
+
+  it("auto-reloads monitor popout on render-process-gone, re-sends popout metadata, and prompts on limit", async () => {
+    const electronMock = makeMockElectron({ dialogResponse: 0 });
+    const { shell } = makeShell(electronMock, { deps: { rendererMaxReloads: 2, rendererReloadWindowMs: 60000 } });
+    await shell.init();
+    const pop = shell.openMonitorPopout({ displayId: "2", screenId: "s2", roomId: "room-77" });
+    const popWin = pop.window;
+
+    popWin.webContents._emit("did-finish-load");
+    assert.equal(popWin.webContents.sent.filter((s: AnyObj) => s.channel === "yoyo:popout-monitor").length, 1);
+
+    // Crash popout -> auto-reload; simulated did-finish-load re-sends popout metadata
+    popWin.webContents._emit("render-process-gone", {}, { reason: "crashed" });
+    assert.equal(popWin.webContents.reloads, 1);
+    popWin.webContents._emit("did-finish-load");
+    const sentMeta = popWin.webContents.sent.filter((s: AnyObj) => s.channel === "yoyo:popout-monitor");
+    assert.equal(sentMeta.length, 2, "popout metadata re-delivered after reload");
+    assert.equal(sentMeta[1].payload.roomId, "room-77");
+    assert.equal(sentMeta[1].payload.screenId, "s2");
+
+    // 2nd crash -> auto-reload; 3rd crash -> recovery prompt
+    popWin.webContents._emit("unresponsive");
+    assert.equal(popWin.webContents.reloads, 2);
+    popWin.webContents._emit("render-process-gone", {}, { reason: "killed" });
+    await flush();
+    assert.equal(electronMock._test.dialogCalls.length, 1);
+    assert.match(electronMock._test.dialogCalls[0].message, /popout/i);
   });
 });

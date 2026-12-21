@@ -320,7 +320,8 @@ describe("v13 entitlements, docs and manifest", () => {
   it("desktop-shell package.json wires esbuild/electron-updater and scripts", () => {
     const pkg = JSON.parse(read(join(DESKTOP_DIR, "package.json")));
     assert.match(pkg.devDependencies.esbuild, /^\^?\d+\.\d+\.\d+$/, "esbuild pinned");
-    assert.match(pkg.devDependencies["electron-updater"], /^\^?\d+\.\d+\.\d+$/, "electron-updater pinned");
+    assert.match(pkg.dependencies["electron-updater"], /^\^?\d+\.\d+\.\d+$/, "electron-updater pinned in runtime dependencies");
+    assert.equal(pkg.devDependencies["electron-updater"], undefined, "electron-updater removed from devDependencies");
     assert.ok(pkg.scripts["bundle:runtime"].includes("bundle-runtime.mjs"));
     assert.ok(pkg.scripts["gen:icons"].includes("gen-icons.mjs"));
     assert.ok(pkg.scripts.smoke.includes("--smoke"));

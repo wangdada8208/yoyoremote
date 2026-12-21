@@ -1008,6 +1008,65 @@ html, body {
   color: var(--text);
 }
 
+.desktop-update-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.desktop-update-bar[data-status="available"],
+.desktop-update-bar[data-status="downloading"] {
+  border-color: rgba(96, 165, 250, 0.45);
+  background: rgba(96, 165, 250, 0.08);
+}
+
+.desktop-update-bar[data-status="downloaded"] {
+  border-color: rgba(63, 185, 80, 0.45);
+  background: rgba(63, 185, 80, 0.1);
+}
+
+.desktop-update-bar[data-status="error"] {
+  border-color: rgba(248, 81, 73, 0.45);
+  background: rgba(248, 81, 73, 0.1);
+}
+
+.desktop-update-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.desktop-update-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.desktop-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.desktop-runtime-alert {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(248, 81, 73, 0.5);
+  background: rgba(248, 81, 73, 0.12);
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 500;
+}
+
 /* ---------- Android native SurfaceView backdrop transparency ---------- */
 html.yoyo-native-surface-active,
 html.yoyo-native-surface-active body,

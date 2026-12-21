@@ -72,6 +72,9 @@ const IPC_CHANNELS = Object.freeze({
   GET_QUICK_ASSIST_CODE: 'yoyo:get-quick-assist-code',
   SET_FULLSCREEN_LOCK: 'yoyo:set-fullscreen-lock',
   CHECK_FOR_UPDATES: 'yoyo:check-for-updates',
+  DOWNLOAD_UPDATE: 'yoyo:download-update',
+  QUIT_AND_INSTALL: 'yoyo:quit-and-install',
+  GET_UPDATE_STATUS: 'yoyo:get-update-status',
   SHOW_MAIN_WINDOW: 'yoyo:show-main-window',
   GET_AUTOSTART: 'yoyo:get-autostart',
   SET_AUTOSTART: 'yoyo:set-autostart',
@@ -82,11 +85,27 @@ const IPC_CHANNELS = Object.freeze({
   PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
   DISPLAYS_CHANGED: 'yoyo:displays-changed',
   POPOUT_CLOSED: 'yoyo:monitor-popout-closed',
+  UPDATE_STATUS: 'yoyo:update-status',
 });
 
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const ASSIST_CODE_RE = /^\d{9}$/;
 const DEFAULT_AGENT_GRACE_MS = 3000;
+const DEFAULT_RESTART_BASE_DELAY_MS = 1000;
+const DEFAULT_RESTART_MAX_DELAY_MS = 30000;
+const DEFAULT_CRASH_MAX_RESTARTS = 5;
+const DEFAULT_CRASH_WINDOW_MS = 60000;
+const DEFAULT_RENDERER_MAX_RELOADS = 3;
+const DEFAULT_RENDERER_RELOAD_WINDOW_MS = 60000;
+const UPDATE_STATUS_STATES = Object.freeze([
+  'idle',
+  'checking',
+  'available',
+  'not-available',
+  'downloading',
+  'downloaded',
+  'error',
+]);
 const SMOKE_FLAG = '--smoke';
 const DEFAULT_SERVER_PORT = 8787;
 const DEFAULT_HOSTD_PORT = 19877;
@@ -532,6 +551,32 @@ function buildTrayMenuTemplate(state = {}, handlers = {}) {
       hostdLabel = 'Host Daemon Status: Stopped';
     }
   }
+
+  const update = state.updateStatus && typeof state.updateStatus === 'object' ? state.updateStatus : null;
+  const updateState = update && typeof update.status === 'string' ? update.status : 'idle';
+  const verSuffix = update && update.latestVersion ? ` (${update.latestVersion})` : '';
+  let updateMenuItem;
+  if (updateState === 'checking') {
+    updateMenuItem = { label: 'Checking for Updates…', enabled: false };
+  } else if (updateState === 'available') {
+    updateMenuItem = item(`Download Update${verSuffix}`, 'downloadUpdate');
+  } else if (updateState === 'downloading') {
+    const pct = typeof update.percent === 'number' && Number.isFinite(update.percent)
+      ? ` (${Math.round(Math.max(0, Math.min(100, update.percent)))}%)`
+      : '…';
+    updateMenuItem = { label: `Downloading Update${pct}`, enabled: false };
+  } else if (updateState === 'downloaded') {
+    updateMenuItem = item(`Restart to Install${verSuffix}`, 'quitAndInstall');
+  } else if (updateState === 'error') {
+    updateMenuItem = item('Check for Updates (Retry)', 'checkForUpdates');
+  } else {
+    updateMenuItem = item('Check for Updates', 'checkForUpdates');
+  }
+
+  const degradedItems = (state.agentCircuitOpen || state.serverCircuitOpen || state.degraded)
+    ? [{ label: 'Embedded Runtime: Degraded (Restart Paused)', enabled: false }]
+    : [];
+
   return [
     item('Open Controller', 'openController'),
     item(`Quick-Assist Code${code}`, 'showQuickAssistCode'),
@@ -549,12 +594,13 @@ function buildTrayMenuTemplate(state = {}, handlers = {}) {
       ...(handlers && typeof click.toggleAutostart === 'function' ? { click: click.toggleAutostart } : {}),
     },
     item(state.agentRunning ? 'Stop Local Agent' : 'Start Local Agent', 'toggleAgent'),
+    ...degradedItems,
     {
       label: hostdLabel,
       enabled: false,
     },
     { type: 'separator' },
-    item('Check for Updates', 'checkForUpdates'),
+    updateMenuItem,
     item('Quit YoYoRemote', 'quit'),
   ];
 }
@@ -643,6 +689,31 @@ function hasSmokeFlag(argv) {
   return Array.isArray(argv) && argv.includes(SMOKE_FLAG);
 }
 
+function sanitizeUpdateStatus(payload = {}) {
+  const src = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+  const status = typeof src.status === 'string' && UPDATE_STATUS_STATES.includes(src.status) ? src.status : 'idle';
+  const toOptString = (v) => (typeof v === 'string' && v.length > 0 ? v.slice(0, 512) : null);
+  const toOptNumber = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const rawPercent = toOptNumber(src.percent);
+  const percent = rawPercent !== null ? Math.max(0, Math.min(100, rawPercent)) : null;
+  return Object.freeze({
+    status,
+    currentVersion: toOptString(src.currentVersion),
+    latestVersion: toOptString(src.latestVersion),
+    releaseName: toOptString(src.releaseName),
+    releaseDate: toOptString(src.releaseDate),
+    percent,
+    bytesPerSecond: toOptNumber(src.bytesPerSecond),
+    transferred: toOptNumber(src.transferred),
+    total: toOptNumber(src.total),
+    feedUrl: toOptString(src.feedUrl),
+    channel: toOptString(src.channel),
+    checkedAt: toOptString(src.checkedAt),
+    error: toOptString(src.error),
+    reason: toOptString(src.reason),
+  });
+}
+
 /**
  * Generated update-feed block for electron-builder.yml (documentation /
  * tooling surface): generic provider reading $YOYO_UPDATE_URL. Kept in
@@ -720,6 +791,22 @@ class AgentProcessManager {
     this._platform = opts.platform || process.platform;
     this._logger = opts.logger || console;
     this._graceMs = typeof opts.graceMs === 'number' ? opts.graceMs : DEFAULT_AGENT_GRACE_MS;
+    this._autoRestart = opts.autoRestart !== false;
+    this._restartBaseDelayMs = typeof opts.restartBaseDelayMs === 'number' && opts.restartBaseDelayMs >= 0
+      ? opts.restartBaseDelayMs
+      : DEFAULT_RESTART_BASE_DELAY_MS;
+    this._restartMaxDelayMs = typeof opts.restartMaxDelayMs === 'number' && opts.restartMaxDelayMs >= 0
+      ? opts.restartMaxDelayMs
+      : DEFAULT_RESTART_MAX_DELAY_MS;
+    this._crashMaxRestarts = typeof opts.crashMaxRestarts === 'number' && opts.crashMaxRestarts > 0
+      ? opts.crashMaxRestarts
+      : DEFAULT_CRASH_MAX_RESTARTS;
+    this._crashWindowMs = typeof opts.crashWindowMs === 'number' && opts.crashWindowMs > 0
+      ? opts.crashWindowMs
+      : DEFAULT_CRASH_WINDOW_MS;
+    this._now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+    this._setTimeout = typeof opts.setTimeoutImpl === 'function' ? opts.setTimeoutImpl : setTimeout;
+    this._clearTimeout = typeof opts.clearTimeoutImpl === 'function' ? opts.clearTimeoutImpl : clearTimeout;
     this._resourcesPath = opts.resourcesPath || null;
     this._updateUrl = opts.updateUrl || null;
 
@@ -748,8 +835,37 @@ class AgentProcessManager {
 
     /** role -> { child, role, pid, startedAt, exitPromise } */
     this.children = new Map();
+    this._roleState = new Map();
     this._statusListeners = new Set();
     this._stopPromise = null;
+  }
+
+  _getRoleState(role) {
+    let st = this._roleState.get(role);
+    if (!st) {
+      st = {
+        intentionalStop: false,
+        crashTimestamps: [],
+        consecutiveFailures: 0,
+        restartTimer: null,
+        nextRestartAt: null,
+        circuitOpen: false,
+        lastExitCode: null,
+        lastExitSignal: null,
+        lastError: null,
+      };
+      this._roleState.set(role, st);
+    }
+    return st;
+  }
+
+  _clearRestartTimer(role) {
+    const st = this._getRoleState(role);
+    if (st.restartTimer !== null) {
+      try { this._clearTimeout(st.restartTimer); } catch { /* noop */ }
+      st.restartTimer = null;
+    }
+    st.nextRestartAt = null;
   }
 
   onStatus(listener) {
@@ -779,6 +895,8 @@ class AgentProcessManager {
   status() {
     const agent = this.children.get('agent');
     const server = this.children.get('server');
+    const agentState = this._getRoleState('agent');
+    const serverState = this._getRoleState('server');
     return Object.freeze({
       agentRunning: this._isAlive(agent),
       serverRunning: this._isAlive(server),
@@ -786,13 +904,30 @@ class AgentProcessManager {
       serverPid: server && server.child ? (server.child.pid ?? null) : null,
       agentEntry: this.agentEntry,
       serverEntry: this.serverEntry,
+      agentRestartCount: agentState.consecutiveFailures,
+      serverRestartCount: serverState.consecutiveFailures,
+      agentCircuitOpen: agentState.circuitOpen,
+      serverCircuitOpen: serverState.circuitOpen,
+      agentNextRestartAt: agentState.nextRestartAt,
+      serverNextRestartAt: serverState.nextRestartAt,
+      degraded: agentState.circuitOpen || serverState.circuitOpen,
     });
   }
 
-  _spawnRole(role, entry, args) {
+  _spawnRole(role, entry, args, spawnOpts = {}) {
     const existing = this.children.get(role);
     if (existing && this._isAlive(existing)) return existing;
     if (!entry) throw new TypeError(`${role} entry is not configured`);
+
+    const roleState = this._getRoleState(role);
+    this._clearRestartTimer(role);
+    roleState.intentionalStop = false;
+    if (!spawnOpts.isRestart) {
+      roleState.circuitOpen = false;
+      roleState.crashTimestamps = [];
+      roleState.consecutiveFailures = 0;
+      roleState.lastError = null;
+    }
 
     const env = buildChildEnv({ env: this._env, resourcesPath: this._resourcesPath, updateUrl: this._updateUrl });
     if (this._electronNode) env.ELECTRON_RUN_AS_NODE = '1';
@@ -809,18 +944,58 @@ class AgentProcessManager {
     const record = { child, role, pid: child.pid ?? null, startedAt: new Date().toISOString(), exitPromise };
     this.children.set(role, record);
 
-    const onExit = (code, signal) => {
+    let terminated = false;
+    const handleTermination = (code, signal, error) => {
+      if (terminated) return;
+      terminated = true;
       if (this.children.get(role) === record) this.children.delete(role);
-      resolveExit({ code: code ?? null, signal: signal ?? null });
+      resolveExit({ code: code ?? null, signal: signal ?? null, ...(error ? { error } : {}) });
+      roleState.lastExitCode = code ?? null;
+      roleState.lastExitSignal = signal ?? null;
+      if (error) roleState.lastError = error && error.message ? error.message : String(error);
+
+      if (!roleState.intentionalStop && this._autoRestart) {
+        const now = this._now();
+        roleState.crashTimestamps = roleState.crashTimestamps.filter((ts) => now - ts <= this._crashWindowMs);
+        roleState.crashTimestamps.push(now);
+        roleState.consecutiveFailures += 1;
+
+        if (roleState.crashTimestamps.length >= this._crashMaxRestarts) {
+          roleState.circuitOpen = true;
+          this._clearRestartTimer(role);
+          this._logger.error?.(
+            `[yoyo-agent:${role}] crash circuit breaker tripped (${roleState.crashTimestamps.length} crashes in ${this._crashWindowMs}ms); pausing restarts`,
+          );
+        } else {
+          const exp = Math.pow(2, Math.max(0, roleState.consecutiveFailures - 1));
+          const delayMs = Math.min(this._restartMaxDelayMs, Math.round(this._restartBaseDelayMs * exp));
+          roleState.nextRestartAt = now + delayMs;
+          this._logger.warn?.(
+            `[yoyo-agent:${role}] unexpected exit (code=${code ?? 'null'}, signal=${signal ?? 'null'}); scheduling restart #${roleState.consecutiveFailures} in ${delayMs}ms`,
+          );
+          const timer = this._setTimeout(() => {
+            if (roleState.restartTimer === timer) roleState.restartTimer = null;
+            roleState.nextRestartAt = null;
+            if (roleState.intentionalStop || roleState.circuitOpen) return;
+            try {
+              this._spawnRole(role, entry, args, { isRestart: true });
+            } catch (err) {
+              this._logger.error?.(`[yoyo-agent:${role}] restart spawn failed: ${err && err.message ? err.message : err}`);
+              this._emitStatus();
+            }
+          }, delayMs);
+          if (timer && typeof timer.unref === 'function') timer.unref();
+          roleState.restartTimer = timer;
+        }
+      }
       this._emitStatus();
     };
-    child.on('exit', onExit);
+
+    child.on('exit', (code, signal) => handleTermination(code, signal, null));
     if (typeof child.on === 'function') {
       child.on('error', (err) => {
         this._logger.error?.(`[yoyo-agent:${role}] error: ${err && err.message ? err.message : err}`);
-        if (this.children.get(role) === record) this.children.delete(role);
-        resolveExit({ code: null, signal: null, error: err });
-        this._emitStatus();
+        handleTermination(null, null, err);
       });
     }
     for (const streamName of ['stdout', 'stderr']) {
@@ -852,9 +1027,14 @@ class AgentProcessManager {
   }
 
   async stopRole(role, opts = {}) {
+    const roleState = this._getRoleState(role);
+    roleState.intentionalStop = true;
+    this._clearRestartTimer(role);
+
     const record = this.children.get(role);
     if (!record || !this._isAlive(record)) {
       this.children.delete(role);
+      this._emitStatus();
       return this.status();
     }
     const graceMs = typeof opts.graceMs === 'number' ? opts.graceMs : this._graceMs;
@@ -943,7 +1123,7 @@ class DesktopShell {
     if (!this.electron || !this.electron.app) {
       throw new Error('DesktopShell requires Electron (app) — pass deps.electron in tests');
     }
-    const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell } = this.electron;
+    const { app, BrowserWindow, Tray, Menu, nativeImage, screen, ipcMain, shell, dialog } = this.electron;
     this.app = app;
     this.BrowserWindow = BrowserWindow;
     this.Tray = Tray;
@@ -952,6 +1132,7 @@ class DesktopShell {
     this.screen = screen || null;
     this.ipcMain = ipcMain || null;
     this.shell = shell || null;
+    this.dialog = deps.dialog || dialog || null;
 
     this.platform = deps.platform || process.platform;
     this.arch = deps.arch || process.arch;
@@ -982,6 +1163,15 @@ class DesktopShell {
     this._hostdFetchImpl = typeof deps.hostdFetchImpl === 'function' ? deps.hostdFetchImpl : undefined;
     this._desktopAutostartModPromise = null;
     this._desktopPermissionsModPromise = null;
+    this._autoUpdater = deps.autoUpdater || null;
+    this._boundUpdater = null;
+    this._now = typeof deps.now === 'function' ? deps.now : () => Date.now();
+    this._rendererMaxReloads = typeof deps.rendererMaxReloads === 'number' && deps.rendererMaxReloads > 0
+      ? deps.rendererMaxReloads
+      : DEFAULT_RENDERER_MAX_RELOADS;
+    this._rendererReloadWindowMs = typeof deps.rendererReloadWindowMs === 'number' && deps.rendererReloadWindowMs > 0
+      ? deps.rendererReloadWindowMs
+      : DEFAULT_RENDERER_RELOAD_WINDOW_MS;
 
     this.controllerUrl = deps.controllerUrl || resolveControllerUrl({
       env: this.env,
@@ -1012,6 +1202,7 @@ class DesktopShell {
       privacyCurtain: false,
       autostartEnabled: deps.autostartEnabled === true,
       hostdStatus: null,
+      updateStatus: sanitizeUpdateStatus({ status: 'idle', currentVersion: this._safeAppVersion() }),
       minimizedToTray: false,
       quickAssistCode: isValidAssistCode(deps.quickAssistCode) ? deps.quickAssistCode : null,
       lastDeepLink: null,
@@ -1195,6 +1386,106 @@ class DesktopShell {
     return win;
   }
 
+  _safeAppVersion() {
+    try { return typeof this.app?.getVersion === 'function' ? this.app.getVersion() : null; } catch { return null; }
+  }
+
+  _attachRendererRecovery(win, opts = {}) {
+    if (!win) return;
+    const contents = win.webContents;
+    const kind = opts.kind || 'main';
+    const reloadUrl = opts.reloadUrl || this.controllerUrl;
+    const reloadTimestamps = [];
+
+    const triggerReload = () => {
+      if (win.isDestroyed?.()) return false;
+      if (contents && typeof contents.reloadIgnoringCache === 'function') {
+        contents.reloadIgnoringCache();
+        return true;
+      }
+      if (contents && typeof contents.reload === 'function') {
+        contents.reload();
+        return true;
+      }
+      if (typeof win.reload === 'function') {
+        win.reload();
+        return true;
+      }
+      if (typeof win.loadURL === 'function' && reloadUrl) {
+        void win.loadURL(reloadUrl);
+        return true;
+      }
+      return false;
+    };
+
+    const showRecoveryPrompt = (trigger, detail) => {
+      const dialogApi = this.dialog;
+      if (!dialogApi || typeof dialogApi.showMessageBox !== 'function') return;
+      const message = kind === 'popout'
+        ? 'A monitor popout window crashed or stopped responding repeatedly.'
+        : 'The YoYoRemote window crashed or stopped responding repeatedly.';
+      const boxOpts = {
+        type: 'error',
+        title: `${APP_NAME} Renderer Recovery`,
+        message,
+        detail: `Reason: ${detail || trigger}. Choose Reload to try again or Quit to exit.`,
+        buttons: ['Reload', 'Quit'],
+        defaultId: 0,
+        cancelId: 1,
+      };
+      const promise = win.isDestroyed?.()
+        ? Promise.resolve(dialogApi.showMessageBox(boxOpts))
+        : Promise.resolve(dialogApi.showMessageBox(win, boxOpts));
+      void promise.then((res) => {
+        const idx = typeof res === 'number' ? res : (res && typeof res.response === 'number' ? res.response : 1);
+        if (idx === 0) {
+          reloadTimestamps.length = 0;
+          triggerReload();
+        } else {
+          void this.quit();
+        }
+      }).catch((err) => {
+        this.logger.error?.(`[yoyo-shell] recovery dialog failed: ${err && err.message ? err.message : err}`);
+      });
+    };
+
+    const handleFailure = (trigger, detail) => {
+      if (this.state.quitting || win.isDestroyed?.()) return;
+      const now = this._now();
+      while (reloadTimestamps.length > 0 && now - reloadTimestamps[0] > this._rendererReloadWindowMs) {
+        reloadTimestamps.shift();
+      }
+      if (reloadTimestamps.length < this._rendererMaxReloads) {
+        reloadTimestamps.push(now);
+        this.logger.warn?.(
+          `[yoyo-shell] ${kind} renderer ${trigger} (${detail || 'unknown'}); auto-reloading (${reloadTimestamps.length}/${this._rendererMaxReloads})`,
+        );
+        triggerReload();
+        return;
+      }
+      this.logger.error?.(
+        `[yoyo-shell] ${kind} renderer ${trigger} exceeded reload limit (${this._rendererMaxReloads} in ${this._rendererReloadWindowMs}ms)`,
+      );
+      showRecoveryPrompt(trigger, detail);
+    };
+
+    if (contents && typeof contents.on === 'function') {
+      contents.on('render-process-gone', (_event, details) => {
+        const reason = details && typeof details.reason === 'string' ? details.reason : 'unknown';
+        if (reason === 'clean-exit') return;
+        handleFailure('render-process-gone', reason);
+      });
+      contents.on('unresponsive', () => {
+        handleFailure('unresponsive', 'renderer-unresponsive');
+      });
+    }
+    if (typeof win.on === 'function') {
+      win.on('unresponsive', () => {
+        handleFailure('unresponsive', 'window-unresponsive');
+      });
+    }
+  }
+
   createMainWindow() {
     if (this.mainWindow && !this.mainWindow.isDestroyed?.()) return this.mainWindow;
     if (typeof this.BrowserWindow !== 'function') throw new Error('BrowserWindow unavailable');
@@ -1221,6 +1512,7 @@ class DesktopShell {
         return { action: 'deny' };
       });
     }
+    this._attachRendererRecovery(win, { kind: 'main', reloadUrl: this.controllerUrl });
     if (typeof win.loadURL === 'function') void win.loadURL(this.controllerUrl);
     else if (typeof win.loadFile === 'function') void win.loadFile(path.join(this.appPath, '..', 'controller', 'index.html'));
     this.state.minimizedToTray = false;
@@ -1347,6 +1639,7 @@ class DesktopShell {
     if (contents && typeof contents.on === 'function') {
       contents.on('did-finish-load', () => this._sendToWindow(win, IPC_CHANNELS.POPOUT_MONITOR, popoutMeta));
     }
+    this._attachRendererRecovery(win, { kind: 'popout', reloadUrl: popoutUrl, popoutMeta });
     return Object.freeze({ ok: true, reused: false, display, bounds: area, popoutUrl, window: win });
   }
 
@@ -1411,9 +1704,13 @@ class DesktopShell {
     return {
       agentRunning: agentStatus.agentRunning,
       serverRunning: agentStatus.serverRunning,
+      agentCircuitOpen: agentStatus.agentCircuitOpen === true,
+      serverCircuitOpen: agentStatus.serverCircuitOpen === true,
+      degraded: agentStatus.degraded === true,
       privacyCurtain: this.state.privacyCurtain,
       autostartEnabled: this.state.autostartEnabled === true,
       hostdStatus: this.state.hostdStatus,
+      updateStatus: this.state.updateStatus,
       quickAssistCode: this.state.quickAssistCode,
       lastDeepLink: this.state.lastDeepLink,
     };
@@ -1432,6 +1729,8 @@ class DesktopShell {
       toggleAutostart: () => { void this.setAutostart(!this.state.autostartEnabled); },
       toggleAgent: () => { void this.toggleAgent(); },
       checkForUpdates: () => { void this.checkForUpdates(); },
+      downloadUpdate: () => { void this.downloadUpdate(); },
+      quitAndInstall: () => { void this.quitAndInstall(); },
       quit: () => { void this.quit(); },
     });
   }
@@ -1467,7 +1766,9 @@ class DesktopShell {
     try {
       this.tray.setContextMenu?.(this.Menu.buildFromTemplate(this.getTrayMenuTemplate()));
       const s = this.agentManager.status();
-      this.tray.setToolTip?.(`${APP_NAME} — agent ${s.agentRunning ? 'running' : 'stopped'}${this.state.privacyCurtain ? ' — privacy curtain ON' : ''}`);
+      const degradedSuffix = s.degraded ? ' — degraded (restarts paused)' : '';
+      const privacySuffix = this.state.privacyCurtain ? ' — privacy curtain ON' : '';
+      this.tray.setToolTip?.(`${APP_NAME} — agent ${s.agentRunning ? 'running' : 'stopped'}${degradedSuffix}${privacySuffix}`);
       return true;
     } catch {
       return false;
@@ -1785,75 +2086,260 @@ class DesktopShell {
     return result;
   }
 
+  _getAutoUpdater() {
+    if (this._autoUpdater) return this._autoUpdater;
+    try {
+      const loaded = require('electron-updater');
+      return loaded && loaded.autoUpdater ? loaded.autoUpdater : loaded;
+    } catch {
+      return null;
+    }
+  }
+
+  _setUpdateStatus(patch = {}) {
+    const next = sanitizeUpdateStatus({
+      ...(this.state.updateStatus || {}),
+      currentVersion: this.getPlatformInfo().appVersion,
+      ...patch,
+    });
+    this.state.updateStatus = next;
+    this._sendToAllWindows(IPC_CHANNELS.UPDATE_STATUS, next);
+    this.updateTray();
+    return next;
+  }
+
+  _bindAutoUpdaterListeners(updater) {
+    if (!updater || typeof updater.on !== 'function' || this._boundUpdater === updater) return false;
+    this._boundUpdater = updater;
+    updater.on('checking-for-update', () => {
+      this._setUpdateStatus({
+        status: 'checking',
+        error: null,
+        percent: null,
+        checkedAt: new Date().toISOString(),
+      });
+    });
+    updater.on('update-available', (info) => {
+      this._setUpdateStatus({
+        status: 'available',
+        latestVersion: info && info.version ? String(info.version) : null,
+        releaseName: info && info.releaseName ? String(info.releaseName) : null,
+        releaseDate: info && info.releaseDate ? String(info.releaseDate) : null,
+        percent: null,
+        error: null,
+        reason: 'ok',
+        checkedAt: new Date().toISOString(),
+      });
+    });
+    updater.on('update-not-available', (info) => {
+      this._setUpdateStatus({
+        status: 'not-available',
+        latestVersion: info && info.version ? String(info.version) : this.getPlatformInfo().appVersion,
+        percent: null,
+        error: null,
+        reason: 'ok',
+        checkedAt: new Date().toISOString(),
+      });
+    });
+    updater.on('download-progress', (progress) => {
+      this._setUpdateStatus({
+        status: 'downloading',
+        percent: progress && typeof progress.percent === 'number' ? progress.percent : null,
+        bytesPerSecond: progress && typeof progress.bytesPerSecond === 'number' ? progress.bytesPerSecond : null,
+        transferred: progress && typeof progress.transferred === 'number' ? progress.transferred : null,
+        total: progress && typeof progress.total === 'number' ? progress.total : null,
+        error: null,
+      });
+    });
+    updater.on('update-downloaded', (info) => {
+      this._setUpdateStatus({
+        status: 'downloaded',
+        latestVersion: (info && info.version ? String(info.version) : null) || this.state.updateStatus.latestVersion,
+        releaseName: (info && info.releaseName ? String(info.releaseName) : null) || this.state.updateStatus.releaseName,
+        releaseDate: (info && info.releaseDate ? String(info.releaseDate) : null) || this.state.updateStatus.releaseDate,
+        percent: 100,
+        error: null,
+        reason: 'ok',
+      });
+    });
+    updater.on('error', (err) => {
+      this._setUpdateStatus({
+        status: 'error',
+        error: err && err.message ? err.message : String(err || 'unknown updater error'),
+        reason: 'updater-error',
+      });
+    });
+    return true;
+  }
+
+  getUpdateStatus() {
+    return this.state.updateStatus;
+  }
+
   async checkForUpdates() {
     // Default (no feed): $YOYO_UPDATE_URL unset and no electron-updater
     // feed compiled into the build (`publish: null` in committed
     // electron-builder.yml) — the honest result is "no feed", never a
     // fabricated version comparison. When a feed IS configured (env
-    // YOYO_UPDATE_URL at runtime, or electron-updater present with a
-    // baked-in feed), delegate to electron-updater's checkForUpdates.
+    // YOYO_UPDATE_URL at runtime), delegate to electron-updater's checkForUpdates.
     const feed = buildUpdateFeedConfig({ env: this.env });
-    let updater = null;
-    try {
-      // Optional dependency: present in packaged builds, absent in dev/test.
-      const loaded = require('electron-updater');
-      updater = loaded && loaded.autoUpdater ? loaded.autoUpdater : loaded;
-    } catch { updater = null; }
-    if (!feed.configured && !updater) {
-      return Object.freeze({
-        updateAvailable: false,
-        checkedAt: new Date().toISOString(),
-        channel: 'stable',
-        currentVersion: this.getPlatformInfo().appVersion,
-        reason: 'no-update-feed-configured',
-      });
-    }
+    const currentVersion = this.getPlatformInfo().appVersion;
+    const checkedAt = new Date().toISOString();
     if (!feed.configured) {
+      this._setUpdateStatus({
+        status: 'idle',
+        currentVersion,
+        channel: 'stable',
+        checkedAt,
+        feedUrl: null,
+        error: null,
+        reason: 'no-update-feed-configured',
+      });
       return Object.freeze({
         updateAvailable: false,
-        checkedAt: new Date().toISOString(),
+        checkedAt,
         channel: 'stable',
-        currentVersion: this.getPlatformInfo().appVersion,
+        currentVersion,
         reason: 'no-update-feed-configured',
       });
     }
+    const updater = this._getAutoUpdater();
     if (!updater || typeof updater.checkForUpdates !== 'function') {
+      this._setUpdateStatus({
+        status: 'error',
+        currentVersion,
+        channel: feed.channel,
+        checkedAt,
+        feedUrl: feed.url,
+        error: 'electron-updater unavailable',
+        reason: 'updater-unavailable',
+      });
       return Object.freeze({
         updateAvailable: false,
-        checkedAt: new Date().toISOString(),
+        checkedAt,
         channel: feed.channel,
-        currentVersion: this.getPlatformInfo().appVersion,
+        currentVersion,
         reason: 'updater-unavailable',
         feedUrl: feed.url,
       });
     }
+    this._bindAutoUpdaterListeners(updater);
     try {
       if (typeof updater.setFeedURL === 'function') {
         updater.setFeedURL({ provider: 'generic', url: feed.url, channel: feed.channel });
       }
       updater.autoDownload = false;
+      this._setUpdateStatus({
+        status: 'checking',
+        currentVersion,
+        channel: feed.channel,
+        feedUrl: feed.url,
+        checkedAt,
+        error: null,
+        reason: null,
+      });
       const result = await updater.checkForUpdates();
       const info = (result && result.updateInfo) || {};
+      const latestVersion = info.version ? String(info.version) : null;
+      const updateAvailable = latestVersion ? latestVersion !== currentVersion : false;
+      const afterCheckedAt = new Date().toISOString();
+      if (this.state.updateStatus.status === 'checking' || this.state.updateStatus.status === 'idle') {
+        this._setUpdateStatus({
+          status: updateAvailable ? 'available' : 'not-available',
+          currentVersion,
+          latestVersion,
+          releaseName: info.releaseName ? String(info.releaseName) : null,
+          releaseDate: info.releaseDate ? String(info.releaseDate) : null,
+          channel: feed.channel,
+          feedUrl: feed.url,
+          checkedAt: afterCheckedAt,
+          error: null,
+          reason: 'ok',
+        });
+      }
       return Object.freeze({
-        updateAvailable: info.version ? info.version !== this.getPlatformInfo().appVersion : false,
-        checkedAt: new Date().toISOString(),
+        updateAvailable,
+        checkedAt: afterCheckedAt,
         channel: feed.channel,
-        currentVersion: this.getPlatformInfo().appVersion,
-        latestVersion: info.version || null,
+        currentVersion,
+        latestVersion,
         reason: 'ok',
         feedUrl: feed.url,
       });
     } catch (err) {
+      const errMsg = err && err.message ? err.message : String(err);
+      this._setUpdateStatus({
+        status: 'error',
+        currentVersion,
+        channel: feed.channel,
+        feedUrl: feed.url,
+        checkedAt: new Date().toISOString(),
+        error: errMsg,
+        reason: 'check-failed',
+      });
       return Object.freeze({
         updateAvailable: false,
         checkedAt: new Date().toISOString(),
         channel: feed.channel,
-        currentVersion: this.getPlatformInfo().appVersion,
+        currentVersion,
         reason: 'check-failed',
         feedUrl: feed.url,
-        error: err && err.message ? err.message : String(err),
+        error: errMsg,
       });
     }
+  }
+
+  async downloadUpdate() {
+    const feed = buildUpdateFeedConfig({ env: this.env });
+    if (!feed.configured) {
+      return Object.freeze({ ok: false, reason: 'no-update-feed-configured' });
+    }
+    const updater = this._getAutoUpdater();
+    if (!updater || typeof updater.downloadUpdate !== 'function') {
+      return Object.freeze({ ok: false, reason: 'updater-unavailable' });
+    }
+    this._bindAutoUpdaterListeners(updater);
+    updater.autoDownload = false;
+    try {
+      if (this.state.updateStatus.status !== 'downloaded') {
+        this._setUpdateStatus({
+          status: 'downloading',
+          percent: this.state.updateStatus.percent ?? 0,
+          error: null,
+          feedUrl: feed.url,
+          channel: feed.channel,
+        });
+      }
+      await updater.downloadUpdate();
+      return Object.freeze({
+        ok: true,
+        status: this.state.updateStatus.status,
+        latestVersion: this.state.updateStatus.latestVersion,
+      });
+    } catch (err) {
+      const errMsg = err && err.message ? err.message : String(err);
+      this._setUpdateStatus({
+        status: 'error',
+        error: errMsg,
+        reason: 'download-failed',
+      });
+      return Object.freeze({ ok: false, reason: 'download-failed', error: errMsg });
+    }
+  }
+
+  async quitAndInstall() {
+    const updater = this._getAutoUpdater();
+    if (!updater || typeof updater.quitAndInstall !== 'function') {
+      return Object.freeze({ ok: false, reason: 'updater-unavailable' });
+    }
+    if (this.state.updateStatus.status !== 'downloaded') {
+      return Object.freeze({ ok: false, reason: 'update-not-downloaded' });
+    }
+    this.state.quitting = true;
+    await this.shutdown();
+    this._quitCleanupDone = true;
+    updater.quitAndInstall(false, true);
+    return Object.freeze({ ok: true, installing: true });
   }
 
   async openExternal(rawUrl) {
@@ -1915,6 +2401,9 @@ class DesktopShell {
     handler(IPC_CHANNELS.GET_QUICK_ASSIST_CODE, () => Object.freeze({ code: this.getQuickAssistCode() }));
     handler(IPC_CHANNELS.SET_FULLSCREEN_LOCK, (payload) => this.setFullscreenLock(payload));
     handler(IPC_CHANNELS.CHECK_FOR_UPDATES, () => this.checkForUpdates());
+    handler(IPC_CHANNELS.DOWNLOAD_UPDATE, () => this.downloadUpdate());
+    handler(IPC_CHANNELS.QUIT_AND_INSTALL, () => this.quitAndInstall());
+    handler(IPC_CHANNELS.GET_UPDATE_STATUS, () => this.getUpdateStatus());
     handler(IPC_CHANNELS.SHOW_MAIN_WINDOW, () => { this.showMainWindow(); return Object.freeze({ ok: true }); });
     handler(IPC_CHANNELS.GET_AUTOSTART, () => this.getAutostart());
     handler(IPC_CHANNELS.SET_AUTOSTART, (payload) => this.setAutostart(payload));
@@ -2040,6 +2529,12 @@ module.exports = {
   DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS,
   IPC_CHANNELS,
   DEFAULT_AGENT_GRACE_MS,
+  DEFAULT_RESTART_BASE_DELAY_MS,
+  DEFAULT_RESTART_MAX_DELAY_MS,
+  DEFAULT_CRASH_MAX_RESTARTS,
+  DEFAULT_CRASH_WINDOW_MS,
+  DEFAULT_RENDERER_MAX_RELOADS,
+  DEFAULT_RENDERER_RELOAD_WINDOW_MS,
   applyGpuFlags,
   isValidDeviceId,
   isValidAssistCode,
@@ -2060,6 +2555,7 @@ module.exports = {
   generateAssistCode,
   hasSmokeFlag,
   buildUpdateFeedConfig,
+  sanitizeUpdateStatus,
   resolveBundledRuntimeEntries,
   buildChildEnv,
   SMOKE_FLAG,

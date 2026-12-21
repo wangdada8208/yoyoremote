@@ -121,6 +121,18 @@
               </label>
               <span id="desktop-autostart-detail" class="desktop-host-detail"></span>
             </div>
+            <div id="desktop-update-banner" class="desktop-update-bar" data-status="idle">
+              <div class="desktop-update-info">
+                <span class="desktop-update-label">应用更新</span>
+                <span id="desktop-update-status" class="desktop-host-detail">点击检查更新</span>
+              </div>
+              <div class="desktop-update-actions">
+                <button type="button" id="btn-desktop-update-check" class="btn small ghost">检查更新</button>
+                <button type="button" id="btn-desktop-update-download" class="btn small primary" hidden>下载更新</button>
+                <button type="button" id="btn-desktop-update-install" class="btn small primary" hidden>重启并安装</button>
+              </div>
+            </div>
+            <div id="desktop-runtime-alert" class="desktop-runtime-alert" role="alert" hidden></div>
             <div id="desktop-permissions-summary" class="desktop-permissions-summary"></div>
             <div id="desktop-permissions-remediation" class="desktop-permissions-remediation" role="alert" hidden>
               <div id="desktop-permissions-remediation-title" class="desktop-permissions-remediation-title"></div>

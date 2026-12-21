@@ -315,7 +315,6 @@ const V9_CONTROLLER_MUTATING = new Set<string>([
 
 /** v11 types the controller originates for the agent (config / command plane). */
 const V11_CONTROLLER_TO_AGENT_TYPES = new Set<string>([
-  "media.color.config",
   "media.bitrate.set",
   "display.topology.apply",
   "display.virtual.create",
@@ -349,6 +348,7 @@ const V11_AGENT_TO_CONTROLLER_TYPES = new Set<string>([
 
 /** v11 types either peer may originate; relayed to the opposite side only. */
 const V11_BIDIRECTIONAL_TYPES = new Set<string>([
+  "media.color.config",
   "clip.format_list",
   "clip.ask",
   "clip.confirm",

@@ -5401,8 +5401,10 @@ function routeV11Message(msg) {
       });
     } else if (t === "media.color.config") {
       handled = true;
+      v11.lastColorConfig = msg;
       v11.chromaSampling = msg.chromaSampling || msg.chroma || v11.chromaSampling;
       const hdrMode = hdrModeFromColorConfig(msg);
+      v11.hdrMode = hdrMode;
       try {
         enableV10WebGl2Renderer({ hdrMode });
       } catch {}
@@ -5422,10 +5424,16 @@ function routeV11Message(msg) {
           v11.perfHud.handleMessage(msg);
         }
       } catch {}
+      try {
+        if (v11.capsule && typeof v11.capsule.syncColorConfig === "function") {
+          v11.capsule.syncColorConfig(msg);
+        }
+      } catch {}
       updateV11CapsuleTelemetry({
         codec: msg.codecName || msg.codec,
         transport: msg.transport,
       });
+      exposeV11State();
     } else if (t === "media.quirks.report") {
       v11.lastQuirks = msg;
       handled = true;

@@ -309,6 +309,9 @@ import {
   GccRateController,
   FiveStageQosTracker,
   DEFAULT_HDR_META,
+  negotiatorOptionsFromHwSelection,
+  negotiateColorConfigWithFallback,
+  buildV11MediaColorConfigReply,
   type GccDecision,
   type NegotiatedColorPipeline,
   type DeviceFacts,
@@ -930,6 +933,15 @@ function v13KickHwSelection(roomId: string, codec: LiveCodec): void {
       }
       // Rebuild next frame with selection.liveOptions (+ watchdog attach).
       if (v10LiveEncoder) v10LiveEncoderKey = "";
+      // Bind v11.negotiator to the selected GPU vendor/mode and re-negotiate
+      // any pending color config request that arrived before HW selection completed.
+      const engNow = v11 && v11.roomId === roomId ? v11 : null;
+      if (engNow) {
+        engNow.negotiator = new ColorPipelineNegotiator(negotiatorOptionsFromHwSelection(v13HwSelection));
+        if (engNow.pendingColorConfig) {
+          v11HandleColorConfig(engNow.pendingColorConfig, { fromHwSelection: true });
+        }
+      }
     },
     (err: unknown) => {
       if (gen !== v13HwGen) return;
@@ -939,6 +951,13 @@ function v13KickHwSelection(roomId: string, codec: LiveCodec): void {
       log(`[v13-hw] selection failed/timed out (${msg}); software fallback encoder stays active`);
       const engNow = v11 && v11.roomId === roomId ? v11 : null;
       if (engNow) {
+        // Preserve software fallback on HW selection failure/timeout.
+        if (engNow.negotiator.mode !== "software") {
+          engNow.negotiator = new ColorPipelineNegotiator({ mode: "software", vendor: "software" });
+          if (engNow.pendingColorConfig) {
+            v11HandleColorConfig(engNow.pendingColorConfig, { fromHwSelection: true });
+          }
+        }
         v11SendQuirksReport(engNow);
       } else {
         try {
@@ -1364,6 +1383,8 @@ interface V11SessionEngines {
   audioRouting: AudioRoutingManager;
   /** Negotiated colour tuple, or null until media.color.config arrives. */
   negotiated: NegotiatedColorPipeline | null;
+  /** Last inbound media.color.config payload (re-negotiated when v13HwSelection completes). */
+  pendingColorConfig: Record<string, unknown> | null;
   /** clamp(width)x` style last VKPlan + revision (keymap.vkplan.sync). */
   vkPlan: unknown;
   vkPlanRevision: number;
@@ -1501,9 +1522,10 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
         }
       },
     });
+    const activeHw = v13HwSelection && v13HwSelection.roomId === roomId ? v13HwSelection : null;
     v11 = {
       roomId,
-      negotiator: new ColorPipelineNegotiator({ mode: "software", vendor: "software" }),
+      negotiator: new ColorPipelineNegotiator(negotiatorOptionsFromHwSelection(activeHw)),
       quirkEngine: new GpuQuirkEngine(),
       gcc: new GccRateController({ targetFps: 30 }),
       qosTracker: new FiveStageQosTracker(),
@@ -1533,6 +1555,7 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       }),
       audioRouting: new AudioRoutingManager({ backend: audioRoutingBackend }),
       negotiated: null,
+      pendingColorConfig: null,
       vkPlan: null,
       vkPlanRevision: 0,
       qosTimer: null,
@@ -2869,9 +2892,20 @@ function v11ApplyColorToEncoder(eng: V11SessionEngines): void {
     });
 }
 
-function v11HandleColorConfig(msg: Record<string, unknown>): void {
+function v11HandleColorConfig(
+  msg: Record<string, unknown>,
+  opts?: { fromHwSelection?: boolean },
+): void {
   const eng = v11EnsureSessionEngines(v11RoomIdOf(msg));
   if (!eng) return;
+  if (!opts?.fromHwSelection) {
+    eng.pendingColorConfig = { ...msg };
+  }
+  const activeHw = v13HwSelection && v13HwSelection.roomId === eng.roomId ? v13HwSelection : null;
+  const hwOpts = negotiatorOptionsFromHwSelection(activeHw);
+  if (eng.negotiator.mode !== hwOpts.mode || eng.negotiator.vendor !== hwOpts.vendor) {
+    eng.negotiator = new ColorPipelineNegotiator(hwOpts);
+  }
   const cfg = msg as unknown as V11MediaColorConfigMsg;
   const hdrMetaWire = cfg.hdrMeta as unknown as Record<string, unknown> | undefined;
   const toPair = (p: unknown): [number, number] | undefined => {
@@ -2896,32 +2930,67 @@ function v11HandleColorConfig(msg: Record<string, unknown>): void {
         bitsPerColor: (cfg.bitDepthMinus8 === 2 ? 10 : 8) as 8 | 10,
       }
     : undefined;
-  const result = eng.negotiator.negotiate({
-    codec: typeof cfg.codec === "string" ? cfg.codec : v10LiveCodecOf(session?.codec) ?? "h264",
-    chromaSampling: cfg.chromaSampling,
-    bitDepthMinus8: cfg.bitDepthMinus8,
-    hdr: cfg.hdr === true,
-    colorEncoding: cfg.colorEncoding,
-    fullRange: cfg.fullRange === true,
-    pixelFormat: cfg.pixelFormat,
-    hdrMeta,
-  });
-  if (!result.ok) {
-    log(`[v11-color] negotiate rejected: ${result.reason}`);
-    return;
+
+  const outcome = negotiateColorConfigWithFallback(
+    eng.negotiator,
+    {
+      codec: typeof cfg.codec === "string" ? cfg.codec : undefined,
+      chromaSampling: cfg.chromaSampling,
+      bitDepthMinus8: cfg.bitDepthMinus8,
+      hdr: cfg.hdr === true,
+      colorEncoding: cfg.colorEncoding,
+      fullRange: cfg.fullRange === true,
+      pixelFormat: cfg.pixelFormat,
+      hdrMeta,
+    },
+    {
+      sessionCodec: session?.id === eng.roomId ? session.codec : undefined,
+      currentNegotiated: eng.negotiated,
+    },
+  );
+  if (outcome.fallbackUsed && outcome.rejectedReason) {
+    log(`[v11-color] negotiate fallback (${outcome.rejectedReason}) -> ${outcome.negotiated.codec}/${outcome.negotiated.chromaSampling}/${outcome.negotiated.bitDepth}bit`);
   }
-  eng.negotiated = result.negotiated;
-  for (const w of result.warnings) log(`[v11-color] ${w}`);
+  const neg = outcome.negotiated;
+  eng.negotiated = neg;
+  for (const w of outcome.warnings) log(`[v11-color] ${w}`);
+
   // Recreate the GCC controller so its byte-factor matches the tuple.
   eng.gcc = new GccRateController({
-    chromaSampling: result.negotiated.chromaSampling,
-    bitDepthMinus8: result.negotiated.bitDepthMinus8,
+    chromaSampling: neg.chromaSampling,
+    bitDepthMinus8: neg.bitDepthMinus8,
     targetFps: session?.customFps ?? effectivePreset(session?.quality ?? "hd").fps,
   });
-  v11ApplyColorToEncoder(eng);
+
+  // Switch session.codec to the negotiated live codec when on tile or an
+  // incompatible codec, stop legacy h264 if needed, kick HW selection,
+  // force a keyframe, and invalidate v10LiveEncoderKey so the capture loop
+  // spawns or reconfigures v10LiveEncoder with the negotiated tuple.
+  if (session && session.id === eng.roomId) {
+    const prevCodec = session.codec;
+    if (prevCodec !== neg.codec) {
+      if (prevCodec === "h264") h264.stop();
+      session.codec = neg.codec as ActiveSession["codec"];
+    }
+    v13KickHwSelection(eng.roomId, neg.codec);
+    requestActiveEncoderKeyframe("v11-color-config");
+    encoder.forceKeyframe();
+    v10LiveEncoderKey = "";
+  }
+  if (v10LiveEncoder && v10LiveEncoder.currentCodec === neg.codec) {
+    v11ApplyColorToEncoder(eng);
+  }
+
+  // Emit the effective media.color.config reply back to the controller.
+  try {
+    send(buildV11MediaColorConfigReply(eng.roomId, neg));
+  } catch {
+    /* reply emission is best-effort */
+  }
+
   log(
-    `[v11-color] ${result.negotiated.chromaSampling}/10bit-${result.negotiated.bitDepth}-${result.negotiated.hdr ? "hdr" : "sdr"} ` +
-      `pix=${result.negotiated.ffmpegPixFmt} enc=${result.negotiated.ffmpegEncoder}`,
+    `[v11-color] ${neg.codec}/${neg.chromaSampling}/${neg.bitDepth}bit-${neg.hdr ? "hdr" : "sdr"} ` +
+      `mode=${neg.mode} vendor=${neg.vendor} pix=${neg.ffmpegPixFmt} enc=${neg.ffmpegEncoder}`,
   );
 }
 

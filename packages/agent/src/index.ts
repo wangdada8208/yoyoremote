@@ -2048,6 +2048,7 @@ function v12StartLiveAudio(roomId: string): void {
       sampleRate: audioSampleRate,
       channels: audioChannels,
       bitrateKbps: audioBitrateKbps,
+      toneKind: "silence",
       ...(eng ? { pipeline: eng.audioDsp } : {}),
     });
   } catch (err) {
@@ -2060,7 +2061,9 @@ function v12StartLiveAudio(roomId: string): void {
     .start()
     .then(() => {
       if (v12LiveAudio !== src) return; // stopped/replaced while starting
-      log(`[v12-audio] live capture started backend=${src.getBackend()} room=${roomId.slice(0, 8)}`);
+      const stats = src.getStats();
+      const reasonSuffix = stats.fallbackReason ? ` fallbackReason=${stats.fallbackReason}` : "";
+      log(`[v12-audio] live capture started backend=${stats.backend} room=${roomId.slice(0, 8)}${reasonSuffix}`);
       void v12PumpLiveAudio(src);
     })
     .catch((err) => {

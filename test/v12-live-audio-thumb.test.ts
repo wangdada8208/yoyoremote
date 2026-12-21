@@ -181,26 +181,27 @@ describe("LiveAudioCaptureSource — synthetic fallback → DSP → real libopus
     }
   });
 
-  it("auto mode probes backends and falls back cleanly when no daemon answers", { skip: !HAS_OPUS }, async () => {
+  it("auto mode probes backends and falls back cleanly to silence when no daemon answers", { skip: !HAS_OPUS }, async () => {
     const deadRunner = (_file: string, _args: string[]): CommandRunResult => ({
       status: 1,
       stdout: "",
       stderr: "no such daemon",
     });
-    const probe = probeLiveAudioBackends({ commandRunner: deadRunner });
+    const probe = probeLiveAudioBackends({ platform: "linux", commandRunner: deadRunner });
     assert.equal(probe.pulseDaemonReachable, false);
     assert.equal(probe.defaultSink, null);
 
-    const src = new LiveAudioCaptureSource({ mode: "auto", commandRunner: deadRunner });
+    const src = new LiveAudioCaptureSource({ mode: "auto", platform: "linux", commandRunner: deadRunner });
     try {
       await src.start();
       const stats = src.getStats();
-      assert.equal(stats.backend, "synthetic-tone");
+      assert.equal(stats.backend, "synthetic-silence");
       assert.ok(stats.fallbackReason && /no reachable|synthetic/i.test(stats.fallbackReason), stats.fallbackReason ?? "");
       assert.equal(stats.nullSinkModuleIndex, null);
       const frames = await src.collectWireFrames(2);
       assert.equal(frames.length, 2);
-      assert.equal(frames[0]!.backend, "synthetic-tone");
+      assert.equal(frames[0]!.backend, "synthetic-silence");
+      assert.equal(frames[0]!.rmsEnergy, 0, "default auto fallback must emit silence, never a 440Hz tone");
     } finally {
       src.close();
     }
@@ -326,6 +327,221 @@ describe("LiveAudioCaptureSource — synthetic fallback → DSP → real libopus
     const c = syntheticToneFrame(960);
     const joined = Buffer.concat([a, c]);
     assert.equal(joined.length, V12_AUDIO_FRAME_BYTES * 2);
+  });
+
+  it("Windows auto selects wasapi-loopback, emits non-silent AUDIO_OPUS frames, bypasses mic APM, and tears down cleanly", { skip: !HAS_OPUS }, async () => {
+    let openCalls = 0;
+    let closeCalls = 0;
+    let cursor = 0;
+
+    const src = new LiveAudioCaptureSource({
+      mode: "auto",
+      platform: "win32",
+      isWin32LoopbackAvailable: () => true,
+      openWin32Loopback: () => {
+        openCalls++;
+        return {
+          sampleRate: 48000,
+          channels: 2,
+          frameSamples: 960,
+          frameBytes: V12_AUDIO_FRAME_BYTES,
+          readAudioFrame: () => {
+            const pcm = syntheticToneFrame(cursor, { frequencyHz: 523.25, amplitude: 0.4 });
+            cursor += 960;
+            return pcm;
+          },
+          close: () => {
+            closeCalls++;
+            return true;
+          },
+        };
+      },
+    });
+    try {
+      await src.start();
+      assert.equal(src.getBackend(), "wasapi-loopback");
+      assert.equal(openCalls, 1);
+      assert.equal(src.getStats().fallbackReason, null);
+      // Desktop audio must keep bypassing mic APM (AEC/ANS/AGC/VAD/DTX disabled).
+      assert.ok(src.pipeline !== null);
+      const frames = await src.collectWireFrames(3);
+      assert.equal(frames.length, 3);
+      for (const f of frames) {
+        assert.equal(f.backend, "wasapi-loopback");
+        assert.equal(f.wire.subarray(0, 4).toString("ascii"), "YRM1");
+        assert.equal(f.wire[5], P.FrameType.AUDIO_OPUS);
+        assert.ok(f.rmsEnergy > 0.05, `expected non-silent WASAPI frame, rms=${f.rmsEnergy}`);
+        assert.ok(f.dsp && f.dsp.sent === true);
+      }
+    } finally {
+      await src.stop();
+    }
+    assert.equal(closeCalls, 1, "stop() closes native WASAPI handle exactly once");
+    src.close();
+    assert.equal(closeCalls, 1, "subsequent close() is idempotent");
+  });
+
+  it("Windows auto falls back to synthetic-silence with fallbackReason when yoyo_win32.node is unavailable", { skip: !HAS_OPUS }, async () => {
+    const probe = probeLiveAudioBackends({
+      platform: "win32",
+      isWin32LoopbackAvailable: () => false,
+    });
+    assert.equal(probe.platform, "win32");
+    assert.equal(probe.win32LoopbackAvailable, false);
+    assert.equal(probe.pulseDaemonReachable, false);
+
+    const src = new LiveAudioCaptureSource({
+      mode: "auto",
+      platform: "win32",
+      isWin32LoopbackAvailable: () => false,
+    });
+    try {
+      await src.start();
+      const stats = src.getStats();
+      assert.equal(stats.backend, "synthetic-silence");
+      assert.ok(stats.fallbackReason && /WASAPI|yoyo_win32/i.test(stats.fallbackReason), stats.fallbackReason ?? "");
+      const frames = await src.collectWireFrames(2);
+      assert.equal(frames.length, 2);
+      assert.equal(frames[0]!.rmsEnergy, 0, "fallback emits silence, not 440Hz tone");
+    } finally {
+      src.close();
+    }
+  });
+
+  it("macOS auto selects macos-sck when Screen Recording is granted and emits non-silent AUDIO_OPUS frames", { skip: !HAS_OPUS }, async () => {
+    let closeCalls = 0;
+    let pollCount = 0;
+    let cursor = 0;
+
+    const src = new LiveAudioCaptureSource({
+      mode: "auto",
+      platform: "darwin",
+      nativePollIntervalMs: 1,
+      probeMacOsCapabilities: () => ({
+        screenCaptureGranted: true,
+        screenRecordingPermission: "granted",
+        screenCaptureKitAvailable: true,
+      }),
+      isMacOsAudioAvailable: () => true,
+      openMacOsAudio: () => ({
+        sampleRate: 48000,
+        channels: 2,
+        frameSamples: 960,
+        frameBytes: V12_AUDIO_FRAME_BYTES,
+        readAudioFrame: () => {
+          pollCount++;
+          // Simulate brief empty ring buffer on first poll before frame arrives.
+          if (pollCount === 1) return null;
+          const pcm = syntheticToneFrame(cursor, { frequencyHz: 659.25, amplitude: 0.45 });
+          cursor += 960;
+          return pcm;
+        },
+        close: () => {
+          closeCalls++;
+          return true;
+        },
+      }),
+    });
+    try {
+      await src.start();
+      assert.equal(src.getBackend(), "macos-sck");
+      assert.equal(src.getStats().fallbackReason, null);
+      const frames = await src.collectWireFrames(2);
+      assert.equal(frames.length, 2);
+      assert.ok(pollCount >= 3, "polled past initial null without blocking event loop");
+      for (const f of frames) {
+        assert.equal(f.backend, "macos-sck");
+        assert.equal(f.wire[5], P.FrameType.AUDIO_OPUS);
+        assert.ok(f.rmsEnergy > 0.05, `expected non-silent macOS SCK frame, rms=${f.rmsEnergy}`);
+      }
+    } finally {
+      await src.stop();
+    }
+    assert.equal(closeCalls, 1);
+  });
+
+  it("macOS auto falls back to synthetic-silence with permission diagnostic when Screen Recording is denied", { skip: !HAS_OPUS }, async () => {
+    let openCalled = false;
+    const probe = probeLiveAudioBackends({
+      platform: "darwin",
+      probeMacOsCapabilities: () => ({
+        screenCaptureGranted: false,
+        screenRecordingPermission: "denied",
+        screenCaptureKitAvailable: true,
+      }),
+      isMacOsAudioAvailable: () => true,
+    });
+    assert.equal(probe.platform, "darwin");
+    assert.equal(probe.macOsScreenCaptureGranted, false);
+
+    const src = new LiveAudioCaptureSource({
+      mode: "auto",
+      platform: "darwin",
+      probeMacOsCapabilities: () => ({
+        screenCaptureGranted: false,
+        screenRecordingPermission: "denied",
+        screenCaptureKitAvailable: true,
+      }),
+      isMacOsAudioAvailable: () => true,
+      openMacOsAudio: () => {
+        openCalled = true;
+        throw new Error("should not open when permission denied");
+      },
+    });
+    try {
+      await src.start();
+      const stats = src.getStats();
+      assert.equal(openCalled, false, "must not open SCStream when Screen Recording is denied");
+      assert.equal(stats.backend, "synthetic-silence");
+      assert.ok(
+        stats.fallbackReason && /Screen Recording permission/i.test(stats.fallbackReason),
+        stats.fallbackReason ?? "",
+      );
+      const frames = await src.collectWireFrames(2);
+      assert.equal(frames.length, 2);
+      assert.equal(frames[0]!.rmsEnergy, 0);
+    } finally {
+      src.close();
+    }
+  });
+
+  it("supports repeated start/stop cycles on native backends without handle leaks", { skip: !HAS_OPUS }, async () => {
+    let activeHandles = 0;
+    for (let cycle = 0; cycle < 3; cycle++) {
+      const src = new LiveAudioCaptureSource({
+        mode: "wasapi-loopback",
+        isWin32LoopbackAvailable: () => true,
+        openWin32Loopback: () => {
+          activeHandles++;
+          let closed = false;
+          return {
+            readAudioFrame: () => syntheticToneFrame(cycle * 960, { amplitude: 0.3 }),
+            close: () => {
+              if (!closed) {
+                closed = true;
+                activeHandles--;
+              }
+              return true;
+            },
+          };
+        },
+      });
+      await src.start();
+      assert.equal(activeHandles, 1);
+      const frame = await src.readNextWireFrame();
+      assert.ok(frame && frame.backend === "wasapi-loopback");
+      await src.stop();
+      assert.equal(activeHandles, 0, `cycle ${cycle} released native handle`);
+    }
+  });
+
+  it("packages/agent/src/index.ts v12StartLiveAudio defaults fallback toneKind to silence", () => {
+    const agentSrc = readFileSync(join(process.cwd(), "packages", "agent", "src", "index.ts"), "utf8");
+    const fnStart = agentSrc.indexOf("function v12StartLiveAudio(");
+    const fnEnd = agentSrc.indexOf("async function v12PumpLiveAudio(");
+    assert.ok(fnStart > 0 && fnEnd > fnStart, "v12StartLiveAudio found in agent index.ts");
+    const body = agentSrc.slice(fnStart, fnEnd);
+    assert.match(body, /toneKind:\s*"silence"/);
   });
 });
 

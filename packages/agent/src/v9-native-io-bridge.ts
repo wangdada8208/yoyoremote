@@ -1236,16 +1236,30 @@ export function buildAudioCaptureSpec(platform: PlatformKind, opts: AudioStreamS
     };
   }
   if (platform === "windows") {
+    if (opts.helperPath) {
+      return {
+        cmd: opts.helperPath,
+        args: ["--wasapi-loopback", "--sample-rate", sr, "--channels", ch],
+        description: "Capture WASAPI loopback via external helper (PCM to stdout)",
+      };
+    }
     return {
-      cmd: opts.helperPath ?? "yoyoremote-wasapi-helper",
+      cmd: "in-process:yoyo_win32",
       args: ["--wasapi-loopback", "--sample-rate", sr, "--channels", ch],
-      description: "Capture WASAPI loopback via bundled helper (PCM to stdout)",
+      description: "Capture WASAPI loopback in-process via @yoyoremote/native-core (yoyo_win32.node)",
+    };
+  }
+  if (opts.helperPath) {
+    return {
+      cmd: opts.helperPath,
+      args: ["--screencapturekit-audio", "--sample-rate", sr, "--channels", ch],
+      description: "Capture macOS system audio via external ScreenCaptureKit helper (PCM to stdout)",
     };
   }
   return {
-    cmd: opts.helperPath ?? "yoyoremote-sck-helper",
+    cmd: "in-process:yoyo_macos",
     args: ["--screencapturekit-audio", "--sample-rate", sr, "--channels", ch],
-    description: "Capture macOS system audio via ScreenCaptureKit helper (PCM to stdout)",
+    description: "Capture macOS system audio in-process via @yoyoremote/native-core (yoyo_macos.node ScreenCaptureKit)",
   };
 }
 

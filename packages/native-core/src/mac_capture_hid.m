@@ -53,6 +53,7 @@
 
 #include <dispatch/dispatch.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -64,6 +65,13 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#if __has_include(<ScreenCaptureKit/ScreenCaptureKit.h>)
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#define YOYO_HAS_SCK_HEADERS 1
+#else
+#define YOYO_HAS_SCK_HEADERS 0
+#endif
 #include <dlfcn.h>
 
 /* Runtime lookup helpers so macOS 15+/26 SDKs (which mark legacy
@@ -324,7 +332,14 @@ static napi_value fn_probe_capabilities(napi_env env, napi_callback_info info) {
     }
     set_prop(env, obj, "displays", arr);
     set_prop(env, obj, "mainDisplayId", js_uint32(env, (uint32_t)main_id));
-    set_prop(env, obj, "screenCaptureGranted", js_bool(env, CGPreflightScreenCaptureAccess() != 0));
+    bool screen_granted = CGPreflightScreenCaptureAccess() != 0;
+    set_prop(env, obj, "screenCaptureGranted", js_bool(env, screen_granted));
+    set_prop(env, obj, "screenRecordingPermission", js_string(env, screen_granted ? "granted" : "denied"));
+    bool sck_available = false;
+    if (@available(macOS 13.0, *)) {
+        sck_available = (NSClassFromString(@"SCStream") != nil);
+    }
+    set_prop(env, obj, "screenCaptureKitAvailable", js_bool(env, sck_available));
     set_prop(env, obj, "accessibilityTrusted", js_bool(env, AXIsProcessTrusted() != 0));
     AudioDeviceID dev = default_output_device();
     char namebuf[256] = "";
@@ -970,6 +985,506 @@ static napi_value fn_restore_display_modes(napi_env env, napi_callback_info info
 }
 
 /* ------------------------------------------------------------------ */
+/* ScreenCaptureKit system audio capture (48 kHz stereo s16le)        */
+/* ------------------------------------------------------------------ */
+
+#define YOYO_MAC_AUDIO_SAMPLE_RATE   48000
+#define YOYO_MAC_AUDIO_CHANNELS      2
+#define YOYO_MAC_AUDIO_FRAME_SAMPLES 960
+#define YOYO_MAC_AUDIO_FRAME_BYTES   (YOYO_MAC_AUDIO_FRAME_SAMPLES * YOYO_MAC_AUDIO_CHANNELS * 2)
+#define YOYO_MAC_AUDIO_RING_CAPACITY (YOYO_MAC_AUDIO_FRAME_BYTES * 32)
+#define YOYO_MAC_MAX_AUDIO_HANDLES   16
+
+typedef struct MacAudioCtx {
+    pthread_mutex_t ring_lock;
+    bool ring_lock_init;
+    unsigned char *ring_buf;
+    size_t ring_cap;
+    size_t ring_read;
+    size_t ring_write;
+    size_t ring_count;
+    bool closed;
+    void *stream_obj;   /* SCStream * (retained under MRC) */
+    void *delegate_obj; /* YoyoSckAudioOutput * (retained under MRC) */
+    dispatch_queue_t audio_queue;
+} MacAudioCtx;
+
+static pthread_mutex_t g_mac_audio_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static MacAudioCtx *g_mac_audio_handles[YOYO_MAC_MAX_AUDIO_HANDLES];
+static int g_mac_audio_handle_count = 0;
+
+static void mac_audio_reg_add(MacAudioCtx *ctx) {
+    pthread_mutex_lock(&g_mac_audio_reg_lock);
+    if (g_mac_audio_handle_count < YOYO_MAC_MAX_AUDIO_HANDLES) {
+        g_mac_audio_handles[g_mac_audio_handle_count++] = ctx;
+    }
+    pthread_mutex_unlock(&g_mac_audio_reg_lock);
+}
+
+static void mac_audio_reg_remove(MacAudioCtx *ctx) {
+    pthread_mutex_lock(&g_mac_audio_reg_lock);
+    for (int i = 0; i < g_mac_audio_handle_count; i++) {
+        if (g_mac_audio_handles[i] == ctx) {
+            g_mac_audio_handles[i] = g_mac_audio_handles[g_mac_audio_handle_count - 1];
+            g_mac_audio_handles[g_mac_audio_handle_count - 1] = NULL;
+            g_mac_audio_handle_count--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mac_audio_reg_lock);
+}
+
+static int16_t mac_float_to_s16(float v) {
+    if (!(v == v)) return 0;
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    int32_t s = (int32_t)lrintf(v * 32767.0f);
+    if (s > 32767) s = 32767;
+    if (s < -32768) s = -32768;
+    return (int16_t)s;
+}
+
+static void mac_audio_ring_push(MacAudioCtx *ctx, const unsigned char *data, size_t len) {
+    if (!ctx || !data || len == 0) return;
+    pthread_mutex_lock(&ctx->ring_lock);
+    if (!ctx->ring_buf || ctx->closed) {
+        pthread_mutex_unlock(&ctx->ring_lock);
+        return;
+    }
+    if (len >= ctx->ring_cap) {
+        data += (len - ctx->ring_cap);
+        len = ctx->ring_cap;
+        ctx->ring_read = 0;
+        ctx->ring_write = 0;
+        ctx->ring_count = 0;
+    }
+    size_t free_space = ctx->ring_cap - ctx->ring_count;
+    if (len > free_space) {
+        size_t drop = len - free_space;
+        ctx->ring_read = (ctx->ring_read + drop) % ctx->ring_cap;
+        ctx->ring_count -= drop;
+    }
+    size_t first = ctx->ring_cap - ctx->ring_write;
+    if (first > len) first = len;
+    memcpy(ctx->ring_buf + ctx->ring_write, data, first);
+    if (len > first) {
+        memcpy(ctx->ring_buf, data + first, len - first);
+    }
+    ctx->ring_write = (ctx->ring_write + len) % ctx->ring_cap;
+    ctx->ring_count += len;
+    pthread_mutex_unlock(&ctx->ring_lock);
+}
+
+static bool mac_audio_ring_pop_frame(MacAudioCtx *ctx, unsigned char *out, size_t frame_bytes) {
+    if (!ctx || !out || frame_bytes == 0) return false;
+    bool ok = false;
+    pthread_mutex_lock(&ctx->ring_lock);
+    if (ctx->ring_buf && !ctx->closed && ctx->ring_count >= frame_bytes) {
+        size_t first = ctx->ring_cap - ctx->ring_read;
+        if (first > frame_bytes) first = frame_bytes;
+        memcpy(out, ctx->ring_buf + ctx->ring_read, first);
+        if (frame_bytes > first) {
+            memcpy(out + first, ctx->ring_buf, frame_bytes - first);
+        }
+        ctx->ring_read = (ctx->ring_read + frame_bytes) % ctx->ring_cap;
+        ctx->ring_count -= frame_bytes;
+        ok = true;
+    }
+    pthread_mutex_unlock(&ctx->ring_lock);
+    return ok;
+}
+
+#if YOYO_HAS_SCK_HEADERS
+API_AVAILABLE(macos(13.0))
+@interface YoyoSckAudioOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
+    MacAudioCtx *_ctx;
+}
+- (instancetype)initWithContext:(MacAudioCtx *)ctx;
+- (void)detachContext;
+@end
+
+@implementation YoyoSckAudioOutput
+
+- (instancetype)initWithContext:(MacAudioCtx *)ctx {
+    self = [super init];
+    if (self) {
+        _ctx = ctx;
+    }
+    return self;
+}
+
+- (void)detachContext {
+    _ctx = NULL;
+}
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type {
+    (void)stream;
+    MacAudioCtx *ctx = _ctx;
+    if (!ctx || ctx->closed) return;
+    if (type != SCStreamOutputTypeAudio) return;
+    if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+
+    CMFormatDescriptionRef fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmtDesc) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc);
+    if (!asbd || asbd->mChannelsPerFrame == 0) return;
+
+    CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numFrames <= 0) return;
+
+    size_t ablSize = 0;
+    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, &ablSize, NULL, 0, NULL, NULL, 0, NULL);
+    if (st != noErr || ablSize == 0) return;
+
+    AudioBufferList *abl = (AudioBufferList *)malloc(ablSize);
+    if (!abl) return;
+    CMBlockBufferRef blockBuf = NULL;
+    st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer, NULL, abl, ablSize, NULL, NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &blockBuf);
+    if (st != noErr) {
+        free(abl);
+        if (blockBuf) CFRelease(blockBuf);
+        return;
+    }
+
+    bool isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    bool isNonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    UInt32 ch = asbd->mChannelsPerFrame;
+    UInt32 bps = asbd->mBitsPerChannel;
+
+    int16_t scratch[512 * 2];
+    CMItemCount offset = 0;
+    while (offset < numFrames) {
+        CMItemCount chunk = numFrames - offset;
+        if (chunk > 512) chunk = 512;
+        if (isFloat && bps == 32) {
+            if (isNonInterleaved && abl->mNumberBuffers >= 1) {
+                const float *left = (const float *)abl->mBuffers[0].mData;
+                const float *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
+                                         ? (const float *)abl->mBuffers[1].mData
+                                         : left;
+                for (CMItemCount i = 0; i < chunk; i++) {
+                    float l = left ? left[offset + i] : 0.0f;
+                    float r = right ? right[offset + i] : l;
+                    scratch[i * 2] = mac_float_to_s16(l);
+                    scratch[i * 2 + 1] = mac_float_to_s16(r);
+                }
+            } else if (abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+                const float *fp = (const float *)abl->mBuffers[0].mData;
+                for (CMItemCount i = 0; i < chunk; i++) {
+                    size_t base = (size_t)(offset + i) * (size_t)ch;
+                    float l = fp[base];
+                    float r = (ch >= 2) ? fp[base + 1] : l;
+                    scratch[i * 2] = mac_float_to_s16(l);
+                    scratch[i * 2 + 1] = mac_float_to_s16(r);
+                }
+            } else {
+                memset(scratch, 0, (size_t)chunk * 4u);
+            }
+        } else if (!isFloat && bps == 16) {
+            if (isNonInterleaved && abl->mNumberBuffers >= 1) {
+                const int16_t *left = (const int16_t *)abl->mBuffers[0].mData;
+                const int16_t *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
+                                           ? (const int16_t *)abl->mBuffers[1].mData
+                                           : left;
+                for (CMItemCount i = 0; i < chunk; i++) {
+                    int16_t l = left ? left[offset + i] : 0;
+                    int16_t r = right ? right[offset + i] : l;
+                    scratch[i * 2] = l;
+                    scratch[i * 2 + 1] = r;
+                }
+            } else if (abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+                const int16_t *sp = (const int16_t *)abl->mBuffers[0].mData;
+                for (CMItemCount i = 0; i < chunk; i++) {
+                    size_t base = (size_t)(offset + i) * (size_t)ch;
+                    int16_t l = sp[base];
+                    int16_t r = (ch >= 2) ? sp[base + 1] : l;
+                    scratch[i * 2] = l;
+                    scratch[i * 2 + 1] = r;
+                }
+            } else {
+                memset(scratch, 0, (size_t)chunk * 4u);
+            }
+        } else {
+            memset(scratch, 0, (size_t)chunk * 4u);
+        }
+        mac_audio_ring_push(ctx, (const unsigned char *)scratch, (size_t)chunk * 4u);
+        offset += chunk;
+    }
+
+    free(abl);
+    if (blockBuf) CFRelease(blockBuf);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    (void)error;
+}
+
+@end
+#endif /* YOYO_HAS_SCK_HEADERS */
+
+static void mac_audio_cleanup(MacAudioCtx *ctx) {
+    if (!ctx || ctx->closed) return;
+    ctx->closed = true;
+    mac_audio_reg_remove(ctx);
+
+#if YOYO_HAS_SCK_HEADERS
+    if (@available(macOS 13.0, *)) {
+        SCStream *stream = (SCStream *)ctx->stream_obj;
+        YoyoSckAudioOutput *delegate = (YoyoSckAudioOutput *)ctx->delegate_obj;
+        ctx->stream_obj = NULL;
+        ctx->delegate_obj = NULL;
+        if (delegate) {
+            [delegate detachContext];
+        }
+        if (stream) {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                (void)err;
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+            dispatch_release(sem);
+            if (delegate) {
+                [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
+            }
+            [stream release];
+        }
+        if (delegate) {
+            [delegate release];
+        }
+    }
+#endif
+
+    if (ctx->audio_queue) {
+        /* Drain any in-flight callback before freeing ring buffer. */
+        dispatch_sync(ctx->audio_queue, ^{});
+        dispatch_release(ctx->audio_queue);
+        ctx->audio_queue = NULL;
+    }
+    if (ctx->ring_lock_init) {
+        pthread_mutex_lock(&ctx->ring_lock);
+        free(ctx->ring_buf);
+        ctx->ring_buf = NULL;
+        ctx->ring_count = 0;
+        pthread_mutex_unlock(&ctx->ring_lock);
+        pthread_mutex_destroy(&ctx->ring_lock);
+        ctx->ring_lock_init = false;
+    } else if (ctx->ring_buf) {
+        free(ctx->ring_buf);
+        ctx->ring_buf = NULL;
+    }
+}
+
+static void mac_audio_env_cleanup(void *arg) {
+    (void)arg;
+    MacAudioCtx *snapshot[YOYO_MAC_MAX_AUDIO_HANDLES];
+    int count = 0;
+    pthread_mutex_lock(&g_mac_audio_reg_lock);
+    count = g_mac_audio_handle_count;
+    for (int i = 0; i < count; i++) snapshot[i] = g_mac_audio_handles[i];
+    pthread_mutex_unlock(&g_mac_audio_reg_lock);
+    for (int i = 0; i < count; i++) {
+        mac_audio_cleanup(snapshot[i]);
+    }
+}
+
+static void mac_audio_finalize(napi_env env, void *data, void *hint) {
+    (void)env;
+    (void)hint;
+    MacAudioCtx *ctx = (MacAudioCtx *)data;
+    mac_audio_cleanup(ctx);
+    free(ctx);
+}
+
+static MacAudioCtx *unwrap_mac_audio(napi_env env, napi_value v) {
+    void *p = NULL;
+    if (!v || napi_unwrap(env, v, &p) != napi_ok) return NULL;
+    return (MacAudioCtx *)p;
+}
+
+static napi_value fn_open_audio_capture(napi_env env, napi_callback_info info) {
+    (void)info;
+#if !YOYO_HAS_SCK_HEADERS
+    return throw_err(env, "openAudioCapture: ScreenCaptureKit SDK headers unavailable at build time");
+#else
+    if (!CGPreflightScreenCaptureAccess()) {
+        return throw_err(env, "openAudioCapture: Screen Recording permission denied");
+    }
+    if (@available(macOS 13.0, *)) {
+        if (NSClassFromString(@"SCStream") == nil) {
+            return throw_err(env, "openAudioCapture: ScreenCaptureKit framework unavailable at runtime");
+        }
+        @autoreleasepool {
+            __block SCShareableContent *shareable = nil;
+            __block NSError *contentErr = nil;
+            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
+                if (content) shareable = [content retain];
+                if (err) contentErr = [err retain];
+                dispatch_semaphore_signal(contentSem);
+            }];
+            long waited = dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+            dispatch_release(contentSem);
+            if (waited != 0 || !shareable || shareable.displays.count == 0) {
+                char msg[256];
+                const char *desc = contentErr ? [[contentErr localizedDescription] UTF8String] : "no shareable display";
+                snprintf(msg, sizeof(msg), "openAudioCapture: SCShareableContent failed (%s)", desc ? desc : "unknown");
+                if (shareable) [shareable release];
+                if (contentErr) [contentErr release];
+                return throw_err(env, msg);
+            }
+
+            SCDisplay *display = shareable.displays[0];
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
+            [shareable release];
+            if (contentErr) [contentErr release];
+            if (!filter) {
+                return throw_err(env, "openAudioCapture: SCContentFilter init failed");
+            }
+
+            SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+            cfg.capturesAudio = YES;
+            cfg.excludesCurrentProcessAudio = NO;
+            cfg.sampleRate = YOYO_MAC_AUDIO_SAMPLE_RATE;
+            cfg.channelCount = YOYO_MAC_AUDIO_CHANNELS;
+            cfg.width = 2;
+            cfg.height = 2;
+            cfg.minimumFrameInterval = CMTimeMake(1, 1);
+
+            MacAudioCtx *ctx = (MacAudioCtx *)calloc(1, sizeof(MacAudioCtx));
+            if (!ctx) {
+                [cfg release];
+                [filter release];
+                return throw_err(env, "openAudioCapture: out of memory");
+            }
+            ctx->ring_cap = YOYO_MAC_AUDIO_RING_CAPACITY;
+            ctx->ring_buf = (unsigned char *)calloc(1, ctx->ring_cap);
+            if (!ctx->ring_buf) {
+                free(ctx);
+                [cfg release];
+                [filter release];
+                return throw_err(env, "openAudioCapture: ring buffer allocation failed");
+            }
+            pthread_mutex_init(&ctx->ring_lock, NULL);
+            ctx->ring_lock_init = true;
+            ctx->audio_queue = dispatch_queue_create("com.yoyoremote.sck.audio", DISPATCH_QUEUE_SERIAL);
+
+            YoyoSckAudioOutput *delegate = [[YoyoSckAudioOutput alloc] initWithContext:ctx];
+            SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:delegate];
+            [cfg release];
+            [filter release];
+            if (!stream) {
+                [delegate detachContext];
+                [delegate release];
+                mac_audio_cleanup(ctx);
+                free(ctx);
+                return throw_err(env, "openAudioCapture: SCStream init failed");
+            }
+
+            NSError *addErr = nil;
+            BOOL added = [stream addStreamOutput:delegate
+                                            type:SCStreamOutputTypeAudio
+                              sampleHandlerQueue:ctx->audio_queue
+                                           error:&addErr];
+            if (!added) {
+                char msg[256];
+                const char *desc = addErr ? [[addErr localizedDescription] UTF8String] : "addStreamOutput failed";
+                snprintf(msg, sizeof(msg), "openAudioCapture: %s", desc ? desc : "addStreamOutput failed");
+                [stream release];
+                [delegate detachContext];
+                [delegate release];
+                mac_audio_cleanup(ctx);
+                free(ctx);
+                return throw_err(env, msg);
+            }
+
+            __block NSError *startErr = nil;
+            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            [stream startCaptureWithCompletionHandler:^(NSError *err) {
+                if (err) startErr = [err retain];
+                dispatch_semaphore_signal(startSem);
+            }];
+            long sw = dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+            dispatch_release(startSem);
+            if (sw != 0 || startErr != nil) {
+                char msg[256];
+                const char *desc = startErr ? [[startErr localizedDescription] UTF8String] : "startCapture timed out";
+                snprintf(msg, sizeof(msg), "openAudioCapture: %s", desc ? desc : "startCapture failed");
+                if (startErr) [startErr release];
+                [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
+                [stream release];
+                [delegate detachContext];
+                [delegate release];
+                mac_audio_cleanup(ctx);
+                free(ctx);
+                return throw_err(env, msg);
+            }
+
+            ctx->stream_obj = (void *)stream;
+            ctx->delegate_obj = (void *)delegate;
+            mac_audio_reg_add(ctx);
+
+            napi_value obj;
+            napi_create_object(env, &obj);
+            if (napi_wrap(env, obj, ctx, mac_audio_finalize, NULL, NULL) != napi_ok) {
+                mac_audio_cleanup(ctx);
+                free(ctx);
+                return throw_err(env, "openAudioCapture: napi_wrap failed");
+            }
+            set_prop(env, obj, "sampleRate", js_uint32(env, YOYO_MAC_AUDIO_SAMPLE_RATE));
+            set_prop(env, obj, "channels", js_uint32(env, YOYO_MAC_AUDIO_CHANNELS));
+            set_prop(env, obj, "frameSamples", js_uint32(env, YOYO_MAC_AUDIO_FRAME_SAMPLES));
+            set_prop(env, obj, "frameBytes", js_uint32(env, YOYO_MAC_AUDIO_FRAME_BYTES));
+            return obj;
+        }
+    }
+    return throw_err(env, "openAudioCapture: requires macOS 13.0 or newer");
+#endif
+}
+
+static napi_value fn_read_audio_frame(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "readAudioFrame: handle required");
+    }
+    MacAudioCtx *ctx = unwrap_mac_audio(env, argv[0]);
+    if (!ctx || ctx->closed) {
+        return throw_err(env, "readAudioFrame: audio capture is closed or invalid");
+    }
+    unsigned char frame[YOYO_MAC_AUDIO_FRAME_BYTES];
+    if (!mac_audio_ring_pop_frame(ctx, frame, YOYO_MAC_AUDIO_FRAME_BYTES)) {
+        napi_value nul;
+        napi_get_null(env, &nul);
+        return nul;
+    }
+    void *buf_data = NULL;
+    napi_value buf;
+    if (napi_create_buffer_copy(env, YOYO_MAC_AUDIO_FRAME_BYTES, frame, &buf_data, &buf) != napi_ok) {
+        return throw_err(env, "readAudioFrame: buffer creation failed");
+    }
+    return buf;
+}
+
+static napi_value fn_close_audio_capture(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "closeAudioCapture: handle required");
+    }
+    MacAudioCtx *ctx = unwrap_mac_audio(env, argv[0]);
+    if (!ctx) return js_bool(env, false);
+    mac_audio_cleanup(ctx);
+    return js_bool(env, true);
+}
+
+/* ------------------------------------------------------------------ */
 /* Module init                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -994,11 +1509,15 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("injectPen", fn_inject_pen);
     EXPORT_FN("setPrivacyCurtain", fn_set_privacy_curtain);
     EXPORT_FN("setHostMute", fn_set_host_mute);
+    EXPORT_FN("openAudioCapture", fn_open_audio_capture);
+    EXPORT_FN("readAudioFrame", fn_read_audio_frame);
+    EXPORT_FN("closeAudioCapture", fn_close_audio_capture);
     EXPORT_FN("setDisplayMode", fn_set_display_mode);
     EXPORT_FN("restoreDisplayModes", fn_restore_display_modes);
     napi_value ver;
     napi_create_string_utf8(env, ADDON_VERSION, NAPI_AUTO_LENGTH, &ver);
     napi_set_named_property(env, exports, "version", ver);
+    napi_add_env_cleanup_hook(env, mac_audio_env_cleanup, NULL);
     return exports;
 }
 

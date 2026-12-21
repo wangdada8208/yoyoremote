@@ -123,6 +123,14 @@ export interface Win32TouchContact {
   phase: "start" | "move" | "end" | "cancel";
 }
 
+export interface Win32AudioLoopbackHandle {
+  sampleRate: number;
+  channels: number;
+  frameSamples: number;
+  frameBytes: number;
+  _native: unknown;
+}
+
 interface Win32Addon {
   version: string;
   addonVersion(): string;
@@ -140,6 +148,9 @@ interface Win32Addon {
   closePointerDevices?(): boolean;
   setPrivacyCurtain(enabled: boolean): boolean;
   setHostMute(muted: boolean): boolean;
+  openAudioLoopback?(): Win32AudioLoopbackHandle;
+  readAudioFrame?(handle: unknown): Buffer | null;
+  closeAudioLoopback?(handle: unknown): boolean;
   listWindows(): Win32WindowInfo[];
   grabWindowRgba(hwnd: number | { hwnd: number }): Win32WindowFrameRgba;
   setDisplayMode(deviceName: string, width: number, height: number, refreshHz?: number): boolean;
@@ -377,4 +388,66 @@ export function setDisplayMode(deviceName: string, width: number, height: number
 /** Restore every display mode snapshotted by `setDisplayMode`. */
 export function restoreDisplayModes(): boolean {
   return loadWin32Addon().restoreDisplayModes();
+}
+
+/** True when on Windows and yoyo_win32.node exports WASAPI loopback capture. */
+export function isWin32AudioLoopbackAvailable(): boolean {
+  if (!isWin32AddonAvailable()) return false;
+  try {
+    const addon = loadWin32Addon();
+    return (
+      typeof addon.openAudioLoopback === "function" &&
+      typeof addon.readAudioFrame === "function" &&
+      typeof addon.closeAudioLoopback === "function"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Native Windows WASAPI loopback audio capture (48 kHz stereo s16le,
+ * 960 samples/channel = 3,840 bytes per 20 ms frame).
+ */
+export class NativeWin32AudioLoopback {
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly frameSamples: number;
+  readonly frameBytes: number;
+  #handle: Win32AudioLoopbackHandle | null;
+  #addon: Win32Addon;
+
+  constructor() {
+    this.#addon = loadWin32Addon();
+    if (
+      typeof this.#addon.openAudioLoopback !== "function" ||
+      typeof this.#addon.readAudioFrame !== "function" ||
+      typeof this.#addon.closeAudioLoopback !== "function"
+    ) {
+      throw new Error("yoyo_win32.node does not export WASAPI loopback capture (openAudioLoopback/readAudioFrame/closeAudioLoopback)");
+    }
+    this.#handle = this.#addon.openAudioLoopback();
+    this.sampleRate = this.#handle.sampleRate;
+    this.channels = this.#handle.channels;
+    this.frameSamples = this.#handle.frameSamples;
+    this.frameBytes = this.#handle.frameBytes;
+  }
+
+  #requireHandle(): Win32AudioLoopbackHandle {
+    if (!this.#handle) throw new Error("NativeWin32AudioLoopback: audio loopback already closed");
+    return this.#handle;
+  }
+
+  /** Non-blocking read of one 20 ms 48 kHz stereo s16le frame (3,840 B), or null if not yet buffered. */
+  readAudioFrame(): Buffer | null {
+    return this.#addon.readAudioFrame!(this.#requireHandle());
+  }
+
+  /** Stop the WASAPI capture thread and release COM resources. Idempotent. */
+  close(): boolean {
+    if (!this.#handle) return true;
+    const handle = this.#handle;
+    this.#handle = null;
+    return this.#addon.closeAudioLoopback!(handle);
+  }
 }

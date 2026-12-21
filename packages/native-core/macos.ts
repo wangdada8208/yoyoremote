@@ -28,6 +28,8 @@ export interface NativeMacOsDisplay {
   bounds: { x: number; y: number; width: number; height: number };
 }
 
+export type MacOsScreenRecordingPermission = "granted" | "denied" | "unavailable";
+
 export interface NativeMacOsCapabilities {
   platform: string;
   version: string;
@@ -36,10 +38,21 @@ export interface NativeMacOsCapabilities {
   mainDisplayId: number;
   /** TCC Screen Recording granted? (CGPreflightScreenCaptureAccess) */
   screenCaptureGranted: boolean;
+  /** Screen Recording permission status surfaced from probeCapabilities. */
+  screenRecordingPermission?: MacOsScreenRecordingPermission;
+  /** True on macOS 13+ when ScreenCaptureKit SCStream is available at runtime. */
+  screenCaptureKitAvailable?: boolean;
   /** TCC Accessibility granted? (AXIsProcessTrusted) */
   accessibilityTrusted: boolean;
   audioDefaultOutputDeviceId: number;
   audioDefaultOutputDeviceName: string;
+}
+
+export interface NativeMacOsAudioHandle {
+  sampleRate: number;
+  channels: number;
+  frameSamples: number;
+  frameBytes: number;
 }
 
 export interface NativeMacOsFrame {
@@ -117,6 +130,9 @@ interface MacOsAddon {
   injectPen?(pen: NativeMacOsPenPayload): boolean;
   setPrivacyCurtain(enabled: boolean): boolean;
   setHostMute(muted: boolean): NativeMacOsMuteResult;
+  openAudioCapture?(): NativeMacOsAudioHandle;
+  readAudioFrame?(handle: unknown): Buffer | null;
+  closeAudioCapture?(handle: unknown): boolean;
   setDisplayMode(displayId: number, width: number, height: number, refreshHz?: number): NativeMacOsDisplayModeResult;
   restoreDisplayModes(): { restored: number };
 }
@@ -195,7 +211,12 @@ export function buildMacOsAddon(): string {
  */
 export function probeMacOsCapabilities(): NativeMacOsCapabilities {
   if (isMacOsAddonAvailable()) {
-    return loadMacOsAddon().probeCapabilities();
+    const caps = loadMacOsAddon().probeCapabilities();
+    return {
+      ...caps,
+      screenRecordingPermission:
+        caps.screenRecordingPermission ?? (caps.screenCaptureGranted ? "granted" : "denied"),
+    };
   }
   return {
     platform: process.platform,
@@ -204,10 +225,34 @@ export function probeMacOsCapabilities(): NativeMacOsCapabilities {
     displays: [],
     mainDisplayId: 0,
     screenCaptureGranted: false,
+    screenRecordingPermission: "unavailable",
+    screenCaptureKitAvailable: false,
     accessibilityTrusted: false,
     audioDefaultOutputDeviceId: 0,
     audioDefaultOutputDeviceName: "",
   };
+}
+
+/** Surface Screen Recording permission status from probeCapabilities without throwing. */
+export function getMacOsScreenRecordingPermission(): MacOsScreenRecordingPermission {
+  const caps = probeMacOsCapabilities();
+  if (caps.screenRecordingPermission) return caps.screenRecordingPermission;
+  return caps.screenCaptureGranted ? "granted" : "denied";
+}
+
+/** True on macOS when yoyo_macos.node exports ScreenCaptureKit audio capture. */
+export function isMacOsAudioCaptureAvailable(): boolean {
+  if (!isMacOsAddonAvailable()) return false;
+  try {
+    const addon = loadMacOsAddon();
+    return (
+      typeof addon.openAudioCapture === "function" &&
+      typeof addon.readAudioFrame === "function" &&
+      typeof addon.closeAudioCapture === "function"
+    );
+  } catch {
+    return false;
+  }
 }
 
 export class NativeMacOsCapture {
@@ -330,4 +375,53 @@ export function setMacOsDisplayMode(
 
 export function restoreMacOsDisplayModes(): { restored: number } {
   return loadMacOsAddon().restoreDisplayModes();
+}
+
+/**
+ * Native macOS 13+ ScreenCaptureKit system audio capture (48 kHz stereo
+ * s16le, 960 samples/channel = 3,840 bytes per 20 ms frame).
+ */
+export class NativeMacOsAudioCapture {
+  readonly sampleRate: number;
+  readonly channels: number;
+  readonly frameSamples: number;
+  readonly frameBytes: number;
+  #handle: NativeMacOsAudioHandle | null;
+  #addon: MacOsAddon;
+
+  constructor() {
+    this.#addon = loadMacOsAddon();
+    if (
+      typeof this.#addon.openAudioCapture !== "function" ||
+      typeof this.#addon.readAudioFrame !== "function" ||
+      typeof this.#addon.closeAudioCapture !== "function"
+    ) {
+      throw new Error(
+        "yoyo_macos.node does not export ScreenCaptureKit audio capture (openAudioCapture/readAudioFrame/closeAudioCapture)",
+      );
+    }
+    this.#handle = this.#addon.openAudioCapture();
+    this.sampleRate = this.#handle.sampleRate;
+    this.channels = this.#handle.channels;
+    this.frameSamples = this.#handle.frameSamples;
+    this.frameBytes = this.#handle.frameBytes;
+  }
+
+  #requireHandle(): NativeMacOsAudioHandle {
+    if (!this.#handle) throw new Error("NativeMacOsAudioCapture: audio capture already closed");
+    return this.#handle;
+  }
+
+  /** Non-blocking read of one 20 ms 48 kHz stereo s16le frame (3,840 B), or null if not yet buffered. */
+  readAudioFrame(): Buffer | null {
+    return this.#addon.readAudioFrame!(this.#requireHandle());
+  }
+
+  /** Stop the SCStream and release resources. Idempotent. */
+  close(): boolean {
+    if (!this.#handle) return true;
+    const handle = this.#handle;
+    this.#handle = null;
+    return this.#addon.closeAudioCapture!(handle);
+  }
 }

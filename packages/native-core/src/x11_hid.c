@@ -18,7 +18,7 @@
  *   XShmCreateImage(dpy, visual, depth, format=ZPixmap, data, seginfo, w, h)
  *   XShmAttach(dpy, seginfo)        -- seginfo->shmseg in/out (lib allocates XID)
  *   XShmGetImage(dpy, drawable, image, x, y, plane_mask)
- *   XTestFakeMotionEvent(dpy, screen, x, y, root, delay)
+ *   XTestFakeMotionEvent(dpy, screen, x, y, delay)
  *   XTestFakeButtonEvent(dpy, button, is_press, delay)
  *   XTestFakeKeyEvent(dpy, keycode, is_press, delay)
  *   XQueryPointer(dpy, w, &root, &child, &rx, &ry, &wx, &wy, &mask)
@@ -162,7 +162,7 @@ typedef struct {
     int (*XShmDetach)(Display *, XShmSegmentInfoABI *);
     int (*XShmGetImage)(Display *, XWindow, XImageABI *, int, int, unsigned long);
 
-    int (*XTestFakeMotionEvent)(Display *, int, int, int, unsigned long, unsigned long);
+    int (*XTestFakeMotionEvent)(Display *, int, int, int, unsigned long);
     int (*XTestFakeRelativeMotionEvent)(Display *, int, int, unsigned long);
     int (*XTestFakeButtonEvent)(Display *, unsigned int, int, unsigned long);
     int (*XTestFakeKeyEvent)(Display *, unsigned int, int, unsigned long);
@@ -792,8 +792,7 @@ static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
     if (!get_int32(env, argv[1], &x) || !get_int32(env, argv[2], &y)) {
         return throw_err(env, "injectMouseMove: x/y must be integers");
     }
-    int st = ctx->lib.XTestFakeMotionEvent(ctx->display, -1, (int)x, (int)y,
-                                           ctx->root, 0);
+    int st = ctx->lib.XTestFakeMotionEvent(ctx->display, -1, (int)x, (int)y, 0UL);
     if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
     return js_bool(env, st != 0);
 }
@@ -1409,40 +1408,60 @@ static napi_value fn_get_cursor_shape(napi_env env, napi_callback_info info) {
         return js_null(env);
     }
 
+    /* Standard <X11/extensions/Xfixes.h> XFixesCursorImage ABI (64-bit & 32-bit). */
+    typedef struct {
+        short x;
+        short y;
+        unsigned short width;
+        unsigned short height;
+        unsigned short xhot;
+        unsigned short yhot;
+        unsigned long cursor_serial;
+        unsigned long *pixels;
+        unsigned long atom;
+        const char *name;
+    } XFixesCursorImageABI;
+
     x_errors_reset();
     void *img = ctx->xfixes_get_cursor_image(ctx->display);
     if (!img || g_x_error_count > 0) {
-        if (img) free(img);
+        if (img) {
+            if (ctx->lib.XFree) ctx->lib.XFree(img);
+            else free(img);
+        }
         return js_null(env);
     }
-    uint32_t serial = 0, wh = 0, hot = 0;
-    memcpy(&serial, (const char *)img + 0, sizeof(serial));
-    memcpy(&wh, (const char *)img + 4, sizeof(wh));
-    memcpy(&hot, (const char *)img + 8, sizeof(hot));
-    uint32_t cw = wh & 0xFFFFu, ch = (wh >> 16) & 0xFFFFu;
-    uint32_t xhot = hot & 0xFFFFu, yhot = (hot >> 16) & 0xFFFFu;
-    if (cw == 0 || ch == 0 || cw > 2048 || ch > 2048 ||
+    const XFixesCursorImageABI *cimg = (const XFixesCursorImageABI *)img;
+    uint32_t serial = (uint32_t)cimg->cursor_serial;
+    uint32_t cw = (uint32_t)cimg->width;
+    uint32_t ch = (uint32_t)cimg->height;
+    uint32_t xhot = (uint32_t)cimg->xhot;
+    uint32_t yhot = (uint32_t)cimg->yhot;
+    if (cimg->pixels == NULL || cw == 0 || ch == 0 || cw > 2048 || ch > 2048 ||
         (uint64_t)cw * (uint64_t)ch > (64u << 20) ||
         xhot > cw || yhot > ch) {
-        free(img);
+        if (ctx->lib.XFree) ctx->lib.XFree(img);
+        else free(img);
         return js_null(env);
     }
     size_t npix = (size_t)cw * (size_t)ch;
     size_t out_len = npix * 4u;
     unsigned char *rgba = (unsigned char *)malloc(out_len ? out_len : 1);
     if (!rgba) {
-        free(img);
+        if (ctx->lib.XFree) ctx->lib.XFree(img);
+        else free(img);
         return js_null(env);
     }
-    const unsigned char *px = (const unsigned char *)img + 48;
-    /* XFixes pixels are CARD32 ARGB (LE memory: B,G,R,A) -> RGBA8888. */
+    /* XFixes pixels are unsigned long entries with ARGB in the low 32 bits. */
     for (size_t i = 0; i < npix; i++) {
-        rgba[i * 4 + 0] = px[i * 4 + 2];
-        rgba[i * 4 + 1] = px[i * 4 + 1];
-        rgba[i * 4 + 2] = px[i * 4 + 0];
-        rgba[i * 4 + 3] = px[i * 4 + 3];
+        uint32_t argb = (uint32_t)cimg->pixels[i];
+        rgba[i * 4 + 0] = (unsigned char)((argb >> 16) & 0xFFu);
+        rgba[i * 4 + 1] = (unsigned char)((argb >> 8) & 0xFFu);
+        rgba[i * 4 + 2] = (unsigned char)(argb & 0xFFu);
+        rgba[i * 4 + 3] = (unsigned char)((argb >> 24) & 0xFFu);
     }
-    free(img);
+    if (ctx->lib.XFree) ctx->lib.XFree(img);
+    else free(img);
 
     void *buf_data = NULL;
     napi_value buf;

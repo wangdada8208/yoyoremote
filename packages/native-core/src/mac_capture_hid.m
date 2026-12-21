@@ -526,6 +526,8 @@ static bool post_event(CGEventRef ev) {
     return true;
 }
 
+static uint32_t g_mac_pressed_buttons = 0; /* bit 0=left, bit 1=right, bit 2=center */
+
 static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
     size_t argc = 5;
     napi_value argv[5] = {NULL, NULL, NULL, NULL, NULL};
@@ -551,7 +553,19 @@ static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
     } else {
         target = CGPointMake(x, y);
     }
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, target, kCGMouseButtonLeft);
+    CGEventType move_type = kCGEventMouseMoved;
+    CGMouseButton move_button = kCGMouseButtonLeft;
+    if (g_mac_pressed_buttons & (1u << 0)) {
+        move_type = kCGEventLeftMouseDragged;
+        move_button = kCGMouseButtonLeft;
+    } else if (g_mac_pressed_buttons & (1u << 1)) {
+        move_type = kCGEventRightMouseDragged;
+        move_button = kCGMouseButtonRight;
+    } else if (g_mac_pressed_buttons & (1u << 2)) {
+        move_type = kCGEventOtherMouseDragged;
+        move_button = kCGMouseButtonCenter;
+    }
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, move_type, target, move_button);
     if (ev && relative) {
         CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, (int64_t)llround(dx));
         CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, (int64_t)llround(dy));
@@ -571,20 +585,26 @@ static napi_value fn_inject_mouse_button(napi_env env, napi_callback_info info) 
     get_bool(env, argv[1], &down);
     CGMouseButton button;
     CGEventType type;
+    uint32_t mask_bit = 1u << 0;
     switch ((int32_t)bv) {
         case 1:
             button = kCGMouseButtonRight;
             type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+            mask_bit = 1u << 1;
             break;
         case 2:
             button = kCGMouseButtonCenter;
             type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+            mask_bit = 1u << 2;
             break;
         default:
             button = kCGMouseButtonLeft;
             type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+            mask_bit = 1u << 0;
             break;
     }
+    if (down) g_mac_pressed_buttons |= mask_bit;
+    else g_mac_pressed_buttons &= ~mask_bit;
     CGEventRef ev = CGEventCreateMouseEvent(NULL, type, current_mouse_location(), button);
     return js_bool(env, post_event(ev));
 }

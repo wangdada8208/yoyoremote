@@ -66,16 +66,32 @@ function compileAddon(): void {
 
 async function waitForXvfb(display: string, timeoutMs = 10000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
+  let xdpyinfoMissing = false;
   while (Date.now() < deadline) {
-    const probe = spawn("xdpyinfo", [], {
-      env: { ...process.env, DISPLAY: display },
-      stdio: "ignore",
-    });
-    const ok = await new Promise<boolean>((resolve) => {
-      probe.on("exit", (code) => resolve(code === 0));
-      probe.on("error", () => resolve(false));
-    });
-    if (ok) return;
+    if (!xdpyinfoMissing) {
+      const probe = spawn("xdpyinfo", [], {
+        env: { ...process.env, DISPLAY: display },
+        stdio: "ignore",
+      });
+      const res = await new Promise<"ok" | "retry" | "missing">((resolve) => {
+        probe.on("exit", (code) => resolve(code === 0 ? "ok" : "retry"));
+        probe.on("error", (err: NodeJS.ErrnoException) =>
+          resolve(err.code === "ENOENT" ? "missing" : "retry"),
+        );
+      });
+      if (res === "ok") return;
+      if (res === "missing") xdpyinfoMissing = true;
+    }
+    if (xdpyinfoMissing) {
+      try {
+        const addon = loadX11HidAddon();
+        const handle = addon.openDisplay(display);
+        addon.closeDisplay(handle);
+        return;
+      } catch {
+        // Server not ready yet
+      }
+    }
     await new Promise((r) => setTimeout(r, 150));
   }
   throw new Error(`Xvfb ${display} did not become ready`);
@@ -193,13 +209,37 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
     };
     try {
       assert.equal(cap.width, WIDTH);
+      const tMove0 = performance.now();
       assert.equal(input.move(420, 310), true);
 
       const p = await waitForPointer(420, 310);
+      const moveLatencyMs = performance.now() - tMove0;
       assert.equal(p.x, 420, `pointer x=${p.x}`);
       assert.equal(p.y, 310, `pointer y=${p.y}`);
       assert.equal(p.rootX, 420);
       assert.equal(p.rootY, 310);
+      // Regression: XTestFakeMotionEvent previously passed ctx->root (XID) as
+      // the 5th argument delay ms, stalling every mouse move by hundreds of ms.
+      assert.ok(
+        moveLatencyMs < 250,
+        `XTestFakeMotionEvent latency ${moveLatencyMs.toFixed(1)}ms must be immediate (<250ms)`,
+      );
+
+      // Move again and verify immediate second move latency as well.
+      const tMove1 = performance.now();
+      assert.equal(input.move(120, 140), true);
+      const p2 = await waitForPointer(120, 140);
+      const moveLatency2Ms = performance.now() - tMove1;
+      assert.equal(p2.x, 120);
+      assert.equal(p2.y, 140);
+      assert.ok(
+        moveLatency2Ms < 250,
+        `second XTestFakeMotionEvent latency ${moveLatency2Ms.toFixed(1)}ms must be immediate (<250ms)`,
+      );
+
+      // Restore to (420, 310) before button test.
+      assert.equal(input.move(420, 310), true);
+      await waitForPointer(420, 310);
 
       // Real button press must set Button1Mask (1<<8 = 256) in query mask.
       assert.equal(input.button(1, true), true);
@@ -215,6 +255,56 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
       // Keycode inject must succeed against the live server (no crash).
       assert.equal(input.keycode(38, true), true); // 'a' keycode on pc105
       assert.equal(input.keycode(38, false), true);
+    } finally {
+      input.close();
+      cap.close();
+    }
+  });
+
+  it("reads valid 64-bit XFixes cursor serial (stable across moves) and RGBA pixels", async () => {
+    const cap = new NativeX11Capture(DISPLAY);
+    const input = new NativeX11Input(DISPLAY);
+    const libXfixesExists = [
+      "/usr/lib/x86_64-linux-gnu/libXfixes.so.3",
+      "/usr/lib/aarch64-linux-gnu/libXfixes.so.3",
+      "/usr/lib/libXfixes.so.3",
+      "/lib/x86_64-linux-gnu/libXfixes.so.3",
+      "/usr/lib64/libXfixes.so.3",
+    ].some((p) => existsSync(p));
+    try {
+      assert.equal(input.move(100, 100), true);
+      await new Promise((r) => setTimeout(r, 30));
+      const shape1 = cap.getCursorShape();
+      if (shape1 === null) {
+        assert.equal(libXfixesExists, false, "libXfixes present but getCursorShape returned null");
+        return;
+      }
+      assert.ok(shape1.serial > 0, `cursor serial=${shape1.serial} must be > 0`);
+      assert.ok(shape1.width > 0 && shape1.height > 0, `${shape1.width}x${shape1.height}`);
+      assert.ok(shape1.xhot >= 0 && shape1.xhot <= shape1.width, `xhot=${shape1.xhot}`);
+      assert.ok(shape1.yhot >= 0 && shape1.yhot <= shape1.height, `yhot=${shape1.yhot}`);
+      assert.equal(shape1.rgba.length, shape1.width * shape1.height * 4);
+
+      // Moving the cursor must NOT change cursor_serial (regression: old code
+      // read offset +0 which is x/y coordinates, busting the cursor cache).
+      assert.equal(input.move(480, 260), true);
+      await new Promise((r) => setTimeout(r, 30));
+      const shape2 = cap.getCursorShape();
+      assert.ok(shape2 !== null, "second getCursorShape returned null");
+      assert.equal(
+        shape2.serial,
+        shape1.serial,
+        `cursor serial changed on pointer move (${shape1.serial} -> ${shape2.serial})`,
+      );
+      assert.equal(shape2.rgba.length, shape2.width * shape2.height * 4);
+
+      // Verify unpacked 64-bit unsigned long ARGB pixels produce non-empty RGBA
+      // (at least some visible pixels with non-zero alpha).
+      let visiblePixels = 0;
+      for (let i = 3; i < shape2.rgba.length; i += 4) {
+        if (shape2.rgba[i] > 0) visiblePixels++;
+      }
+      assert.ok(visiblePixels > 0, `expected visible cursor pixels, got ${visiblePixels}`);
     } finally {
       input.close();
       cap.close();

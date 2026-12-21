@@ -47,6 +47,15 @@
 #ifndef MOUSEEVENTF_MOVE_NOCOALESCE
 #define MOUSEEVENTF_MOVE_NOCOALESCE 0x2000
 #endif
+#ifndef MOUSEEVENTF_VIRTUALDESK
+#define MOUSEEVENTF_VIRTUALDESK 0x4000
+#endif
+#ifndef XBUTTON1
+#define XBUTTON1 0x0001
+#endif
+#ifndef XBUTTON2
+#define XBUTTON2 0x0002
+#endif
 #ifndef KEYEVENTF_SCANCODE
 #define KEYEVENTF_SCANCODE 0x0008
 #endif
@@ -135,6 +144,9 @@ typedef struct {
     IDXGIOutputDuplication *duplication;
     IDXGIOutput *dxgi_output;
     IDXGIAdapter1 *dxgi_adapter;
+    unsigned char *dxgi_last_frame;
+    size_t dxgi_last_frame_len;
+    bool dxgi_has_last_frame;
     /* GDI fallback scratch. */
     HDC screen_dc;
     HDC mem_dc;
@@ -150,6 +162,9 @@ static void capture_cleanup(CaptureCtx *ctx) {
     if (ctx->d3d_context) { ctx->d3d_context->lpVtbl->Release(ctx->d3d_context); ctx->d3d_context = NULL; }
     if (ctx->d3d_device) { ctx->d3d_device->lpVtbl->Release(ctx->d3d_device); ctx->d3d_device = NULL; }
     if (ctx->dxgi_adapter) { ctx->dxgi_adapter->lpVtbl->Release(ctx->dxgi_adapter); ctx->dxgi_adapter = NULL; }
+    if (ctx->dxgi_last_frame) { free(ctx->dxgi_last_frame); ctx->dxgi_last_frame = NULL; }
+    ctx->dxgi_last_frame_len = 0;
+    ctx->dxgi_has_last_frame = false;
     if (ctx->dib) { DeleteObject(ctx->dib); ctx->dib = NULL; }
     if (ctx->mem_dc) { DeleteDC(ctx->mem_dc); ctx->mem_dc = NULL; }
     if (ctx->screen_dc) { ReleaseDC(NULL, ctx->screen_dc); ctx->screen_dc = NULL; }
@@ -305,9 +320,8 @@ static int wasapi_endpoint_count(void) {
     return count;
 }
 
+/* Caller is responsible for COM initialization/uninitialization. */
 static IMMDevice *default_render_device(void) {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    (void)hr; /* S_FALSE (already init) is fine too */
     IMMDeviceEnumerator *en = NULL;
     if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
                                 &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
@@ -545,17 +559,23 @@ static bool dxgi_prepare(CaptureCtx *ctx) {
     return true;
 }
 
-static bool dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out) {
-    if (!ctx->duplication) return false;
+typedef enum {
+    DXGI_GRAB_OK = 0,
+    DXGI_GRAB_TIMEOUT = 1,
+    DXGI_GRAB_FAILED = 2
+} DxgiGrabStatus;
+
+static DxgiGrabStatus dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out, size_t rgba_len) {
+    if (!ctx->duplication) return DXGI_GRAB_FAILED;
     DXGI_OUTDUPL_FRAME_INFO fi;
     IDXGIResource *res = NULL;
     /* Short timeout: never block the Node thread for long. */
     HRESULT hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 16, &fi, &res);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        /* No new frame yet: fall through to staging copy of last frame if
-         * we have one via a fresh acquire with a slightly longer wait. */
+        /* No new frame yet: try once more with a slightly longer wait before
+         * returning DXGI_GRAB_TIMEOUT so static desktops keep DXGI active. */
         hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 100, &fi, &res);
-        if (FAILED(hr)) return false;
+        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return DXGI_GRAB_TIMEOUT;
     }
     if (FAILED(hr) || !res) {
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_ACCESS_DENIED) {
@@ -564,13 +584,13 @@ static bool dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out) {
             if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
             ctx->using_dxgi = false;
         }
-        return false;
+        return DXGI_GRAB_FAILED;
     }
     ID3D11Texture2D *tex = NULL;
     if (FAILED(res->lpVtbl->QueryInterface(res, &IID_ID3D11Texture2D, (void **)&tex))) {
         res->lpVtbl->Release(res);
         ctx->duplication->lpVtbl->ReleaseFrame(ctx->duplication);
-        return false;
+        return DXGI_GRAB_FAILED;
     }
     D3D11_TEXTURE2D_DESC td; memset(&td, 0, sizeof(td));
     tex->lpVtbl->GetDesc(tex, &td);
@@ -604,7 +624,20 @@ static bool dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out) {
     tex->lpVtbl->Release(tex);
     res->lpVtbl->Release(res);
     ctx->duplication->lpVtbl->ReleaseFrame(ctx->duplication);
-    return ok;
+    if (ok && rgba_len > 0) {
+        if (!ctx->dxgi_last_frame || ctx->dxgi_last_frame_len != rgba_len) {
+            unsigned char *buf = (unsigned char *)realloc(ctx->dxgi_last_frame, rgba_len);
+            if (buf) {
+                ctx->dxgi_last_frame = buf;
+                ctx->dxgi_last_frame_len = rgba_len;
+            }
+        }
+        if (ctx->dxgi_last_frame && ctx->dxgi_last_frame_len == rgba_len) {
+            memcpy(ctx->dxgi_last_frame, rgba_out, rgba_len);
+            ctx->dxgi_has_last_frame = true;
+        }
+    }
+    return ok ? DXGI_GRAB_OK : DXGI_GRAB_FAILED;
 }
 
 /* ------------------------------------------------------------------ */
@@ -703,9 +736,22 @@ static napi_value fn_grab_frame_rgba(napi_env env, napi_callback_info info) {
     bool got = false;
     bool via_dxgi = false;
     if (ctx->using_dxgi && ctx->duplication) {
-        got = dxgi_grab(ctx, rgba);
-        via_dxgi = got;
-        if (!got) ctx->using_dxgi = false; /* seamless GDI fallback below */
+        DxgiGrabStatus dst = dxgi_grab(ctx, rgba, out_len);
+        if (dst == DXGI_GRAB_OK) {
+            got = true;
+            via_dxgi = true;
+        } else if (dst == DXGI_GRAB_TIMEOUT) {
+            /* Static desktop: keep ctx->using_dxgi true and reuse the cached
+             * DXGI frame when available, or run a single GDI grab below. */
+            if (ctx->dxgi_has_last_frame && ctx->dxgi_last_frame &&
+                ctx->dxgi_last_frame_len == out_len) {
+                memcpy(rgba, ctx->dxgi_last_frame, out_len);
+                got = true;
+                via_dxgi = true;
+            }
+        } else {
+            ctx->using_dxgi = false; /* seamless GDI fallback below */
+        }
     }
     if (!got) {
         got = gdi_grab(ctx, rgba);
@@ -754,9 +800,9 @@ static bool send_one(INPUT *in) {
 }
 
 static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3] = {NULL, NULL, NULL};
-    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 3) {
+    size_t argc = 4;
+    napi_value argv[4] = {NULL, NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
         return throw_err(env, "injectMouseMove: (x, y, absolute) required");
     }
     /* Optional leading handle from the X11-style signature is tolerated:
@@ -765,23 +811,21 @@ static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
     napi_valuetype t0;
     if (argc >= 3 && napi_typeof(env, argv[0], &t0) == napi_ok &&
         (t0 == napi_object || t0 == napi_external)) base = 1;
+    if (argc < (size_t)base + 2) {
+        return throw_err(env, "injectMouseMove: (x, y, absolute) required");
+    }
     int32_t x = 0, y = 0;
-    if (base == 1) {
-        if (!get_int32(env, argv[1], &x) || !get_int32(env, argv[2], &y))
-            return throw_err(env, "injectMouseMove: x/y must be integers");
-    } else {
-        if (!get_int32(env, argv[0], &x) || !get_int32(env, argv[1], &y))
-            return throw_err(env, "injectMouseMove: x/y must be integers");
+    if (!get_int32(env, argv[base], &x) || !get_int32(env, argv[base + 1], &y)) {
+        return throw_err(env, "injectMouseMove: x/y must be integers");
     }
     bool absolute = false;
     size_t ai = (size_t)base + 2;
     if (argc > ai && argv[ai]) get_bool(env, argv[ai], &absolute);
-    if (base == 0 && argc >= 3) get_bool(env, argv[2], &absolute);
 
     INPUT in; memset(&in, 0, sizeof(in));
     in.type = INPUT_MOUSE;
     if (absolute) {
-        /* Map pixel coords to the 0..65535 absolute space. */
+        /* Map pixel coords to the 0..65535 absolute virtual-desktop space. */
         int sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         int sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -792,7 +836,7 @@ static napi_value fn_inject_mouse_move(napi_env env, napi_callback_info info) {
         if (nx < 0) nx = 0; if (nx > 65535) nx = 65535;
         if (ny < 0) ny = 0; if (ny > 65535) ny = 65535;
         in.mi.dx = (LONG)nx; in.mi.dy = (LONG)ny;
-        in.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE_NOCOALESCE;
+        in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE_NOCOALESCE;
     } else {
         in.mi.dx = x; in.mi.dy = y;
         in.mi.dwFlags = MOUSEEVENTF_MOVE;
@@ -835,13 +879,16 @@ static napi_value fn_inject_mouse_button(napi_env env, napi_callback_info info) 
         /* 1=left 2=middle 3=right 4=x1 5=x2 */
         const char *names[] = {"left", "left", "middle", "right", "x1", "x2"};
         if (code < 1 || code > 5) code = 1;
-        flag = mouse_flag_for(names[code], down);
+        strncpy(btn, names[code], sizeof(btn) - 1);
+        btn[sizeof(btn) - 1] = '\0';
+        flag = mouse_flag_for(btn, down);
     }
     if (!flag) return js_bool(env, false);
     INPUT in; memset(&in, 0, sizeof(in));
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = flag;
-    if (strcmp(btn, "x1") == 0 || strcmp(btn, "x2") == 0) in.mi.mouseData = (btn[1] == '2') ? 2 : 1;
+    if (strcmp(btn, "x1") == 0) in.mi.mouseData = XBUTTON1;
+    else if (strcmp(btn, "x2") == 0) in.mi.mouseData = XBUTTON2;
     return js_bool(env, send_one(&in));
 }
 
@@ -929,6 +976,8 @@ static HANDLE g_pen_device = NULL;
 static HANDLE g_touch_device = NULL;
 static bool g_pen_device_tried = false;
 static bool g_touch_device_tried = false;
+static bool g_pen_in_contact = false;
+static void destroy_privacy_curtain(void);
 
 static bool resolve_synth_pointer_apis(void) {
     if (g_synth_apis_resolved) {
@@ -973,11 +1022,13 @@ static void destroy_pointer_devices(void) {
     g_touch_device = NULL;
     g_pen_device_tried = false;
     g_touch_device_tried = false;
+    g_pen_in_contact = false;
 }
 
 static void pointer_env_cleanup(void *arg) {
     (void)arg;
     destroy_pointer_devices();
+    destroy_privacy_curtain();
 }
 
 static bool win_get_prop_double(napi_env env, napi_value obj, const char *key, double *out) {
@@ -1042,13 +1093,27 @@ static napi_value fn_inject_pen(napi_env env, napi_callback_info info) {
     pti.penInfo.pointerInfo.ptPixelLocation.x = (LONG)x;
     pti.penInfo.pointerInfo.ptPixelLocation.y = (LONG)y;
 
+    bool is_up = (strcmp(phase, "up") == 0 || !inRange);
+    bool is_contact = (!is_up && (tip || strcmp(phase, "contact") == 0 || strcmp(phase, "down") == 0));
+
     POINTER_FLAGS pflags = POINTER_FLAG_NONE;
-    if (strcmp(phase, "up") == 0 || !inRange) {
+    if (is_up) {
         pflags = POINTER_FLAG_UP;
-    } else if (tip || strcmp(phase, "contact") == 0) {
-        pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        g_pen_in_contact = false;
+    } else if (is_contact) {
+        if (!g_pen_in_contact) {
+            pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN;
+            g_pen_in_contact = true;
+        } else {
+            pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
+        }
     } else {
-        pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+        if (g_pen_in_contact) {
+            pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_UP;
+            g_pen_in_contact = false;
+        } else {
+            pflags = POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+        }
     }
     pti.penInfo.pointerInfo.pointerFlags = pflags;
 
@@ -1138,8 +1203,17 @@ static napi_value fn_close_pointer_devices(napi_env env, napi_callback_info info
 /* Privacy curtain: topmost layered black overlay excluded from capture */
 /* ------------------------------------------------------------------ */
 
+#define WM_YOYO_CURTAIN_CLOSE (WM_APP + 1)
+
 static HWND g_curtain = NULL;
 static HWND g_curtain_prev_fg = NULL;
+static HANDLE g_curtain_thread = NULL;
+static DWORD g_curtain_thread_id = 0;
+
+typedef struct {
+    HANDLE ready_event;
+    bool ok;
+} CurtainThreadStart;
 
 static LRESULT CALLBACK curtain_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_ERASEBKGND) {
@@ -1149,6 +1223,15 @@ static LRESULT CALLBACK curtain_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         FillRect(dc, &rc, br);
         DeleteObject(br);
         return 1;
+    }
+    if (msg == WM_YOYO_CURTAIN_CLOSE) {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (msg == WM_DESTROY) {
+        g_curtain = NULL;
+        PostQuitMessage(0);
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1164,26 +1247,13 @@ static bool ensure_curtain_class(void) {
     return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
 }
 
-static napi_value fn_set_privacy_curtain(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1] = {NULL};
-    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
-        return throw_err(env, "setPrivacyCurtain: (enabled) required");
+static DWORD WINAPI curtain_thread_proc(LPVOID param) {
+    CurtainThreadStart *start = (CurtainThreadStart *)param;
+    if (!ensure_curtain_class()) {
+        start->ok = false;
+        SetEvent(start->ready_event);
+        return 1;
     }
-    bool enabled = false;
-    get_bool(env, argv[0], &enabled);
-
-    if (!enabled) {
-        if (g_curtain) { DestroyWindow(g_curtain); g_curtain = NULL; }
-        return js_bool(env, true);
-    }
-    if (g_curtain) {
-        ShowWindow(g_curtain, SW_SHOW);
-        SetWindowPos(g_curtain, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-        return js_bool(env, true);
-    }
-    if (!ensure_curtain_class()) return js_bool(env, false);
     int sx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int sy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int sw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -1197,13 +1267,85 @@ static napi_value fn_set_privacy_curtain(napi_env env, napi_callback_info info) 
         WS_POPUP | WS_VISIBLE,
         sx, sy, sw, sh,
         NULL, NULL, GetModuleHandleW(NULL), NULL);
-    if (!hwnd) return js_bool(env, false);
+    if (!hwnd) {
+        start->ok = false;
+        SetEvent(start->ready_event);
+        return 1;
+    }
     g_curtain = hwnd;
     SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
     SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     ShowWindow(hwnd, SW_SHOW);
     SetWindowPos(hwnd, HWND_TOPMOST, sx, sy, sw, sh, SWP_SHOWWINDOW);
     UpdateWindow(hwnd);
+    start->ok = true;
+    SetEvent(start->ready_event);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    g_curtain = NULL;
+    return 0;
+}
+
+static void destroy_privacy_curtain(void) {
+    if (g_curtain) {
+        PostMessageW(g_curtain, WM_YOYO_CURTAIN_CLOSE, 0, 0);
+    } else if (g_curtain_thread_id != 0) {
+        PostThreadMessageW(g_curtain_thread_id, WM_QUIT, 0, 0);
+    }
+    if (g_curtain_thread) {
+        WaitForSingleObject(g_curtain_thread, 5000);
+        CloseHandle(g_curtain_thread);
+        g_curtain_thread = NULL;
+    }
+    g_curtain_thread_id = 0;
+    g_curtain = NULL;
+}
+
+static napi_value fn_set_privacy_curtain(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "setPrivacyCurtain: (enabled) required");
+    }
+    bool enabled = false;
+    get_bool(env, argv[0], &enabled);
+
+    if (!enabled) {
+        destroy_privacy_curtain();
+        return js_bool(env, true);
+    }
+    if (g_curtain && g_curtain_thread) {
+        ShowWindowAsync(g_curtain, SW_SHOW);
+        SetWindowPos(g_curtain, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+        return js_bool(env, true);
+    }
+    if (g_curtain_thread) {
+        destroy_privacy_curtain();
+    }
+    CurtainThreadStart start;
+    start.ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    start.ok = false;
+    if (!start.ready_event) return js_bool(env, false);
+    HANDLE th = CreateThread(NULL, 0, curtain_thread_proc, &start, 0, &g_curtain_thread_id);
+    if (!th) {
+        CloseHandle(start.ready_event);
+        g_curtain_thread_id = 0;
+        return js_bool(env, false);
+    }
+    WaitForSingleObject(start.ready_event, INFINITE);
+    CloseHandle(start.ready_event);
+    if (!start.ok) {
+        WaitForSingleObject(th, 5000);
+        CloseHandle(th);
+        g_curtain_thread_id = 0;
+        return js_bool(env, false);
+    }
+    g_curtain_thread = th;
     return js_bool(env, true);
 }
 

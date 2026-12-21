@@ -110,6 +110,17 @@ describe("win_capture_hid.c capture paths", () => {
     assert.ok(cSource.includes("napi_create_buffer_copy"));
     assert.ok(cSource.includes("bytesPerLine"));
   });
+
+  it("dxgi_grab returns tri-state status so DXGI_ERROR_WAIT_TIMEOUT retains DXGI and caches frames", () => {
+    assert.match(cSource, /DXGI_GRAB_OK/);
+    assert.match(cSource, /DXGI_GRAB_TIMEOUT/);
+    assert.match(cSource, /DXGI_GRAB_FAILED/);
+    assert.match(cSource, /if\s*\(hr == DXGI_ERROR_WAIT_TIMEOUT\)\s*return DXGI_GRAB_TIMEOUT;/);
+    assert.match(cSource, /else if\s*\(dst == DXGI_GRAB_TIMEOUT\)/);
+    // Cached frame buffer is reused on timeout and freed in capture_cleanup.
+    assert.match(cSource, /dxgi_last_frame/);
+    assert.match(cSource, /if\s*\(ctx->dxgi_last_frame\)\s*\{\s*free\(ctx->dxgi_last_frame\);/);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -133,24 +144,70 @@ describe("win_capture_hid.c input injection", () => {
     assert.ok(cSource.includes("SendSAS_t"));
     assert.match(cSource, /fn_send_sas/);
   });
+
+  it("fn_inject_mouse_move accepts 4 args and sets MOVE | ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE", () => {
+    const moveFn = cSource.slice(
+      cSource.indexOf("fn_inject_mouse_move("),
+      cSource.indexOf("mouse_flag_for("),
+    );
+    assert.match(moveFn, /size_t argc = 4;/);
+    assert.match(moveFn, /napi_value argv\[4\]/);
+    assert.match(
+      moveFn,
+      /MOUSEEVENTF_MOVE\s*\|\s*MOUSEEVENTF_ABSOLUTE\s*\|\s*MOUSEEVENTF_VIRTUALDESK\s*\|\s*MOUSEEVENTF_MOVE_NOCOALESCE/,
+    );
+  });
+
+  it("fn_inject_mouse_button copies numeric x1/x2 names and populates XBUTTON1/XBUTTON2 mouseData", () => {
+    const btnFn = cSource.slice(
+      cSource.indexOf("fn_inject_mouse_button("),
+      cSource.indexOf("fn_inject_mouse_wheel("),
+    );
+    assert.match(btnFn, /strncpy\(btn,\s*names\[code\]/);
+    assert.match(btnFn, /in\.mi\.mouseData\s*=\s*XBUTTON1/);
+    assert.match(btnFn, /in\.mi\.mouseData\s*=\s*XBUTTON2/);
+  });
+
+  it("fn_inject_pen tracks contact state to emit POINTER_FLAG_DOWN on initial tip contact and resets on destroy", () => {
+    const penFn = cSource.slice(
+      cSource.indexOf("fn_inject_pen("),
+      cSource.indexOf("fn_inject_touch("),
+    );
+    const destroyFn = cSource.slice(
+      cSource.indexOf("destroy_pointer_devices("),
+      cSource.indexOf("pointer_env_cleanup("),
+    );
+    assert.match(penFn, /g_pen_in_contact/);
+    assert.match(penFn, /POINTER_FLAG_INRANGE\s*\|\s*POINTER_FLAG_INCONTACT\s*\|\s*POINTER_FLAG_DOWN/);
+    assert.match(destroyFn, /g_pen_in_contact\s*=\s*false;/);
+  });
 });
 
 describe("win_capture_hid.c privacy", () => {
-  it("privacy curtain is a topmost layered window excluded from capture", () => {
+  it("privacy curtain is a topmost layered window excluded from capture on a dedicated message-pump thread", () => {
     for (const token of [
       "CreateWindowExW", "WS_EX_LAYERED", "WS_EX_TOPMOST", "SetLayeredWindowAttributes",
       "SetWindowDisplayAffinity", "WDA_EXCLUDEFROMCAPTURE", "0x00000011",
-      "DestroyWindow",
+      "DestroyWindow", "CreateThread", "GetMessageW", "TranslateMessage",
+      "DispatchMessageW", "PostQuitMessage", "WaitForSingleObject",
     ]) {
       assert.ok(cSource.includes(token), `curtain uses ${token}`);
     }
+    assert.match(cSource, /curtain_thread_proc/);
+    assert.match(cSource, /destroy_privacy_curtain/);
   });
 
-  it("host mute drives WASAPI IAudioEndpointVolume::SetMute (always restorable)", () => {
+  it("host mute drives WASAPI IAudioEndpointVolume::SetMute with balanced COM init/uninit", () => {
     for (const token of ["IAudioEndpointVolume", "SetMute", "GetDefaultAudioEndpoint", "eRender"]) {
       assert.ok(cSource.includes(token), `host mute uses ${token}`);
     }
     assert.match(cSource, /fn_set_host_mute/);
+    // default_render_device must NOT call CoInitializeEx (fn_set_host_mute owns the single init/uninit pair).
+    const defDevFn = cSource.slice(
+      cSource.indexOf("static IMMDevice *default_render_device"),
+      cSource.indexOf("static bool sas_available"),
+    );
+    assert.doesNotMatch(defDevFn, /CoInitializeEx/);
   });
 });
 

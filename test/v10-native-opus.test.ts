@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import {
+  OPUS_APPLICATION_VOIP,
   buildOpusAddon,
   loadOpusAddon,
   isNativeOpusAvailable,
@@ -217,12 +218,8 @@ test("packet-loss concealment + FEC-flag decode still produce valid PCM", () => 
     assert.ok(Number.isFinite(rmsOf(plc)), "PLC RMS is finite");
     assert.ok(rmsOf(plc) > 0.001, `PLC RMS ${rmsOf(plc).toFixed(4)} > 0.001 (concealed, not silence/garbage)`);
 
-    // FEC-flag decode path (decode_fec=1): libopus treats this as "decode
-    // the *previous* frame from in-band FEC redundancy". The encoder here
-    // runs with OPUS_SET_INBAND_FEC=0 (lowest latency), so a fresh decoder
-    // has no FEC frame to recover and correctly returns silence of the
-    // right size — real libopus semantics, exercised without crashing.
-    // The normal decode path on the same packet must be non-silent.
+    // FEC-flag decode path (decode_fec=1): exercise on default encoder packet
+    // without crashing, then verify normal decode on the same packet.
     const fecDecoder = new NativeOpusDecoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS });
     try {
       const fec = fecDecoder.decodeFrame(packet, FRAME_SAMPLES, { decodeFec: true });
@@ -241,6 +238,97 @@ test("packet-loss concealment + FEC-flag decode still produce valid PCM", () => 
   } finally {
     encoder.destroy();
     decoder.destroy();
+  }
+});
+
+test("in-band FEC enabled in encoder recovers lost frames in VOIP mode", () => {
+  const encoder = new NativeOpusEncoder({
+    sampleRate: SAMPLE_RATE,
+    channels: 1,
+    bitrateKbps: 32,
+    application: OPUS_APPLICATION_VOIP,
+  });
+  const decoder = new NativeOpusDecoder({ sampleRate: SAMPLE_RATE, channels: 1 });
+  const monoBytes = FRAME_SAMPLES * 2;
+  const makeMonoSine = (startSample: number) => {
+    const pcm = Buffer.alloc(monoBytes);
+    for (let i = 0; i < FRAME_SAMPLES; i++) {
+      const s = Math.round(Math.sin((2 * Math.PI * FREQ_HZ * (startSample + i)) / SAMPLE_RATE) * 16384);
+      pcm.writeInt16LE(s, i * 2);
+    }
+    return pcm;
+  };
+  try {
+    // Encode a short sequence of speech/tone frames so SILK/hybrid LBRR FEC
+    // populates packet N+1 with redundancy for packet N.
+    const packets: Buffer[] = [];
+    for (let i = 0; i < 6; i++) {
+      packets.push(encoder.encodeFrame(makeMonoSine(i * FRAME_SAMPLES), FRAME_SAMPLES));
+    }
+    // Decode frames 0..3 normally, drop frame 4, recover frame 4 from packet 5 via decodeFec.
+    for (let i = 0; i < 4; i++) {
+      const d = decoder.decodeFrame(packets[i], FRAME_SAMPLES);
+      assert.equal(d.length, monoBytes);
+    }
+    const recovered = decoder.decodeFrame(packets[5], FRAME_SAMPLES, { decodeFec: true });
+    assert.equal(recovered.length, monoBytes);
+    assert.ok(Number.isFinite(rmsOf(recovered)), "FEC recovered RMS is finite");
+    assert.ok(rmsOf(recovered) > 0.01, `FEC recovered audio should be non-silent, RMS=${rmsOf(recovered)}`);
+  } finally {
+    encoder.destroy();
+    decoder.destroy();
+  }
+});
+
+test("encodeFrame rejects undersized PCM buffers and negative/overflowing frameSamples", () => {
+  const encoder = new NativeOpusEncoder({
+    sampleRate: SAMPLE_RATE,
+    channels: CHANNELS,
+    bitrateKbps: BITRATE_KBPS,
+  });
+  try {
+    const fullPcm = makeSineFrame(0);
+    // Undersized buffers for explicit frameSamples=960 (needs 3,840 bytes).
+    assert.throws(
+      () => encoder.encodeFrame(Buffer.alloc(16), FRAME_SAMPLES),
+      /too small|frameSamples/i,
+    );
+    assert.throws(
+      () => encoder.encodeFrame(Buffer.alloc(FRAME_BYTES - 4), FRAME_SAMPLES),
+      /too small|frameSamples/i,
+    );
+    // Empty buffer with omitted frameSamples.
+    assert.throws(() => encoder.encodeFrame(Buffer.alloc(0)), /frameSamples/i);
+    // Negative, zero, NaN, Infinity, and overflowing frameSamples via wrapper.
+    for (const bad of [-1, -960, 0, Number.NaN, Number.POSITIVE_INFINITY, 0x7fffffff, 0x100000000, Number.MAX_SAFE_INTEGER]) {
+      assert.throws(
+        () => encoder.encodeFrame(fullPcm, bad),
+        /frameSamples|too small/i,
+        `expected encodeFrame to reject frameSamples=${String(bad)}`,
+      );
+    }
+    // Raw addon also rejects non-integer, negative, and overflowing frameSamples directly.
+    const rawEnc = addon.createEncoder(SAMPLE_RATE, CHANNELS, BITRATE_KBPS);
+    try {
+      for (const bad of [-1, 0, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 0x7fffffff, 0x100000000]) {
+        assert.throws(
+          () => addon.encodeFrame(rawEnc, fullPcm, bad),
+          /frameSamples|too small/i,
+          `expected raw addon.encodeFrame to reject frameSamples=${String(bad)}`,
+        );
+      }
+      assert.throws(
+        () => addon.encodeFrame(rawEnc, Buffer.alloc(16), FRAME_SAMPLES),
+        /too small/i,
+      );
+    } finally {
+      addon.destroyEncoder(rawEnc);
+    }
+    // Valid frame still encodes cleanly after rejected calls.
+    const ok = encoder.encodeFrame(fullPcm, FRAME_SAMPLES);
+    assert.ok(ok.length > 0 && ok.length < 400);
+  } finally {
+    encoder.destroy();
   }
 });
 

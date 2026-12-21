@@ -1573,6 +1573,7 @@ function initV2SessionTools(roomId) {
   bindV9Features();
   sendV9RoomId();
   startV9WebRtc();
+  negotiateV9WebCodecs(roomId);
   // v10: bind Opus/WebGL2/mobile pieces for this room (auto P2P starts in
   // onSessionStarted via startV10AutoP2p()).
   try { bindV10Features(); } catch {}
@@ -3756,6 +3757,37 @@ function bindV9WebCodecs() {
   } catch (err) {
     console.warn("[v9] WebCodecsPipeline unavailable:", err);
   }
+}
+
+/**
+ * Probe browser WebCodecs decoder support on room join and send
+ * `media.codec.offer` automatically when at least one codec is supported.
+ * Omitted when WebCodecs is unavailable or reports no supported codecs so
+ * the agent keeps its default / tile fallback intact.
+ */
+function negotiateV9WebCodecs(roomId) {
+  const api = window.YoYoWebCodecsV9;
+  if (
+    !roomId ||
+    !api ||
+    typeof api.probeWebCodecsSupport !== "function" ||
+    typeof api.codecOfferFromReport !== "function"
+  ) {
+    return;
+  }
+  Promise.resolve()
+    .then(() => api.probeWebCodecsSupport())
+    .then((report) => {
+      if (!report || state.roomId !== roomId) return;
+      if (state.v9) state.v9.webcodecsReport = report;
+      const offer = api.codecOfferFromReport(report, roomId);
+      if (offer && Array.isArray(offer.codecs) && offer.codecs.length > 0) {
+        send(offer);
+      }
+    })
+    .catch(() => {
+      /* WebCodecs probe is best-effort; agent keeps default/tile fallback */
+    });
 }
 
 /** Codec family ("h264" | "h265" | "av1") for a decoder.js codec frame. */

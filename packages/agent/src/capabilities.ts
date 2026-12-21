@@ -12,21 +12,50 @@ import { accessSync, constants } from "node:fs";
 import { join } from "node:path";
 import { cpus } from "node:os";
 import type { V8HostRuntimeSignals } from "./ability-map.ts";
+import type { EncoderCaps, V8Codec } from "./v8-codec-fec.ts";
 
 export interface ToolProbe {
   available: boolean;
   version?: string;
 }
 
+export type PreferredH264Encoder =
+  | "h264_nvenc"
+  | "h264_videotoolbox"
+  | "h264_amf"
+  | "h264_qsv"
+  | "h264_vaapi"
+  | "libx264"
+  | null;
+
+export interface HostEncoderFlags {
+  // H.264
+  libx264: boolean;
+  h264_nvenc: boolean;
+  h264_vaapi: boolean;
+  h264_videotoolbox: boolean;
+  h264_amf: boolean;
+  h264_qsv: boolean;
+  // H.265 / HEVC
+  libx265: boolean;
+  hevc_nvenc: boolean;
+  hevc_vaapi: boolean;
+  hevc_videotoolbox: boolean;
+  hevc_amf: boolean;
+  hevc_qsv: boolean;
+  // AV1
+  libsvtav1: boolean;
+  av1_nvenc: boolean;
+  av1_vaapi: boolean;
+  av1_amf: boolean;
+  av1_qsv: boolean;
+  /** preferred H.264 encoder when present */
+  preferred: PreferredH264Encoder;
+}
+
 export interface HostCapabilities {
   ffmpeg: ToolProbe;
-  encoders: {
-    libx264: boolean;
-    h264_nvenc: boolean;
-    h264_vaapi: boolean;
-    /** preferred encoder when present */
-    preferred: "h264_nvenc" | "h264_vaapi" | "libx264" | null;
-  };
+  encoders: HostEncoderFlags;
   platform: string;
   arch: string;
   cpuCores: number;
@@ -95,23 +124,226 @@ function probe(cmd: string, args: string[], timeoutMs = 1500): ToolProbe {
   }
 }
 
-function probeEncoders(ffmpeg: boolean): { list: Record<string, boolean>; preferred: string | null } {
-  const found: Record<string, boolean> = { libx264: false, h264_nvenc: false, h264_vaapi: false };
-  if (!ffmpeg) return { list: found, preferred: null };
+const PROBED_ENCODER_NAMES = [
+  "libx264",
+  "h264_nvenc",
+  "h264_vaapi",
+  "h264_videotoolbox",
+  "h264_amf",
+  "h264_qsv",
+  "libx265",
+  "hevc_nvenc",
+  "hevc_vaapi",
+  "hevc_videotoolbox",
+  "hevc_amf",
+  "hevc_qsv",
+  "libsvtav1",
+  "av1_nvenc",
+  "av1_vaapi",
+  "av1_amf",
+  "av1_qsv",
+] as const;
+
+type ProbedEncoderName = (typeof PROBED_ENCODER_NAMES)[number];
+
+/**
+ * Parse `ffmpeg -hide_banner -encoders` stdout into structured H.264, H.265,
+ * and AV1 encoder availability flags. Lightweight text scan only — live GPU
+ * verification is deferred to `v13KickHwSelection` / `media.hw.probe`.
+ */
+export function parseFfmpegEncodersOutput(output: string): HostEncoderFlags {
+  const found: Record<ProbedEncoderName, boolean> = {
+    libx264: false,
+    h264_nvenc: false,
+    h264_vaapi: false,
+    h264_videotoolbox: false,
+    h264_amf: false,
+    h264_qsv: false,
+    libx265: false,
+    hevc_nvenc: false,
+    hevc_vaapi: false,
+    hevc_videotoolbox: false,
+    hevc_amf: false,
+    hevc_qsv: false,
+    libsvtav1: false,
+    av1_nvenc: false,
+    av1_vaapi: false,
+    av1_amf: false,
+    av1_qsv: false,
+  };
+  if (output) {
+    for (const enc of PROBED_ENCODER_NAMES) {
+      found[enc] = new RegExp(`\\b${enc}\\b`).test(output);
+    }
+  }
+  const preferred: PreferredH264Encoder = found.h264_nvenc
+    ? "h264_nvenc"
+    : found.h264_videotoolbox
+      ? "h264_videotoolbox"
+      : found.h264_amf
+        ? "h264_amf"
+        : found.h264_qsv
+          ? "h264_qsv"
+          : found.h264_vaapi
+            ? "h264_vaapi"
+            : found.libx264
+              ? "libx264"
+              : null;
+  return { ...found, preferred };
+}
+
+/** True when any hardware H.264 encoder is present in `encoders`. */
+export function hasHwH264Encoder(encoders: Partial<HostEncoderFlags>): boolean {
+  return Boolean(
+    encoders.h264_nvenc ||
+      encoders.h264_vaapi ||
+      encoders.h264_videotoolbox ||
+      encoders.h264_amf ||
+      encoders.h264_qsv,
+  );
+}
+
+/** True when any hardware video encoder (H.264/H.265/AV1) is present. */
+export function hasAnyHwEncoder(encoders: Partial<HostEncoderFlags>): boolean {
+  return Boolean(
+    hasHwH264Encoder(encoders) ||
+      encoders.hevc_nvenc ||
+      encoders.hevc_vaapi ||
+      encoders.hevc_videotoolbox ||
+      encoders.hevc_amf ||
+      encoders.hevc_qsv ||
+      encoders.av1_nvenc ||
+      encoders.av1_vaapi ||
+      encoders.av1_amf ||
+      encoders.av1_qsv,
+  );
+}
+
+/** True when any probed ffmpeg video encoder (software or hardware) is present. */
+export function hasAnyFfmpegEncoder(encoders: Partial<HostEncoderFlags>): boolean {
+  return Boolean(
+    encoders.libx264 ||
+      encoders.libx265 ||
+      encoders.libsvtav1 ||
+      hasAnyHwEncoder(encoders),
+  );
+}
+
+/**
+ * Build `CodecNegotiator` host `EncoderCaps[]` from probed ffmpeg encoder
+ * availability flags. Always includes the `tile` fallback rung plus detected
+ * H.264, H.265, and AV1 encoders with accurate hardware flags and 8/10-bit
+ * depth support.
+ */
+export function buildHostEncoderCaps(encoders: Partial<HostEncoderFlags>): EncoderCaps[] {
+  const caps: EncoderCaps[] = [
+    { codec: "tile", hardware: false, chroma: ["444"], bitDepths: [8], impl: "tile_diff_simd" },
+  ];
+
+  const h264Hw = encoders.h264_nvenc
+    ? "h264_nvenc"
+    : encoders.h264_videotoolbox
+      ? "h264_videotoolbox"
+      : encoders.h264_amf
+        ? "h264_amf"
+        : encoders.h264_qsv
+          ? "h264_qsv"
+          : encoders.h264_vaapi
+            ? "h264_vaapi"
+            : null;
+  if (h264Hw || encoders.libx264) {
+    caps.push({
+      codec: "h264",
+      hardware: Boolean(h264Hw),
+      chroma: encoders.libx264 || encoders.h264_nvenc ? ["420", "444"] : ["420"],
+      bitDepths: encoders.libx264 ? [8, 10] : [8],
+      impl: h264Hw ?? "libx264",
+    });
+  }
+
+  const h265Hw = encoders.hevc_nvenc
+    ? "hevc_nvenc"
+    : encoders.hevc_videotoolbox
+      ? "hevc_videotoolbox"
+      : encoders.hevc_amf
+        ? "hevc_amf"
+        : encoders.hevc_qsv
+          ? "hevc_qsv"
+          : encoders.hevc_vaapi
+            ? "hevc_vaapi"
+            : null;
+  if (h265Hw || encoders.libx265) {
+    caps.push({
+      codec: "h265",
+      hardware: Boolean(h265Hw),
+      chroma:
+        encoders.libx265 || encoders.hevc_nvenc || encoders.hevc_vaapi || encoders.hevc_qsv || encoders.hevc_amf
+          ? ["420", "444"]
+          : ["420"],
+      bitDepths: [8, 10],
+      hdr: true,
+      impl: h265Hw ?? "libx265",
+    });
+  }
+
+  const av1Hw = encoders.av1_nvenc
+    ? "av1_nvenc"
+    : encoders.av1_amf
+      ? "av1_amf"
+      : encoders.av1_qsv
+        ? "av1_qsv"
+        : encoders.av1_vaapi
+          ? "av1_vaapi"
+          : null;
+  if (av1Hw || encoders.libsvtav1) {
+    caps.push({
+      codec: "av1",
+      hardware: Boolean(av1Hw),
+      chroma: ["420"],
+      bitDepths: [8, 10],
+      hdr: true,
+      impl: av1Hw ?? "libsvtav1",
+    });
+  }
+
+  return caps;
+}
+
+/**
+ * Determine whether a client-advertised WebCodecs codec string or profile
+ * label indicates 10-bit decode support.
+ */
+export function profileSupports10Bit(codec: V8Codec, profile?: string): boolean {
+  if (typeof profile !== "string" || !profile.trim()) return false;
+  const p = profile.trim().toLowerCase();
+  if (/main10|high10|10-?bit|-10\b/.test(p)) return true;
+  if (codec === "av1") {
+    return /^av01\.\d+\.\d+[mh]\.(10|12)\b/.test(p);
+  }
+  if (codec === "h265") {
+    // HEVC profile_idc 2 = Main 10
+    return /^(hvc1|hev1)\.2\./.test(p);
+  }
+  if (codec === "h264") {
+    // H.264 profile_idc 0x6E (110) = High 10
+    return /^avc1\.6e[0-9a-f]{4}\b/.test(p);
+  }
+  return false;
+}
+
+function probeEncoders(ffmpeg: boolean): HostEncoderFlags {
+  if (!ffmpeg) return parseFfmpegEncodersOutput("");
   try {
     // `ffmpeg -encoders` lists all; hardware encoders appear even without a GPU
     // attached at probe time. Treat "listed" as "available"; the real encoder
     // pipeline degrades gracefully if it fails to open.
     const r = spawnSync("ffmpeg", ["-hide_banner", "-encoders"], { stdio: ["ignore", "pipe", "ignore"], timeout: 3000 });
     const out = r.stdout?.toString("utf8") ?? "";
-    for (const enc of ["libx264", "h264_nvenc", "h264_vaapi"] as const) {
-      found[enc] = new RegExp(`\\b${enc}\\b`).test(out);
-    }
+    return parseFfmpegEncodersOutput(out);
   } catch {
     /* encoder probe failed */
+    return parseFfmpegEncodersOutput("");
   }
-  const preferred = found.h264_nvenc ? "h264_nvenc" : found.h264_vaapi ? "h264_vaapi" : found.libx264 ? "libx264" : null;
-  return { list: found, preferred };
 }
 
 function detectWayland(): boolean {
@@ -152,16 +384,16 @@ export function detectCapabilities(): HostCapabilities {
   const wayland = detectWayland();
   const displayServer = process.platform === "linux" ? Boolean(process.env.DISPLAY || wayland) : process.platform !== "windows";
 
-  const h264 = enc.list.libx264 || enc.list.h264_nvenc || enc.list.h264_vaapi;
+  const h264 = enc.libx264 || hasHwH264Encoder(enc);
   const clipboard = wlCopy.available || xclip.available;
   const audio = parec.available || pactl.available;
 
   const abilities: Record<string, boolean> = {
     // --- core streaming ---
     h264_stream: h264,
-    h264_hw_nvenc: enc.list.h264_nvenc,
-    h264_hw_vaapi: enc.list.h264_vaapi,
-    h264_software: enc.list.libx264,
+    h264_hw_nvenc: enc.h264_nvenc,
+    h264_hw_vaapi: enc.h264_vaapi,
+    h264_software: enc.libx264,
     tile_diff_simd: true, // word-compare fast path always on
     remote_clipboard_v3: clipboard,
     file_trans_v4: true, // chunked + SHA-256 verified, no extra deps
@@ -195,7 +427,7 @@ export function detectCapabilities(): HostCapabilities {
     audio_forward: audio,
     session_recording: false,
     qps_diagnostics: true, // qos.ts rolling stats + delay_reason
-    codec_hw_accel: enc.list.h264_nvenc || enc.list.h264_vaapi,
+    codec_hw_accel: hasAnyHwEncoder(enc),
   };
 
   const policyPreferred = ffmpeg.available && h264 ? "h264" : "tile";
@@ -262,16 +494,56 @@ export function detectCapabilities(): HostCapabilities {
   // at boot. captureBackend is the cheap env/tool-based default selection;
   // the full NativeCaptureManager detection runs lazily in index.ts.
   const v9HwEncoders: V9HwEncoderCapability[] = [];
-  if (enc.list.h264_nvenc) {
+  if (enc.h264_nvenc) {
     v9HwEncoders.push({ vendor: "nvenc", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_nvenc", pixelFormats: ["nv12"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.hevc_nvenc) {
     v9HwEncoders.push({ vendor: "nvenc", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_nvenc", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
   }
-  if (enc.list.h264_vaapi) {
+  if (enc.av1_nvenc) {
+    v9HwEncoders.push({ vendor: "nvenc", codec: "av1", hwAccelerated: true, ffmpegEncoder: "av1_nvenc", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.h264_videotoolbox) {
+    v9HwEncoders.push({ vendor: "videotoolbox", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_videotoolbox", pixelFormats: ["nv12"], maxWidth: 3840, maxHeight: 2160, maxFps: 120 });
+  }
+  if (enc.hevc_videotoolbox) {
+    v9HwEncoders.push({ vendor: "videotoolbox", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_videotoolbox", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.h264_amf) {
+    v9HwEncoders.push({ vendor: "amf", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_amf", pixelFormats: ["nv12"], maxWidth: 3840, maxHeight: 2160, maxFps: 120 });
+  }
+  if (enc.hevc_amf) {
+    v9HwEncoders.push({ vendor: "amf", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_amf", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.av1_amf) {
+    v9HwEncoders.push({ vendor: "amf", codec: "av1", hwAccelerated: true, ffmpegEncoder: "av1_amf", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.h264_qsv) {
+    v9HwEncoders.push({ vendor: "qsv", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_qsv", pixelFormats: ["nv12"], maxWidth: 3840, maxHeight: 2160, maxFps: 120 });
+  }
+  if (enc.hevc_qsv) {
+    v9HwEncoders.push({ vendor: "qsv", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_qsv", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.av1_qsv) {
+    v9HwEncoders.push({ vendor: "qsv", codec: "av1", hwAccelerated: true, ffmpegEncoder: "av1_qsv", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.h264_vaapi) {
     v9HwEncoders.push({ vendor: "vaapi", codec: "h264", hwAccelerated: true, ffmpegEncoder: "h264_vaapi", pixelFormats: ["nv12"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.hevc_vaapi) {
     v9HwEncoders.push({ vendor: "vaapi", codec: "h265", hwAccelerated: true, ffmpegEncoder: "hevc_vaapi", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
   }
-  if (enc.list.libx264) {
+  if (enc.av1_vaapi) {
+    v9HwEncoders.push({ vendor: "vaapi", codec: "av1", hwAccelerated: true, ffmpegEncoder: "av1_vaapi", pixelFormats: ["nv12", "p010le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
+  }
+  if (enc.libx264) {
     v9HwEncoders.push({ vendor: "software", codec: "h264", hwAccelerated: false, ffmpegEncoder: "libx264", pixelFormats: ["yuv420p", "yuv444p", "nv12"], maxWidth: 7680, maxHeight: 4320, maxFps: 240 });
+  }
+  if (enc.libx265) {
+    v9HwEncoders.push({ vendor: "software", codec: "h265", hwAccelerated: false, ffmpegEncoder: "libx265", pixelFormats: ["yuv420p", "yuv420p10le", "yuv444p", "yuv444p10le"], maxWidth: 7680, maxHeight: 4320, maxFps: 240 });
+  }
+  if (enc.libsvtav1) {
+    v9HwEncoders.push({ vendor: "software", codec: "av1", hwAccelerated: false, ffmpegEncoder: "libsvtav1", pixelFormats: ["yuv420p", "yuv420p10le"], maxWidth: 7680, maxHeight: 4320, maxFps: 120 });
   }
   v9HwEncoders.push({ vendor: "tile", codec: "tile", hwAccelerated: false, ffmpegEncoder: null, pixelFormats: ["rgba"], maxWidth: 7680, maxHeight: 4320, maxFps: 60 });
 
@@ -292,12 +564,7 @@ export function detectCapabilities(): HostCapabilities {
 
   return {
     ffmpeg: { available: ffmpeg.available, version: ffmpeg.version },
-    encoders: {
-      libx264: enc.list.libx264,
-      h264_nvenc: enc.list.h264_nvenc,
-      h264_vaapi: enc.list.h264_vaapi,
-      preferred: enc.preferred as "h264_nvenc" | "h264_vaapi" | "libx264" | null,
-    },
+    encoders: enc,
     platform,
     arch: process.arch,
     cpuCores: cores,

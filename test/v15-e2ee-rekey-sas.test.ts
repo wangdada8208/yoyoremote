@@ -257,7 +257,10 @@ describe("v15 E2EE HKDF-SHA256 epoch key rotation & SAS fingerprint (Node <-> We
     const rekeyFnBody = agentSrc.slice(rekeyFnStart, rekeyFnStart + 1800);
     assert.ok(rekeyFnBody.includes("e2ee.rekey(epoch, saltHex, msg.hkdfInfo)"), "agent must call e2ee.rekey() when active");
     assert.ok(rekeyFnBody.includes("res.confirmTagHex"), "agent must return confirmTagHex in e2ee.rekey.ack");
-    assert.ok(rekeyFnBody.includes("encoder.forceKeyframe()"), "agent must force a keyframe after rekeying");
+    assert.ok(
+      rekeyFnBody.includes('requestActiveEncoderKeyframe("e2ee.rekey")'),
+      "agent must force a keyframe after rekeying",
+    );
 
     const appSrc = readFileSync(resolve(ROOT, "apps/controller/app.js"), "utf8");
     const rekeyCaseIdx = appSrc.indexOf('case "e2ee.rekey":');

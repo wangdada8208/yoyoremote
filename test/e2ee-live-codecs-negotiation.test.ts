@@ -258,17 +258,17 @@ describe("4. Encrypted live codec routing and E2EE keyframe reset", () => {
     );
     assert.match(agentSrc, /const liveCodec = v10LiveCodecOf\(effectiveCodec\);\s*if \(liveCodec\)/);
 
-    // e2ee.hello triggers keyframe-first reset on v10LiveEncoder
+    // e2ee.hello triggers keyframe-first cutover on v10LiveEncoder
     const helloIdx = agentSrc.indexOf('case "e2ee.hello":');
     assert.ok(helloIdx !== -1);
     const helloBlock = agentSrc.slice(helloIdx, helloIdx + 900);
-    assert.ok(helloBlock.includes("v10StopLiveEncoder()"), "e2ee.hello must reset v10LiveEncoder for keyframe");
+    assert.ok(helloBlock.includes('requestActiveEncoderKeyframe("e2ee.hello")'), "e2ee.hello must force keyframe on active encoder");
 
-    // e2ee.rekey triggers keyframe-first reset on v10LiveEncoder
+    // e2ee.rekey triggers keyframe-first cutover on v10LiveEncoder
     const rekeyIdx = agentSrc.indexOf("function handleV8E2eeRekey(");
     assert.ok(rekeyIdx !== -1);
     const rekeyBlock = agentSrc.slice(rekeyIdx, rekeyIdx + 1800);
-    assert.ok(rekeyBlock.includes("v10StopLiveEncoder()"), "e2ee.rekey must reset v10LiveEncoder for keyframe");
+    assert.ok(rekeyBlock.includes('requestActiveEncoderKeyframe("e2ee.rekey")'), "e2ee.rekey must force keyframe on active encoder");
 
     // handleV8CodecOffer passes 10-bit capability via profileSupports10Bit
     const offerIdx = agentSrc.indexOf("function handleV8CodecOffer(");

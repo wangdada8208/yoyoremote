@@ -71,13 +71,15 @@ def patch_manifest(text, cleartext):
     if additions:
         text = text[:insert_at] + "\n" + additions + text[insert_at:]
 
-    # --- application tag: cleartext + debuggable baseline
+    # --- application tag: cleartext + debuggable baseline + networkSecurityConfig
     app_m = re.search(r"<application\b[^>]*>", text, re.DOTALL)
     if not app_m:
         raise SystemExit("patch-manifest: no <application> tag found")
     new_app = set_attr(app_m.group(0).rstrip(), "android:usesCleartextTraffic",
                        "true" if cleartext else "false")
     new_app = set_attr(new_app.rstrip(), "android:debuggable", "false")
+    new_app = set_attr(new_app.rstrip(), "android:networkSecurityConfig",
+                       "@xml/network_security_config")
     text = text[:app_m.start()] + new_app + text[app_m.end():]
 
     # --- MainActivity: screenOrientation=sensor + immersive meta-data
@@ -155,6 +157,48 @@ def patch_main_activity(text):
     return text
 
 
+NETWORK_SECURITY_CONFIG_XML = """<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Enforce TLS (HTTPS/WSS) for all public internet hosts by default. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Permit cleartext HTTP/WS for local LAN and loopback development/agent hosts. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+        <domain includeSubdomains="true">local</domain>
+        <domain includeSubdomains="true">lan</domain>
+        <domain includeSubdomains="true">home.arpa</domain>
+    </domain-config>
+
+    <!-- Allow user-installed CAs only in debuggable builds. -->
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="user" />
+            <certificates src="system" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>
+"""
+
+
+def ensure_network_security_config(android_dir):
+    xml_path = (
+        android_dir / "app" / "src" / "main" / "res" / "xml"
+        / "network_security_config.xml"
+    )
+    if not xml_path.is_file():
+        xml_path.parent.mkdir(parents=True, exist_ok=True)
+        xml_path.write_text(NETWORK_SECURITY_CONFIG_XML)
+        return True
+    return False
+
+
 def find_main_activity(android_dir):
     src_main = android_dir / "app" / "src" / "main"
     for candidate in sorted(src_main.rglob("MainActivity.*")):
@@ -182,6 +226,9 @@ def main():
     manifest = android_dir / "app" / "src" / "main" / "AndroidManifest.xml"
     if not manifest.is_file():
         raise SystemExit(f"patch-manifest: AndroidManifest.xml not found: {manifest}")
+
+    if ensure_network_security_config(android_dir):
+        print(f"created {android_dir / 'app/src/main/res/xml/network_security_config.xml'}")
 
     original = manifest.read_text()
     patched = patch_manifest(original, cleartext)

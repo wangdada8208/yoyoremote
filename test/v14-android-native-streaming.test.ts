@@ -472,3 +472,205 @@ describe("v14 controller bridge hooks (v9-webcodecs.js & v10-mobile-gamepad.js)"
     }
   });
 });
+
+describe("v14 Android native video backdrop, chunked base64, buffer guards, and LAN network security", () => {
+  it("style.css defines yoyo-native-surface-active transparency rules while keeping HUD backgrounds opaque/translucent", () => {
+    const styleCss = readFileSync(join(ROOT, "apps/controller/style.css"), "utf8");
+    const v6Css = readFileSync(join(ROOT, "apps/controller/v6-uu.css"), "utf8");
+
+    assert.ok(styleCss.includes("html.yoyo-native-surface-active"), "missing html transparency selector");
+    assert.ok(styleCss.includes("html.yoyo-native-surface-active body"), "missing body transparency selector");
+    assert.ok(styleCss.includes("html.yoyo-native-surface-active #view-session"), "missing #view-session transparency selector");
+    assert.ok(styleCss.includes("html.yoyo-native-surface-active .canvas-wrap"), "missing .canvas-wrap transparency selector");
+    assert.ok(styleCss.includes("html.yoyo-native-surface-active #remote-canvas"), "missing #remote-canvas transparency selector");
+    assert.match(
+      styleCss,
+      /html\.yoyo-native-surface-active[\s\S]*?background:\s*transparent;/,
+      "yoyo-native-surface-active must set background: transparent"
+    );
+
+    // Non-session defaults and HUD panels retain their backgrounds
+    assert.match(styleCss, /--bg:\s*#0d1117;/);
+    assert.match(styleCss, /\.session-bar\s*\{[^}]*background:\s*var\(--bg-soft\)/);
+    assert.match(styleCss, /\.toolbar\s*\{[^}]*background:\s*rgba\(/);
+    assert.match(styleCss, /\.stats-panel\s*\{[^}]*background:\s*rgba\(/);
+    assert.match(styleCss, /\.pad-btn\s*\{[^}]*background:\s*rgba\(/);
+    assert.match(v6Css, /\.vkb-panel\s*\{[^}]*background:\s*var\(--uu-glass-strong\)/);
+  });
+
+  it("WebCodecsPipeline toggles yoyo-native-surface-active on document.documentElement across configure, destroy, rejection, and fallback", async () => {
+    const makeMockDoc = () => {
+      const classes = new Set<string>();
+      return {
+        documentElement: {
+          classList: {
+            add(c: string) { classes.add(c); },
+            remove(c: string) { classes.delete(c); },
+            contains(c: string) { return classes.has(c); },
+          },
+        },
+      };
+    };
+
+    const mockDoc = makeMockDoc();
+    const cls = webcodecs.NATIVE_SURFACE_CLASS;
+    assert.equal(cls, "yoyo-native-surface-active");
+
+    // 1. Successful native configure adds class; destroy removes it.
+    const okPlugin = {
+      configure: () => Promise.resolve({ ok: true }),
+      decodeFrame: () => Promise.resolve({ queued: true }),
+      destroy: () => Promise.resolve({ ok: true }),
+    };
+    const pipe = new webcodecs.WebCodecsPipeline({
+      nativeMedia: okPlugin,
+      VideoDecoder: null,
+      document: mockDoc,
+    });
+    assert.equal(mockDoc.documentElement.classList.contains(cls), false);
+    assert.equal(pipe.configure({ codec: "h264", width: 1920, height: 1080 }), true);
+    assert.equal(mockDoc.documentElement.classList.contains(cls), true);
+    pipe.destroy();
+    assert.equal(mockDoc.documentElement.classList.contains(cls), false);
+
+    // 2. Native configure synchronous throw + fallback to browser VideoDecoder removes class.
+    mockDoc.documentElement.classList.add(cls);
+    const throwingPlugin = {
+      configure() { throw new Error("native codec unavailable"); },
+      decodeFrame: () => Promise.resolve({ queued: false }),
+    };
+    class FallbackVideoDecoder {
+      configure() {}
+      decode() {}
+      reset() {}
+      close() {}
+    }
+    const fallbackPipe = new webcodecs.WebCodecsPipeline({
+      nativeMedia: throwingPlugin,
+      VideoDecoder: FallbackVideoDecoder,
+      document: mockDoc,
+    });
+    assert.equal(fallbackPipe.configure({ codec: "h264", width: 1280, height: 720 }), true);
+    assert.equal(mockDoc.documentElement.classList.contains(cls), false);
+    fallbackPipe.destroy();
+
+    // 3. Native configure async rejection removes class.
+    const rejectingPlugin = {
+      configure: () => Promise.reject(new Error("surface lost")),
+      decodeFrame: () => Promise.resolve({ queued: false }),
+    };
+    const rejectPipe = new webcodecs.WebCodecsPipeline({
+      nativeMedia: rejectingPlugin,
+      VideoDecoder: null,
+      document: mockDoc,
+    });
+    assert.equal(rejectPipe.configure({ codec: "h265", width: 1920, height: 1080 }), true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(mockDoc.documentElement.classList.contains(cls), false);
+    rejectPipe.destroy();
+
+    // 4. Desktop browser WebCodecs (no nativeMedia) never adds class.
+    const desktopPipe = new webcodecs.WebCodecsPipeline({
+      nativeMedia: null,
+      VideoDecoder: FallbackVideoDecoder,
+      document: mockDoc,
+    });
+    assert.equal(desktopPipe.configure({ codec: "h264", width: 1280, height: 720 }), true);
+    assert.equal(mockDoc.documentElement.classList.contains(cls), false);
+    desktopPipe.destroy();
+  });
+
+  it("uint8ToBase64 (btoa and pure-JS fallback) matches Buffer base64 across empty, small, boundary, and multi-MB buffers", () => {
+    const makePattern = (len: number) => {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i++) buf[i] = (i * 31 + 17) & 0xff;
+      return buf;
+    };
+
+    const lengths = [0, 1, 2, 3, 4, 5, 17, 255, 256, 32765, 32766, 32767, 32768, 65533, 2 * 1024 * 1024 + 524289];
+    for (const len of lengths) {
+      const input = makePattern(len);
+      const expected = Buffer.from(input).toString("base64");
+      assert.equal(webcodecs.uint8ToBase64(input), expected, `btoa path mismatch at len=${len}`);
+      assert.equal(webcodecs.uint8ToBase64PureJs(input), expected, `pure-JS path mismatch at len=${len}`);
+    }
+
+    // Verify subarray with non-zero byteOffset and ArrayBuffer input.
+    const backing = makePattern(100);
+    const slice = backing.subarray(7, 73);
+    assert.equal(webcodecs.uint8ToBase64(slice), Buffer.from(slice).toString("base64"));
+    assert.equal(webcodecs.uint8ToBase64(backing.buffer), Buffer.from(backing).toString("base64"));
+
+    // Verify uint8ToBase64 falls back cleanly when globalThis.btoa is absent.
+    const prevBtoa = (globalThis as any).btoa;
+    (globalThis as any).btoa = undefined;
+    try {
+      const sample = makePattern(50000);
+      assert.equal(webcodecs.uint8ToBase64(sample), Buffer.from(sample).toString("base64"));
+    } finally {
+      (globalThis as any).btoa = prevBtoa;
+    }
+  });
+
+  it("YoYoNativeMediaPlugin.java guards inputBuffer overflow with KEY_MAX_INPUT_SIZE reconfiguration and bounded PLI", () => {
+    const src = readFileSync(join(JAVA_DIR, "YoYoNativeMediaPlugin.java"), "utf8");
+    assert.ok(src.includes("payload.length > inputBuffer.remaining()"), "missing buffer remaining check");
+    assert.ok(src.includes("MediaFormat.KEY_MAX_INPUT_SIZE"), "missing KEY_MAX_INPUT_SIZE reconfiguration");
+    assert.ok(src.includes("MAX_OVERSIZE_RECOVERY_ATTEMPTS"), "missing bounded recovery attempts");
+    assert.ok(src.includes("oversizeRecoveryKeyframeSent"), "missing single bounded keyframe guard");
+    assert.ok(src.includes("queueInputBuffer(inIndex, 0, 0, timestampUs, 0)"), "missing clean input buffer release");
+    assert.ok(src.includes('emitNeedKeyframe("input-buffer-overflow"'), "missing overflow recovery PLI");
+    assert.ok(src.indexOf("payload.length > inputBuffer.remaining()") < src.indexOf("inputBuffer.put(payload)"),
+      "bounds check must run before inputBuffer.put(payload)");
+  });
+
+  it("network_security_config.xml and patch-manifest.py attach scoped LAN cleartext while keeping public TLS and debuggable=false", () => {
+    const xmlPath = join(ANDROID, "app/src/main/res/xml/network_security_config.xml");
+    assert.ok(existsSync(xmlPath), "network_security_config.xml must exist");
+    const xml = readFileSync(xmlPath, "utf8");
+
+    // Validate well-formed XML via Python stdlib ElementTree
+    const parseRes = spawnSync(
+      "python3",
+      ["-c", "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])", xmlPath],
+      { encoding: "utf8" }
+    );
+    assert.equal(parseRes.status, 0, `invalid XML: ${parseRes.stderr}`);
+    assert.match(xml, /<base-config\s+cleartextTrafficPermitted="false">/);
+    assert.match(xml, /<domain-config\s+cleartextTrafficPermitted="true">/);
+    for (const domain of ["localhost", "127.0.0.1", "10.0.2.2", "local", "lan", "home.arpa"]) {
+      assert.ok(xml.includes(`>${domain}</domain>`), `missing LAN domain ${domain}`);
+    }
+
+    // Committed AndroidManifest.xml references network_security_config
+    const committedManifest = readFileSync(join(ANDROID, "app/src/main/AndroidManifest.xml"), "utf8");
+    assert.ok(
+      committedManifest.includes('android:networkSecurityConfig="@xml/network_security_config"'),
+      "committed AndroidManifest.xml missing networkSecurityConfig"
+    );
+    assert.ok(committedManifest.includes('android:debuggable="false"'));
+
+    // patch-manifest.py recreates missing network_security_config.xml and attaches attribute idempotently
+    const tmp = mkdtempSync(join(tmpdir(), "yoyo-nsc-patch-"));
+    try {
+      const dst = join(tmp, "android");
+      cpSync(ANDROID, dst, { recursive: true });
+      const dstXml = join(dst, "app/src/main/res/xml/network_security_config.xml");
+      rmSync(dstXml);
+      assert.equal(existsSync(dstXml), false);
+
+      const patchScript = join(MOBILE, "scripts", "patch-manifest.py");
+      const r1 = spawnSync("python3", [patchScript, dst, "--cleartext", "false"], { encoding: "utf8" });
+      assert.equal(r1.status, 0, r1.stderr);
+      assert.equal(existsSync(dstXml), true, "patch-manifest.py must create missing network_security_config.xml");
+
+      const patchedManifest = readFileSync(join(dst, "app/src/main/AndroidManifest.xml"), "utf8");
+      assert.ok(patchedManifest.includes('android:networkSecurityConfig="@xml/network_security_config"'));
+      assert.ok(patchedManifest.includes('android:debuggable="false"'));
+      assert.ok(patchedManifest.includes('android:usesCleartextTraffic="false"'));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+

@@ -1008,4 +1008,14 @@ html, body {
   color: var(--text);
 }
 
+/* ---------- Android native SurfaceView backdrop transparency ---------- */
+html.yoyo-native-surface-active,
+html.yoyo-native-surface-active body,
+html.yoyo-native-surface-active #view-session,
+html.yoyo-native-surface-active .canvas-wrap,
+html.yoyo-native-surface-active #remote-canvas {
+  background: transparent;
+}
+
+
 

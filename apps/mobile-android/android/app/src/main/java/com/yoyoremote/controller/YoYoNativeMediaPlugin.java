@@ -43,6 +43,8 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
 
     private static final long DEQUEUE_TIMEOUT_US = 10_000L;
     private static final int DEFAULT_BACKGROUND_COLOR = 0xFF0B0F19;
+    private static final int MAX_SUPPORTED_INPUT_SIZE = 16 * 1024 * 1024;
+    private static final int MAX_OVERSIZE_RECOVERY_ATTEMPTS = 2;
 
     private final Object codecLock = new Object();
     private SurfaceView surfaceView;
@@ -57,6 +59,10 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
     private int configuredHeight;
     private boolean configuredLowLatency = true;
     private boolean configuredHdr = false;
+    private int configuredMaxInputSize = 0;
+    private boolean maxInputSizeSupported = true;
+    private int oversizeRecoveryAttempts = 0;
+    private boolean oversizeRecoveryKeyframeSent = false;
     private volatile boolean awaitingKeyframe = true;
     private volatile boolean surfaceReady = false;
 
@@ -117,6 +123,10 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
             configuredHeight = height;
             configuredLowLatency = lowLatency;
             configuredHdr = hdr;
+            configuredMaxInputSize = 0;
+            maxInputSizeSupported = true;
+            oversizeRecoveryAttempts = 0;
+            oversizeRecoveryKeyframeSent = false;
             awaitingKeyframe = true;
         }
 
@@ -178,6 +188,8 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
         Runnable task = () -> {
             synchronized (codecLock) {
                 awaitingKeyframe = true;
+                oversizeRecoveryAttempts = 0;
+                oversizeRecoveryKeyframeSent = false;
                 if (mediaCodec != null) {
                     try {
                         mediaCodec.flush();
@@ -290,9 +302,21 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
                     return;
                 }
                 inputBuffer.clear();
+                if (payload.length > inputBuffer.remaining()) {
+                    handleOversizeInputBufferLocked(
+                        inIndex,
+                        payload.length,
+                        inputBuffer.remaining(),
+                        timestampUs,
+                        call
+                    );
+                    return;
+                }
                 inputBuffer.put(payload);
                 int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                 mediaCodec.queueInputBuffer(inIndex, 0, payload.length, timestampUs, flags);
+                oversizeRecoveryAttempts = 0;
+                oversizeRecoveryKeyframeSent = false;
                 if (isKey) {
                     awaitingKeyframe = false;
                 }
@@ -318,6 +342,58 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
                 resolveDecode(call, false);
             }
         }
+    }
+
+    private void handleOversizeInputBufferLocked(
+        int inIndex,
+        int payloadLength,
+        int availableCapacity,
+        long timestampUs,
+        PluginCall call
+    ) {
+        // Release the dequeued input buffer cleanly without writing out-of-bounds bytes.
+        try {
+            if (mediaCodec != null) {
+                mediaCodec.queueInputBuffer(inIndex, 0, 0, timestampUs, 0);
+            }
+        } catch (Exception ignored) {
+        }
+
+        droppedFrames++;
+        awaitingKeyframe = true;
+
+        int targetInputSize = computeNextMaxInputSize(
+            payloadLength,
+            availableCapacity,
+            configuredMaxInputSize
+        );
+        if (maxInputSizeSupported
+            && oversizeRecoveryAttempts < MAX_OVERSIZE_RECOVERY_ATTEMPTS
+            && payloadLength <= MAX_SUPPORTED_INPUT_SIZE
+            && targetInputSize > configuredMaxInputSize) {
+            configuredMaxInputSize = targetInputSize;
+            oversizeRecoveryAttempts++;
+            reconfigureCodecLocked();
+        }
+
+        // Request at most one bounded recovery keyframe until a frame decodes cleanly.
+        if (!oversizeRecoveryKeyframeSent) {
+            oversizeRecoveryKeyframeSent = true;
+            emitNeedKeyframe("input-buffer-overflow", configuredCodec);
+        }
+
+        resolveDecode(call, false);
+    }
+
+    static int computeNextMaxInputSize(int payloadLength, int availableCapacity, int currentMaxInputSize) {
+        int headroom = payloadLength / 4;
+        long desired = (long) payloadLength + headroom;
+        long doubled = Math.max((long) availableCapacity * 2L, (long) currentMaxInputSize * 2L);
+        long candidate = Math.max(desired, doubled);
+        if (candidate > MAX_SUPPORTED_INPUT_SIZE) {
+            return MAX_SUPPORTED_INPUT_SIZE;
+        }
+        return (int) Math.max(payloadLength, candidate);
     }
 
     private void resolveDecode(PluginCall call, boolean queued) {
@@ -373,20 +449,28 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
         }
         try {
             MediaCodec codec = MediaCodec.createDecoderByType(configuredMime);
-            MediaFormat format = MediaFormat.createVideoFormat(
-                configuredMime,
-                configuredWidth,
-                configuredHeight
-            );
-            if (configuredLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+            MediaFormat format = buildMediaFormatLocked(configuredMaxInputSize > 0 && maxInputSizeSupported);
+            try {
+                codec.configure(format, activeSurface, null, 0);
+            } catch (Exception configureEx) {
+                if (configuredMaxInputSize > 0 && maxInputSizeSupported) {
+                    try {
+                        codec.release();
+                    } catch (Exception ignored) {
+                    }
+                    maxInputSizeSupported = false;
+                    configuredMaxInputSize = 0;
+                    codec = MediaCodec.createDecoderByType(configuredMime);
+                    format = buildMediaFormatLocked(false);
+                    codec.configure(format, activeSurface, null, 0);
+                } else {
+                    try {
+                        codec.release();
+                    } catch (Exception ignored) {
+                    }
+                    throw configureEx;
+                }
             }
-            if (configuredHdr) {
-                format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
-                format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084);
-                format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
-            }
-            codec.configure(format, activeSurface, null, 0);
             codec.start();
             mediaCodec = codec;
             awaitingKeyframe = true;
@@ -395,6 +479,26 @@ public class YoYoNativeMediaPlugin extends Plugin implements SurfaceHolder.Callb
             emitDecodeError("configure failed: " + ex.getMessage());
             releaseCodecLocked();
         }
+    }
+
+    private MediaFormat buildMediaFormatLocked(boolean includeMaxInputSize) {
+        MediaFormat format = MediaFormat.createVideoFormat(
+            configuredMime,
+            configuredWidth,
+            configuredHeight
+        );
+        if (configuredLowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+        }
+        if (configuredHdr) {
+            format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020);
+            format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084);
+            format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+        }
+        if (includeMaxInputSize && configuredMaxInputSize > 0) {
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, configuredMaxInputSize);
+        }
+        return format;
     }
 
     private void releaseCodecLocked() {

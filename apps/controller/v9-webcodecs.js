@@ -91,6 +91,9 @@
   /** Minimum interval between PLI (onNeedKeyframe) emissions, ms. */
   var DEFAULT_PLI_MIN_INTERVAL_MS = 500;
 
+  /** CSS class toggled on document.documentElement when Android SurfaceView renders behind WebView. */
+  var NATIVE_SURFACE_CLASS = "yoyo-native-surface-active";
+
   /* ------------------------------------------------------------------ */
   /* Small helpers                                                      */
   /* ------------------------------------------------------------------ */
@@ -149,24 +152,68 @@
   }
 
   var B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var B64_CODES = new Uint8Array(64);
+  for (var _b64Idx = 0; _b64Idx < 64; _b64Idx++) {
+    B64_CODES[_b64Idx] = B64_CHARS.charCodeAt(_b64Idx);
+  }
+  /** 3-byte-aligned chunk size for String.fromCharCode.apply + btoa (32766 = 10922 * 3). */
+  var B64_BTOA_CHUNK_BYTES = 32766;
+  /** 3-byte-aligned chunk size for pure-JS fallback (24576 bytes -> 32768 base64 chars). */
+  var B64_PURE_CHUNK_BYTES = 24576;
 
-  /** Pure-JS Uint8Array -> base64 encoder (classic-script & Node safe). */
+  /** Fast chunked pure-JS Uint8Array -> base64 encoder (fallback when btoa is unavailable). */
+  function uint8ToBase64PureJs(bytes) {
+    var u8 = toUint8(bytes);
+    if (!u8 || u8.length === 0) return "";
+    var len = u8.length;
+    var parts = [];
+    for (var offset = 0; offset < len; offset += B64_PURE_CHUNK_BYTES) {
+      var end = offset + B64_PURE_CHUNK_BYTES;
+      if (end > len) end = len;
+      var chunkLen = end - offset;
+      var outLen = Math.ceil(chunkLen / 3) * 4;
+      var codes = new Uint8Array(outLen);
+      var o = 0;
+      for (var i = offset; i < end; i += 3) {
+        var b0 = u8[i];
+        var has1 = i + 1 < end;
+        var has2 = i + 2 < end;
+        var b1 = has1 ? u8[i + 1] : 0;
+        var b2 = has2 ? u8[i + 2] : 0;
+        var triplet = (b0 << 16) | (b1 << 8) | b2;
+        codes[o++] = B64_CODES[(triplet >> 18) & 0x3f];
+        codes[o++] = B64_CODES[(triplet >> 12) & 0x3f];
+        codes[o++] = has1 ? B64_CODES[(triplet >> 6) & 0x3f] : 61;
+        codes[o++] = has2 ? B64_CODES[triplet & 0x3f] : 61;
+      }
+      parts.push(String.fromCharCode.apply(null, codes));
+    }
+    return parts.join("");
+  }
+
+  /**
+   * Uint8Array -> base64 encoder: uses chunked String.fromCharCode + btoa
+   * in browser/WebView environments, falling back to chunked pure-JS when
+   * btoa is unavailable.
+   */
   function uint8ToBase64(bytes) {
     var u8 = toUint8(bytes);
     if (!u8 || u8.length === 0) return "";
-    var out = "";
-    var len = u8.length;
-    for (var i = 0; i < len; i += 3) {
-      var b0 = u8[i];
-      var b1 = i + 1 < len ? u8[i + 1] : 0;
-      var b2 = i + 2 < len ? u8[i + 2] : 0;
-      var triplet = (b0 << 16) | (b1 << 8) | b2;
-      out += B64_CHARS[(triplet >> 18) & 0x3f];
-      out += B64_CHARS[(triplet >> 12) & 0x3f];
-      out += i + 1 < len ? B64_CHARS[(triplet >> 6) & 0x3f] : "=";
-      out += i + 2 < len ? B64_CHARS[triplet & 0x3f] : "=";
+    var btoaFn = lookupCtor("btoa");
+    if (typeof btoaFn === "function") {
+      var len = u8.length;
+      if (len <= B64_BTOA_CHUNK_BYTES) {
+        return btoaFn(String.fromCharCode.apply(null, u8));
+      }
+      var parts = [];
+      for (var i = 0; i < len; i += B64_BTOA_CHUNK_BYTES) {
+        var end = i + B64_BTOA_CHUNK_BYTES;
+        if (end > len) end = len;
+        parts.push(btoaFn(String.fromCharCode.apply(null, u8.subarray(i, end))));
+      }
+      return parts.join("");
     }
-    return out;
+    return uint8ToBase64PureJs(u8);
   }
 
   /** Codec family ("h264" | "h265" | "av1" | "vp9" | "vp8" | null) from a codec string. */
@@ -543,6 +590,7 @@
   function WebCodecsPipeline(opts) {
     var options = opts || {};
     this._canvas = options.canvas || null;
+    this._document = options.document || null;
     this._ctx = options.ctx || null;
     if (!this._ctx && this._canvas && typeof this._canvas.getContext === "function") {
       try {
@@ -686,6 +734,24 @@
         }
       } catch (e) { /* ignore teardown error */ }
     }
+  };
+
+  WebCodecsPipeline.prototype._setNativeSurfaceActive = function (active) {
+    var doc = this._document;
+    if (!doc) {
+      try {
+        if (typeof document !== "undefined" && document) doc = document;
+      } catch (e) { /* non-DOM host */ }
+    }
+    var el = doc && doc.documentElement ? doc.documentElement : null;
+    if (!el || !el.classList) return;
+    try {
+      if (active) {
+        el.classList.add(NATIVE_SURFACE_CLASS);
+      } else {
+        el.classList.remove(NATIVE_SURFACE_CLASS);
+      }
+    } catch (e) { /* read-only classList in unusual hosts */ }
   };
 
   /* -- codec/config resolution --------------------------------------- */
@@ -868,6 +934,8 @@
         if (nativeRes && typeof nativeRes.then === "function") {
           nativeRes.then(undefined, function (err) {
             if (self._destroyed) return;
+            self._nativeConfigured = false;
+            self._setNativeSurfaceActive(false);
             self.decodeErrors++;
             self._awaitingKeyframe = true;
             self._emitError(err, "native-configure");
@@ -875,6 +943,7 @@
           });
         }
         this._nativeConfigured = true;
+        this._setNativeSurfaceActive(true);
         this._config = normalized;
         this._codec = normalized.codec;
         this._codecString = codecString;
@@ -887,6 +956,7 @@
         return true;
       } catch (err) {
         this._nativeConfigured = false;
+        this._setNativeSurfaceActive(false);
         this.decodeErrors++;
         this._emitError(err, "native-configure");
         if (!this._VideoDecoderCtor) {
@@ -896,6 +966,8 @@
         /* fall through to browser WebCodecs if available */
       }
     }
+
+    this._setNativeSurfaceActive(false);
 
     if (!this._VideoDecoderCtor) {
       this._config = normalized;
@@ -1296,6 +1368,7 @@
     this._destroyed = true;
     this._submitTimes.length = 0;
     this._nativeConfigured = false;
+    this._setNativeSurfaceActive(false);
     this._detachNativeListeners();
     if (this._nativeMedia && typeof this._nativeMedia.destroy === "function") {
       try {
@@ -1357,6 +1430,7 @@
     PROBE_CODEC_STRINGS: PROBE_CODEC_STRINGS,
     TONEMAP_CSS_FILTER: TONEMAP_CSS_FILTER,
     DEFAULT_PLI_MIN_INTERVAL_MS: DEFAULT_PLI_MIN_INTERVAL_MS,
+    NATIVE_SURFACE_CLASS: NATIVE_SURFACE_CLASS,
     codecNameFromCodecString: codecNameFromCodecString,
     codecForFrameType: codecForFrameType,
     frameTypeForCodec: frameTypeForCodec,
@@ -1369,6 +1443,7 @@
     codecOfferFromReport: codecOfferFromReport,
     detectCapacitorNativeMedia: detectCapacitorNativeMedia,
     uint8ToBase64: uint8ToBase64,
+    uint8ToBase64PureJs: uint8ToBase64PureJs,
     WebCodecsPipeline: WebCodecsPipeline,
   };
 

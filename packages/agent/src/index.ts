@@ -73,7 +73,14 @@ import { PtyMuxManager } from "./pty-mux.ts";
 import { E2eeSession } from "./e2ee.ts";
 import { H264Encoder } from "./h264.ts";
 import { AudioStreamer } from "./audio.ts";
-import { detectCapabilities, capabilitiesDigest } from "./capabilities.ts";
+import {
+  detectCapabilities,
+  capabilitiesDigest,
+  buildHostEncoderCaps,
+  hasAnyFfmpegEncoder,
+  hasHwH264Encoder,
+  profileSupports10Bit,
+} from "./capabilities.ts";
 import { TunnelEngine } from "./tunnel.ts";
 import { QosEngine } from "./qos.ts";
 import { SessionRecorder } from "./recorder.ts";
@@ -1102,8 +1109,8 @@ log(`[caps] ${capabilitiesDigest(hostCapabilities)}`);
 const hostAbilityMap = buildControlledAbilityMap({
   platform: hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux",
   hasDisplayServer: Boolean(hostCapabilities.displayServer),
-  hasFfmpeg: Boolean(hostCapabilities.encoders.h264_libx264 || hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
-  hasHwH264: Boolean(hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
+  hasFfmpeg: Boolean(hostCapabilities.encoders.libx264 || hasAnyFfmpegEncoder(hostCapabilities.encoders)),
+  hasHwH264: hasHwH264Encoder(hostCapabilities.encoders),
   hasVirtualDisplay: true,
   hasPty: true,
   hasE2ee: true,
@@ -4266,19 +4273,7 @@ function handleV8AudioMixerSet(msg: AudioMixerSetMsg): void {
 }
 
 function hostEncoderCaps(): EncoderCaps[] {
-  const caps: EncoderCaps[] = [
-    { codec: "tile", hardware: false, chroma: ["444"], bitDepths: [8], impl: "tile_diff_simd" },
-  ];
-  if (hostCapabilities.encoders.libx264 || hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi) {
-    caps.push({
-      codec: "h264",
-      hardware: Boolean(hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
-      chroma: ["420", "444"],
-      bitDepths: [8],
-      impl: hostCapabilities.encoders.preferred ?? "libx264",
-    });
-  }
-  return caps;
+  return buildHostEncoderCaps(hostCapabilities.encoders);
 }
 
 function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
@@ -4292,7 +4287,17 @@ function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
       const codec: V8Codec | null =
         c.codec === "h264" ? "h264" : c.codec === "h265" ? "h265" : c.codec === "av1" ? "av1" : c.codec === "tile_diff" ? "tile" : null;
       if (!codec) return [];
-      return [{ codec, chroma: ["420", "444"] as Array<"420" | "444">, bitDepths: [8] as Array<8 | 10>, maxWidth: c.width, maxHeight: c.height, maxFps: c.fps, profile: c.profile }];
+      const supports10Bit = profileSupports10Bit(codec, c.profile);
+      return [{
+        codec,
+        chroma: ["420", "444"] as Array<"420" | "444">,
+        bitDepths: (supports10Bit ? [8, 10] : [8]) as Array<8 | 10>,
+        ...(supports10Bit ? { hdr: true } : {}),
+        maxWidth: c.width,
+        maxHeight: c.height,
+        maxFps: c.fps,
+        profile: c.profile,
+      }];
     });
     const prefer: V8Codec | undefined =
       msg.prefer === "h264" || msg.prefer === "h265" || msg.prefer === "av1" ? msg.prefer : msg.prefer === "tile_diff" ? "tile" : undefined;
@@ -4304,7 +4309,7 @@ function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
         platform: (hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux") as "linux" | "windows" | "macos",
         cpuCores: hostCapabilities.cpuCores,
         headless: !hostCapabilities.displayServer,
-        hasHwH264: Boolean(hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi),
+        hasHwH264: hasHwH264Encoder(hostCapabilities.encoders),
       },
       width: Math.round(capture.width),
       height: Math.round(capture.height),
@@ -4324,10 +4329,12 @@ function handleV8CodecOffer(msg: MediaCodecOfferMsg): void {
         // same session.codec value it always had.
         session.codec = negotiated.codec as ActiveSession["codec"];
         encoder.forceKeyframe();
+        if (v10LiveEncoder) void v10StopLiveEncoder();
         restartCaptureTimer();
         v13KickHwSelection(roomId, negotiated.codec as LiveCodec);
       } else if (negotiated.codec === "tile") {
         session.codec = "tile";
+        if (v10LiveEncoder) void v10StopLiveEncoder();
         encoder.forceKeyframe();
         restartCaptureTimer();
       }
@@ -4728,6 +4735,7 @@ function handleV8E2eeRekey(msg: E2eeRekeyMsg): void {
     };
     send(ack);
     encoder.forceKeyframe();
+    if (v10LiveEncoder) void v10StopLiveEncoder();
   } catch (err) {
     const ack: E2eeRekeyAckMsg = { v: 1, type: "e2ee.rekey.ack", roomId, epoch, ok: false, message: err instanceof Error ? err.message : String(err) };
     send(ack);
@@ -5682,6 +5690,7 @@ function handleMessage(msg: Record<string, unknown>) {
         const sas = e2ee.computeSasFingerprint();
         encoder.forceKeyframe();
         send({ v: PROTOCOL_VERSION, type: "e2ee.ack", roomId: session.id, pubKey: e2ee.publicKeyBase64, sessionId });
+        if (v10LiveEncoder) void v10StopLiveEncoder();
         console.log(`[agent] E2EE active for room ${session.id.slice(0, 8)} (SAS ${sas.code} / ${sas.hex})`);
       } catch (err) {
         console.error("[agent] e2ee.hello failed:", err);
@@ -6522,7 +6531,7 @@ function startSession(roomId: string, quality: Quality) {
     platform: (hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux"),
     cpuCores: hostCapabilities.cpuCores,
     headless: !hostCapabilities.displayServer,
-    hasHwH264: hostCapabilities.encoders.h264_nvenc || hostCapabilities.encoders.h264_vaapi,
+    hasHwH264: hasHwH264Encoder(hostCapabilities.encoders),
   });
   send({
     v: PROTOCOL_VERSION,
@@ -6832,7 +6841,7 @@ function captureAndSend() {
   // (which stamps monotonic session.seq + storeFrameForRtxFec). The
   // legacy tile/rgba/h264 paths below are untouched for other sessions.
   const liveCodec = v10LiveCodecOf(effectiveCodec);
-  if (liveCodec && !e2ee) {
+  if (liveCodec) {
     try {
       const fps = session.customFps ?? eff.fps;
       // v11: include the negotiated colour tuple + GCC bitrate in the

@@ -508,17 +508,20 @@ describe("3. Agent RealWebRtcPeer TURN standby, make-before-break, and agent/hub
 // 4. Live Encoder E2EE Wrapping
 // ===========================================================================
 describe("4. Live encoder E2EE wrapping", () => {
-  it("packages/agent/src/index.ts wraps v10LiveEncoder frames with e2ee.wrapYrmFrame before storeFrameForRtxFec and sendBinary", () => {
+  it("packages/agent/src/index.ts wraps v10LiveEncoder frames via centralized sendBinary before storeFrameForRtxFec", () => {
     const agentSrc = readFileSync(AGENT_INDEX_PATH, "utf8");
+    const sendBinStart = agentSrc.indexOf("function sendBinary(");
+    assert.ok(sendBinStart !== -1, "sendBinary must exist");
+    const sendBinSnippet = agentSrc.slice(sendBinStart, sendBinStart + 1200);
+    assert.ok(sendBinSnippet.includes("wrapOutboundYrmFrame(buf, e2ee)"), "sendBinary must centralize E2EE wrapping via wrapOutboundYrmFrame");
+
     const startIdx = agentSrc.indexOf("enc.onFrame((f: LiveEncodedFrame) => {");
     assert.ok(startIdx !== -1, "enc.onFrame handler must exist");
     const snippet = agentSrc.slice(startIdx, startIdx + 3000);
-    const wrapIdx = snippet.indexOf("e2ee.wrapYrmFrame(buf");
-    const rtxIdx = snippet.indexOf("storeFrameForRtxFec");
-    const sendIdx = snippet.indexOf("sendBinary(buf)");
-    assert.ok(wrapIdx !== -1, "enc.onFrame must wrap frames with e2ee.wrapYrmFrame");
-    assert.ok(rtxIdx !== -1 && wrapIdx < rtxIdx, "e2ee.wrapYrmFrame must run before storeFrameForRtxFec");
-    assert.ok(sendIdx !== -1 && wrapIdx < sendIdx, "e2ee.wrapYrmFrame must run before sendBinary");
+    const sendIdx = snippet.indexOf("const wireBuf = sendBinary(buf)");
+    const rtxIdx = snippet.indexOf("storeFrameForRtxFec(s, wireBuf");
+    assert.ok(sendIdx !== -1, "enc.onFrame must send and wrap frames through sendBinary");
+    assert.ok(rtxIdx !== -1 && sendIdx < rtxIdx, "sendBinary (which wraps E2EE) must run before storeFrameForRtxFec");
   });
 
   it("E2eeSession.wrapYrmFrame encrypts a live H.264 YRM1 frame and roundtrips byte-for-byte", () => {

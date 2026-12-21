@@ -547,7 +547,8 @@
   // Matches packages/agent/src/e2ee.ts byte-for-byte.
   // ---------------------------------------------------------------------------
 
-  var subtle = typeof crypto !== "undefined" && crypto.subtle ? crypto.subtle : null;
+  var cryptoObj = typeof crypto !== "undefined" ? crypto : null;
+  var subtle = cryptoObj && cryptoObj.subtle ? cryptoObj.subtle : null;
 
   function b64enc(buf) {
     var bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
@@ -744,6 +745,99 @@
     });
   };
 
+  /**
+   * Wrap an inner YRM1 frame into an E2EE_WRAPPED YRM1 frame (cleartext 32B routing header).
+   * Payload format matches `encodeE2eeWrappedPayload` in packages/protocol/src/frame.ts:
+   *   [u8 ver=1][u16be ivLen][iv (12B)][u16be tagLen=16][tag (16B)][ciphertext]
+   */
+  E2eeSession.prototype.wrap = function (innerFrame, meta) {
+    if (
+      !this.ready ||
+      !this.aesKey ||
+      !subtle ||
+      !cryptoObj ||
+      typeof cryptoObj.getRandomValues !== "function" ||
+      !innerFrame
+    ) {
+      return Promise.resolve(null);
+    }
+    var innerU8 =
+      innerFrame instanceof Uint8Array
+        ? innerFrame
+        : ArrayBuffer.isView(innerFrame)
+          ? new Uint8Array(innerFrame.buffer, innerFrame.byteOffset, innerFrame.byteLength)
+          : new Uint8Array(innerFrame);
+    if (innerU8.byteLength < HEADER_SIZE) return Promise.resolve(null);
+    var innerHdr = decodeHeader(innerU8);
+    var m = meta || {};
+    var seq = typeof m.seq === "number" ? m.seq : (innerHdr ? innerHdr.seq : 0);
+    var timestampMs =
+      typeof m.timestampMs === "number"
+        ? m.timestampMs
+        : innerHdr
+          ? innerHdr.timestampMs
+          : (Date.now() >>> 0);
+    var roomIdHash =
+      typeof m.roomIdHash === "number" ? m.roomIdHash : (innerHdr ? innerHdr.roomIdHash : 0);
+    var width = typeof m.width === "number" ? m.width : (innerHdr ? innerHdr.width : 0);
+    var height = typeof m.height === "number" ? m.height : (innerHdr ? innerHdr.height : 0);
+    var flags = FrameFlags.ENCRYPTED;
+    if (typeof m.keyframe === "boolean") {
+      if (m.keyframe) flags |= FrameFlags.KEYFRAME;
+    } else if (innerHdr && (innerHdr.flags & FrameFlags.KEYFRAME) !== 0) {
+      flags |= FrameFlags.KEYFRAME;
+    }
+    if (typeof m.lowLatency === "boolean") {
+      if (m.lowLatency) flags |= FrameFlags.LOW_LATENCY;
+    } else if (innerHdr && (innerHdr.flags & FrameFlags.LOW_LATENCY) !== 0) {
+      flags |= FrameFlags.LOW_LATENCY;
+    }
+
+    var iv = new Uint8Array(12);
+    cryptoObj.getRandomValues(iv);
+    var tagLen = 16;
+    return subtle
+      .encrypt({ name: "AES-GCM", iv: iv, tagLength: tagLen * 8 }, this.aesKey, innerU8)
+      .then(function (encryptedBuf) {
+        var ctWithTag = new Uint8Array(encryptedBuf);
+        if (ctWithTag.byteLength < tagLen) return null;
+        var ctLen = ctWithTag.byteLength - tagLen;
+        var ct = ctWithTag.subarray(0, ctLen);
+        var tag = ctWithTag.subarray(ctLen);
+        var payloadLen = 1 + 2 + iv.length + 2 + tagLen + ctLen;
+        var out = new Uint8Array(HEADER_SIZE + payloadLen);
+        var dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+        // 32-byte cleartext YRM1 outer routing header
+        dv.setUint32(0, 0x59524d31, false);
+        dv.setUint8(4, 1);
+        dv.setUint8(5, FrameType.E2EE_WRAPPED);
+        dv.setUint16(6, flags, false);
+        dv.setUint32(8, seq >>> 0, false);
+        dv.setUint32(12, timestampMs >>> 0, false);
+        dv.setUint32(16, roomIdHash >>> 0, false);
+        dv.setUint32(20, width >>> 0, false);
+        dv.setUint32(24, height >>> 0, false);
+        dv.setUint32(28, payloadLen >>> 0, false);
+        // E2EE_WRAPPED payload: [u8 ver=1][u16 ivLen][iv][u16 tagLen][tag][ciphertext]
+        var off = HEADER_SIZE;
+        dv.setUint8(off, 1);
+        off += 1;
+        dv.setUint16(off, iv.length, false);
+        off += 2;
+        out.set(iv, off);
+        off += iv.length;
+        dv.setUint16(off, tagLen, false);
+        off += 2;
+        out.set(tag, off);
+        off += tagLen;
+        out.set(ct, off);
+        return out;
+      })
+      .catch(function () {
+        return null;
+      });
+  };
+
   /** Unwrap E2EE_WRAPPED payload: [ver=1][u16 ivLen][iv][u16 tagLen][tag][ciphertext]. */
   E2eeSession.prototype.unwrap = function (payload) {
     if (!this.ready || !subtle || !payload || payload.byteLength < 6) {
@@ -867,9 +961,23 @@
     }
   };
 
-  FrameDecoder.prototype.feed = function (buf) {
-    var frame = decodeHeader(buf);
-    if (!frame) return null;
+  FrameDecoder.prototype._isVideoFrameType = function (type) {
+    return (
+      type === FrameType.VIDEO_RGBA ||
+      type === FrameType.VIDEO_TILE_DIFF ||
+      type === FrameType.VIDEO_JPEG ||
+      type === FrameType.VIDEO_H264 ||
+      type === FrameType.VIDEO_H265 ||
+      type === FrameType.VIDEO_AV1
+    );
+  };
+
+  /**
+   * Shared frame dispatcher used for both cleartext frames and decrypted
+   * E2EE_WRAPPED inner frames. Rejects nested E2EE_WRAPPED payloads.
+   */
+  FrameDecoder.prototype._dispatchFrame = function (frame, wireBytes, wasEncrypted) {
+    if (!frame || frame.type === FrameType.E2EE_WRAPPED) return null;
 
     if (frame.type === FrameType.FILE_CHUNK) {
       var chunk = decodeFileChunk(frame);
@@ -931,33 +1039,56 @@
     }
 
     if (frame.type === FrameType.VIDEO_H264 || frame.type === FrameType.VIDEO_H265 || frame.type === FrameType.VIDEO_AV1) {
-      this._trackVideoWireFrame(frame.seq, buf);
+      if (wasEncrypted) {
+        return this._decodeVideo(frame, wireBytes, true);
+      }
       if (this._dispatchVideoCodecFrame(frame, false)) {
-        this.bytes += buf.byteLength;
+        this.bytes += wireBytes;
         return frame;
       }
       if (frame.type === FrameType.VIDEO_H264) {
         // Fallback to legacy _decodeH264 when WebCodecsPipeline is absent/inactive.
-        return this._decodeVideo(frame, buf.byteLength, false, true);
+        return this._decodeVideo(frame, wireBytes, false, true);
       }
       this.lastCodec = frame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
       this.frames++;
       return frame;
     }
 
+    return this._decodeVideo(frame, wireBytes, wasEncrypted);
+  };
+
+  FrameDecoder.prototype.feed = function (buf) {
+    var frame = decodeHeader(buf);
+    if (!frame) return null;
+
     if (frame.type === FrameType.E2EE_WRAPPED) {
-      this._trackVideoWireFrame(frame.seq, buf);
       if (!this.e2ee || !this.e2ee.ready) return null;
       var self = this;
-      var wireLen = buf.byteLength;
+      var u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      var wireCopy = new Uint8Array(u8.byteLength);
+      wireCopy.set(u8);
+      var wireLen = u8.byteLength;
+      var outerSeq = frame.seq;
       this.e2ee.unwrap(frame.payload).then(function (inner) {
-        if (inner) self._decodeVideo(decodeHeader(inner), wireLen, true);
+        if (!inner) return;
+        var innerFrame = decodeHeader(inner);
+        if (!innerFrame || innerFrame.type === FrameType.E2EE_WRAPPED) return;
+        // Only track video frames in video sequence-gap/FEC ring so non-video
+        // channels (FILE_CHUNK, TUNNEL_DATA, AUDIO_OPUS, CURSOR_SHAPE, etc.)
+        // never trigger false NACK or PLI video recovery requests.
+        if (self._isVideoFrameType(innerFrame.type)) {
+          self._trackVideoWireFrame(outerSeq, wireCopy);
+        }
+        self._dispatchFrame(innerFrame, wireLen, true);
       });
       return frame;
     }
 
-    this._trackVideoWireFrame(frame.seq, buf);
-    return this._decodeVideo(frame, buf.byteLength, false);
+    if (this._isVideoFrameType(frame.type)) {
+      this._trackVideoWireFrame(frame.seq, buf);
+    }
+    return this._dispatchFrame(frame, buf.byteLength, false);
   };
 
   FrameDecoder.prototype._storeWireFrame = function (seq, buf) {
@@ -1108,22 +1239,14 @@
       var self = this;
       var wireLen = recoveredBuf.byteLength;
       this.e2ee.unwrap(recFrame.payload).then(function (inner) {
-        if (inner) self._decodeVideo(decodeHeader(inner), wireLen, true);
+        if (!inner) return;
+        var innerFrame = decodeHeader(inner);
+        if (!innerFrame || innerFrame.type === FrameType.E2EE_WRAPPED) return;
+        self._dispatchFrame(innerFrame, wireLen, true);
       });
       return true;
     }
-    if (recFrame.type === FrameType.VIDEO_H264 || recFrame.type === FrameType.VIDEO_H265 || recFrame.type === FrameType.VIDEO_AV1) {
-      if (this._dispatchVideoCodecFrame(recFrame, false)) {
-        return true;
-      }
-      if (recFrame.type === FrameType.VIDEO_H264) {
-        return this._decodeVideo(recFrame, recoveredBuf.byteLength, false, true) !== null;
-      }
-      this.lastCodec = recFrame.type === FrameType.VIDEO_H265 ? "H.265" : "AV1";
-      this.frames++;
-      return true;
-    }
-    return this._decodeVideo(recFrame, recoveredBuf.byteLength, false) !== null;
+    return this._dispatchFrame(recFrame, recoveredBuf.byteLength, false) !== null;
   };
 
   FrameDecoder.prototype._attemptRepair = function (parsed) {

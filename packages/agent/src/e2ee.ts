@@ -25,7 +25,11 @@ import {
   encodeE2eeWrappedPayload,
   decodeE2eeWrappedPayload,
   encodeMediaFrame,
+  decodeHeader,
+  decodeMediaFrame,
+  FrameFlags,
   FrameType,
+  type DecodedMediaFrame,
 } from "@yoyoremote/protocol";
 
 const KDF_INFO = Buffer.from("yoyoremote-e2ee-v1", "utf8");
@@ -182,3 +186,39 @@ function decodeSalt(saltHex: string): Buffer {
 function parsePeerPublicKeyDer(der: Buffer): KeyObject {
   return createPublicKey({ key: der, format: "der", type: "spki" });
 }
+
+/**
+ * Central outbound transport wrapper: wraps any non-E2EE_WRAPPED YRM1 frame
+ * when an active E2eeSession exists, preserving the cleartext 32-byte routing header.
+ */
+export function wrapOutboundYrmFrame(buf: Buffer, e2ee: E2eeSession | null): Buffer {
+  if (!e2ee) return buf;
+  const header = decodeHeader(buf);
+  if (!header || header.type === FrameType.E2EE_WRAPPED) return buf;
+  return e2ee.wrapYrmFrame(buf, {
+    seq: header.seq,
+    timestampMs: header.timestampMs,
+    width: header.width,
+    height: header.height,
+    keyframe: (header.flags & FrameFlags.KEYFRAME) !== 0,
+    lowLatency: (header.flags & FrameFlags.LOW_LATENCY) !== 0,
+  });
+}
+
+/**
+ * Central inbound transport unwrapper: decrypts E2EE_WRAPPED frames using the
+ * active E2eeSession, decodes the inner YRM1 frame, and rejects nested E2EE_WRAPPED.
+ * Non-E2EE frames pass through decoded for backward compatibility.
+ */
+export function unwrapInboundYrmFrame(buf: Buffer, e2ee: E2eeSession | null): DecodedMediaFrame | null {
+  const frame = decodeMediaFrame(buf);
+  if (!frame) return null;
+  if (frame.type !== FrameType.E2EE_WRAPPED) return frame;
+  if (!e2ee) return null;
+  const plain = e2ee.unwrapPayload(frame.payload);
+  if (!plain) return null;
+  const inner = decodeMediaFrame(plain);
+  if (!inner || inner.type === FrameType.E2EE_WRAPPED) return null;
+  return inner;
+}
+

@@ -122,6 +122,8 @@ const state = {
   feedbackTimer: null,
   toastId: null,
   e2ee: null,
+  _binarySendQueue: Promise.resolve(),
+  _binarySendPending: 0,
   decoder: null,
   rtc: null,
   hud: null,
@@ -1305,6 +1307,8 @@ function endSessionLocal(reason) {
   if (els.badgeMembers) els.badgeMembers.hidden = true;
   state.e2ee = null;
   state._e2eePendingEpoch = 0;
+  state._binarySendQueue = Promise.resolve();
+  state._binarySendPending = 0;
   if (state.v8 && state.v8.pro && state.v8.pro.securityPanel && typeof state.v8.pro.securityPanel.setSasFingerprint === "function") {
     try { state.v8.pro.securityPanel.setSasFingerprint(null); } catch {}
   }
@@ -1653,7 +1657,7 @@ function onFileAccepted(msg) {
       fv.setUint32(24, CHUNK, false);
       fv.setUint32(28, payload.length, false);
       frame.set(payload, 32);
-      state.ws.send(frame.buffer);
+      sendBinaryOrdered(frame);
       if (state.drawers) {
         const pct = u8.length ? (end / u8.length) * 100 : 100;
         state.drawers.updateTransferProgress(pct, 0, false, `${up.file.name} ${Math.round(pct)}%`);
@@ -1820,6 +1824,82 @@ function send(msg) {
     } catch {}
   }
   if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(msg));
+}
+
+function transmitBinaryRaw(u8, preferWebRtc) {
+  try {
+    if (preferWebRtc) {
+      const client = (state.v10 && state.v10.webrtc) || (state.v9 && state.v9.webrtc) || null;
+      const mediaCh = client && (client.mediaChannel || (client.dataChannels && client.dataChannels.media));
+      if (client && mediaCh && mediaCh.readyState === "open" && typeof client.sendMedia === "function") {
+        if (client.sendMedia(u8) === true) return true;
+      }
+    }
+    const OPEN = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
+    if (state.ws && state.ws.readyState === OPEN) {
+      state.ws.send(u8);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function isUnwrappedYrm1Frame(u8) {
+  if (!u8 || u8.byteLength < 32) return false;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  if (dv.getUint32(0, false) !== 0x59524d31) return false;
+  if (dv.getUint8(4) !== 1) return false;
+  return dv.getUint8(5) !== 7; // FrameType.E2EE_WRAPPED
+}
+
+/**
+ * Ordered outbound binary transport helper for controller -> agent frames
+ * (FILE_CHUNK, AUDIO_MIC_OPUS, TUNNEL_DATA, MEDIA_FEEDBACK).
+ * Encrypts YRM1 frames via state.e2ee.wrap() through a FIFO promise queue so
+ * async Web Crypto calls strictly preserve chunk order.
+ */
+function sendBinaryOrdered(data, opts) {
+  const preferWebRtc = !!(opts && opts.preferWebRtc);
+  const src =
+    data instanceof Uint8Array
+      ? data
+      : ArrayBuffer.isView(data)
+        ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+        : new Uint8Array(data);
+  const targetE2ee = state.e2ee;
+  const shouldWrap = !!(
+    targetE2ee &&
+    targetE2ee.ready &&
+    typeof targetE2ee.wrap === "function" &&
+    isUnwrappedYrm1Frame(src)
+  );
+  if (!shouldWrap && !state._binarySendPending) {
+    return transmitBinaryRaw(src, preferWebRtc);
+  }
+  const copy = new Uint8Array(src.byteLength);
+  copy.set(src);
+  const targetRoomId = state.roomId;
+  state._binarySendPending = (state._binarySendPending || 0) + 1;
+  const prev = state._binarySendQueue || Promise.resolve();
+  const next = prev
+    .then(() => {
+      if (targetRoomId && state.roomId !== targetRoomId) return false;
+      if (shouldWrap) {
+        if (state.e2ee !== targetE2ee || !targetE2ee.ready) return false;
+        return targetE2ee.wrap(copy).then((wrapped) => {
+          if (!wrapped) return false;
+          if (targetRoomId && state.roomId !== targetRoomId) return false;
+          return transmitBinaryRaw(wrapped, preferWebRtc);
+        });
+      }
+      return transmitBinaryRaw(copy, preferWebRtc);
+    })
+    .catch(() => false)
+    .finally(() => {
+      if (state._binarySendPending > 0) state._binarySendPending--;
+    });
+  state._binarySendQueue = next;
+  return true;
 }
 
 function endSession() {
@@ -3627,7 +3707,7 @@ function sendV9Relay(data) {
     const OPEN = typeof WebSocket !== "undefined" ? WebSocket.OPEN : 1;
     if (state.ws.readyState !== OPEN) return false;
     if (typeof data === "string") state.ws.send(data);
-    else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) state.ws.send(data);
+    else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return sendBinaryOrdered(data);
     else state.ws.send(JSON.stringify(data));
     return true;
   } catch {
@@ -4351,12 +4431,7 @@ function bindV10Audio() {
 function sendV10MicFrame(frame) {
   try {
     const u8 = frame instanceof Uint8Array ? frame : new Uint8Array(frame.buffer || frame);
-    const client = (state.v10 && state.v10.webrtc) || (state.v9 && state.v9.webrtc) || null;
-    const mediaCh = client && (client.mediaChannel || (client.dataChannels && client.dataChannels.media));
-    if (client && mediaCh && mediaCh.readyState === "open" && typeof client.sendMedia === "function") {
-      if (client.sendMedia(u8) === true) return;
-    }
-    if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(u8);
+    sendBinaryOrdered(u8, { preferWebRtc: true });
   } catch {}
 }
 

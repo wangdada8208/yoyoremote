@@ -131,6 +131,26 @@ export interface Win32AudioLoopbackHandle {
   _native: unknown;
 }
 
+export interface Win32ViGEmReport {
+  padIndex: number;
+  buttons: number;
+  leftTrigger: number;
+  rightTrigger: number;
+  thumbLX: number;
+  thumbLY: number;
+  thumbRX: number;
+  thumbRY: number;
+}
+
+export interface Win32ViGEmRumbleEvent {
+  padIndex: number;
+  strongMagnitude: number;
+  weakMagnitude: number;
+  durationMs: number;
+  startDelayMs?: number;
+  roomId?: string;
+}
+
 interface Win32Addon {
   version: string;
   addonVersion(): string;
@@ -155,6 +175,10 @@ interface Win32Addon {
   grabWindowRgba(hwnd: number | { hwnd: number }): Win32WindowFrameRgba;
   setDisplayMode(deviceName: string, width: number, height: number, refreshHz?: number): boolean;
   restoreDisplayModes(): boolean;
+  vigemConnect?(padIndex: number): boolean;
+  vigemSubmitReport?(report: Win32ViGEmReport): boolean;
+  vigemDisconnect?(padIndex?: number): boolean;
+  vigemSetRumbleCallback?(cb: ((ev: Win32ViGEmRumbleEvent) => void) | null): boolean;
 }
 
 let cachedAddon: Win32Addon | null = null;
@@ -449,5 +473,88 @@ export class NativeWin32AudioLoopback {
     const handle = this.#handle;
     this.#handle = null;
     return this.#addon.closeAudioLoopback!(handle);
+  }
+}
+
+export interface Win32ViGEmAddonLike {
+  vigemConnect?(padIndex: number): boolean;
+  vigemSubmitReport?(report: Win32ViGEmReport): boolean;
+  vigemDisconnect?(padIndex?: number): boolean;
+  vigemSetRumbleCallback?(cb: ((ev: Win32ViGEmRumbleEvent) => void) | null): boolean;
+}
+
+/**
+ * Native Windows ViGEmBus virtual Xbox 360 gamepad bridge backed by dynamic
+ * `ViGEmClient.dll` loading in `yoyo_win32.node`. Satisfies `ViGEmBridgeLike`.
+ */
+export class NativeWin32ViGEmBridge {
+  #addon: Win32ViGEmAddonLike;
+  #closed = false;
+
+  constructor(addon?: Win32ViGEmAddonLike) {
+    this.#addon = addon ?? loadWin32Addon();
+    if (
+      typeof this.#addon.vigemConnect !== "function" ||
+      typeof this.#addon.vigemSubmitReport !== "function" ||
+      typeof this.#addon.vigemDisconnect !== "function"
+    ) {
+      throw new Error(
+        "yoyo_win32.node does not export ViGEmClient bridge functions (vigemConnect/vigemSubmitReport/vigemDisconnect)",
+      );
+    }
+  }
+
+  /**
+   * Attempt to create a `NativeWin32ViGEmBridge`, returning `null` cleanly
+   * without throwing when the Win32 addon or ViGEm exports are unavailable.
+   */
+  static tryCreate(addon?: Win32ViGEmAddonLike): NativeWin32ViGEmBridge | null {
+    try {
+      return new NativeWin32ViGEmBridge(addon);
+    } catch {
+      return null;
+    }
+  }
+
+  connect(padIndex: number): boolean {
+    if (this.#closed) return false;
+    return this.#addon.vigemConnect!(padIndex) === true;
+  }
+
+  submitReport(report: Win32ViGEmReport): boolean {
+    if (this.#closed) return false;
+    return this.#addon.vigemSubmitReport!(report) === true;
+  }
+
+  disconnect(padIndex?: number): void {
+    try {
+      if (padIndex === undefined) {
+        this.#addon.vigemDisconnect!();
+      } else {
+        this.#addon.vigemDisconnect!(padIndex);
+      }
+    } catch {
+      /* ignore teardown errors */
+    }
+  }
+
+  onRumble(cb: (ev: Win32ViGEmRumbleEvent) => void): void {
+    if (this.#closed || typeof this.#addon.vigemSetRumbleCallback !== "function") return;
+    try {
+      this.#addon.vigemSetRumbleCallback(cb);
+    } catch {
+      /* ignore if rumble callback unavailable */
+    }
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    try {
+      this.#addon.vigemSetRumbleCallback?.(null);
+    } catch {
+      /* ignore */
+    }
+    this.disconnect();
   }
 }

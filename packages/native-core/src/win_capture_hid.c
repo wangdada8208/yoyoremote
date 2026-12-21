@@ -1029,9 +1029,11 @@ static void destroy_pointer_devices(void) {
 }
 
 static void destroy_all_audio_loopbacks(void);
+static void destroy_vigem_all(void);
 
 static void pointer_env_cleanup(void *arg) {
     (void)arg;
+    destroy_vigem_all();
     destroy_all_audio_loopbacks();
     destroy_pointer_devices();
     destroy_privacy_curtain();
@@ -2145,6 +2147,425 @@ static napi_value fn_restore_display_modes(napi_env env, napi_callback_info info
 }
 
 /* ------------------------------------------------------------------ */
+/* Dynamic ViGEmClient.dll virtual Xbox 360 gamepad bridge (up to 4)   */
+/* Loaded at runtime via LoadLibraryW + GetProcAddress; degrades       */
+/* cleanly when ViGEmClient.dll or ViGEmBus is absent.                 */
+/* ------------------------------------------------------------------ */
+
+#define YOYO_MAX_VIGEM_PADS 4
+#define YOYO_VIGEM_ERROR_NONE 0x20000000u
+
+typedef void *PVIGEM_CLIENT;
+typedef void *PVIGEM_TARGET;
+typedef uint32_t VIGEM_ERROR;
+
+typedef struct _YOYO_XUSB_REPORT {
+    USHORT wButtons;
+    BYTE bLeftTrigger;
+    BYTE bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+} YOYO_XUSB_REPORT;
+
+typedef void (CALLBACK *PFN_YOYO_VIGEM_X360_NOTIFICATION)(
+    PVIGEM_CLIENT Client,
+    PVIGEM_TARGET Target,
+    UCHAR LargeMotor,
+    UCHAR SmallMotor,
+    UCHAR LedNumber,
+    LPVOID UserData
+);
+
+typedef PVIGEM_CLIENT (*vigem_alloc_t)(void);
+typedef void (*vigem_free_t)(PVIGEM_CLIENT);
+typedef VIGEM_ERROR (*vigem_connect_t)(PVIGEM_CLIENT);
+typedef void (*vigem_disconnect_t)(PVIGEM_CLIENT);
+typedef PVIGEM_TARGET (*vigem_target_x360_alloc_t)(void);
+typedef void (*vigem_target_free_t)(PVIGEM_TARGET);
+typedef VIGEM_ERROR (*vigem_target_add_t)(PVIGEM_CLIENT, PVIGEM_TARGET);
+typedef VIGEM_ERROR (*vigem_target_remove_t)(PVIGEM_CLIENT, PVIGEM_TARGET);
+typedef VIGEM_ERROR (*vigem_target_x360_update_t)(PVIGEM_CLIENT, PVIGEM_TARGET, YOYO_XUSB_REPORT);
+typedef VIGEM_ERROR (*vigem_target_x360_register_notification_t)(
+    PVIGEM_CLIENT, PVIGEM_TARGET, PFN_YOYO_VIGEM_X360_NOTIFICATION, LPVOID
+);
+typedef void (*vigem_target_x360_unregister_notification_t)(PVIGEM_TARGET);
+
+static INIT_ONCE g_vigem_lock_once = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_vigem_lock;
+static HMODULE g_vigem_dll = NULL;
+static bool g_vigem_load_tried = false;
+static bool g_vigem_symbols_ok = false;
+
+static vigem_alloc_t g_fn_vigem_alloc = NULL;
+static vigem_free_t g_fn_vigem_free = NULL;
+static vigem_connect_t g_fn_vigem_connect = NULL;
+static vigem_disconnect_t g_fn_vigem_disconnect = NULL;
+static vigem_target_x360_alloc_t g_fn_vigem_target_x360_alloc = NULL;
+static vigem_target_free_t g_fn_vigem_target_free = NULL;
+static vigem_target_add_t g_fn_vigem_target_add = NULL;
+static vigem_target_remove_t g_fn_vigem_target_remove = NULL;
+static vigem_target_x360_update_t g_fn_vigem_target_x360_update = NULL;
+static vigem_target_x360_register_notification_t g_fn_vigem_x360_reg_notif = NULL;
+static vigem_target_x360_unregister_notification_t g_fn_vigem_x360_unreg_notif = NULL;
+
+static PVIGEM_CLIENT g_vigem_client = NULL;
+static PVIGEM_TARGET g_vigem_targets[YOYO_MAX_VIGEM_PADS] = {NULL, NULL, NULL, NULL};
+static bool g_vigem_notif_registered[YOYO_MAX_VIGEM_PADS] = {false, false, false, false};
+static napi_threadsafe_function g_vigem_rumble_tsfn = NULL;
+
+typedef struct {
+    uint32_t pad_index;
+    uint8_t large_motor;
+    uint8_t small_motor;
+} VigemRumbleEvent;
+
+static BOOL CALLBACK vigem_lock_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_vigem_lock);
+    return TRUE;
+}
+
+static void vigem_lock_ensure(void) {
+    InitOnceExecuteOnce(&g_vigem_lock_once, vigem_lock_init_cb, NULL, NULL);
+}
+
+static bool vigem_load_dll_locked(void) {
+    if (g_vigem_load_tried) return g_vigem_symbols_ok;
+    g_vigem_load_tried = true;
+    g_vigem_dll = LoadLibraryW(L"ViGEmClient.dll");
+    if (!g_vigem_dll) return false;
+
+    g_fn_vigem_alloc = (vigem_alloc_t)GetProcAddress(g_vigem_dll, "vigem_alloc");
+    g_fn_vigem_free = (vigem_free_t)GetProcAddress(g_vigem_dll, "vigem_free");
+    g_fn_vigem_connect = (vigem_connect_t)GetProcAddress(g_vigem_dll, "vigem_connect");
+    g_fn_vigem_disconnect = (vigem_disconnect_t)GetProcAddress(g_vigem_dll, "vigem_disconnect");
+    g_fn_vigem_target_x360_alloc = (vigem_target_x360_alloc_t)GetProcAddress(g_vigem_dll, "vigem_target_x360_alloc");
+    g_fn_vigem_target_free = (vigem_target_free_t)GetProcAddress(g_vigem_dll, "vigem_target_free");
+    g_fn_vigem_target_add = (vigem_target_add_t)GetProcAddress(g_vigem_dll, "vigem_target_add");
+    g_fn_vigem_target_remove = (vigem_target_remove_t)GetProcAddress(g_vigem_dll, "vigem_target_remove");
+    g_fn_vigem_target_x360_update = (vigem_target_x360_update_t)GetProcAddress(g_vigem_dll, "vigem_target_x360_update");
+    g_fn_vigem_x360_reg_notif = (vigem_target_x360_register_notification_t)GetProcAddress(g_vigem_dll, "vigem_target_x360_register_notification");
+    g_fn_vigem_x360_unreg_notif = (vigem_target_x360_unregister_notification_t)GetProcAddress(g_vigem_dll, "vigem_target_x360_unregister_notification");
+
+    g_vigem_symbols_ok =
+        g_fn_vigem_alloc != NULL &&
+        g_fn_vigem_free != NULL &&
+        g_fn_vigem_connect != NULL &&
+        g_fn_vigem_disconnect != NULL &&
+        g_fn_vigem_target_x360_alloc != NULL &&
+        g_fn_vigem_target_free != NULL &&
+        g_fn_vigem_target_add != NULL &&
+        g_fn_vigem_target_remove != NULL &&
+        g_fn_vigem_target_x360_update != NULL;
+
+    if (!g_vigem_symbols_ok) {
+        FreeLibrary(g_vigem_dll);
+        g_vigem_dll = NULL;
+    }
+    return g_vigem_symbols_ok;
+}
+
+static void vigem_rumble_call_js(napi_env env, napi_value js_cb, void *context, void *data) {
+    (void)context;
+    VigemRumbleEvent *ev = (VigemRumbleEvent *)data;
+    if (!ev) return;
+    if (env != NULL && js_cb != NULL) {
+        napi_value obj;
+        if (napi_create_object(env, &obj) == napi_ok) {
+            napi_value v_pad, v_strong, v_weak, v_dur;
+            napi_create_uint32(env, ev->pad_index, &v_pad);
+            napi_create_double(env, (double)ev->large_motor / 255.0, &v_strong);
+            napi_create_double(env, (double)ev->small_motor / 255.0, &v_weak);
+            napi_create_uint32(env, (ev->large_motor != 0 || ev->small_motor != 0) ? 250u : 0u, &v_dur);
+            napi_set_named_property(env, obj, "padIndex", v_pad);
+            napi_set_named_property(env, obj, "strongMagnitude", v_strong);
+            napi_set_named_property(env, obj, "weakMagnitude", v_weak);
+            napi_set_named_property(env, obj, "durationMs", v_dur);
+            napi_value undef;
+            napi_get_undefined(env, &undef);
+            (void)napi_call_function(env, undef, js_cb, 1, &obj, NULL);
+        }
+    }
+    free(ev);
+}
+
+static void CALLBACK vigem_x360_notification_cb(
+    PVIGEM_CLIENT Client,
+    PVIGEM_TARGET Target,
+    UCHAR LargeMotor,
+    UCHAR SmallMotor,
+    UCHAR LedNumber,
+    LPVOID UserData
+) {
+    (void)Client; (void)Target; (void)LedNumber;
+    vigem_lock_ensure();
+    EnterCriticalSection(&g_vigem_lock);
+    napi_threadsafe_function tsfn = g_vigem_rumble_tsfn;
+    if (tsfn) {
+        VigemRumbleEvent *ev = (VigemRumbleEvent *)malloc(sizeof(VigemRumbleEvent));
+        if (ev) {
+            ev->pad_index = (uint32_t)(uintptr_t)UserData;
+            ev->large_motor = (uint8_t)LargeMotor;
+            ev->small_motor = (uint8_t)SmallMotor;
+            if (napi_call_threadsafe_function(tsfn, ev, napi_tsfn_nonblocking) != napi_ok) {
+                free(ev);
+            }
+        }
+    }
+    LeaveCriticalSection(&g_vigem_lock);
+}
+
+static bool vigem_ensure_pad_locked(int pad_index) {
+    if (pad_index < 0 || pad_index >= YOYO_MAX_VIGEM_PADS) return false;
+    if (!vigem_load_dll_locked()) return false;
+
+    if (!g_vigem_client) {
+        PVIGEM_CLIENT client = g_fn_vigem_alloc();
+        if (!client) return false;
+        if (g_fn_vigem_connect(client) != YOYO_VIGEM_ERROR_NONE) {
+            g_fn_vigem_free(client);
+            return false;
+        }
+        g_vigem_client = client;
+    }
+
+    if (!g_vigem_targets[pad_index]) {
+        PVIGEM_TARGET target = g_fn_vigem_target_x360_alloc();
+        if (!target) return false;
+        if (g_fn_vigem_target_add(g_vigem_client, target) != YOYO_VIGEM_ERROR_NONE) {
+            g_fn_vigem_target_free(target);
+            return false;
+        }
+        g_vigem_targets[pad_index] = target;
+        g_vigem_notif_registered[pad_index] = false;
+        if (g_fn_vigem_x360_reg_notif) {
+            if (g_fn_vigem_x360_reg_notif(
+                    g_vigem_client,
+                    target,
+                    vigem_x360_notification_cb,
+                    (LPVOID)(uintptr_t)pad_index) == YOYO_VIGEM_ERROR_NONE) {
+                g_vigem_notif_registered[pad_index] = true;
+            }
+        }
+    }
+    return true;
+}
+
+static void vigem_disconnect_pad_locked(int pad_index) {
+    if (pad_index < 0 || pad_index >= YOYO_MAX_VIGEM_PADS) return;
+    PVIGEM_TARGET target = g_vigem_targets[pad_index];
+    if (!target) return;
+
+    if (g_vigem_client && g_fn_vigem_target_x360_update) {
+        YOYO_XUSB_REPORT zero_rep;
+        memset(&zero_rep, 0, sizeof(zero_rep));
+        (void)g_fn_vigem_target_x360_update(g_vigem_client, target, zero_rep);
+    }
+    if (g_vigem_notif_registered[pad_index] && g_fn_vigem_x360_unreg_notif) {
+        g_fn_vigem_x360_unreg_notif(target);
+    }
+    g_vigem_notif_registered[pad_index] = false;
+    if (g_vigem_client && g_fn_vigem_target_remove) {
+        (void)g_fn_vigem_target_remove(g_vigem_client, target);
+    }
+    if (g_fn_vigem_target_free) {
+        g_fn_vigem_target_free(target);
+    }
+    g_vigem_targets[pad_index] = NULL;
+}
+
+static void vigem_disconnect_client_if_idle_locked(void) {
+    for (int i = 0; i < YOYO_MAX_VIGEM_PADS; i++) {
+        if (g_vigem_targets[i] != NULL) return;
+    }
+    if (g_vigem_client) {
+        if (g_fn_vigem_disconnect) g_fn_vigem_disconnect(g_vigem_client);
+        if (g_fn_vigem_free) g_fn_vigem_free(g_vigem_client);
+        g_vigem_client = NULL;
+    }
+}
+
+static void destroy_vigem_all(void) {
+    vigem_lock_ensure();
+    EnterCriticalSection(&g_vigem_lock);
+    napi_threadsafe_function tsfn = g_vigem_rumble_tsfn;
+    g_vigem_rumble_tsfn = NULL;
+    for (int i = 0; i < YOYO_MAX_VIGEM_PADS; i++) {
+        vigem_disconnect_pad_locked(i);
+    }
+    if (g_vigem_client) {
+        if (g_fn_vigem_disconnect) g_fn_vigem_disconnect(g_vigem_client);
+        if (g_fn_vigem_free) g_fn_vigem_free(g_vigem_client);
+        g_vigem_client = NULL;
+    }
+    if (g_vigem_dll) {
+        FreeLibrary(g_vigem_dll);
+        g_vigem_dll = NULL;
+    }
+    g_vigem_load_tried = false;
+    g_vigem_symbols_ok = false;
+    g_fn_vigem_alloc = NULL;
+    g_fn_vigem_free = NULL;
+    g_fn_vigem_connect = NULL;
+    g_fn_vigem_disconnect = NULL;
+    g_fn_vigem_target_x360_alloc = NULL;
+    g_fn_vigem_target_free = NULL;
+    g_fn_vigem_target_add = NULL;
+    g_fn_vigem_target_remove = NULL;
+    g_fn_vigem_target_x360_update = NULL;
+    g_fn_vigem_x360_reg_notif = NULL;
+    g_fn_vigem_x360_unreg_notif = NULL;
+    LeaveCriticalSection(&g_vigem_lock);
+    if (tsfn) {
+        (void)napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+    }
+}
+
+static napi_value fn_vigem_connect(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    (void)napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    int32_t pad_index = 0;
+    if (argc >= 1 && argv[0]) {
+        (void)get_int32(env, argv[0], &pad_index);
+    }
+    vigem_lock_ensure();
+    EnterCriticalSection(&g_vigem_lock);
+    bool ok = vigem_ensure_pad_locked(pad_index);
+    LeaveCriticalSection(&g_vigem_lock);
+    return js_bool(env, ok);
+}
+
+static napi_value fn_vigem_submit_report(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return js_bool(env, false);
+    }
+    napi_valuetype t;
+    if (napi_typeof(env, argv[0], &t) != napi_ok || t != napi_object) {
+        return js_bool(env, false);
+    }
+
+    double pad_d = 0, buttons_d = 0, lt_d = 0, rt_d = 0;
+    double lx_d = 0, ly_d = 0, rx_d = 0, ry_d = 0;
+    (void)win_get_prop_double(env, argv[0], "padIndex", &pad_d);
+    (void)win_get_prop_double(env, argv[0], "buttons", &buttons_d);
+    (void)win_get_prop_double(env, argv[0], "leftTrigger", &lt_d);
+    (void)win_get_prop_double(env, argv[0], "rightTrigger", &rt_d);
+    (void)win_get_prop_double(env, argv[0], "thumbLX", &lx_d);
+    (void)win_get_prop_double(env, argv[0], "thumbLY", &ly_d);
+    (void)win_get_prop_double(env, argv[0], "thumbRX", &rx_d);
+    (void)win_get_prop_double(env, argv[0], "thumbRY", &ry_d);
+
+    int pad_index = (int)pad_d;
+    if (pad_index < 0 || pad_index >= YOYO_MAX_VIGEM_PADS) {
+        return js_bool(env, false);
+    }
+
+    if (lt_d < 0.0) lt_d = 0.0;
+    if (lt_d > 255.0) lt_d = 255.0;
+    if (rt_d < 0.0) rt_d = 0.0;
+    if (rt_d > 255.0) rt_d = 255.0;
+    if (lx_d < -32768.0) lx_d = -32768.0;
+    if (lx_d > 32767.0) lx_d = 32767.0;
+    if (ly_d < -32768.0) ly_d = -32768.0;
+    if (ly_d > 32767.0) ly_d = 32767.0;
+    if (rx_d < -32768.0) rx_d = -32768.0;
+    if (rx_d > 32767.0) rx_d = 32767.0;
+    if (ry_d < -32768.0) ry_d = -32768.0;
+    if (ry_d > 32767.0) ry_d = 32767.0;
+
+    YOYO_XUSB_REPORT rep;
+    rep.wButtons = (USHORT)((uint32_t)buttons_d & 0xffffu);
+    rep.bLeftTrigger = (BYTE)(uint32_t)lt_d;
+    rep.bRightTrigger = (BYTE)(uint32_t)rt_d;
+    rep.sThumbLX = (SHORT)(int32_t)lx_d;
+    rep.sThumbLY = (SHORT)(int32_t)ly_d;
+    rep.sThumbRX = (SHORT)(int32_t)rx_d;
+    rep.sThumbRY = (SHORT)(int32_t)ry_d;
+
+    vigem_lock_ensure();
+    EnterCriticalSection(&g_vigem_lock);
+    bool ok = vigem_ensure_pad_locked(pad_index);
+    if (ok) {
+        ok = g_fn_vigem_target_x360_update(g_vigem_client, g_vigem_targets[pad_index], rep) == YOYO_VIGEM_ERROR_NONE;
+    }
+    LeaveCriticalSection(&g_vigem_lock);
+    return js_bool(env, ok);
+}
+
+static napi_value fn_vigem_disconnect(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    (void)napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    int32_t pad_index = -1;
+    if (argc >= 1 && argv[0]) {
+        napi_valuetype t;
+        if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_number) {
+            (void)get_int32(env, argv[0], &pad_index);
+        }
+    }
+
+    vigem_lock_ensure();
+    EnterCriticalSection(&g_vigem_lock);
+    if (pad_index >= 0 && pad_index < YOYO_MAX_VIGEM_PADS) {
+        vigem_disconnect_pad_locked(pad_index);
+        vigem_disconnect_client_if_idle_locked();
+    } else {
+        for (int i = 0; i < YOYO_MAX_VIGEM_PADS; i++) {
+            vigem_disconnect_pad_locked(i);
+        }
+        vigem_disconnect_client_if_idle_locked();
+    }
+    LeaveCriticalSection(&g_vigem_lock);
+    return js_bool(env, true);
+}
+
+static napi_value fn_vigem_set_rumble_callback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    (void)napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+
+    napi_threadsafe_function new_tsfn = NULL;
+    if (argc >= 1 && argv[0]) {
+        napi_valuetype t;
+        if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_function) {
+            napi_value res_name;
+            napi_create_string_utf8(env, "yoyo_vigem_rumble", NAPI_AUTO_LENGTH, &res_name);
+            if (napi_create_threadsafe_function(
+                    env,
+                    argv[0],
+                    NULL,
+                    res_name,
+                    64,
+                    1,
+                    NULL,
+                    NULL,
+                    NULL,
+                    vigem_rumble_call_js,
+                    &new_tsfn) != napi_ok) {
+                return js_bool(env, false);
+            }
+            (void)napi_unref_threadsafe_function(env, new_tsfn);
+        }
+    }
+
+    vigem_lock_ensure();
+    EnterCriticalSection(&g_vigem_lock);
+    napi_threadsafe_function old_tsfn = g_vigem_rumble_tsfn;
+    g_vigem_rumble_tsfn = new_tsfn;
+    LeaveCriticalSection(&g_vigem_lock);
+
+    if (old_tsfn) {
+        (void)napi_release_threadsafe_function(old_tsfn, napi_tsfn_release);
+    }
+    return js_bool(env, true);
+}
+
+/* ------------------------------------------------------------------ */
 /* Module init: register all exports                                   */
 /* ------------------------------------------------------------------ */
 
@@ -2182,6 +2603,10 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_FN(exports, "grabWindowRgba", fn_grab_window_rgba);
     EXPORT_FN(exports, "setDisplayMode", fn_set_display_mode);
     EXPORT_FN(exports, "restoreDisplayModes", fn_restore_display_modes);
+    EXPORT_FN(exports, "vigemConnect", fn_vigem_connect);
+    EXPORT_FN(exports, "vigemSubmitReport", fn_vigem_submit_report);
+    EXPORT_FN(exports, "vigemDisconnect", fn_vigem_disconnect);
+    EXPORT_FN(exports, "vigemSetRumbleCallback", fn_vigem_set_rumble_callback);
     EXPORT_FN(exports, "version", fn_version);
     napi_value ver;
     napi_create_string_utf8(env, YOYO_WIN32_VERSION, NAPI_AUTO_LENGTH, &ver);
@@ -2228,6 +2653,10 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_STUB("grabWindowRgba");
     EXPORT_STUB("setDisplayMode");
     EXPORT_STUB("restoreDisplayModes");
+    EXPORT_STUB("vigemConnect");
+    EXPORT_STUB("vigemSubmitReport");
+    EXPORT_STUB("vigemDisconnect");
+    EXPORT_STUB("vigemSetRumbleCallback");
     EXPORT_STUB("addonVersion");
     napi_value ver;
     napi_create_string_utf8(env, "12.0.0-stub", NAPI_AUTO_LENGTH, &ver);

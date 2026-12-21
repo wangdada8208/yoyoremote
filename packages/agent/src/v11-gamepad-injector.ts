@@ -17,7 +17,7 @@
  * real `/dev/uinput` or Windows driver state.
  */
 
-import { accessSync, closeSync, constants as fsConstants, openSync, writeSync } from "node:fs";
+import { accessSync, constants as fsConstants } from "node:fs";
 import type { GamepadRumbleMsg, GamepadState, KeyEvent } from "@yoyoremote/protocol";
 import type { InputAdapter } from "./input.ts";
 import { GamepadRumbleRouter, PressedStateGuard } from "./v8-cursor-input.ts";
@@ -196,8 +196,9 @@ export interface ViGEmReport {
 export interface ViGEmBridgeLike {
   connect?(padIndex: number): boolean;
   submitReport(report: ViGEmReport): boolean;
-  disconnect?(padIndex: number): void;
+  disconnect?(padIndex?: number): void;
   onRumble?(cb: (ev: GamepadRumbleEvent) => void): void;
+  close?(): void;
 }
 
 export interface GamepadRumbleEvent {
@@ -258,6 +259,14 @@ export interface VirtualGamepadInjectorOptions {
   isUinputWritable?: (path: string) => boolean;
   /** Injectable uinput event sink (primarily for testing / native uinput bridge). */
   uinputSink?: UinputDeviceSink | null;
+  /** Whether the injector owns `uinputSink` and should close it on teardown (default false). */
+  ownUinputSink?: boolean;
+  /**
+   * Optional factory that opens a configured native `/dev/uinput` gamepad sink
+   * (with kernel ioctl setup). Used on Linux startup and to reopen after a
+   * `connected: false` disconnect destroys the virtual device.
+   */
+  createUinputSink?: () => UinputDeviceSink | null;
   /** DriverManager from v13-driver-manager.ts for Windows ViGEmBus detection. */
   driverManager?: DriverManager;
   /** Synchronous ViGEmBus presence override (for tests or pre-probed status). */
@@ -364,47 +373,6 @@ export function isUinputWritable(path = "/dev/uinput"): boolean {
   }
 }
 
-class FsUinputDeviceSink implements UinputDeviceSink {
-  private fd: number | null = null;
-  private failed = false;
-
-  constructor(path: string) {
-    try {
-      this.fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK);
-    } catch {
-      this.fd = null;
-      this.failed = true;
-    }
-  }
-
-  get ready(): boolean {
-    return this.fd !== null && !this.failed;
-  }
-
-  emit(ev: UinputEventRecord): boolean {
-    if (this.fd === null || this.failed) return false;
-    try {
-      writeSync(this.fd, ev.buffer);
-      return true;
-    } catch {
-      this.failed = true;
-      this.close();
-      return false;
-    }
-  }
-
-  close(): void {
-    if (this.fd !== null) {
-      try {
-        closeSync(this.fd);
-      } catch {
-        /* ignore */
-      }
-      this.fd = null;
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Default keyboard/mouse fallback bindings
 // ---------------------------------------------------------------------------
@@ -465,6 +433,7 @@ export class VirtualGamepadInjector {
   private readonly rightStickMouseSpeed: number;
   private readonly uinputPath: string;
   private readonly checkUinputWritable: (path: string) => boolean;
+  private readonly createUinputSink: (() => UinputDeviceSink | null) | null;
   private readonly driverManager: DriverManager | null;
   private readonly dryRun: boolean;
   private readonly nowFn: () => number;
@@ -495,6 +464,7 @@ export class VirtualGamepadInjector {
       : 16;
     this.uinputPath = opts.uinputPath ?? "/dev/uinput";
     this.checkUinputWritable = opts.isUinputWritable ?? isUinputWritable;
+    this.createUinputSink = opts.createUinputSink ?? null;
     this.driverManager = opts.driverManager ?? null;
     this.dryRun = opts.dryRun ?? false;
     this.nowFn = opts.now ?? Date.now;
@@ -522,7 +492,7 @@ export class VirtualGamepadInjector {
 
     if (opts.uinputSink) {
       this.uinputSink = opts.uinputSink;
-      this.uinputOwned = false;
+      this.uinputOwned = opts.ownUinputSink ?? false;
       this.uinputSink.onRumble?.((ev) => {
         this.reportRumble(ev);
       });
@@ -531,17 +501,30 @@ export class VirtualGamepadInjector {
     this.selectInitialBackend();
   }
 
+  private tryOpenNativeUinputSink(): UinputDeviceSink | null {
+    if (!this.createUinputSink) return null;
+    try {
+      const sink = this.createUinputSink();
+      if (!sink) return null;
+      this.uinputSink = sink;
+      this.uinputOwned = true;
+      sink.onRumble?.((ev) => {
+        this.reportRumble(ev);
+      });
+      return sink;
+    } catch {
+      return null;
+    }
+  }
+
   private selectInitialBackend(): void {
     if (this.platform === "linux") {
       if (this.uinputSink) {
         this.activeBackend = "uinput";
         return;
       }
-      if (!this.dryRun && this.checkUinputWritable(this.uinputPath)) {
-        const fsSink = new FsUinputDeviceSink(this.uinputPath);
-        if (fsSink.ready) {
-          this.uinputSink = fsSink;
-          this.uinputOwned = true;
+      if (!this.dryRun && this.createUinputSink && this.checkUinputWritable(this.uinputPath)) {
+        if (this.tryOpenNativeUinputSink()) {
           this.activeBackend = "uinput";
           return;
         }
@@ -576,6 +559,9 @@ export class VirtualGamepadInjector {
     }
     if (this.platform === "linux") {
       const st = await this.driverManager.status("linux-uinput-gamepad");
+      if (st.present && !this.uinputSink && !this.dryRun && this.createUinputSink) {
+        this.tryOpenNativeUinputSink();
+      }
       const resolved = resolveGamepadFallback(st.present && this.uinputSink !== null);
       this.activeBackend = resolved.fallback ? "keyboard-mouse" : "uinput";
       return st;
@@ -707,27 +693,35 @@ export class VirtualGamepadInjector {
 
     const prev = this.ensurePad(snap.padIndex);
 
-    if (this.activeBackend === "uinput" && this.uinputSink) {
-      const emitted = this.injectUinput(prev, snap);
-      if (emitted >= 0) {
-        this.savePadState(prev, snap);
-        return {
-          applied: true,
-          backend: "uinput",
-          fallback: false,
-          padIndex: snap.padIndex,
-          snapshot: snap,
-          uinputEvents: emitted,
-        };
+    if (this.activeBackend === "uinput") {
+      if (!this.uinputSink && !this.dryRun && this.createUinputSink) {
+        if (!this.tryOpenNativeUinputSink()) {
+          this.logFn?.("[gamepad] /dev/uinput reopen failed; falling back to keyboard/mouse mapping");
+          this.activeBackend = "keyboard-mouse";
+        }
       }
-      // uinput write failed -> gracefully degrade to keyboard/mouse fallback.
-      this.logFn?.("[gamepad] /dev/uinput write failed; falling back to keyboard/mouse mapping");
-      if (this.uinputOwned) {
-        this.uinputSink.close();
-        this.uinputOwned = false;
+      if (this.activeBackend === "uinput" && this.uinputSink) {
+        const emitted = this.injectUinput(prev, snap);
+        if (emitted >= 0) {
+          this.savePadState(prev, snap);
+          return {
+            applied: true,
+            backend: "uinput",
+            fallback: false,
+            padIndex: snap.padIndex,
+            snapshot: snap,
+            uinputEvents: emitted,
+          };
+        }
+        // uinput write failed -> gracefully degrade to keyboard/mouse fallback.
+        this.logFn?.("[gamepad] /dev/uinput write failed; falling back to keyboard/mouse mapping");
+        if (this.uinputOwned) {
+          this.uinputSink.close();
+          this.uinputOwned = false;
+        }
+        this.uinputSink = null;
+        this.activeBackend = "keyboard-mouse";
       }
-      this.uinputSink = null;
-      this.activeBackend = "keyboard-mouse";
     }
 
     if (this.activeBackend === "vigem" && this.vigemBridge) {
@@ -793,7 +787,7 @@ export class VirtualGamepadInjector {
   }
 
   /** Release one gamepad slot cleanly. */
-  releasePad(padIndex: number, _reason = "disconnect"): void {
+  releasePad(padIndex: number, reason = "disconnect"): void {
     const prev = this.pads.get(padIndex);
     const clientId = this.clientIdFor(padIndex);
 
@@ -836,6 +830,32 @@ export class VirtualGamepadInjector {
       }
       this.savePadState(prev, zeroSnap);
     }
+
+    if (reason === "pad_disconnected") {
+      this.pads.delete(padIndex);
+      if (this.activeBackend === "vigem" && this.vigemBridge?.disconnect) {
+        try {
+          this.vigemBridge.disconnect(padIndex);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (
+        this.activeBackend === "uinput" &&
+        this.pads.size === 0 &&
+        this.uinputOwned &&
+        this.uinputSink &&
+        this.createUinputSink
+      ) {
+        try {
+          this.uinputSink.close();
+        } catch {
+          /* ignore */
+        }
+        this.uinputSink = null;
+        this.uinputOwned = false;
+      }
+    }
   }
 
   /** Close injector and release all held inputs and native handles. Idempotent. */
@@ -859,6 +879,13 @@ export class VirtualGamepadInjector {
         } catch {
           /* ignore */
         }
+      }
+    }
+    if (this.vigemBridge?.close) {
+      try {
+        this.vigemBridge.close();
+      } catch {
+        /* ignore */
       }
     }
     this.pads.clear();

@@ -368,6 +368,33 @@ describe("3. Latest-frame buffering during cutovers", () => {
 
     await enc.stop();
   });
+
+  it("flushes buffered RGBA frame on no-op reconfigure() instead of dropping or leaking it", async () => {
+    const { spawnFn, spawns } = makeFakeSpawn({ exitDelayMs: 5 });
+    const enc = new LiveVideoStreamEncoder({
+      codec: "h264",
+      width: 16,
+      height: 16,
+      fps: 30,
+      bitrateKbps: 2500,
+      spawnFn,
+    });
+
+    assert.equal(enc.pushRgbaFrame(makeFrame(0x10)), true);
+    assert.equal(spawns.length, 1);
+    assert.equal(spawns[0]!.writes.length, 1);
+
+    // Trigger a no-op reconfigure with unchanged params and push a frame while pending.
+    const noopPromise = enc.reconfigure({ bitrateKbps: 2500 });
+    assert.equal(enc.pushRgbaFrame(makeFrame(0x77)), false);
+
+    await noopPromise;
+    assert.equal(spawns.length, 1, "no-op reconfigure must not respawn ffmpeg");
+    assert.equal(spawns[0]!.writes.length, 2, "buffered frame must be flushed to existing child");
+    assert.equal(spawns[0]!.writes[1]![0], 0x77);
+
+    await enc.stop();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -458,16 +485,16 @@ describe("4. All 5 agent keyframe triggers and throttling", () => {
     assert.equal(spawns.length, 1);
 
     const gcc = new GccRateController();
-    const rtx = new RtxPacketRing({ pliMinIntervalMs: 500, firMinIntervalMs: 250 });
+    const rtx = new RtxPacketRing();
     const tileEncoder = { forceKeyframe() {} };
 
     const handlePli = (nowMs: number): boolean => {
       if (!gcc.requestKeyframe(nowMs, "pli")) return false;
-      const dec = rtx.requestKeyframe("pli", nowMs);
+      const dec = rtx.requestKeyframe("pli", nowMs, { minPliIntervalMs: 500, minFirIntervalMs: 250 });
       if (!dec.send) return false;
       dispatchActiveEncoderKeyframe({ liveEncoder: enc, tileEncoder }, "pli");
-      rtx.noteKeyframeSent(nowMs);
-      gcc.onFrameSent(nowMs, true);
+      rtx.noteKeyframeSent();
+      gcc.markKeyframeSent(nowMs);
       return true;
     };
 

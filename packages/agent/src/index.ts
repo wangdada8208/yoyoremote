@@ -1666,7 +1666,7 @@ function v11ApplyGccDecision(eng: V11SessionEngines, decision: GccDecision): voi
     } catch {
       /* throttle bookkeeping only */
     }
-    eng.gcc.onFrameSent(decision.atMs, true);
+    eng.gcc.markKeyframeSent(decision.atMs);
   }
 }
 
@@ -4411,7 +4411,7 @@ function handleV8Pli(msg: MediaPliMsg): void {
       /* throttle bookkeeping only */
     }
     if (v11 && v11.roomId === roomId) {
-      v11.gcc.onFrameSent(now, true);
+      v11.gcc.markKeyframeSent(now);
     }
     restartCaptureTimer();
   } catch (err) {
@@ -4783,7 +4783,7 @@ function handleV8MediaFeedbackFrame(frame: ReturnType<typeof decodeMediaFrame>):
           /* throttle bookkeeping only */
         }
         if (v11 && v11.roomId === session.id) {
-          v11.gcc.onFrameSent(now, true);
+          v11.gcc.markKeyframeSent(now);
         }
         restartCaptureTimer();
       }
@@ -5807,6 +5807,10 @@ function handleMessage(msg: Record<string, unknown>) {
       }
       const fps = msg.customFps != null ? Number(msg.customFps) : null;
       const bitrate = msg.customBitrateKbps != null ? Number(msg.customBitrateKbps) : null;
+      const safeBitrate =
+        bitrate != null && Number.isFinite(bitrate) && bitrate > 0
+          ? Math.max(200, Math.min(80_000, Math.round(bitrate)))
+          : null;
       if (fps != null && (fps < 1 || fps > 144)) return;
       if (session && session.id === roomId) {
         if (session.codec === "h264" && codec !== "h264") h264.stop();
@@ -5816,14 +5820,14 @@ function handleMessage(msg: Record<string, unknown>) {
         if (!v10LiveCodecOf(codec)) void v10StopLiveEncoder();
         session.codec = codec as ActiveSession["codec"];
         session.customFps = fps;
-        session.customBitrateKbps = bitrate;
-        if (bitrate != null) {
+        session.customBitrateKbps = safeBitrate;
+        if (safeBitrate != null) {
           if (v11 && v11.roomId === roomId) {
-            v11.lastAppliedBitrateKbps = bitrate;
-            v11.abrGate.syncBitrate(bitrate, Date.now());
+            v11.lastAppliedBitrateKbps = safeBitrate;
+            v11.abrGate.syncBitrate(safeBitrate, Date.now());
           }
           if (v10LiveEncoder && v10LiveCodecOf(codec) === v10LiveEncoder.currentCodec) {
-            void v10LiveEncoder.reconfigure({ bitrateKbps: bitrate }).catch(() => {});
+            void v10LiveEncoder.reconfigure({ bitrateKbps: safeBitrate }).catch(() => {});
           }
         }
         encoder.forceKeyframe();

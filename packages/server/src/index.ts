@@ -1584,6 +1584,7 @@ async function handleApi(
         return json(res, 401, { ok: false, totpRequired: true, error: "动态验证码无效" });
       }
       persistZeroTrustState();
+      const totpSession = hub.zeroTrust.sessions.createSession({ username: loginName, ip: loginIp });
       loginLockout().recordSuccess(loginName, loginIp);
       store.audit("account.login", loginName, { detail: "totp=verified" });
       hub.zeroTrust.auditEvent("account.login", loginName, {
@@ -1592,11 +1593,12 @@ async function handleApi(
         result: "ok",
         detail: "totp=verified",
       });
-      return json(res, 200, { ok: true, token: r.token, username: loginName });
+      return json(res, 200, { ok: true, token: r.token, username: loginName, sessionId: totpSession.sessionId });
     }
+    const plainSession = hub.zeroTrust.sessions.createSession({ username: loginName, ip: loginIp });
     loginLockout().recordSuccess(loginName, loginIp);
     store.audit("account.login", loginName);
-    return json(res, 200, { ok: true, token: r.token, username: loginName });
+    return json(res, 200, { ok: true, token: r.token, username: loginName, sessionId: plainSession.sessionId });
   }
 
   // POST /api/logout — revoke the caller's bearer token (V13-12 wiring).
@@ -2240,18 +2242,33 @@ async function handleApi(
   }
 
   // ------------------------- v8 Zero-Trust REST -------------------------
+  if (pathname === "/api/v1/security/totp/status" && req.method === "GET") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const enabled = hub.zeroTrust.totp.isEnrolled(username);
+    const pending = hub.zeroTrust.totp.hasPending(username);
+    return json(res, 200, {
+      ok: true,
+      enabled,
+      enrolled: enabled,
+      pending,
+      remainingRecoveryCodes: hub.zeroTrust.totp.remainingRecoveryCodes(username),
+    });
+  }
+
   if (pathname === "/api/v1/security/totp/setup" && req.method === "POST") {
     const username = requireAuth(req, res);
     if (!username) return;
     const body = (await readJson(req)) ?? {};
     const account = typeof body.account === "string" && body.account ? body.account : username;
-    const enrolled = hub.zeroTrust.totp.enroll(username, { account });
-    persistZeroTrustState();
-    hub.zeroTrust.auditEvent("security.totp.setup", username, { ip: clientIp(req, TRUSTED_PROXIES), result: "enrolled" });
+    const enrolled = hub.zeroTrust.totp.enroll(username, { account, pending: true });
+    hub.zeroTrust.auditEvent("security.totp.setup", username, { ip: clientIp(req, TRUSTED_PROXIES), result: "pending" });
     store.audit("security.totp.setup", username);
     hub.mirrorAudit("security.totp.setup", username);
     return json(res, 200, {
       ok: true,
+      pending: true,
+      enabled: hub.zeroTrust.totp.isEnrolled(username),
       secret: enrolled.secret,
       otpauthUri: enrolled.otpauthUri,
       recoveryCodes: enrolled.recoveryCodes,
@@ -2273,13 +2290,62 @@ async function handleApi(
           : typeof body.recoveryCode === "string"
             ? body.recoveryCode
             : "";
+    const activatedPending = hub.zeroTrust.totp.verifyPending(username, code);
     const ok =
+      activatedPending ||
       hub.zeroTrust.totp.verify(username, code) ||
       hub.zeroTrust.totp.verifyRecoveryCode(username, code);
     if (ok) persistZeroTrustState();
     hub.zeroTrust.auditEvent("security.totp.verify", username, { ip: clientIp(req, TRUSTED_PROXIES), result: ok ? "ok" : "fail" });
     if (!ok) return json(res, 401, { ok: false, error: "验证码错误" });
-    return json(res, 200, { ok: true, verified: true });
+    return json(res, 200, {
+      ok: true,
+      verified: true,
+      enabled: hub.zeroTrust.totp.isEnrolled(username),
+      pending: hub.zeroTrust.totp.hasPending(username),
+      remainingRecoveryCodes: hub.zeroTrust.totp.remainingRecoveryCodes(username),
+    });
+  }
+
+  if (pathname === "/api/v1/security/totp/disable" && req.method === "POST") {
+    const username = requireAuth(req, res);
+    if (!username) return;
+    const body = (await readJson(req)) ?? {};
+    const password = typeof body.password === "string" ? body.password : "";
+    const code =
+      typeof body.code === "string"
+        ? body.code
+        : typeof body.totp === "string"
+          ? body.totp
+          : typeof body.recoveryCode === "string"
+            ? body.recoveryCode
+            : "";
+    if (!password && !code) {
+      return json(res, 400, { ok: false, error: "禁用 2FA 需要提供当前密码或动态验证码" });
+    }
+    const passwordOk = Boolean(password && store.verifyAccount(username, password));
+    const codeOk = Boolean(
+      code &&
+        (hub.zeroTrust.totp.verify(username, code) || hub.zeroTrust.totp.verifyRecoveryCode(username, code)),
+    );
+    if (!passwordOk && !codeOk) {
+      hub.zeroTrust.auditEvent("security.totp.disable", username, { ip: clientIp(req, TRUSTED_PROXIES), result: "fail" });
+      return json(res, 401, { ok: false, error: "密码或动态验证码无效" });
+    }
+    const disabled = hub.zeroTrust.totp.disable(username);
+    persistZeroTrustState();
+    hub.zeroTrust.auditEvent("security.totp.disable", username, {
+      ip: clientIp(req, TRUSTED_PROXIES),
+      result: disabled ? "disabled" : "noop",
+    });
+    store.audit("security.totp.disable", username);
+    hub.mirrorAudit("security.totp.disable", username);
+    return json(res, 200, {
+      ok: true,
+      disabled,
+      enabled: false,
+      pending: false,
+    });
   }
 
   if (pathname === "/api/v1/security/audit/export" && req.method === "GET") {
@@ -2394,13 +2460,47 @@ async function handleApi(
     const all = body.all === true;
     let revoked = 0;
     if (all) {
-      revoked = hub.zeroTrust.sessions.revokeAllForUser(username);
+      const ztRevoked = hub.zeroTrust.sessions.revokeAllForUser(username);
+      const authRevoked = authRevokeAllForUser(username);
+      const callerTok = bearer(req);
+      if (callerTok) revokedTokensFallback.add(callerTok);
+      try {
+        hub.evictUser(username);
+      } catch {}
+      revoked = ztRevoked + authRevoked;
     } else if (sessionId) {
-      revoked = hub.zeroTrust.sessions.revokeSession(sessionId) ? 1 : 0;
+      const session = hub.zeroTrust.sessions.getSession(sessionId);
+      if (session && session.userId !== username && session.username !== username) {
+        hub.zeroTrust.auditEvent("sessions.revoke", username, {
+          ip: clientIp(req, TRUSTED_PROXIES),
+          result: "denied",
+          detail: `sessionId=${sessionId}`,
+        });
+        return json(res, 403, { ok: false, error: "无权吊销其他用户的会话" });
+      }
+      revoked = session && hub.zeroTrust.sessions.revokeSession(sessionId) ? 1 : 0;
     } else if (token) {
+      const ztOwner = hub.zeroTrust.sessions.resolve(token, { touch: false });
+      const authOwner = auth.resolve(token);
+      if (
+        (ztOwner && ztOwner.userId !== username && ztOwner.username !== username) ||
+        (authOwner && authOwner !== username)
+      ) {
+        hub.zeroTrust.auditEvent("sessions.revoke", username, {
+          ip: clientIp(req, TRUSTED_PROXIES),
+          result: "denied",
+          detail: "token_owner_mismatch",
+        });
+        return json(res, 403, { ok: false, error: "无权吊销其他用户的会话" });
+      }
       revoked = hub.zeroTrust.sessions.revoke(token) ? 1 : 0;
       // Also revoke the login bearer token when that is what was passed.
-      if (authRevokeToken(token) && revoked === 0) revoked = 1;
+      if (authRevokeToken(token)) {
+        try {
+          hub.evictToken(token);
+        } catch {}
+        if (revoked === 0) revoked = 1;
+      }
     }
     hub.zeroTrust.auditEvent("sessions.revoke", username, { result: revoked > 0 ? "ok" : "noop", detail: `count=${revoked}` });
     store.audit("sessions.revoke", username, { detail: `count=${revoked}` });

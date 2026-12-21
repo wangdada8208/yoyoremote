@@ -818,7 +818,8 @@
 
 .v8-proc-search,
 .v8-ip-input,
-.v8-totp-input {
+.v8-totp-input,
+.v8-totp-disable-input {
   width: 100%;
   min-height: 42px;
   padding: 8px 14px;
@@ -957,6 +958,7 @@
 .v8-security-totp,
 .v8-security-ip,
 .v8-security-rekey,
+.v8-security-sessions,
 .v8-security-audit {
   padding: 12px;
   margin-bottom: 12px;
@@ -968,12 +970,29 @@
 .v8-security-totp h4,
 .v8-security-ip h4,
 .v8-security-rekey h4,
+.v8-security-sessions h4,
 .v8-security-audit h4 {
   margin: 0 0 10px;
   font-size: 12px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--v8-text-dim);
+}
+
+.v8-security-notice {
+  margin: 6px 0;
+  font-size: 12px;
+  color: #ffb86c;
+  word-break: break-word;
+}
+
+.v8-totp-uri,
+.v8-totp-recovery,
+.v8-audit-verify-status {
+  margin: 6px 0;
+  font-size: 12px;
+  color: var(--v8-text-dim);
+  word-break: break-all;
 }
 
 .v8-totp-status {
@@ -1236,7 +1255,8 @@
 
   .v8-proc-search,
   .v8-ip-input,
-  .v8-totp-input { min-height: var(--v8-touch); }
+  .v8-totp-input,
+  .v8-totp-disable-input { min-height: var(--v8-touch); }
 
   .v8-pip-frame {
     left: 8px !important;

@@ -206,6 +206,7 @@ export class TotpEngine {
   private readonly issuer: string;
   private readonly secretBytes?: number;
   private readonly users = new Map<string, TotpUserRecord>();
+  private readonly pending = new Map<string, TotpUserRecord>();
 
   constructor(options: TotpOptions = {}) {
     this.algorithm = options.algorithm ?? "sha1";
@@ -302,8 +303,25 @@ export class TotpEngine {
     return `otpauth://totp/${label}?${query.toString()}`;
   }
 
-  /** Register (or re-register) a user's secret. Returns enrollment material. */
-  enroll(userId: string, options: TotpOptions & { account?: string; secret?: string; recoveryCount?: number } = {}): EnrollResult {
+  private populateRecoveryCodes(record: TotpUserRecord, count = 8): string[] {
+    record.recovery = new Map();
+    const codes: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const raw = randomBytes(8).toString("hex").toUpperCase(); // 16 chars
+      const formatted = `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
+      record.recovery.set(sha256Hex(normalizeRecoveryCode(formatted)), { used: false, createdAt: Date.now() });
+      codes.push(formatted);
+    }
+    return codes;
+  }
+
+  /** Register (or re-register) a user's secret. Returns enrollment material.
+   *  When `options.pending` is true, stores the record as unverified so
+   *  `isEnrolled()` excludes it until `verifyPending()` succeeds. */
+  enroll(
+    userId: string,
+    options: TotpOptions & { account?: string; secret?: string; recoveryCount?: number; pending?: boolean } = {},
+  ): EnrollResult {
     const algorithm = options.algorithm ?? this.algorithm;
     const secret = options.secret ?? this.generateSecret(algorithm, options.secretBytes);
     const account = options.account ?? userId;
@@ -320,8 +338,13 @@ export class TotpEngine {
       recovery: new Map(),
       createdAt: Date.now(),
     };
-    this.users.set(userId, record);
-    const recoveryCodes = this.generateRecoveryCodes(userId, options.recoveryCount ?? 8);
+    const recoveryCodes = this.populateRecoveryCodes(record, options.recoveryCount ?? 8);
+    if (options.pending) {
+      this.pending.set(userId, record);
+    } else {
+      this.pending.delete(userId);
+      this.users.set(userId, record);
+    }
     return {
       userId,
       secret,
@@ -342,6 +365,7 @@ export class TotpEngine {
 
   /** Import a known secret for a user (migration / deterministic tests). */
   setSecret(userId: string, secretBase32: string, options: TotpOptions & { account?: string } = {}): void {
+    this.pending.delete(userId);
     this.users.set(userId, {
       secret: secretBase32,
       account: options.account ?? userId,
@@ -360,18 +384,44 @@ export class TotpEngine {
     return this.users.has(userId);
   }
 
+  hasPending(userId: string): boolean {
+    return this.pending.has(userId);
+  }
+
   getSecret(userId: string): string | null {
     return this.users.get(userId)?.secret ?? null;
   }
 
-  /** Remove a user's TOTP + recovery state. Returns whether one existed. */
+  /** Remove a user's active and pending TOTP + recovery state. Returns whether one existed. */
   disable(userId: string): boolean {
-    return this.users.delete(userId);
+    const hadActive = this.users.delete(userId);
+    const hadPending = this.pending.delete(userId);
+    return hadActive || hadPending;
   }
 
   /** Alias for disable(). */
   removeUser(userId: string): boolean {
     return this.disable(userId);
+  }
+
+  /**
+   * Verify a pending (unverified) enrollment code. On success, promotes the
+   * pending record to active enrollment (enabling `isEnrolled(userId)`).
+   */
+  verifyPending(userId: string, code: string, timeMs: number = Date.now()): boolean {
+    const record = this.pending.get(userId);
+    if (!record) return false;
+    const matched = this.matchCounter(record.secret, code, timeMs, {
+      algorithm: record.algorithm,
+      digits: record.digits,
+      period: record.period,
+      window: record.window,
+    });
+    if (matched === null || matched <= record.lastCounter) return false;
+    record.lastCounter = matched;
+    this.pending.delete(userId);
+    this.users.set(userId, record);
+    return true;
   }
 
   /**
@@ -401,15 +451,7 @@ export class TotpEngine {
   generateRecoveryCodes(userId: string, count = 8): string[] {
     const record = this.users.get(userId);
     if (!record) throw new Error(`TotpEngine: user ${JSON.stringify(userId)} is not enrolled`);
-    record.recovery = new Map();
-    const codes: string[] = [];
-    for (let i = 0; i < count; i++) {
-      const raw = randomBytes(8).toString("hex").toUpperCase(); // 16 chars
-      const formatted = `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}-${raw.slice(12, 16)}`;
-      record.recovery.set(sha256Hex(normalizeRecoveryCode(formatted)), { used: false, createdAt: Date.now() });
-      codes.push(formatted);
-    }
-    return codes;
+    return this.populateRecoveryCodes(record, count);
   }
 
   /** Consume a recovery code. Single-use: a spent code never verifies again. */
@@ -468,6 +510,7 @@ export class TotpEngine {
   /** Replace all enrolled user TOTP records from persisted state. */
   importRecords(records: PersistedTotpRecord[]): void {
     this.users.clear();
+    this.pending.clear();
     if (!Array.isArray(records)) return;
     for (const rec of records) {
       if (!rec || typeof rec !== "object") continue;
@@ -695,6 +738,17 @@ export class RevocableSessionStore {
     if (!record) return false;
     this.drop(record);
     return true;
+  }
+
+  /** Look up a session by session id (without exposing raw tokens). */
+  getSession(sessionId: string, now: number = Date.now()): SessionInfo | null {
+    const record = this.byId.get(sessionId);
+    if (!record || record.revoked) return null;
+    if (this.isExpired(record, now)) {
+      this.drop(record);
+      return null;
+    }
+    return { ...record };
   }
 
   /** Revoke one session by session id. */

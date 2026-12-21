@@ -505,6 +505,7 @@ function enterApp() {
   // v12: bind now that login state/token exist (quick-assist create
   // registration is token-gated inside bindV12QuickAssist()).
   try { bindV12Features(); } catch {}
+  try { state.v8?.pro?.securityPanel?.refreshFromServer?.(); } catch {}
 }
 
 // ---------------------------------------------------------------------------
@@ -3576,6 +3577,47 @@ function bindV8KeymapStudio() {
   }
 }
 
+function createSecurityApiClient() {
+  const request = async (path, init) => {
+    const reqOpts = init ? Object.assign({}, init) : {};
+    reqOpts.headers = authHeaders(reqOpts.headers);
+    const res = await fetch(resolveApiUrl(path), reqOpts);
+    const contentType = res && res.headers && typeof res.headers.get === "function"
+      ? (res.headers.get("content-type") || "")
+      : "";
+    const isJson = contentType.includes("application/json");
+    const text = res && typeof res.text === "function" ? await res.text() : "";
+    let data = null;
+    if (isJson || text.trim().startsWith("{") || text.trim().startsWith("[")) {
+      try { data = JSON.parse(text); } catch { data = null; }
+    }
+    if (res && res.status === 429) {
+      handleAuthError(res, data || {});
+    } else if (res && res.status === 401 && data && data.error === "未登录或 token 已过期") {
+      handleAuthError(res, data);
+    }
+    return { ok: Boolean(res && res.ok), status: res ? res.status : 0, data, text, headers: res && res.headers };
+  };
+  return {
+    request,
+    get: (path) => request(path, { method: "GET" }),
+    post: (path, body) => request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    }),
+    put: (path, body) => request(path, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    }),
+    isAuthenticated: () => Boolean(state.token),
+    onSessionsRevoked: () => {
+      forceLogin("已吊销全部会话，请重新登录");
+    },
+  };
+}
+
 function bindV8ProControls() {
   const v8 = state.v8;
   if (!v8 || v8.pro) return;
@@ -3589,6 +3631,7 @@ function bindV8ProControls() {
       containerEl: rootEl,
       cursorLayerEl: document.getElementById("v8-cursor-layer"),
       roomId: state.roomId || "room",
+      api: createSecurityApiClient(),
       hooks: { send: sendV8 },
     };
     if (typeof api.createProControlsV8 === "function") {

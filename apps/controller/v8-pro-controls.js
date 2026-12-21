@@ -1131,16 +1131,86 @@ function simpleHashHex(input) {
   return out;
 }
 
+function normalizeSecurityApi(raw) {
+  if (!raw) return null;
+  if (typeof raw === "function") {
+    var fn = raw;
+    var reqFn = function (path, init) {
+      return Promise.resolve(fn(path, init)).then(function (res) {
+        if (res && typeof res.text === "function") {
+          return res.text().then(function (text) {
+            var data = null;
+            try { data = JSON.parse(text); } catch (e) { data = null; }
+            return { ok: !!res.ok, status: res.status || 0, data: data, text: text, headers: res.headers };
+          });
+        }
+        return res;
+      });
+    };
+    return {
+      request: reqFn,
+      get: function (p) { return reqFn(p, { method: "GET" }); },
+      post: function (p, b) {
+        return reqFn(p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) });
+      },
+      put: function (p, b) {
+        return reqFn(p, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) });
+      },
+      isAuthenticated: function () { return true; },
+      onSessionsRevoked: null,
+    };
+  }
+  if (typeof raw === "object") {
+    var baseRequest = typeof raw.request === "function" ? raw.request.bind(raw) : null;
+    if (!baseRequest && typeof raw.get !== "function" && typeof raw.post !== "function" && typeof raw.put !== "function") {
+      return null;
+    }
+    return {
+      request: baseRequest || function (path, init) {
+        var m = (init && init.method ? String(init.method) : "GET").toUpperCase();
+        if (m === "GET" && typeof raw.get === "function") return raw.get(path);
+        if (m === "PUT" && typeof raw.put === "function") {
+          return raw.put(path, init && init.body ? JSON.parse(init.body) : {});
+        }
+        if (m === "POST" && typeof raw.post === "function") {
+          return raw.post(path, init && init.body ? JSON.parse(init.body) : {});
+        }
+        return Promise.resolve({ ok: false, status: 500, data: { ok: false, error: "API method unavailable" }, text: "" });
+      },
+      get: typeof raw.get === "function" ? raw.get.bind(raw) : function (p) { return baseRequest(p, { method: "GET" }); },
+      post: typeof raw.post === "function" ? raw.post.bind(raw) : function (p, b) {
+        return baseRequest(p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) });
+      },
+      put: typeof raw.put === "function" ? raw.put.bind(raw) : function (p, b) {
+        return baseRequest(p, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b || {}) });
+      },
+      isAuthenticated: typeof raw.isAuthenticated === "function" ? raw.isAuthenticated.bind(raw) : function () { return true; },
+      onSessionsRevoked: typeof raw.onSessionsRevoked === "function" ? raw.onSessionsRevoked.bind(raw) : null,
+    };
+  }
+  return null;
+}
+
 function SecurityPanel(opts) {
   var o = opts || {};
   var self = basePanel(o, docOf(o));
   Object.setPrototypeOf(self, SecurityPanel.prototype);
   self.storage = storageOf(o);
+  self._api = normalizeSecurityApi(o.api || o.apiClient || null);
   self.epoch = Math.max(1, Math.floor(Number(o.epoch) || 1));
   self.sasFingerprint = null;
   self.totpEnabled = !!o.totpEnabled;
+  self.totpPending = !!o.totpPending;
   self.totpSecret = o.totpSecret || "";
+  self.totpOtpAuthUri = "";
+  self.totpRecoveryCodes = [];
+  self.totpRemainingRecoveryCodes = 0;
   self.totpVerified = false;
+  self.totpMessage = "";
+  self.cidrNotice = "";
+  self.auditNotice = "";
+  self.auditVerifyStatus = "";
+  self.sessionMessage = "";
   self.ipAllowlist = Array.isArray(o.ipAllowlist) ? o.ipAllowlist.slice() : [];
   self.auditLog = [];
   self._auditSeq = 0;
@@ -1170,6 +1240,14 @@ function SecurityPanel(opts) {
     self.totpSecretEl.className = "v8-totp-secret";
     self.totpSecretEl.setAttribute("data-totp-secret", "");
     totpBox.appendChild(self.totpSecretEl);
+    self.totpUriEl = doc.createElement("div");
+    self.totpUriEl.className = "v8-totp-uri";
+    self.totpUriEl.setAttribute("data-totp-uri", "");
+    totpBox.appendChild(self.totpUriEl);
+    self.totpRecoveryEl = doc.createElement("div");
+    self.totpRecoveryEl.className = "v8-totp-recovery";
+    self.totpRecoveryEl.setAttribute("data-totp-recovery", "");
+    totpBox.appendChild(self.totpRecoveryEl);
     self.totpSetupBtn = makeBtn(doc, "Set Up 2FA", "v8-totp-setup", "totp-setup", function () { self.setupTotp(); });
     self.totpSetupBtn.setAttribute("data-totp-setup", "");
     totpBox.appendChild(self.totpSetupBtn);
@@ -1182,6 +1260,20 @@ function SecurityPanel(opts) {
     });
     self.totpVerifyBtn.setAttribute("data-totp-verify", "");
     totpBox.appendChild(self.totpVerifyBtn);
+    self.totpDisableInputEl = makeInput(doc, "password", "v8-totp-disable-input", {
+      placeholder: "Password or TOTP code", "data-totp-disable-credential": "",
+    });
+    totpBox.appendChild(self.totpDisableInputEl);
+    self.totpDisableBtn = makeBtn(doc, "Disable 2FA", "v8-totp-disable", "totp-disable", function () {
+      var cred = self.totpDisableInputEl ? self.totpDisableInputEl.value : "";
+      self.disableTotp(cred);
+    });
+    self.totpDisableBtn.setAttribute("data-totp-disable", "");
+    totpBox.appendChild(self.totpDisableBtn);
+    self.totpMessageEl = doc.createElement("div");
+    self.totpMessageEl.className = "v8-security-notice";
+    self.totpMessageEl.setAttribute("data-totp-message", "");
+    totpBox.appendChild(self.totpMessageEl);
     root.appendChild(totpBox);
 
     /* IP allowlist */
@@ -1198,6 +1290,10 @@ function SecurityPanel(opts) {
     });
     self.ipAddBtn.setAttribute("data-ip-add", "");
     ipBox.appendChild(self.ipAddBtn);
+    self.ipNoticeEl = doc.createElement("div");
+    self.ipNoticeEl.className = "v8-security-notice";
+    self.ipNoticeEl.setAttribute("data-ip-notice", "");
+    ipBox.appendChild(self.ipNoticeEl);
     self.ipListEl = doc.createElement("ul");
     self.ipListEl.className = "v8-ip-list";
     self.ipListEl.setAttribute("data-ip-list", "");
@@ -1223,16 +1319,51 @@ function SecurityPanel(opts) {
     rekeyBox.appendChild(self.rekeyBtn);
     root.appendChild(rekeyBox);
 
+    /* Active Sessions */
+    var sessionBox = doc.createElement("div");
+    sessionBox.className = "v8-security-sessions";
+    var sessionTitle = doc.createElement("h4");
+    sessionTitle.textContent = "Active Sessions";
+    sessionBox.appendChild(sessionTitle);
+    self.sessionRevokeAllBtn = makeBtn(doc, "Revoke All Sessions", "v8-sessions-revoke-all", "sessions-revoke-all", function () {
+      self.revokeAllSessions();
+    });
+    self.sessionRevokeAllBtn.setAttribute("data-sessions-revoke-all", "");
+    sessionBox.appendChild(self.sessionRevokeAllBtn);
+    self.sessionMessageEl = doc.createElement("div");
+    self.sessionMessageEl.className = "v8-security-notice";
+    self.sessionMessageEl.setAttribute("data-sessions-message", "");
+    sessionBox.appendChild(self.sessionMessageEl);
+    root.appendChild(sessionBox);
+
     /* Audit log */
     var auditBox = doc.createElement("div");
     auditBox.className = "v8-security-audit";
     var auditTitle = doc.createElement("h4");
     auditTitle.textContent = "Hash-Chained Audit Log";
     auditBox.appendChild(auditTitle);
+    self.auditNoticeEl = doc.createElement("div");
+    self.auditNoticeEl.className = "v8-security-notice";
+    self.auditNoticeEl.setAttribute("data-audit-notice", "");
+    auditBox.appendChild(self.auditNoticeEl);
+    self.auditVerifyStatusEl = doc.createElement("div");
+    self.auditVerifyStatusEl.className = "v8-audit-verify-status";
+    self.auditVerifyStatusEl.setAttribute("data-audit-verify-status", "");
+    auditBox.appendChild(self.auditVerifyStatusEl);
     self.auditListEl = doc.createElement("div");
     self.auditListEl.className = "v8-audit-list";
     self.auditListEl.setAttribute("data-audit-list", "");
     auditBox.appendChild(self.auditListEl);
+    self.auditRefreshBtn = makeBtn(doc, "Refresh", "v8-audit-refresh", "audit-refresh", function () {
+      self.loadAuditLogs();
+    });
+    self.auditRefreshBtn.setAttribute("data-audit-refresh", "");
+    auditBox.appendChild(self.auditRefreshBtn);
+    self.auditVerifyBtn = makeBtn(doc, "Verify Chain", "v8-audit-verify", "audit-verify", function () {
+      self.verifyAuditChain();
+    });
+    self.auditVerifyBtn.setAttribute("data-audit-verify", "");
+    auditBox.appendChild(self.auditVerifyBtn);
     self.auditExportJsonBtn = makeBtn(doc, "Export JSON", "v8-audit-export-json", "audit-export-json", function () {
       self.exportAuditJSON();
     });
@@ -1253,7 +1384,13 @@ function SecurityPanel(opts) {
   self._syncTotpUi();
   self._renderIpList();
   self._renderAudit();
-  if (!self.auditLog.length) self.logAudit("security.panel.open");
+  if (self._api) {
+    if (!self._api.isAuthenticated || self._api.isAuthenticated()) {
+      self.refreshFromServer();
+    }
+  } else if (!self.auditLog.length) {
+    self.logAudit("security.panel.open");
+  }
   return self;
 }
 
@@ -1298,7 +1435,136 @@ SecurityPanel.prototype.logAudit = function (kind, detail, actor) {
 SecurityPanel.prototype.appendAudit = function (entry) { return this._appendAudit(entry); };
 SecurityPanel.prototype.addAuditEntry = function (kind, detail) { return this.logAudit(kind, detail); };
 
+SecurityPanel.prototype._normalizeServerAuditEntries = function (rawEntries) {
+  if (!Array.isArray(rawEntries)) return [];
+  return rawEntries.map(function (e, idx) {
+    return {
+      seq: e && e.seq !== undefined ? Number(e.seq) : idx + 1,
+      id: e && e.id ? String(e.id) : ("audit-" + (e && e.seq !== undefined ? e.seq : idx + 1)),
+      at: e && e.ts !== undefined ? Number(e.ts) : (e && e.at !== undefined ? Number(e.at) : Date.now()),
+      kind: String(e && e.kind || "event"),
+      actor: String(e && e.actor || "-"),
+      deviceId: e && e.deviceId,
+      detail: e && e.detail !== undefined ? e.detail : undefined,
+      prevHash: e && e.prevHash ? String(e.prevHash) : "",
+      hash: e && e.hash ? String(e.hash) : "",
+    };
+  });
+};
+
+SecurityPanel.prototype.refreshFromServer = function () {
+  if (!this._api) return Promise.resolve({ ok: false, offline: true });
+  return Promise.all([
+    this.loadTotpStatus().catch(function () { return null; }),
+    this.loadCidr().catch(function () { return null; }),
+    this.loadAuditLogs().catch(function () { return null; }),
+  ]).then(function (results) {
+    return { ok: true, totp: results[0], cidr: results[1], audit: results[2] };
+  });
+};
+
+SecurityPanel.prototype.loadTotpStatus = function () {
+  var self = this;
+  if (!this._api) return Promise.resolve(this.getTotpState());
+  return this._api.get("/api/v1/security/totp/status").then(function (res) {
+    var data = res && res.data;
+    if (res && res.ok && data && data.ok !== false) {
+      self.totpEnabled = !!(data.enabled || data.enrolled);
+      self.totpPending = !!data.pending;
+      self.totpVerified = self.totpEnabled;
+      self.totpRemainingRecoveryCodes = Number(data.remainingRecoveryCodes) || 0;
+      self._syncTotpUi();
+      return {
+        ok: true,
+        enabled: self.totpEnabled,
+        pending: self.totpPending,
+        remainingRecoveryCodes: self.totpRemainingRecoveryCodes,
+      };
+    }
+    return { ok: false, status: res ? res.status : 0, error: (data && data.error) || "Failed to load TOTP status" };
+  });
+};
+
+SecurityPanel.prototype.loadCidr = function () {
+  var self = this;
+  if (!this._api) return Promise.resolve({ ok: true, allowlist: this.ipAllowlist.slice() });
+  return this._api.get("/api/v1/security/cidr").then(function (res) {
+    var data = res && res.data;
+    if (res && res.ok && data && data.ok !== false) {
+      self.ipAllowlist = Array.isArray(data.allowlist) ? data.allowlist.slice() : [];
+      self.cidrNotice = "";
+      self._renderIpList();
+      return { ok: true, allowlist: self.ipAllowlist.slice() };
+    }
+    if (res && res.status === 403) {
+      self.cidrNotice = (data && data.error) || "Admin permission required to view/manage IP allowlist (403)";
+      self._renderIpList();
+      return { ok: false, status: 403, error: self.cidrNotice };
+    }
+    self.cidrNotice = (data && data.error) || "Failed to load IP allowlist";
+    self._renderIpList();
+    return { ok: false, status: res ? res.status : 0, error: self.cidrNotice };
+  });
+};
+
+SecurityPanel.prototype.loadAuditLogs = function () {
+  var self = this;
+  if (!this._api) return Promise.resolve({ ok: true, events: deepClone(this.auditLog) });
+  return this._api.get("/api/v1/security/audit/export?format=json").then(function (res) {
+    var data = res && res.data;
+    if (res && res.ok && data && data.ok !== false && data.audit) {
+      var entries = self._normalizeServerAuditEntries(data.audit.entries || []);
+      self.auditLog = entries;
+      self._auditSeq = entries.length ? entries[entries.length - 1].seq : 0;
+      self._auditHead = data.audit.headHash || (entries.length ? entries[entries.length - 1].hash : "");
+      self.auditNotice = "";
+      self._renderAudit();
+      return { ok: true, source: "global", events: deepClone(self.auditLog), headHash: self._auditHead };
+    }
+    if (res && res.status === 403) {
+      self.auditNotice = (data && data.error) || "Global audit export requires admin permission (403); showing personal audit logs.";
+      return self._api.get("/api/v1/audit/logs").then(function (res2) {
+        var d2 = res2 && res2.data;
+        if (res2 && res2.ok && d2 && d2.ok !== false) {
+          self.auditLog = self._normalizeServerAuditEntries(d2.items || []);
+          self._auditSeq = self.auditLog.length;
+          self._renderAudit();
+          return { ok: true, source: "personal", status: 403, events: deepClone(self.auditLog) };
+        }
+        self._renderAudit();
+        return { ok: false, status: res2 ? res2.status : 403, error: self.auditNotice };
+      });
+    }
+    self.auditNotice = (data && data.error) || "Failed to load audit logs";
+    self._renderAudit();
+    return { ok: false, status: res ? res.status : 0, error: self.auditNotice };
+  });
+};
+
 SecurityPanel.prototype.verifyAuditChain = function () {
+  var self = this;
+  if (this._api) {
+    return this._api.get("/api/v1/security/audit/verify").then(function (res) {
+      var data = res && res.data;
+      if (res && res.ok && data) {
+        var valid = data.valid !== false && data.ok !== false;
+        self.auditVerifyStatus = valid
+          ? ("Chain valid (" + (data.count !== undefined ? data.count : self.auditLog.length) + " entries)")
+          : ("Chain invalid: " + (data.reason || "verification failed"));
+        self._renderAudit();
+        return {
+          ok: valid,
+          valid: valid,
+          count: data.count,
+          headHash: data.headHash,
+          reason: data.reason,
+        };
+      }
+      self.auditVerifyStatus = (data && data.error) || "Audit verification failed";
+      self._renderAudit();
+      return { ok: false, valid: false, status: res ? res.status : 0, error: self.auditVerifyStatus };
+    });
+  }
   var prev = simpleHashHex(AUDIT_GENESIS);
   for (var i = 0; i < this.auditLog.length; i++) {
     var e = this.auditLog[i];
@@ -1315,7 +1581,58 @@ SecurityPanel.prototype.verifyAuditChain = function () {
 SecurityPanel.prototype.getAuditLog = function () { return deepClone(this.auditLog); };
 SecurityPanel.prototype.auditHead = function () { return this._auditHead; };
 
+SecurityPanel.prototype._buildLocalAuditCSV = function (entries) {
+  var header = "seq,id,at,kind,actor,deviceId,prevHash,hash,detail";
+  var lines = [header];
+  (entries || []).forEach(function (e) {
+    var detail = e.detail === undefined ? "" : (typeof e.detail === "string" ? e.detail : JSON.stringify(e.detail));
+    var esc = function (v) {
+      var s = String(v === undefined || v === null ? "" : v);
+      if (s.indexOf(",") >= 0 || s.indexOf('"') >= 0 || s.indexOf("\n") >= 0) {
+        return '"' + s.replace(/"/g, '""') + '"';
+      }
+      return s;
+    };
+    lines.push([e.seq, e.id, e.at, e.kind, e.actor, e.deviceId || "", e.prevHash || "", e.hash || "", detail].map(esc).join(","));
+  });
+  return lines.join("\n");
+};
+
 SecurityPanel.prototype.exportAuditJSON = function () {
+  var self = this;
+  if (this._api) {
+    return this._api.get("/api/v1/security/audit/export?format=json").then(function (res) {
+      var data = res && res.data;
+      if (res && res.ok && data && data.ok !== false && data.audit) {
+        self.auditLog = self._normalizeServerAuditEntries(data.audit.entries || []);
+        self._auditHead = data.audit.headHash || "";
+        self.auditNotice = "";
+        self._renderAudit();
+        var text = JSON.stringify(data.audit, null, 2);
+        if (self.auditExportEl) self.auditExportEl.value = text;
+        self._dispatch("audit:export", { format: "json", text: text });
+        self._hook("onAuditExport", ["json", text]);
+        return text;
+      }
+      if (res && res.status === 403) {
+        self.auditNotice = (data && data.error) || "Admin permission required for global audit export (403); exporting personal audit logs.";
+        return self._api.get("/api/v1/audit/logs").then(function (res2) {
+          var d2 = res2 && res2.data;
+          var items = (res2 && res2.ok && d2 && Array.isArray(d2.items)) ? d2.items : [];
+          self.auditLog = self._normalizeServerAuditEntries(items);
+          self._renderAudit();
+          var fallbackText = JSON.stringify({ items: items }, null, 2);
+          if (self.auditExportEl) self.auditExportEl.value = fallbackText;
+          self._dispatch("audit:export", { format: "json", text: fallbackText });
+          self._hook("onAuditExport", ["json", fallbackText]);
+          return fallbackText;
+        });
+      }
+      self.auditNotice = (data && data.error) || "Audit JSON export failed";
+      self._renderAudit();
+      return "";
+    });
+  }
   var payload = {
     exportedAt: Date.now(),
     headHash: this._auditHead,
@@ -1329,20 +1646,39 @@ SecurityPanel.prototype.exportAuditJSON = function () {
 };
 
 SecurityPanel.prototype.exportAuditCSV = function () {
-  var header = "seq,id,at,kind,actor,deviceId,prevHash,hash,detail";
-  var lines = [header];
-  this.auditLog.forEach(function (e) {
-    var detail = e.detail === undefined ? "" : JSON.stringify(e.detail);
-    var esc = function (v) {
-      var s = String(v === undefined || v === null ? "" : v);
-      if (s.indexOf(",") >= 0 || s.indexOf('"') >= 0 || s.indexOf("\n") >= 0) {
-        return '"' + s.replace(/"/g, '""') + '"';
+  var self = this;
+  if (this._api) {
+    return this._api.get("/api/v1/security/audit/export?format=csv").then(function (res) {
+      if (res && res.ok) {
+        var text = typeof res.text === "string" ? res.text : "";
+        self.auditNotice = "";
+        self._renderAudit();
+        if (self.auditExportEl) self.auditExportEl.value = text;
+        self._dispatch("audit:export", { format: "csv", text: text });
+        self._hook("onAuditExport", ["csv", text]);
+        return text;
       }
-      return s;
-    };
-    lines.push([e.seq, e.id, e.at, e.kind, e.actor, e.deviceId || "", e.prevHash, e.hash, detail].map(esc).join(","));
-  });
-  var text = lines.join("\n");
+      var data = res && res.data;
+      if (res && res.status === 403) {
+        self.auditNotice = (data && data.error) || "Admin permission required for global audit export (403); exporting personal audit logs.";
+        return self._api.get("/api/v1/audit/logs").then(function (res2) {
+          var d2 = res2 && res2.data;
+          var entries = self._normalizeServerAuditEntries((res2 && res2.ok && d2 && d2.items) || []);
+          self.auditLog = entries;
+          self._renderAudit();
+          var csv = self._buildLocalAuditCSV(entries);
+          if (self.auditExportEl) self.auditExportEl.value = csv;
+          self._dispatch("audit:export", { format: "csv", text: csv });
+          self._hook("onAuditExport", ["csv", csv]);
+          return csv;
+        });
+      }
+      self.auditNotice = (data && data.error) || "Audit CSV export failed";
+      self._renderAudit();
+      return "";
+    });
+  }
+  var text = this._buildLocalAuditCSV(this.auditLog);
   if (this.auditExportEl) this.auditExportEl.value = text;
   this._dispatch("audit:export", { format: "csv", text: text });
   this._hook("onAuditExport", ["csv", text]);
@@ -1354,22 +1690,63 @@ SecurityPanel.prototype.exportAudit = function (format) {
 };
 
 SecurityPanel.prototype._renderAudit = function () {
+  if (this.auditNoticeEl) {
+    this.auditNoticeEl.textContent = this.auditNotice || "";
+    this.auditNoticeEl.style.display = this.auditNotice ? "block" : "none";
+  }
+  if (this.auditVerifyStatusEl) {
+    this.auditVerifyStatusEl.textContent = this.auditVerifyStatus || "";
+    this.auditVerifyStatusEl.style.display = this.auditVerifyStatus ? "block" : "none";
+  }
   if (!this.auditListEl) return;
   clearEl(this.auditListEl);
   var doc = this.doc;
-  this.auditLog.forEach(function (e) {
+  this.auditLog.forEach(function (e, idx) {
     var row = doc.createElement("div");
     row.className = "v8-audit-row";
-    row.setAttribute("data-audit-seq", String(e.seq));
-    row.setAttribute("data-hash", e.hash);
-    row.textContent = "#" + e.seq + " " + e.kind + " · " + e.hash.slice(0, 12) + "…";
+    var seq = e.seq !== undefined ? e.seq : (idx + 1);
+    row.setAttribute("data-audit-seq", String(seq));
+    if (e.hash) row.setAttribute("data-hash", e.hash);
+    row.textContent = "#" + seq + " " + e.kind + (e.actor ? " (" + e.actor + ")" : "") +
+      (e.hash ? " · " + String(e.hash).slice(0, 12) + "…" : "");
     this.auditListEl.appendChild(row);
   }, this);
 };
 
 SecurityPanel.prototype.setupTotp = function () {
+  var self = this;
+  if (this._api) {
+    return this._api.post("/api/v1/security/totp/setup", {}).then(function (res) {
+      var data = res && res.data;
+      if (!res || !res.ok || !data || data.ok === false) {
+        self.totpMessage = (data && data.error) || "Failed to start 2FA setup";
+        self._syncTotpUi();
+        return { ok: false, status: res ? res.status : 0, error: self.totpMessage };
+      }
+      self.totpSecret = data.secret || "";
+      self.totpOtpAuthUri = data.otpauthUri || "";
+      self.totpRecoveryCodes = Array.isArray(data.recoveryCodes) ? data.recoveryCodes.slice() : [];
+      self.totpPending = true;
+      self.totpEnabled = !!data.enabled;
+      self.totpVerified = false;
+      self.totpMessage = "Scan the secret in your authenticator app and enter a 6-digit code to activate 2FA. Save your recovery codes now.";
+      self._syncTotpUi();
+      var result = {
+        ok: true,
+        pending: true,
+        secret: self.totpSecret,
+        otpauthUrl: self.totpOtpAuthUri,
+        otpauthUri: self.totpOtpAuthUri,
+        recoveryCodes: self.totpRecoveryCodes.slice(),
+      };
+      self._dispatch("auth.2fa.setup", result);
+      self._hook("onTotpSetup", [deepClone(result)]);
+      return result;
+    });
+  }
   this.totpSecret = this._randomHex(20).toUpperCase();
   this.totpEnabled = false;
+  this.totpPending = true;
   this.totpVerified = false;
   this._syncTotpUi();
   this.logAudit("auth.2fa.setup");
@@ -1394,7 +1771,37 @@ SecurityPanel.prototype.computeTotpCode = function (secret, counter) {
 };
 
 SecurityPanel.prototype.verifyTotp = function (code) {
+  var self = this;
   var entered = String(code || "").replace(/\s/g, "");
+  if (this._api) {
+    return this._api.post("/api/v1/security/totp/verify", { code: entered }).then(function (res) {
+      var data = res && res.data;
+      var ok = !!(res && res.ok && data && data.ok !== false && data.verified !== false);
+      self.totpVerified = ok;
+      if (ok) {
+        self.totpEnabled = data.enabled !== undefined ? !!data.enabled : true;
+        self.totpPending = !!data.pending;
+        self.totpSecret = "";
+        self.totpOtpAuthUri = "";
+        self.totpRemainingRecoveryCodes = Number(data.remainingRecoveryCodes) || self.totpRecoveryCodes.length;
+        self.totpMessage = "2FA enabled and verified.";
+        if (self.totpInputEl) self.totpInputEl.value = "";
+      } else {
+        self.totpMessage = (data && data.error) || "Invalid verification code";
+      }
+      self._syncTotpUi();
+      self._dispatch("auth.2fa.verify", { ok: ok });
+      self._hook("onTotpVerify", [ok, entered]);
+      if (ok) self.loadAuditLogs().catch(function () {});
+      return {
+        ok: ok,
+        enabled: self.totpEnabled,
+        verified: self.totpVerified,
+        pending: self.totpPending,
+        error: ok ? undefined : self.totpMessage,
+      };
+    });
+  }
   var ok = false;
   if (this.totpSecret && entered.length === 6 && /^[0-9]{6}$/.test(entered)) {
     var counter = Math.floor(Date.now() / 30000);
@@ -1403,7 +1810,10 @@ SecurityPanel.prototype.verifyTotp = function (code) {
     }
   }
   this.totpVerified = ok;
-  if (ok) this.totpEnabled = true;
+  if (ok) {
+    this.totpEnabled = true;
+    this.totpPending = false;
+  }
   this._syncTotpUi();
   this.logAudit(ok ? "auth.2fa.verify" : "auth.2fa.fail", { codeLength: entered.length });
   this._dispatch("auth.2fa.verify", { ok: ok });
@@ -1411,26 +1821,93 @@ SecurityPanel.prototype.verifyTotp = function (code) {
   return { ok: ok, enabled: this.totpEnabled, verified: this.totpVerified };
 };
 
-SecurityPanel.prototype.disableTotp = function () {
+SecurityPanel.prototype.disableTotp = function (credentials) {
+  var self = this;
+  if (this._api) {
+    var payload = {};
+    if (credentials && typeof credentials === "object") {
+      if (typeof credentials.password === "string" && credentials.password) payload.password = credentials.password;
+      if (typeof credentials.code === "string" && credentials.code) payload.code = credentials.code;
+      if (typeof credentials.totp === "string" && credentials.totp) payload.totp = credentials.totp;
+      if (typeof credentials.recoveryCode === "string" && credentials.recoveryCode) payload.recoveryCode = credentials.recoveryCode;
+    } else {
+      var raw = String(credentials !== undefined ? credentials : (this.totpDisableInputEl ? this.totpDisableInputEl.value : "")).trim();
+      if (raw) {
+        payload.password = raw;
+        payload.code = raw;
+      }
+    }
+    return this._api.post("/api/v1/security/totp/disable", payload).then(function (res) {
+      var data = res && res.data;
+      if (res && res.ok && data && data.ok !== false) {
+        self.totpEnabled = false;
+        self.totpPending = false;
+        self.totpVerified = false;
+        self.totpSecret = "";
+        self.totpOtpAuthUri = "";
+        self.totpRecoveryCodes = [];
+        self.totpRemainingRecoveryCodes = 0;
+        self.totpMessage = "2FA disabled.";
+        if (self.totpDisableInputEl) self.totpDisableInputEl.value = "";
+        self._syncTotpUi();
+        self._dispatch("auth.2fa.disable", { ok: true });
+        self.loadAuditLogs().catch(function () {});
+        return { ok: true, enabled: false, verified: false, hasSecret: false, disabled: !!data.disabled };
+      }
+      self.totpMessage = (data && data.error) || "Failed to disable 2FA";
+      self._syncTotpUi();
+      return { ok: false, status: res ? res.status : 0, error: self.totpMessage, enabled: self.totpEnabled };
+    });
+  }
   this.totpEnabled = false;
+  this.totpPending = false;
   this.totpVerified = false;
   this.totpSecret = "";
+  this.totpOtpAuthUri = "";
+  this.totpRecoveryCodes = [];
   this._syncTotpUi();
   this.logAudit("auth.2fa.disable");
   return this.getTotpState();
 };
 
 SecurityPanel.prototype.getTotpState = function () {
-  return { enabled: this.totpEnabled, verified: this.totpVerified, hasSecret: !!this.totpSecret };
+  return {
+    enabled: this.totpEnabled,
+    verified: this.totpVerified,
+    pending: this.totpPending,
+    hasSecret: !!this.totpSecret,
+  };
 };
 
 SecurityPanel.prototype._syncTotpUi = function () {
   if (this.totpStatusEl) {
     this.totpStatusEl.textContent = this.totpEnabled ? "2FA enabled" :
-      (this.totpSecret ? "2FA pending verification" : "2FA off");
+      ((this.totpPending || this.totpSecret) ? "2FA pending verification" : "2FA off");
     this.totpStatusEl.setAttribute("data-totp-enabled", this.totpEnabled ? "true" : "false");
+    this.totpStatusEl.setAttribute("data-totp-pending", this.totpPending ? "true" : "false");
   }
   if (this.totpSecretEl) this.totpSecretEl.textContent = this.totpSecret || "";
+  if (this.totpUriEl) {
+    this.totpUriEl.textContent = this.totpOtpAuthUri || "";
+    this.totpUriEl.style.display = this.totpOtpAuthUri ? "block" : "none";
+  }
+  if (this.totpRecoveryEl) {
+    if (this.totpRecoveryCodes && this.totpRecoveryCodes.length) {
+      this.totpRecoveryEl.textContent = "Recovery codes (save once): " + this.totpRecoveryCodes.join(", ");
+      this.totpRecoveryEl.style.display = "block";
+    } else {
+      this.totpRecoveryEl.textContent = "";
+      this.totpRecoveryEl.style.display = "none";
+    }
+  }
+  if (this.totpMessageEl) {
+    this.totpMessageEl.textContent = this.totpMessage || "";
+    this.totpMessageEl.style.display = this.totpMessage ? "block" : "none";
+  }
+  if (this.sessionMessageEl) {
+    this.sessionMessageEl.textContent = this.sessionMessage || "";
+    this.sessionMessageEl.style.display = this.sessionMessage ? "block" : "none";
+  }
   if (this.epochEl) {
     this.epochEl.textContent = "Epoch " + this.epoch;
     this.epochEl.setAttribute("data-epoch", String(this.epoch));
@@ -1450,9 +1927,40 @@ SecurityPanel.prototype._syncTotpUi = function () {
 };
 
 SecurityPanel.prototype.addIpAllowlist = function (entry) {
+  var self = this;
   var value = String(entry || "").trim();
-  if (!value) return { ok: false, error: "empty IP/CIDR" };
-  if (!isValidIpOrCidr(value)) return { ok: false, error: "invalid IP/CIDR: " + value };
+  if (!value) return this._api ? Promise.resolve({ ok: false, error: "empty IP/CIDR" }) : { ok: false, error: "empty IP/CIDR" };
+  if (!isValidIpOrCidr(value)) {
+    var invalid = { ok: false, error: "invalid IP/CIDR: " + value };
+    if (this._api) {
+      this.cidrNotice = invalid.error;
+      this._renderIpList();
+      return Promise.resolve(invalid);
+    }
+    return invalid;
+  }
+  if (this._api) {
+    var next = this.ipAllowlist.slice();
+    if (next.indexOf(value) < 0) next.push(value);
+    return this._api.put("/api/v1/security/cidr", { allowlist: next }).then(function (res) {
+      var data = res && res.data;
+      if (res && res.ok && data && data.ok !== false) {
+        self.ipAllowlist = Array.isArray(data.allowlist) ? data.allowlist.slice() : next;
+        self.cidrNotice = "";
+        self._renderIpList();
+        self.loadAuditLogs().catch(function () {});
+        return { ok: true, entry: value, allowlist: self.ipAllowlist.slice() };
+      }
+      if (res && res.status === 403) {
+        self.cidrNotice = (data && data.error) || "Admin permission required to modify IP allowlist (403)";
+        self._renderIpList();
+        return { ok: false, status: 403, error: self.cidrNotice, allowlist: self.ipAllowlist.slice() };
+      }
+      self.cidrNotice = (data && data.error) || "Failed to update IP allowlist";
+      self._renderIpList();
+      return { ok: false, status: res ? res.status : 0, error: self.cidrNotice, allowlist: self.ipAllowlist.slice() };
+    });
+  }
   if (this.ipAllowlist.indexOf(value) < 0) this.ipAllowlist.push(value);
   this._renderIpList();
   this.logAudit("security.ip_allowlist.add", { entry: value });
@@ -1462,7 +1970,29 @@ SecurityPanel.prototype.addIpAllowlist = function (entry) {
 SecurityPanel.prototype.addIp = function (entry) { return this.addIpAllowlist(entry); };
 
 SecurityPanel.prototype.removeIpAllowlist = function (entry) {
+  var self = this;
   var value = String(entry || "").trim();
+  if (this._api) {
+    var next = this.ipAllowlist.filter(function (e) { return e !== value; });
+    return this._api.put("/api/v1/security/cidr", { allowlist: next }).then(function (res) {
+      var data = res && res.data;
+      if (res && res.ok && data && data.ok !== false) {
+        self.ipAllowlist = Array.isArray(data.allowlist) ? data.allowlist.slice() : next;
+        self.cidrNotice = "";
+        self._renderIpList();
+        self.loadAuditLogs().catch(function () {});
+        return { ok: true, entry: value, allowlist: self.ipAllowlist.slice() };
+      }
+      if (res && res.status === 403) {
+        self.cidrNotice = (data && data.error) || "Admin permission required to modify IP allowlist (403)";
+        self._renderIpList();
+        return { ok: false, status: 403, error: self.cidrNotice, allowlist: self.ipAllowlist.slice() };
+      }
+      self.cidrNotice = (data && data.error) || "Failed to update IP allowlist";
+      self._renderIpList();
+      return { ok: false, status: res ? res.status : 0, error: self.cidrNotice, allowlist: self.ipAllowlist.slice() };
+    });
+  }
   var before = this.ipAllowlist.length;
   this.ipAllowlist = this.ipAllowlist.filter(function (e) { return e !== value; });
   var removed = this.ipAllowlist.length !== before;
@@ -1472,6 +2002,29 @@ SecurityPanel.prototype.removeIpAllowlist = function (entry) {
 };
 
 SecurityPanel.prototype.removeIp = function (entry) { return this.removeIpAllowlist(entry); };
+
+SecurityPanel.prototype.revokeAllSessions = function () {
+  var self = this;
+  if (!this._api) {
+    this.logAudit("sessions.revoke", { all: true });
+    return { ok: true, all: true };
+  }
+  return this._api.post("/api/v1/sessions/revoke", { all: true }).then(function (res) {
+    var data = res && res.data;
+    if (res && res.ok && data && data.ok !== false) {
+      self.sessionMessage = "Revoked " + (Number(data.revoked) || 0) + " session(s).";
+      self._syncTotpUi();
+      self._dispatch("sessions.revoke", { all: true, revoked: data.revoked });
+      if (self._api.onSessionsRevoked) {
+        try { self._api.onSessionsRevoked(data); } catch (e) { /* ignore */ }
+      }
+      return { ok: true, revoked: Number(data.revoked) || 0 };
+    }
+    self.sessionMessage = (data && data.error) || "Failed to revoke sessions";
+    self._syncTotpUi();
+    return { ok: false, status: res ? res.status : 0, error: self.sessionMessage };
+  });
+};
 
 SecurityPanel.prototype.getIpAllowlist = function () { return this.ipAllowlist.slice(); };
 SecurityPanel.prototype.listIpAllowlist = SecurityPanel.prototype.getIpAllowlist;
@@ -1487,6 +2040,10 @@ SecurityPanel.prototype.isIpAllowed = function (ip) {
 };
 
 SecurityPanel.prototype._renderIpList = function () {
+  if (this.ipNoticeEl) {
+    this.ipNoticeEl.textContent = this.cidrNotice || "";
+    this.ipNoticeEl.style.display = this.cidrNotice ? "block" : "none";
+  }
   if (!this.ipListEl) return;
   clearEl(this.ipListEl);
   var doc = this.doc;
@@ -2001,9 +2558,11 @@ function ProControlsV8(opts) {
   self.rebindHotkey = function (action, combo) { return self.hotkeyRemapper.rebind(action, combo); };
   self.setupTotp = function () { return self.securityPanel.setupTotp(); };
   self.verifyTotp = function (code) { return self.securityPanel.verifyTotp(code); };
+  self.disableTotp = function (cred) { return self.securityPanel.disableTotp(cred); };
   self.addIpAllowlist = function (v) { return self.securityPanel.addIpAllowlist(v); };
   self.triggerRekey = function (ro) { return self.securityPanel.triggerRekey(ro); };
   self.exportAudit = function (format) { return self.securityPanel.exportAudit(format); };
+  self.revokeAllSessions = function () { return self.securityPanel.revokeAllSessions(); };
   self.destroy = function () {
     self.destroyed = true;
     [self.mouseModes, self.hardwareCursor, self.audioMixer,

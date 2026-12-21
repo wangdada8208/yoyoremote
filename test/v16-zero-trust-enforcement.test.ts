@@ -186,8 +186,21 @@ describe("v16 Zero-Trust TOTP Enforcement on /api/login", () => {
       const setupRes = await reqJson(s.base, "/api/v1/security/totp/setup", post({}, aliceInitialToken));
       assert.equal(setupRes.status, 200);
       assert.equal(setupRes.body.ok, true);
+      assert.equal(setupRes.body.pending, true);
       assert.equal(typeof setupRes.body.secret, "string");
       const aliceSecret: string = setupRes.body.secret;
+
+      // Activate pending TOTP enrollment using the previous 30s step (within ±1 window)
+      // so the current-step code remains fresh for the login verification below.
+      const activateCode = totpEngine.totp(aliceSecret, Date.now() - 30_000);
+      const activateRes = await reqJson(
+        s.base,
+        "/api/v1/security/totp/verify",
+        post({ code: activateCode }, aliceInitialToken),
+      );
+      assert.equal(activateRes.status, 200);
+      assert.equal(activateRes.body.verified, true);
+      assert.equal(activateRes.body.enabled, true);
 
       // (b) Enrolled user without TOTP -> 401 + totpRequired: true, no token leaked.
       const missingTotp = await reqJson(s.base, "/api/login", post({ username: "alice", password: PW }));
@@ -266,6 +279,12 @@ describe("v16 Zero-Trust TOTP Enforcement on /api/login", () => {
       const setup = await reqJson(s.base, "/api/v1/security/totp/setup", post({}, login0.body.token));
       assert.equal(setup.status, 200);
       const validCode = totpEngine.totp(setup.body.secret);
+      const verifySetup = await reqJson(
+        s.base,
+        "/api/v1/security/totp/verify",
+        post({ code: validCode }, login0.body.token),
+      );
+      assert.equal(verifySetup.status, 200);
       const wrongCode = validCode === "999999" ? "888888" : "999999";
 
       let locked = false;
@@ -407,10 +426,11 @@ describe("v16 Zero-Trust CIDR Enforcement on HTTP /api/* & WebSocket", () => {
 });
 
 describe("v16 Controller Login TOTP Prompt Markup", () => {
-  test("apps/controller/index.html contains initially hidden 6-digit TOTP input", () => {
+  test("apps/controller/index.html contains initially hidden TOTP / recovery-code input", () => {
     const html = readFileSync(join(ROOT, "apps/controller/index.html"), "utf8");
     assert.match(html, /id="login-totp-wrap"[^>]*\bhidden\b/);
-    assert.match(html, /id="login-totp"[^>]*inputmode="numeric"/);
+    assert.doesNotMatch(html, /id="login-totp"[^>]*inputmode="numeric"/);
+    assert.match(html, /id="login-totp"[^>]*maxlength="32"/);
     assert.match(html, /id="login-totp"[^>]*autocomplete="one-time-code"/);
   });
 });

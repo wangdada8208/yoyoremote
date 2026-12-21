@@ -591,12 +591,19 @@ for (const backend of [
         const setup = await reqJson(s1.base, "/api/v1/security/totp/setup", post({}, login1.body.token));
         assert.equal(setup.status, 200);
         const adminSecret: string = setup.body.secret;
+        const totpHelper = new TotpEngine();
+        const prevStepCode = totpHelper.totp(adminSecret, Date.now() - 30_000);
+        const verifySetup = await reqJson(
+          s1.base,
+          "/api/v1/security/totp/verify",
+          post({ code: prevStepCode }, login1.body.token),
+        );
+        assert.equal(verifySetup.status, 200);
         await s1.stop();
         s1 = null;
 
         // Boot #2 WITH YOYO_TRUSTED_PROXIES set in env.
         s2 = await startServer(dataDir, { ...backend.env, YOYO_TRUSTED_PROXIES: "10.0.0.1/32,192.168.10.0/24" });
-        const totpHelper = new TotpEngine();
         const code = totpHelper.totp(adminSecret);
         const login2 = await reqJson(s2.base, "/api/login", post({ username: "admin", password: PW, totp: code }));
         assert.equal(login2.status, 200);

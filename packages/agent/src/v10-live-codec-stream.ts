@@ -817,6 +817,7 @@ export class LiveVideoStreamEncoder {
     if (next === this.codec && nextVendor === this.vendor && nextEncoder === this.encoderOverride &&
         nextChroma === this.chromaSampling && nextDepth === this.bitDepthMinus8 &&
         nextHdr === this.hdr && nextBitrate === this.bitrateKbps && this.proc) {
+      if (this.pendingSwitches <= 1) this.flushBufferedFrame();
       return;
     }
     // Same codec/vendor/encoder (e.g. GCC bitrate or colour reconfigure): use

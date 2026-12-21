@@ -262,6 +262,24 @@ describe("RoomRegistry.removeMember default-deny promotion", () => {
     assert.equal(reg.memberOf(room, wsViewer)?.role, "viewer");
     assert.equal(reg.memberOf(room, wsCtrlShare)?.role, "controller");
   });
+
+  test("default promotion skips addViewer members and promotes remaining addController members", () => {
+    const reg = new RoomRegistry();
+    const room = reg.create("dev-3", "Host", "owner", "hd");
+    const wsCtrl1 = { readyState: 1, OPEN: 1, send() {} } as unknown as WebSocket;
+    const wsViewer = { readyState: 1, OPEN: 1, send() {} } as unknown as WebSocket;
+    const wsCtrl2 = { readyState: 1, OPEN: 1, send() {} } as unknown as WebSocket;
+
+    reg.addController(room, wsCtrl1, "ctrl1");
+    reg.addViewer(room, wsViewer, "viewer");
+    const ctrl2M = reg.addController(room, wsCtrl2, "ctrl2");
+
+    reg.removeMember(room, wsCtrl1);
+    assert.equal(room.controller, wsCtrl2);
+    assert.equal(room.controllerId, ctrl2M.id);
+    assert.equal(reg.memberOf(room, wsViewer)?.role, "viewer");
+    assert.equal(reg.memberOf(room, wsCtrl2)?.role, "controller");
+  });
 });
 
 // ===========================================================================

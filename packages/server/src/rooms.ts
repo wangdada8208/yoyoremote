@@ -20,6 +20,9 @@ export interface RoomMember {
   /** unique socket key (assigned in hub) */
   wsId: string;
   ws: WebSocket;
+  /** True when attached via addController (eligible for default fallback promotion);
+   *  false for explicit read-only viewers attached via addViewer. */
+  promotable?: boolean;
 }
 
 export interface Room {
@@ -133,7 +136,7 @@ export class RoomRegistry {
     const id = newMemberId();
     const key = wsId(ws);
     const isFirst = room.members.size === 0 || room.controller === null;
-    const member: RoomMember = { id, name, role: isFirst ? "controller" : "viewer", wsId: key, ws };
+    const member: RoomMember = { id, name, role: isFirst ? "controller" : "viewer", wsId: key, ws, promotable: true };
     room.members.set(key, member);
     if (isFirst) {
       room.controller = ws;
@@ -146,7 +149,7 @@ export class RoomRegistry {
   addViewer(room: Room, ws: WebSocket, name: string): RoomMember {
     const id = newMemberId();
     const key = wsId(ws);
-    const member: RoomMember = { id, name, role: "viewer", wsId: key, ws };
+    const member: RoomMember = { id, name, role: "viewer", wsId: key, ws, promotable: false };
     room.members.set(key, member);
     return member;
   }
@@ -176,10 +179,10 @@ export class RoomRegistry {
     return true;
   }
 
-  /** Drop the current controller (e.g. it disconnected). Only promotes a
-   *  remaining member when the caller supplies a `canPromote` predicate that
-   *  approves it; otherwise the room has no controller (never auto-promote
-   *  read-only viewers). */
+  /** Drop the current controller (e.g. it disconnected). When `canPromote` is
+   *  supplied, promotes the first remaining member approved by it; otherwise
+   *  promotes only the first remaining controller-capable member (joined via
+   *  `addController`), never auto-promoting explicit read-only viewers. */
   removeMember(
     room: Room,
     ws: WebSocket,
@@ -192,14 +195,13 @@ export class RoomRegistry {
     if (room.controllerId !== member.id) return member; // plain viewer left
     room.controller = null;
     room.controllerId = null;
-    if (canPromote) {
-      for (const candidate of room.members.values()) {
-        if (canPromote(candidate)) {
-          room.controller = candidate.ws;
-          room.controllerId = candidate.id;
-          for (const m of room.members.values()) m.role = m.id === candidate.id ? "controller" : "viewer";
-          break;
-        }
+    const eligible = canPromote ?? ((candidate: RoomMember) => candidate.promotable === true);
+    for (const candidate of room.members.values()) {
+      if (eligible(candidate)) {
+        room.controller = candidate.ws;
+        room.controllerId = candidate.id;
+        for (const m of room.members.values()) m.role = m.id === candidate.id ? "controller" : "viewer";
+        break;
       }
     }
     return member;

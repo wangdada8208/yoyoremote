@@ -272,9 +272,10 @@ describe("2. LiveVideoStreamEncoder.forceKeyframe() & overlapping cutover", () =
     });
   }
 
-  it("reconfigure({ bitrateKbps }) uses fast overlapping cutover with updated bitrate flags", async () => {
+  it("reconfigure({ bitrateKbps }) uses fast overlapping cutover with updated bitrate flags and fences late old stdout", async () => {
     const events: string[] = [];
     const { spawnFn, spawns } = makeFakeSpawn({ exitDelayMs: -1, events });
+    const frames: LiveEncodedFrame[] = [];
     const enc = new LiveVideoStreamEncoder({
       codec: "av1",
       width: 16,
@@ -283,6 +284,7 @@ describe("2. LiveVideoStreamEncoder.forceKeyframe() & overlapping cutover", () =
       bitrateKbps: 2500,
       spawnFn,
     });
+    enc.onFrame((f) => frames.push(f));
     enc.pushRgbaFrame(makeFrame(0x01));
     assert.equal(spawns.length, 1);
 
@@ -295,6 +297,11 @@ describe("2. LiveVideoStreamEncoder.forceKeyframe() & overlapping cutover", () =
     assert.ok(events.indexOf("spawn:2") < events.indexOf("stdin_end:1"));
     const bvIdx = spawns[1]!.args.indexOf("-b:v");
     assert.equal(spawns[1]!.args[bvIdx + 1], "1500k");
+
+    // Late stdout from the superseded child retired by fast reconfigure() must be fenced off.
+    const preCount = frames.length;
+    spawns[0]!.proc.stdout.push(syntheticKeyframeStream("av1"));
+    assert.equal(frames.length, preCount, "late stdout from old child after fast reconfigure() must be ignored");
 
     await enc.stop();
     assert.equal(spawns[0]!.exited, true);

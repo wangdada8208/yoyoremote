@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { Readable, Writable } from "node:stream";
 import { readFileSync } from "node:fs";
+import { execSync } from "node:child_process";
 import { resolve } from "node:path";
 import {
   LiveVideoStreamEncoder,
@@ -568,3 +569,123 @@ describe("5. GCC ABR hysteresis & cooldown", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// 6. Drain/flush continuity on stop() and cross-codec switchCodec()
+// ---------------------------------------------------------------------------
+describe("6. Drain and flush continuity on stop() and switchCodec()", () => {
+  it("stop() emits stdout frames flushed after stdin.end() instead of dropping them", async () => {
+    const spawns: MockProcRecord[] = [];
+    const spawnFn = ((_cmd: string, args: string[]) => {
+      const proc = new EventEmitter() as MockProcRecord["proc"];
+      proc.pid = 7000 + spawns.length;
+      proc.stdin = new Writable({ write(_c, _e, cb) { cb(); } });
+      proc.stdout = new Readable({ read() {} });
+      proc.stderr = new Readable({ read() {} });
+      proc.kill = () => { proc.emit("exit", 0); return true; };
+      proc.stdin.on("finish", () => {
+        // Simulate ffmpeg flushing buffered frames to stdout ONLY after stdin EOF.
+        setTimeout(() => {
+          proc.stdout.push(syntheticKeyframeStream("h264"));
+          proc.stdout.push(null);
+          proc.emit("exit", 0);
+          proc.emit("close", 0);
+        }, 10);
+      });
+      spawns.push({ id: spawns.length + 1, args: [...args], proc, writes: [], stdinEnded: false, killed: false, exited: false });
+      return proc;
+    }) as unknown as NonNullable<ConstructorParameters<typeof LiveVideoStreamEncoder>[0]>["spawnFn"];
+
+    const frames: LiveEncodedFrame[] = [];
+    const enc = new LiveVideoStreamEncoder({ codec: "h264", width: 16, height: 16, fps: 30, spawnFn });
+    enc.onFrame((f) => frames.push(f));
+    enc.pushRgbaFrame(makeFrame(0x55));
+    assert.equal(frames.length, 0, "no frames emitted before stop()");
+
+    await enc.stop();
+    assert.ok(frames.length >= 2, `expected flushed H.264 AUs on stop(), got ${frames.length}`);
+    assert.equal(frames[0]!.keyframe, true);
+    assert.equal(frames[0]!.codec, "h264");
+  });
+
+  it("cross-codec switchCodec() emits old-codec stdout frames flushed during drainAndStopChild()", async () => {
+    const spawns: MockProcRecord[] = [];
+    const spawnFn = ((_cmd: string, args: string[]) => {
+      const id = spawns.length + 1;
+      const proc = new EventEmitter() as MockProcRecord["proc"];
+      proc.pid = 7100 + id;
+      proc.stdin = new Writable({ write(_c, _e, cb) { cb(); } });
+      proc.stdout = new Readable({ read() {} });
+      proc.stderr = new Readable({ read() {} });
+      proc.kill = () => { proc.emit("exit", 0); return true; };
+      proc.stdin.on("finish", () => {
+        setTimeout(() => {
+          if (id === 1) {
+            proc.stdout.push(syntheticKeyframeStream("h264"));
+          }
+          proc.stdout.push(null);
+          proc.emit("exit", 0);
+          proc.emit("close", 0);
+        }, 10);
+      });
+      spawns.push({ id, args: [...args], proc, writes: [], stdinEnded: false, killed: false, exited: false });
+      return proc;
+    }) as unknown as NonNullable<ConstructorParameters<typeof LiveVideoStreamEncoder>[0]>["spawnFn"];
+
+    const frames: LiveEncodedFrame[] = [];
+    const enc = new LiveVideoStreamEncoder({ codec: "h264", width: 16, height: 16, fps: 30, spawnFn });
+    enc.onFrame((f) => frames.push(f));
+    enc.pushRgbaFrame(makeFrame(0x33));
+    assert.equal(frames.length, 0);
+
+    await enc.switchCodec("h265");
+    const h264Frames = frames.filter((f) => f.codec === "h264");
+    assert.ok(h264Frames.length >= 2, `expected flushed H.264 AUs during switchCodec(), got ${h264Frames.length}`);
+    assert.equal(h264Frames[0]!.keyframe, true);
+
+    await enc.stop();
+  });
+
+  it("real ffmpeg: stop() flushes buffered frames and forceKeyframe/reconfigure emit keyframes (H.264/H.265/AV1)", { timeout: 60000 }, async (t) => {
+    let hasFfmpeg = false;
+    try {
+      const v = execSync("ffmpeg -hide_banner -version", { encoding: "utf8", timeout: 3000 });
+      hasFfmpeg = /ffmpeg version/.test(v);
+    } catch {
+      hasFfmpeg = false;
+    }
+    if (!hasFfmpeg) {
+      t.skip("ffmpeg unavailable");
+      return;
+    }
+
+    const W = 320;
+    const H = 180;
+    const rgba = new Uint8Array(W * H * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = (i >> 2) & 0xff;
+      rgba[i + 1] = 100;
+      rgba[i + 2] = 180;
+      rgba[i + 3] = 255;
+    }
+
+    for (const codec of ["h264", "h265", "av1"] as const) {
+      const frames: LiveEncodedFrame[] = [];
+      const enc = new LiveVideoStreamEncoder({ codec, width: W, height: H, fps: 30, bitrateKbps: 1800 });
+      enc.onFrame((f) => frames.push(f));
+      try {
+        for (let i = 0; i < 6; i++) enc.pushRgbaFrame(rgba);
+        await enc.forceKeyframe("pli");
+        for (let i = 0; i < 6; i++) enc.pushRgbaFrame(rgba);
+        await enc.reconfigure({ bitrateKbps: 1200 });
+        for (let i = 0; i < 6; i++) enc.pushRgbaFrame(rgba);
+      } finally {
+        await enc.stop();
+      }
+      assert.ok(frames.length >= 1, `${codec}: expected flushed frames on stop(), got 0 (lastError=${enc.lastError})`);
+      assert.ok(frames.some((f) => f.keyframe), `${codec}: expected at least one keyframe AU`);
+      assert.equal(enc.pid, null, `${codec}: ffmpeg child reaped after stop()`);
+    }
+  });
+});
+

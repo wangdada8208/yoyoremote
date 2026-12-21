@@ -573,7 +573,10 @@ export class LiveVideoStreamEncoder {
     });
     proc.stdout?.on("data", (d: Buffer) => {
       // Ignore late stdout from superseded generations during overlapping cutover.
-      if (gen !== this.generation || this.proc !== proc) return;
+      // Do NOT require `this.proc === proc` here: `drainAndStopChild()` and `stop()`
+      // detach `this.proc = null` before calling `proc.stdin.end()` while the active
+      // generation is still legitimately draining its final encoded frames.
+      if (gen !== this.generation) return;
       this.onStdoutFor(splitter, codec, d);
     });
     proc.on("error", (e: Error) => { this.lastError = e.message; if (this.proc === proc) this.proc = null; });
@@ -899,13 +902,29 @@ export class LiveVideoStreamEncoder {
     return new Promise<void>((resolve) => {
       let done = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
       const finish = () => {
         if (done) return;
         done = true;
-        if (timer) clearTimeout(timer);
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
         resolve();
       };
-      proc.once("exit", finish);
+      const onExit = () => {
+        if (done) return;
+        if (!proc.stdout || proc.stdout.readableEnded || proc.stdout.destroyed) {
+          finish();
+          return;
+        }
+        // Node can emit 'exit' before stdout delivers the final flushed pipe bytes.
+        // Wait briefly for stdout 'end'/'close' (with a short fallback for mocks).
+        drainTimer = setTimeout(finish, 50);
+        (drainTimer as unknown as { unref?: () => void }).unref?.();
+        proc.once("close", finish);
+        proc.stdout.once("end", finish);
+        proc.stdout.once("close", finish);
+      };
+      proc.once("exit", onExit);
       proc.once("error", finish);
       try { proc.stdin?.end(); } catch { /* ignore */ }
       timer = setTimeout(() => {
@@ -920,11 +939,11 @@ export class LiveVideoStreamEncoder {
     if (this.stopPromise) return this.stopPromise;
     this.stopped = true;
     this.bufferedFrame = null;
-    this.generation++;
     const proc = this.proc;
     this.proc = null;
 
-    // Terminate any background-retiring children so zero processes leak.
+    // Terminate any background-retiring children (already superseded via
+    // performFastCutover) so zero processes leak.
     const retiring = [...this.retiringProcs];
     for (const r of retiring) r.forceKill();
     const waitRetiring = retiring.length > 0
@@ -933,22 +952,40 @@ export class LiveVideoStreamEncoder {
 
     if (!proc) {
       this.flush();
+      this.generation++;
       this.stopPromise = waitRetiring;
       return this.stopPromise;
     }
     const stopActive = new Promise<void>((resolve) => {
       let done = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
       const finish = () => {
         if (done) return;
         done = true;
-        if (timer) clearTimeout(timer);
-        // stdout 'end'/'close' may lag 'exit'; flush synchronously here so
-        // the tail AU (held back waiting for the next AU boundary) emits.
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
+        // Flush any tail AU held back in the splitter, then advance generation
+        // to fence off any stray post-stop data.
         this.flush();
+        this.generation++;
         resolve();
       };
-      proc.once("exit", finish);
+      const onExit = () => {
+        if (done) return;
+        if (!proc.stdout || proc.stdout.readableEnded || proc.stdout.destroyed) {
+          finish();
+          return;
+        }
+        // Node can emit 'exit' before stdout finishes reading flushed pipe bytes.
+        // Wait briefly for stdout 'end'/'close' (with a short fallback for mocks).
+        drainTimer = setTimeout(finish, 50);
+        (drainTimer as unknown as { unref?: () => void }).unref?.();
+        proc.once("close", finish);
+        proc.stdout.once("end", finish);
+        proc.stdout.once("close", finish);
+      };
+      proc.once("exit", onExit);
       proc.once("error", finish);
       try { proc.stdin?.end(); } catch { /* ignore */ }
       timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* ignore */ } finish(); }, 1500);

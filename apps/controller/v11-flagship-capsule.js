@@ -445,6 +445,33 @@
     return this;
   };
 
+  /**
+   * Reconcile capsule color/HDR/codec toggle state from an inbound agent
+   * `media.color.config` reply. Updates internal state and DOM without
+   * calling `_emitColorConfig` so no echo loop is possible.
+   */
+  FlagshipSessionCapsuleV11.prototype.syncColorConfig = function (msg) {
+    if (!msg || typeof msg !== "object") return this;
+    var chroma = msg.chromaSampling !== undefined ? msg.chromaSampling : msg.chroma;
+    if (chroma !== undefined) {
+      this._state.chroma444 = chroma === "444" || chroma === "4:4:4" || chroma === 444;
+    }
+    if (typeof msg.hdr === "boolean") {
+      this._state.hdr10 = msg.hdr;
+    } else if (typeof msg.bitDepthMinus8 === "number") {
+      this._state.hdr10 = msg.bitDepthMinus8 === 2;
+    }
+    if (typeof msg.codec === "string" && msg.codec) {
+      var normalizedCodec = msg.codec === "hevc" ? "h265" : msg.codec.toLowerCase();
+      if (VALID_CODECS.indexOf(normalizedCodec) !== -1) {
+        this._state.codec = normalizedCodec;
+      }
+    }
+    this._syncDomState();
+    if (this._hooks.onStateChange) this._hooks.onStateChange(this.getState());
+    return this;
+  };
+
   FlagshipSessionCapsuleV11.prototype.isActionAllowed = function (actionId) {
     var def = this._actions[actionId];
     if (!def) return { allowed: false, reason: "unknown_action" };
@@ -1566,6 +1593,8 @@
     this._root.setAttribute("data-dock", this._state.dock);
     this._root.setAttribute("data-collapsed", this._state.collapsed ? "true" : "false");
     this._root.setAttribute("data-view-only", this._state.viewOnly ? "true" : "false");
+    this._root.setAttribute("data-chroma444", this._state.chroma444 ? "true" : "false");
+    this._root.setAttribute("data-hdr10", this._state.hdr10 ? "true" : "false");
 
     if (this._viewOnlyBadgeEl) {
       this._viewOnlyBadgeEl.style.display = this._state.viewOnly ? "inline-flex" : "none";
@@ -1582,6 +1611,11 @@
       btn.disabled = !check.allowed;
       btn.setAttribute("aria-disabled", check.allowed ? "false" : "true");
       btn.className = check.allowed ? "yy11-action-btn" : "yy11-action-btn yy11-disabled";
+      if (id === "quality.chroma444") {
+        btn.setAttribute("aria-pressed", this._state.chroma444 ? "true" : "false");
+      } else if (id === "quality.hdr10") {
+        btn.setAttribute("aria-pressed", this._state.hdr10 ? "true" : "false");
+      }
     }
   };
 

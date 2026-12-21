@@ -183,6 +183,7 @@ const HW_ENCODERS: Record<string, Record<V11Codec, string>> = {
   amf: { h264: "h264_amf", h265: "hevc_amf", av1: "" },
   vaapi: { h264: "h264_vaapi", h265: "hevc_vaapi", av1: "av1_vaapi" },
   videotoolbox: { h264: "h264_videotoolbox", h265: "hevc_videotoolbox", av1: "" },
+  vulkan: { h264: "h264_vulkan", h265: "hevc_vulkan", av1: "av1_vulkan" },
 };
 
 export function ffmpegEncoderFor(codec: V11Codec, vendor: string): string {
@@ -203,8 +204,8 @@ export function ffmpegPixFmtFor(neg: NegotiatedColorPipeline): string {
   const depth10 = neg.bitDepthMinus8 === 2;
   if (neg.chromaSampling === "444") return depth10 ? "yuv444p10le" : "yuv444p";
   if (depth10) {
-    // Task-parity 10-bit HDR path is yuv420p10le; HW NVENC/VAAPI surfaces are p010le.
-    return (neg.vendor === "nvenc" || neg.vendor === "vaapi") && neg.mode === "hardware"
+    // Task-parity 10-bit HDR path is yuv420p10le; HW NVENC/VAAPI/Vulkan surfaces are p010le.
+    return (neg.vendor === "nvenc" || neg.vendor === "vaapi" || neg.vendor === "vulkan") && neg.mode === "hardware"
       ? "p010le"
       : "yuv420p10le";
   }
@@ -414,6 +415,229 @@ export class ColorPipelineNegotiator {
   buildChromaHdrFfmpegArgs(negotiated: NegotiatedColorPipeline, opts: BuildChromaHdrFfmpegArgsOptions = {}): string[] {
     return buildChromaHdrFfmpegArgs(negotiated, opts);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Agent session color negotiation helpers (HW binding, codec promotion, wire reply)
+// ---------------------------------------------------------------------------
+
+export interface HwSelectionLike {
+  candidate: {
+    vendor: string;
+    software?: boolean;
+  };
+}
+
+/**
+ * Derive ColorPipelineNegotiator options from an active v13 hardware encoder
+ * selection. Preserves software fallback when selection is absent or software.
+ */
+export function negotiatorOptionsFromHwSelection(
+  hwSel: HwSelectionLike | null | undefined,
+): ColorPipelineNegotiatorOptions {
+  if (
+    hwSel &&
+    hwSel.candidate &&
+    !hwSel.candidate.software &&
+    typeof hwSel.candidate.vendor === "string" &&
+    hwSel.candidate.vendor !== "" &&
+    hwSel.candidate.vendor !== "software"
+  ) {
+    return { mode: "hardware", vendor: hwSel.candidate.vendor };
+  }
+  return { mode: "software", vendor: "software" };
+}
+
+function normalizeLiveColorCodec(raw: unknown): V11Codec | null {
+  if (typeof raw !== "string") return null;
+  const c = raw.trim().toLowerCase();
+  if (c === "h264" || c === "avc") return "h264";
+  if (c === "h265" || c === "hevc") return "h265";
+  if (c === "av1") return "av1";
+  return null;
+}
+
+export interface ResolveTargetColorCodecOptions {
+  requestedCodec?: unknown;
+  sessionCodec?: unknown;
+  chromaSampling?: unknown;
+  bitDepthMinus8?: unknown;
+  hdr?: unknown;
+  mode: V11NegotiationMode;
+}
+
+/**
+ * Resolve a live codec (`h264` | `h265` | `av1`) for an inbound color config
+ * request. Switches away from `tile` / incompatible codecs and promotes
+ * `h264` -> `h265` before negotiation whenever 10-bit HDR or hardware 4:4:4
+ * is requested (since HW H.264 is gated to 4:2:0 8-bit).
+ */
+export function resolveTargetColorCodec(opts: ResolveTargetColorCodecOptions): V11Codec {
+  let codec: V11Codec =
+    normalizeLiveColorCodec(opts.requestedCodec) ??
+    normalizeLiveColorCodec(opts.sessionCodec) ??
+    "h264";
+
+  const wants10BitOrHdr = opts.hdr === true || opts.bitDepthMinus8 === 2;
+  const wants444 =
+    opts.chromaSampling === "444" ||
+    opts.chromaSampling === "4:4:4" ||
+    opts.chromaSampling === 444;
+
+  if (codec === "h264" && (wants10BitOrHdr || (wants444 && opts.mode === "hardware"))) {
+    codec = "h265";
+  }
+  return codec;
+}
+
+export interface NegotiateColorWithFallbackResult {
+  negotiated: NegotiatedColorPipeline;
+  fallbackUsed: boolean;
+  rejectedReason?: string;
+  warnings: string[];
+}
+
+/**
+ * Negotiate a color pipeline want with automatic codec promotion and
+ * guaranteed safe fallback so the agent always has an effective tuple to
+ * apply and report back in its `media.color.config` reply.
+ */
+export function negotiateColorConfigWithFallback(
+  negotiator: ColorPipelineNegotiator,
+  want: ColorPipelineWant,
+  opts: { sessionCodec?: unknown; currentNegotiated?: NegotiatedColorPipeline | null } = {},
+): NegotiateColorWithFallbackResult {
+  const targetCodec = resolveTargetColorCodec({
+    requestedCodec: want.codec,
+    sessionCodec: opts.sessionCodec,
+    chromaSampling: want.chromaSampling,
+    bitDepthMinus8: want.bitDepthMinus8,
+    hdr: want.hdr,
+    mode: negotiator.mode,
+  });
+
+  const primary = negotiator.negotiate({
+    ...want,
+    codec: targetCodec,
+  });
+  if (primary.ok) {
+    return {
+      negotiated: primary.negotiated,
+      fallbackUsed: false,
+      warnings: primary.warnings,
+    };
+  }
+
+  // Fallback 1: retry without an explicit surface pixelFormat in case only
+  // the requested surface format conflicted with the negotiated mode.
+  if (want.pixelFormat !== undefined) {
+    const retryNoPix = negotiator.negotiate({
+      ...want,
+      codec: targetCodec,
+      pixelFormat: undefined,
+    });
+    if (retryNoPix.ok) {
+      return {
+        negotiated: retryNoPix.negotiated,
+        fallbackUsed: true,
+        rejectedReason: primary.reason,
+        warnings: retryNoPix.warnings,
+      };
+    }
+  }
+
+  // Fallback 2: preserve current negotiated tuple if compatible with current negotiator.
+  if (opts.currentNegotiated) {
+    const keepCurrent = negotiator.negotiate({
+      codec: opts.currentNegotiated.codec,
+      chromaSampling: opts.currentNegotiated.chromaSampling,
+      bitDepthMinus8: opts.currentNegotiated.bitDepthMinus8,
+      hdr: opts.currentNegotiated.hdr,
+      colorEncoding: opts.currentNegotiated.colorEncoding,
+      fullRange: opts.currentNegotiated.fullRange,
+      hdrMeta: opts.currentNegotiated.hdrMeta,
+    });
+    if (keepCurrent.ok) {
+      return {
+        negotiated: keepCurrent.negotiated,
+        fallbackUsed: true,
+        rejectedReason: primary.reason,
+        warnings: keepCurrent.warnings,
+      };
+    }
+  }
+
+  // Fallback 3: safe 4:2:0 8-bit SDR tuple on targetCodec, then h265, then h264.
+  for (const fbCodec of [targetCodec, "h265" as V11Codec, "h264" as V11Codec]) {
+    const safe = negotiator.negotiate({
+      codec: fbCodec,
+      chromaSampling: "420",
+      bitDepthMinus8: 0,
+      hdr: false,
+      colorEncoding: "bt709",
+      fullRange: false,
+    });
+    if (safe.ok) {
+      return {
+        negotiated: safe.negotiated,
+        fallbackUsed: true,
+        rejectedReason: primary.reason,
+        warnings: safe.warnings,
+      };
+    }
+  }
+
+  // Ultimate guarantee: software H.264 4:2:0 8-bit SDR.
+  const swFallback = new ColorPipelineNegotiator({ mode: "software", vendor: "software" }).negotiate({
+    codec: "h264",
+    chromaSampling: "420",
+    bitDepthMinus8: 0,
+    hdr: false,
+    colorEncoding: "bt709",
+    fullRange: false,
+  });
+  return {
+    negotiated: (swFallback as { ok: true; negotiated: NegotiatedColorPipeline; warnings: string[] }).negotiated,
+    fallbackUsed: true,
+    rejectedReason: primary.reason,
+    warnings: [],
+  };
+}
+
+/**
+ * Build a protocol-valid `V11MediaColorConfigMsg` reply for the wire
+ * (converting `[x, y]` chromaticity pairs to `{ x, y }` objects expected by
+ * `isV11MediaColorConfigMsg`).
+ */
+export function buildV11MediaColorConfigReply(
+  roomId: string,
+  neg: NegotiatedColorPipeline,
+): Record<string, unknown> {
+  const hdrMeta = neg.hdrMeta
+    ? {
+        red: { x: neg.hdrMeta.red[0], y: neg.hdrMeta.red[1] },
+        green: { x: neg.hdrMeta.green[0], y: neg.hdrMeta.green[1] },
+        blue: { x: neg.hdrMeta.blue[0], y: neg.hdrMeta.blue[1] },
+        whitePoint: { x: neg.hdrMeta.whitePoint[0], y: neg.hdrMeta.whitePoint[1] },
+        luminanceMin: neg.hdrMeta.luminanceMin,
+        luminanceMax: neg.hdrMeta.luminanceMax,
+        maxFullFrameLuminance: neg.hdrMeta.maxFullFrameLuminance,
+        bitsPerColor: neg.hdrMeta.bitsPerColor,
+      }
+    : undefined;
+  return {
+    v: 1,
+    type: "media.color.config",
+    roomId,
+    chromaSampling: neg.chromaSampling,
+    bitDepthMinus8: neg.bitDepthMinus8,
+    hdr: neg.hdr,
+    colorEncoding: neg.colorEncoding,
+    fullRange: neg.fullRange,
+    pixelFormat: neg.pixelFormat,
+    codec: neg.codec,
+    ...(hdrMeta ? { hdrMeta } : {}),
+  };
 }
 
 function chromaSamplingKey(c: V11ChromaSampling): string {

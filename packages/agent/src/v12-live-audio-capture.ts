@@ -55,6 +55,16 @@ import {
   type EncodedOutboundFrame,
   type RealOpusBackend,
 } from "./v10-real-audio.ts";
+import {
+  NativeWin32AudioLoopback,
+  isWin32AudioLoopbackAvailable,
+} from "../../native-core/win32.ts";
+import {
+  NativeMacOsAudioCapture,
+  isMacOsAudioCaptureAvailable,
+  probeMacOsCapabilities,
+  type NativeMacOsCapabilities,
+} from "../../native-core/macos.ts";
 
 // ===========================================================================
 // Constants & types
@@ -68,13 +78,32 @@ export const V12_AUDIO_FRAME_SAMPLES = 960;
 export const V12_AUDIO_FRAME_BYTES = V12_AUDIO_FRAME_SAMPLES * V12_AUDIO_CHANNELS * 2;
 
 export type LiveCaptureBackend =
+  | "wasapi-loopback"
+  | "macos-sck"
   | "parec"
   | "ffmpeg-pulse"
   | "null-sink"
   | "synthetic-tone"
   | "synthetic-silence";
 
-export type LiveCaptureMode = "auto" | "parec" | "ffmpeg-pulse" | "null-sink" | "synthetic";
+export type LiveCaptureMode =
+  | "auto"
+  | "wasapi-loopback"
+  | "macos-sck"
+  | "parec"
+  | "ffmpeg-pulse"
+  | "null-sink"
+  | "synthetic";
+
+/** Structural interface for native in-process audio capture handles (WASAPI / ScreenCaptureKit). */
+export interface NativeAudioCaptureHandle {
+  readonly sampleRate?: number;
+  readonly channels?: number;
+  readonly frameSamples?: number;
+  readonly frameBytes?: number;
+  readAudioFrame(): Buffer | null;
+  close(): boolean | void;
+}
 
 export interface CommandRunResult {
   status: number | null;
@@ -113,7 +142,7 @@ export interface LiveAudioCaptureOptions {
   hostMutePrivacy?: boolean;
   /** Null-sink name (PulseAudio sink/source stem). Default `"yoyoremote-privacy"`. */
   sinkName?: string;
-  /** Synthetic fallback signal. Default `"tone"`. */
+  /** Synthetic fallback signal. Defaults to `"silence"` in auto/native modes and `"tone"` in explicit `"synthetic"` mode. */
   toneKind?: "tone" | "silence";
   /** Synthetic tone frequency, Hz. Default 440. */
   frequencyHz?: number;
@@ -138,6 +167,23 @@ export interface LiveAudioCaptureOptions {
   timestampMsBase?: number;
   /** Max wait for one real-backend frame before `readNextPcmFrame` gives up. */
   readTimeoutMs?: number;
+  /** Poll interval (ms) when a native ring buffer has no full 20 ms frame yet. Default 5. */
+  nativePollIntervalMs?: number;
+  /** Override host platform for probing/testing (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+  /** Injectable Win32 WASAPI loopback opener (defaults to `new NativeWin32AudioLoopback()`). */
+  openWin32Loopback?: () => NativeAudioCaptureHandle;
+  /** Injectable Win32 WASAPI loopback availability check. */
+  isWin32LoopbackAvailable?: () => boolean;
+  /** Injectable macOS ScreenCaptureKit audio opener (defaults to `new NativeMacOsAudioCapture()`). */
+  openMacOsAudio?: () => NativeAudioCaptureHandle;
+  /** Injectable macOS ScreenCaptureKit audio availability check. */
+  isMacOsAudioAvailable?: () => boolean;
+  /** Injectable macOS capabilities probe (for Screen Recording permission state). */
+  probeMacOsCapabilities?: () => Pick<
+    NativeMacOsCapabilities,
+    "screenCaptureGranted" | "screenCaptureKitAvailable" | "screenRecordingPermission"
+  >;
   parecPath?: string;
   pactlPath?: string;
   commandRunner?: CommandRunner;
@@ -178,6 +224,10 @@ export interface LiveAudioCaptureStats {
 }
 
 export interface LiveAudioBackendProbe {
+  platform: NodeJS.Platform;
+  win32LoopbackAvailable: boolean;
+  macOsAudioAvailable: boolean;
+  macOsScreenCaptureGranted: boolean;
   parecAvailable: boolean;
   ffmpegAvailable: boolean;
   pactlAvailable: boolean;
@@ -306,6 +356,13 @@ export function buildNullSinkLoadArgs(sinkName = "yoyoremote-privacy"): string[]
  */
 export function probeLiveAudioBackends(
   opts: {
+    platform?: NodeJS.Platform;
+    isWin32LoopbackAvailable?: () => boolean;
+    isMacOsAudioAvailable?: () => boolean;
+    probeMacOsCapabilities?: () => Pick<
+      NativeMacOsCapabilities,
+      "screenCaptureGranted" | "screenCaptureKitAvailable" | "screenRecordingPermission"
+    >;
     parecPath?: string;
     ffmpegPath?: string;
     pactlPath?: string;
@@ -313,6 +370,43 @@ export function probeLiveAudioBackends(
     timeoutMs?: number;
   } = {},
 ): LiveAudioBackendProbe {
+  const platform = opts.platform ?? process.platform;
+  const win32LoopbackAvailable =
+    platform === "win32"
+      ? (opts.isWin32LoopbackAvailable ? opts.isWin32LoopbackAvailable() : isWin32AudioLoopbackAvailable())
+      : false;
+  let macOsAudioAvailable = false;
+  let macOsScreenCaptureGranted = false;
+  if (platform === "darwin") {
+    try {
+      const caps = opts.probeMacOsCapabilities ? opts.probeMacOsCapabilities() : probeMacOsCapabilities();
+      macOsScreenCaptureGranted = Boolean(caps.screenCaptureGranted);
+    } catch {
+      macOsScreenCaptureGranted = false;
+    }
+    try {
+      macOsAudioAvailable = opts.isMacOsAudioAvailable ? opts.isMacOsAudioAvailable() : isMacOsAudioCaptureAvailable();
+    } catch {
+      macOsAudioAvailable = false;
+    }
+  }
+
+  if (platform === "win32" || platform === "darwin") {
+    return {
+      platform,
+      win32LoopbackAvailable,
+      macOsAudioAvailable,
+      macOsScreenCaptureGranted,
+      parecAvailable: false,
+      ffmpegAvailable: false,
+      pactlAvailable: false,
+      pulseDaemonReachable: false,
+      defaultSink: null,
+      defaultSource: null,
+      checkedAtMs: Date.now(),
+    };
+  }
+
   const runner = opts.commandRunner ?? defaultCommandRunner;
   const timeout = opts.timeoutMs ?? 2500;
   const runnable = (file: string, args: string[]): boolean => {
@@ -344,6 +438,10 @@ export function probeLiveAudioBackends(
     }
   }
   return {
+    platform,
+    win32LoopbackAvailable,
+    macOsAudioAvailable,
+    macOsScreenCaptureGranted,
     parecAvailable,
     ffmpegAvailable,
     pactlAvailable,
@@ -379,12 +477,15 @@ export class LiveAudioCaptureSource {
   private readonly runner: CommandRunner;
   private readonly spawnCapture: SpawnCaptureProcess;
   private readonly readTimeoutMs: number;
+  private readonly nativePollIntervalMs: number;
   private readonly timestampMsBase: number;
+  private readonly platform: NodeJS.Platform;
 
-  private backend: LiveCaptureBackend = "synthetic-tone";
+  private backend: LiveCaptureBackend = "synthetic-silence";
   private started = false;
   private closed = false;
   private child: CaptureProcess | null = null;
+  private nativeHandle: NativeAudioCaptureHandle | null = null;
 
   private nullSinkModuleIndex: number | null = null;
   private previousDefaultSink: string | null = null;
@@ -410,10 +511,15 @@ export class LiveAudioCaptureSource {
     this.channels = opts.channels ?? V12_AUDIO_CHANNELS;
     this.sinkName = opts.sinkName ?? "yoyoremote-privacy";
     this.readTimeoutMs = opts.readTimeoutMs ?? 5000;
+    this.nativePollIntervalMs = Math.max(1, opts.nativePollIntervalMs ?? 5);
     this.timestampMsBase = opts.timestampMsBase ?? 0;
+    this.platform = opts.platform ?? process.platform;
     this.runner = opts.commandRunner ?? defaultCommandRunner;
     this.spawnCapture = opts.spawnProcess ?? defaultSpawnProcess;
-    this.backend = opts.toneKind === "silence" ? "synthetic-silence" : "synthetic-tone";
+    const initialMode: LiveCaptureMode = opts.mode ?? (opts.hostMutePrivacy ? "null-sink" : "auto");
+    const defaultToneKind: "tone" | "silence" =
+      opts.toneKind ?? (initialMode === "synthetic" || initialMode === "null-sink" ? "tone" : "silence");
+    this.backend = defaultToneKind === "silence" ? "synthetic-silence" : "synthetic-tone";
 
     if (opts.engine) {
       this.engine = opts.engine;
@@ -478,13 +584,30 @@ export class LiveAudioCaptureSource {
     if (this.started || this.closed) return;
     const mode: LiveCaptureMode =
       this.opts.mode ?? (this.opts.hostMutePrivacy ? "null-sink" : "auto");
+    const fallbackToneKind: "tone" | "silence" =
+      this.opts.toneKind ?? (mode === "synthetic" || mode === "null-sink" ? "tone" : "silence");
 
     if (mode === "synthetic") {
-      this.useSynthetic(null);
+      this.useSynthetic(null, fallbackToneKind);
+    } else if (mode === "wasapi-loopback") {
+      if (!this.startWasapiLoopback()) {
+        this.useSynthetic(
+          `wasapi-loopback unavailable (${this.lastError ?? "yoyo_win32.node unavailable"}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
+        );
+      }
+    } else if (mode === "macos-sck") {
+      if (!this.startMacOsSck()) {
+        this.useSynthetic(
+          `macos-sck unavailable (${this.lastError ?? "yoyo_macos.node ScreenCaptureKit unavailable"}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
+        );
+      }
     } else if (mode === "null-sink") {
       if (!this.startNullSink()) {
         this.useSynthetic(
-          `null-sink unavailable (${this.lastError ?? "pactl load-module failed"}); using deterministic synthetic fallback`,
+          `null-sink unavailable (${this.lastError ?? "pactl load-module failed"}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
         );
       }
     } else if (mode === "parec" || mode === "ffmpeg-pulse") {
@@ -494,12 +617,30 @@ export class LiveAudioCaptureSource {
           : this.startFfmpegPulse(this.opts.pulseDevice ?? this.opts.device);
       if (!ok) {
         this.useSynthetic(
-          `${mode} unavailable (${this.lastError ?? "spawn failed"}); using deterministic synthetic fallback`,
+          `${mode} unavailable (${this.lastError ?? "spawn failed"}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
+        );
+      }
+    } else if (this.platform === "win32") {
+      // Windows auto: native WASAPI loopback first, silence fallback otherwise.
+      if (!this.startWasapiLoopback()) {
+        this.useSynthetic(
+          `Windows WASAPI loopback unavailable (${this.lastError ?? "yoyo_win32.node not built or audio endpoint unavailable"}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
+        );
+      }
+    } else if (this.platform === "darwin") {
+      // macOS auto: check Screen Recording permission & native ScreenCaptureKit audio.
+      if (!this.startMacOsSck()) {
+        this.useSynthetic(
+          `macOS ScreenCaptureKit audio unavailable (${this.lastError ?? "yoyo_macos.node unavailable"}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
         );
       }
     } else {
-      // auto: real daemon first, synthetic only when headless.
+      // Linux / other auto: real PulseAudio/PipeWire daemon first, synthetic silence when headless.
       const probe = probeLiveAudioBackends({
+        platform: this.platform,
         parecPath: this.opts.parecPath,
         ffmpegPath: this.opts.ffmpegPath,
         pactlPath: this.opts.pactlPath,
@@ -516,16 +657,72 @@ export class LiveAudioCaptureSource {
       if (!ok) {
         this.useSynthetic(
           `no reachable PulseAudio/PipeWire daemon (parec=${probe.parecAvailable} ffmpeg=${probe.ffmpegAvailable} ` +
-            `pactl=${probe.pactlAvailable} daemon=${probe.pulseDaemonReachable}); using deterministic synthetic ${this.opts.toneKind ?? "tone"}`,
+            `pactl=${probe.pactlAvailable} daemon=${probe.pulseDaemonReachable}); using deterministic synthetic ${fallbackToneKind}`,
+          fallbackToneKind,
         );
       }
     }
     this.started = true;
   }
 
-  private useSynthetic(reason: string | null): void {
-    this.backend = this.opts.toneKind === "silence" ? "synthetic-silence" : "synthetic-tone";
+  private useSynthetic(reason: string | null, toneKind: "tone" | "silence" = "silence"): void {
+    this.backend = toneKind === "silence" ? "synthetic-silence" : "synthetic-tone";
     if (reason) this.fallbackReason = reason;
+  }
+
+  private startWasapiLoopback(): boolean {
+    try {
+      const available = this.opts.isWin32LoopbackAvailable
+        ? this.opts.isWin32LoopbackAvailable()
+        : this.opts.openWin32Loopback
+          ? true
+          : isWin32AudioLoopbackAvailable();
+      if (!available) {
+        this.lastError = "yoyo_win32.node WASAPI loopback addon not available";
+        return false;
+      }
+      const handle = this.opts.openWin32Loopback
+        ? this.opts.openWin32Loopback()
+        : new NativeWin32AudioLoopback();
+      this.nativeHandle = handle;
+      this.streamEnded = false;
+      this.backend = "wasapi-loopback";
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+
+  private startMacOsSck(): boolean {
+    try {
+      const caps = this.opts.probeMacOsCapabilities
+        ? this.opts.probeMacOsCapabilities()
+        : probeMacOsCapabilities();
+      if (!caps.screenCaptureGranted) {
+        this.lastError = `macOS Screen Recording permission ${caps.screenRecordingPermission ?? "denied"}`;
+        return false;
+      }
+      const available = this.opts.isMacOsAudioAvailable
+        ? this.opts.isMacOsAudioAvailable()
+        : this.opts.openMacOsAudio
+          ? true
+          : isMacOsAudioCaptureAvailable();
+      if (!available) {
+        this.lastError = "yoyo_macos.node ScreenCaptureKit audio addon not available";
+        return false;
+      }
+      const handle = this.opts.openMacOsAudio
+        ? this.opts.openMacOsAudio()
+        : new NativeMacOsAudioCapture();
+      this.nativeHandle = handle;
+      this.streamEnded = false;
+      this.backend = "macos-sck";
+      return true;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
   }
 
   private startParec(device?: string): boolean {
@@ -694,7 +891,62 @@ export class LiveAudioCaptureSource {
     if (this.backend === "synthetic-tone" || this.backend === "synthetic-silence") {
       return this.nextPcmFrame();
     }
+    if (this.backend === "wasapi-loopback" || this.backend === "macos-sck") {
+      return this.readNativeAudioFrame(V12_AUDIO_FRAME_BYTES);
+    }
     return this.readFrameBytes(V12_AUDIO_FRAME_BYTES);
+  }
+
+  private async readNativeAudioFrame(n: number): Promise<Buffer | null> {
+    const deadline = Date.now() + this.readTimeoutMs;
+    while (!this.closed && !this.streamEnded) {
+      const handle = this.nativeHandle;
+      if (!handle) return null;
+      let chunk: Buffer | null = null;
+      try {
+        chunk = handle.readAudioFrame();
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : String(err);
+        this.streamEnded = true;
+        return null;
+      }
+      if (chunk && chunk.length > 0) {
+        if (this.pendingBytes === 0 && chunk.length === n) {
+          this.framesCaptured++;
+          this.bytesCaptured += n;
+          return chunk;
+        }
+        this.pendingChunks.push(chunk);
+        this.pendingBytes += chunk.length;
+        if (this.pendingBytes >= n) {
+          const out = Buffer.alloc(n);
+          let written = 0;
+          while (written < n) {
+            const head = this.pendingChunks[0]!;
+            const take = Math.min(head.length, n - written);
+            head.copy(out, written, 0, take);
+            written += take;
+            this.pendingBytes -= take;
+            if (take === head.length) this.pendingChunks.shift();
+            else this.pendingChunks[0] = head.subarray(take) as Buffer;
+          }
+          this.framesCaptured++;
+          this.bytesCaptured += n;
+          return out;
+        }
+        continue;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        this.lastError = `timed out after ${this.readTimeoutMs} ms waiting for ${n} native capture bytes`;
+        return null;
+      }
+      await Promise.race([
+        new Promise<void>((resolve) => this.waiters.push(resolve)),
+        new Promise<void>((resolve) => setTimeout(resolve, Math.min(remaining, this.nativePollIntervalMs))),
+      ]);
+    }
+    return null;
   }
 
   private async readFrameBytes(n: number): Promise<Buffer | null> {
@@ -838,6 +1090,15 @@ export class LiveAudioCaptureSource {
   }
 
   private teardown(): void {
+    if (this.nativeHandle) {
+      const handle = this.nativeHandle;
+      this.nativeHandle = null;
+      try {
+        handle.close();
+      } catch {
+        // native close is idempotent; never throw from teardown
+      }
+    }
     if (this.child) {
       try {
         this.child.kill("SIGTERM");

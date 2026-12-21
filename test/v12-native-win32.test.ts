@@ -16,10 +16,12 @@
  */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findNodeApiHeader } from "../packages/native-core/build-win32.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const C_PATH = join(ROOT, "packages/native-core/src/win_capture_hid.c");
@@ -48,17 +50,39 @@ describe("win_capture_hid.c structure", () => {
     assert.match(cSource, /#endif \/\* _WIN32 \*\//);
     // The stub branch must still register every export name.
     const stub = cSource.slice(cSource.indexOf("#else /* !_WIN32 */"));
-    for (const name of ["probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture", "injectMouseMove", "sendSas", "setPrivacyCurtain"]) {
+    for (const name of [
+      "probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture",
+      "injectMouseMove", "sendSas", "setPrivacyCurtain",
+      "openAudioLoopback", "readAudioFrame", "closeAudioLoopback",
+    ]) {
       assert.ok(stub.includes(`"${name}"`), `stub branch registers ${name}`);
     }
   });
 
   it("includes the standard Windows SDK + N-API headers", () => {
-    for (const h of ["<windows.h>", "<dxgi1_2.h>", "<d3d11.h>", "<dwmapi.h>", "<mmdeviceapi.h>", "<endpointvolume.h>", "<node_api.h>"]) {
+    for (const h of ["<windows.h>", "<dxgi1_2.h>", "<d3d11.h>", "<dwmapi.h>", "<mmdeviceapi.h>", "<audioclient.h>", "<endpointvolume.h>", "<node_api.h>"]) {
       assert.ok(cSource.includes(`#include ${h}`), `includes ${h}`);
     }
     assert.match(cSource, /#define NAPI_VERSION 8/);
     assert.match(cSource, /#define WIN32_LEAN_AND_MEAN/);
+  });
+
+  it("compiles the non-Windows stub branch cleanly with gcc -std=c11 -Wall -Wextra -Werror", { skip: IS_WIN32 }, () => {
+    const inc = findNodeApiHeader();
+    assert.ok(inc, "node_api.h include directory available");
+    const tmp = mkdtempSync(join(tmpdir(), "yoyo-win32-stub-"));
+    try {
+      const out = join(tmp, "yoyo_win32_stub.node");
+      const res = spawnSync(
+        process.env.CC || "gcc",
+        ["-O2", "-fPIC", "-shared", "-std=c11", "-Wall", "-Wextra", "-Werror", "-DNODE_GYP_MODULE_NAME=yoyo_win32", `-I${inc}`, C_PATH, "-o", out],
+        { encoding: "utf8" },
+      );
+      assert.equal(res.status, 0, res.stderr || res.stdout);
+      assert.ok(existsSync(out));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("is C11-clean: no C++ constructs outside comments/strings", () => {
@@ -209,6 +233,34 @@ describe("win_capture_hid.c privacy", () => {
     );
     assert.doesNotMatch(defDevFn, /CoInitializeEx/);
   });
+
+  it("WASAPI loopback capture uses IMMDeviceEnumerator, IAudioClient LOOPBACK, IAudioCaptureClient, ring buffer, and env cleanup", () => {
+    for (const token of [
+      "AUDCLNT_STREAMFLAGS_LOOPBACK",
+      "AUDCLNT_SHAREMODE_SHARED",
+      "AUDCLNT_BUFFERFLAGS_SILENT",
+      "IMMDeviceEnumerator",
+      "IAudioClient",
+      "IAudioCaptureClient",
+      "GetMixFormat",
+      "GetNextPacketSize",
+      "GetBuffer",
+      "ReleaseBuffer",
+      "CRITICAL_SECTION",
+      "wasapi_loopback_thread_proc",
+      "audio_ring_push",
+      "audio_ring_pop_frame",
+      "destroy_all_audio_loopbacks",
+      "fn_open_audio_loopback",
+      "fn_read_audio_frame",
+      "fn_close_audio_loopback",
+      "YOYO_AUDIO_SAMPLE_RATE    48000",
+      "YOYO_AUDIO_FRAME_SAMPLES  960",
+    ]) {
+      assert.ok(cSource.includes(token), `WASAPI loopback uses ${token}`);
+    }
+    assert.match(cSource, /napi_add_env_cleanup_hook\(env,\s*pointer_env_cleanup/);
+  });
 });
 
 describe("win_capture_hid.c windows + display modes", () => {
@@ -230,8 +282,9 @@ describe("win_capture_hid.c windows + display modes", () => {
     const expected = [
       "probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture",
       "injectMouseMove", "injectMouseButton", "injectMouseWheel", "injectKey",
-      "sendSas", "setPrivacyCurtain", "setHostMute", "listWindows",
-      "grabWindowRgba", "setDisplayMode", "restoreDisplayModes",
+      "sendSas", "setPrivacyCurtain", "setHostMute",
+      "openAudioLoopback", "readAudioFrame", "closeAudioLoopback",
+      "listWindows", "grabWindowRgba", "setDisplayMode", "restoreDisplayModes",
     ];
     for (const name of expected) {
       assert.ok(cSource.includes(`EXPORT_FN(exports, "${name}"`), `exports ${name}`);
@@ -297,8 +350,13 @@ describe("build-win32.mjs", () => {
 describe("win32.ts wrapper", () => {
   it("exports the required classes and helpers", async () => {
     const mod = await import("../packages/native-core/win32.ts");
-    for (const name of ["NativeWin32Capture", "NativeWin32Input", "NativeWin32Privacy", "isWin32AddonAvailable", "loadWin32Addon", "probeNativeWin32", "win32AddonPath", "listWindows", "grabWindowRgba", "setDisplayMode", "restoreDisplayModes"]) {
-      assert.equal(typeof (mod as Record<string, unknown>)[name], name === "isWin32AddonAvailable" || name.startsWith("Native") ? "function" : typeof (mod as Record<string, unknown>)[name], `exports ${name}`);
+    for (const name of [
+      "NativeWin32Capture", "NativeWin32Input", "NativeWin32Privacy", "NativeWin32AudioLoopback",
+      "isWin32AddonAvailable", "isWin32AudioLoopbackAvailable", "loadWin32Addon",
+      "probeNativeWin32", "win32AddonPath", "listWindows", "grabWindowRgba",
+      "setDisplayMode", "restoreDisplayModes",
+    ]) {
+      assert.equal(typeof (mod as Record<string, unknown>)[name], "function", `exports ${name}`);
     }
   });
 
@@ -313,6 +371,8 @@ describe("win32.ts wrapper", () => {
       assert.throws(() => new mod.NativeWin32Capture(0), /yoyo_win32/);
       assert.throws(() => new mod.NativeWin32Input(), /yoyo_win32/);
       assert.throws(() => new mod.NativeWin32Privacy(), /yoyo_win32/);
+      assert.equal(mod.isWin32AudioLoopbackAvailable(), false);
+      assert.throws(() => new mod.NativeWin32AudioLoopback(), /yoyo_win32/);
     } else {
       assert.equal(typeof mod.isWin32AddonAvailable(), "boolean");
     }
@@ -332,8 +392,9 @@ describe("win32.ts wrapper", () => {
     for (const token of [
       "probeCapabilities", "openCapture", "grabFrameRgba", "closeCapture",
       "injectMouseMove", "injectMouseButton", "injectMouseWheel", "injectKey",
-      "sendSas", "setPrivacyCurtain", "setHostMute", "listWindows",
-      "grabWindowRgba", "setDisplayMode", "restoreDisplayModes",
+      "sendSas", "setPrivacyCurtain", "setHostMute",
+      "openAudioLoopback", "readAudioFrame", "closeAudioLoopback",
+      "listWindows", "grabWindowRgba", "setDisplayMode", "restoreDisplayModes",
     ]) {
       assert.ok(tsSource.includes(token), `win32.ts maps ${token}`);
     }

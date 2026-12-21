@@ -18,11 +18,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  NativeMacOsAudioCapture,
   NativeMacOsCapture,
   NativeMacOsInput,
   NativeMacOsPrivacy,
   buildMacOsAddon,
+  getMacOsScreenRecordingPermission,
   isMacOsAddonAvailable,
+  isMacOsAudioCaptureAvailable,
   loadMacOsAddon,
   macOsAddonPath,
   probeMacOsCapabilities,
@@ -193,6 +196,33 @@ describe("v12 native macOS ObjC source structure", () => {
     assert.match(src, /fn_restore_display_modes/);
   });
 
+  it("implements ScreenCaptureKit 48 kHz stereo system audio capture with env cleanup hook", () => {
+    for (const sym of [
+      "<CoreMedia/CoreMedia.h>",
+      "<ScreenCaptureKit/ScreenCaptureKit.h>",
+      "SCStream",
+      "SCStreamConfiguration",
+      "SCContentFilter",
+      "SCShareableContent",
+      "SCStreamOutputTypeAudio",
+      "capturesAudio = YES",
+      "CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer",
+      "CMAudioFormatDescriptionGetStreamBasicDescription",
+      "YoyoSckAudioOutput",
+      "mac_audio_ring_push",
+      "mac_audio_ring_pop_frame",
+      "mac_audio_env_cleanup",
+      "napi_add_env_cleanup_hook",
+      "fn_open_audio_capture",
+      "fn_read_audio_frame",
+      "fn_close_audio_capture",
+      "screenRecordingPermission",
+      "screenCaptureKitAvailable",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+  });
+
   it("exports the full required N-API surface", () => {
     for (const name of [
       "probeCapabilities",
@@ -207,6 +237,9 @@ describe("v12 native macOS ObjC source structure", () => {
       "injectKey",
       "setPrivacyCurtain",
       "setHostMute",
+      "openAudioCapture",
+      "readAudioFrame",
+      "closeAudioCapture",
       "setDisplayMode",
       "restoreDisplayModes",
       "version",
@@ -232,6 +265,10 @@ describe("v12 native macOS build-macos.mjs contract", () => {
     for (const fw of ["CoreGraphics", "CoreFoundation", "ApplicationServices", "AppKit", "CoreAudio", "AudioToolbox"]) {
       assert.ok(buildSrc.includes(`"${fw}"`), `missing framework ${fw}`);
     }
+    assert.match(buildSrc, /WEAK_FRAMEWORKS/);
+    assert.ok(buildSrc.includes('"ScreenCaptureKit"'), "weak-links ScreenCaptureKit");
+    assert.ok(buildSrc.includes('"CoreMedia"'), "weak-links CoreMedia");
+    assert.match(buildSrc, /"-weak_framework"/);
     assert.match(buildSrc, /yoyo_macos\.node/);
     assert.match(buildSrc, /mac_capture_hid\.m/);
     assert.match(buildSrc, /node_api\.h/);
@@ -259,9 +296,12 @@ describe("v12 native macOS build-macos.mjs contract", () => {
 describe("v12 native macOS TS wrapper contracts", () => {
   it("exports the required classes and helpers", () => {
     assert.equal(typeof NativeMacOsCapture, "function");
+    assert.equal(typeof NativeMacOsAudioCapture, "function");
     assert.equal(typeof NativeMacOsInput, "function");
     assert.equal(typeof NativeMacOsPrivacy, "function");
     assert.equal(typeof isMacOsAddonAvailable, "function");
+    assert.equal(typeof isMacOsAudioCaptureAvailable, "function");
+    assert.equal(typeof getMacOsScreenRecordingPermission, "function");
     assert.equal(typeof loadMacOsAddon, "function");
     assert.equal(typeof probeMacOsCapabilities, "function");
     assert.equal(typeof setMacOsHostMute, "function");
@@ -282,10 +322,14 @@ describe("v12 native macOS TS wrapper contracts", () => {
     assert.equal(typeof caps.accessibilityTrusted, "boolean");
     if (!isDarwin) {
       assert.equal(caps.version, "unavailable");
+      assert.equal(caps.screenRecordingPermission, "unavailable");
+      assert.equal(getMacOsScreenRecordingPermission(), "unavailable");
       assert.equal(isMacOsAddonAvailable(), false);
+      assert.equal(isMacOsAudioCaptureAvailable(), false);
       assert.deepEqual(caps.displays, []);
       assert.throws(() => loadMacOsAddon(), /macOS-only/);
       assert.throws(() => new NativeMacOsCapture(), /macOS-only/);
+      assert.throws(() => new NativeMacOsAudioCapture(), /macOS-only/);
       assert.throws(() => new NativeMacOsInput(), /macOS-only/);
       assert.throws(() => new NativeMacOsPrivacy(), /macOS-only/);
       assert.throws(() => setMacOsHostMute(true), /macOS-only/);
@@ -308,6 +352,9 @@ describe("v12 native macOS TS wrapper contracts", () => {
       "injectKey",
       "setPrivacyCurtain",
       "setHostMute",
+      "openAudioCapture",
+      "readAudioFrame",
+      "closeAudioCapture",
       "setDisplayMode",
       "restoreDisplayModes",
     ]) {

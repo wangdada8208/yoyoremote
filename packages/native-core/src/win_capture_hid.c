@@ -27,8 +27,11 @@
 #include <dwmapi.h>
 #include <initguid.h>
 #include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <mmreg.h>
 #include <endpointvolume.h>
 #include <node_api.h>
+#include <math.h>
 #include <objbase.h>
 #include <propvarutil.h>
 #include <oleauto.h>
@@ -1025,8 +1028,11 @@ static void destroy_pointer_devices(void) {
     g_pen_in_contact = false;
 }
 
+static void destroy_all_audio_loopbacks(void);
+
 static void pointer_env_cleanup(void *arg) {
     (void)arg;
+    destroy_all_audio_loopbacks();
     destroy_pointer_devices();
     destroy_privacy_curtain();
 }
@@ -1376,6 +1382,559 @@ static napi_value fn_set_host_mute(napi_env env, napi_callback_info info) {
 }
 
 /* ------------------------------------------------------------------ */
+/* WASAPI loopback audio capture (48 kHz stereo s16le, 960 samples/ch) */
+/* ------------------------------------------------------------------ */
+
+#define YOYO_AUDIO_SAMPLE_RATE    48000
+#define YOYO_AUDIO_CHANNELS       2
+#define YOYO_AUDIO_FRAME_SAMPLES  960
+#define YOYO_AUDIO_FRAME_BYTES    (YOYO_AUDIO_FRAME_SAMPLES * YOYO_AUDIO_CHANNELS * 2)
+#define YOYO_AUDIO_RING_CAPACITY  (YOYO_AUDIO_FRAME_BYTES * 32)
+#define YOYO_MAX_AUDIO_HANDLES    16
+
+#ifndef WAVE_FORMAT_PCM
+#define WAVE_FORMAT_PCM 0x0001
+#endif
+#ifndef WAVE_FORMAT_IEEE_FLOAT
+#define WAVE_FORMAT_IEEE_FLOAT 0x0003
+#endif
+#ifndef WAVE_FORMAT_EXTENSIBLE
+#define WAVE_FORMAT_EXTENSIBLE 0xFFFE
+#endif
+#ifndef AUDCLNT_STREAMFLAGS_LOOPBACK
+#define AUDCLNT_STREAMFLAGS_LOOPBACK 0x00020000
+#endif
+#ifndef AUDCLNT_BUFFERFLAGS_SILENT
+#define AUDCLNT_BUFFERFLAGS_SILENT 0x00000002
+#endif
+
+static const GUID YOYO_SUBTYPE_IEEE_FLOAT = {
+    0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
+};
+static const GUID YOYO_SUBTYPE_PCM = {
+    0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
+};
+
+typedef struct AudioLoopbackCtx {
+    CRITICAL_SECTION ring_lock;
+    bool ring_lock_init;
+    unsigned char *ring_buf;
+    size_t ring_cap;
+    size_t ring_read;
+    size_t ring_write;
+    size_t ring_count;
+
+    HANDLE thread;
+    HANDLE stop_event;
+    HANDLE ready_event;
+    bool init_ok;
+    char init_err[256];
+    volatile LONG closed;
+    uint32_t sample_rate;
+    uint32_t channels;
+    /* Linear resampler phase accumulator (capture thread only). */
+    double resample_pos;
+    float prev_l;
+    float prev_r;
+    bool has_prev;
+} AudioLoopbackCtx;
+
+static CRITICAL_SECTION g_audio_registry_lock;
+static INIT_ONCE g_audio_registry_once = INIT_ONCE_STATIC_INIT;
+static AudioLoopbackCtx *g_audio_handles[YOYO_MAX_AUDIO_HANDLES];
+static int g_audio_handle_count = 0;
+
+static BOOL CALLBACK audio_registry_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_audio_registry_lock);
+    return TRUE;
+}
+
+static void audio_registry_ensure(void) {
+    InitOnceExecuteOnce(&g_audio_registry_once, audio_registry_init_cb, NULL, NULL);
+}
+
+static void audio_registry_add(AudioLoopbackCtx *ctx) {
+    audio_registry_ensure();
+    EnterCriticalSection(&g_audio_registry_lock);
+    if (g_audio_handle_count < YOYO_MAX_AUDIO_HANDLES) {
+        g_audio_handles[g_audio_handle_count++] = ctx;
+    }
+    LeaveCriticalSection(&g_audio_registry_lock);
+}
+
+static void audio_registry_remove(AudioLoopbackCtx *ctx) {
+    audio_registry_ensure();
+    EnterCriticalSection(&g_audio_registry_lock);
+    for (int i = 0; i < g_audio_handle_count; i++) {
+        if (g_audio_handles[i] == ctx) {
+            g_audio_handles[i] = g_audio_handles[g_audio_handle_count - 1];
+            g_audio_handles[g_audio_handle_count - 1] = NULL;
+            g_audio_handle_count--;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_audio_registry_lock);
+}
+
+static int16_t float_to_s16(float v) {
+    if (!(v == v)) return 0; /* NaN guard */
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    int32_t s = (int32_t)lrintf(v * 32767.0f);
+    if (s > 32767) s = 32767;
+    if (s < -32768) s = -32768;
+    return (int16_t)s;
+}
+
+static void audio_ring_push(AudioLoopbackCtx *ctx, const unsigned char *data, size_t len) {
+    if (!ctx || !ctx->ring_buf || !data || len == 0) return;
+    EnterCriticalSection(&ctx->ring_lock);
+    if (len >= ctx->ring_cap) {
+        data += (len - ctx->ring_cap);
+        len = ctx->ring_cap;
+        ctx->ring_read = 0;
+        ctx->ring_write = 0;
+        ctx->ring_count = 0;
+    }
+    size_t free_space = ctx->ring_cap - ctx->ring_count;
+    if (len > free_space) {
+        size_t drop = len - free_space;
+        ctx->ring_read = (ctx->ring_read + drop) % ctx->ring_cap;
+        ctx->ring_count -= drop;
+    }
+    size_t first = ctx->ring_cap - ctx->ring_write;
+    if (first > len) first = len;
+    memcpy(ctx->ring_buf + ctx->ring_write, data, first);
+    if (len > first) {
+        memcpy(ctx->ring_buf, data + first, len - first);
+    }
+    ctx->ring_write = (ctx->ring_write + len) % ctx->ring_cap;
+    ctx->ring_count += len;
+    LeaveCriticalSection(&ctx->ring_lock);
+}
+
+static bool audio_ring_pop_frame(AudioLoopbackCtx *ctx, unsigned char *out, size_t frame_bytes) {
+    if (!ctx || !ctx->ring_buf || !out || frame_bytes == 0) return false;
+    bool ok = false;
+    EnterCriticalSection(&ctx->ring_lock);
+    if (ctx->ring_count >= frame_bytes) {
+        size_t first = ctx->ring_cap - ctx->ring_read;
+        if (first > frame_bytes) first = frame_bytes;
+        memcpy(out, ctx->ring_buf + ctx->ring_read, first);
+        if (frame_bytes > first) {
+            memcpy(out + first, ctx->ring_buf, frame_bytes - first);
+        }
+        ctx->ring_read = (ctx->ring_read + frame_bytes) % ctx->ring_cap;
+        ctx->ring_count -= frame_bytes;
+        ok = true;
+    }
+    LeaveCriticalSection(&ctx->ring_lock);
+    return ok;
+}
+
+static bool wavefmt_is_float(const WAVEFORMATEX *fmt) {
+    if (fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)fmt;
+        return memcmp(&ext->SubFormat, &YOYO_SUBTYPE_IEEE_FLOAT, sizeof(GUID)) == 0;
+    }
+    return false;
+}
+
+static bool wavefmt_is_pcm(const WAVEFORMATEX *fmt) {
+    if (fmt->wFormatTag == WAVE_FORMAT_PCM) return true;
+    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22) {
+        const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)fmt;
+        return memcmp(&ext->SubFormat, &YOYO_SUBTYPE_PCM, sizeof(GUID)) == 0;
+    }
+    return false;
+}
+
+static void decode_stereo_sample(
+    const unsigned char *frame_ptr,
+    const WAVEFORMATEX *fmt,
+    bool is_float,
+    float *out_l,
+    float *out_r
+) {
+    uint16_t ch = fmt->nChannels;
+    uint16_t bps = fmt->wBitsPerSample;
+    float l = 0.0f, r = 0.0f;
+    if (ch == 0) { *out_l = 0.0f; *out_r = 0.0f; return; }
+
+    if (is_float && bps == 32) {
+        const float *fp = (const float *)frame_ptr;
+        l = fp[0];
+        r = (ch >= 2) ? fp[1] : fp[0];
+    } else if (bps == 16) {
+        const int16_t *sp = (const int16_t *)frame_ptr;
+        l = (float)sp[0] / 32768.0f;
+        r = (ch >= 2) ? ((float)sp[1] / 32768.0f) : l;
+    } else if (bps == 32) {
+        const int32_t *ip = (const int32_t *)frame_ptr;
+        l = (float)((double)ip[0] / 2147483648.0);
+        r = (ch >= 2) ? (float)((double)ip[1] / 2147483648.0) : l;
+    } else if (bps == 24) {
+        int32_t v0 = ((int32_t)frame_ptr[0]) | ((int32_t)frame_ptr[1] << 8) | ((int32_t)(int8_t)frame_ptr[2] << 16);
+        l = (float)v0 / 8388608.0f;
+        if (ch >= 2) {
+            int32_t v1 = ((int32_t)frame_ptr[3]) | ((int32_t)frame_ptr[4] << 8) | ((int32_t)(int8_t)frame_ptr[5] << 16);
+            r = (float)v1 / 8388608.0f;
+        } else {
+            r = l;
+        }
+    }
+    *out_l = l;
+    *out_r = r;
+}
+
+static void convert_and_push_wasapi_packet(
+    AudioLoopbackCtx *ctx,
+    const unsigned char *data,
+    UINT32 num_frames,
+    DWORD flags,
+    const WAVEFORMATEX *fmt
+) {
+    if (num_frames == 0 || !fmt || fmt->nSamplesPerSec == 0) return;
+    bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || data == NULL;
+    bool is_float = wavefmt_is_float(fmt);
+    bool is_pcm = wavefmt_is_pcm(fmt);
+    if (!silent && !is_float && !is_pcm) silent = true;
+
+    uint32_t src_rate = fmt->nSamplesPerSec;
+    size_t stride = fmt->nBlockAlign ? fmt->nBlockAlign : (size_t)(fmt->nChannels * (fmt->wBitsPerSample / 8));
+    if (stride == 0) return;
+
+    if (src_rate == YOYO_AUDIO_SAMPLE_RATE) {
+        int16_t scratch[512 * 2];
+        UINT32 offset = 0;
+        while (offset < num_frames) {
+            UINT32 chunk = num_frames - offset;
+            if (chunk > 512) chunk = 512;
+            if (silent) {
+                memset(scratch, 0, (size_t)chunk * 4u);
+            } else {
+                for (UINT32 i = 0; i < chunk; i++) {
+                    float l = 0.0f, r = 0.0f;
+                    decode_stereo_sample(data + (size_t)(offset + i) * stride, fmt, is_float, &l, &r);
+                    scratch[i * 2] = float_to_s16(l);
+                    scratch[i * 2 + 1] = float_to_s16(r);
+                }
+            }
+            audio_ring_push(ctx, (const unsigned char *)scratch, (size_t)chunk * 4u);
+            offset += chunk;
+        }
+        return;
+    }
+
+    /* Linear interpolation resample to 48 kHz stereo s16le. */
+    double step = (double)src_rate / (double)YOYO_AUDIO_SAMPLE_RATE;
+    int16_t out_chunk[512 * 2];
+    size_t out_frames = 0;
+    double pos = ctx->resample_pos;
+
+    while (pos < (double)num_frames) {
+        float l = 0.0f, r = 0.0f;
+        if (!silent) {
+            int64_t i0 = (int64_t)floor(pos);
+            double frac = pos - (double)i0;
+            float l0 = 0.0f, r0 = 0.0f, l1 = 0.0f, r1 = 0.0f;
+            if (i0 < 0) {
+                l0 = ctx->has_prev ? ctx->prev_l : 0.0f;
+                r0 = ctx->has_prev ? ctx->prev_r : 0.0f;
+                decode_stereo_sample(data, fmt, is_float, &l1, &r1);
+            } else {
+                UINT32 idx0 = (UINT32)i0;
+                UINT32 idx1 = (idx0 + 1 < num_frames) ? (idx0 + 1) : idx0;
+                decode_stereo_sample(data + (size_t)idx0 * stride, fmt, is_float, &l0, &r0);
+                decode_stereo_sample(data + (size_t)idx1 * stride, fmt, is_float, &l1, &r1);
+            }
+            l = (float)((1.0 - frac) * l0 + frac * l1);
+            r = (float)((1.0 - frac) * r0 + frac * r1);
+        }
+        out_chunk[out_frames * 2] = float_to_s16(l);
+        out_chunk[out_frames * 2 + 1] = float_to_s16(r);
+        out_frames++;
+        if (out_frames == 512) {
+            audio_ring_push(ctx, (const unsigned char *)out_chunk, out_frames * 4u);
+            out_frames = 0;
+        }
+        pos += step;
+    }
+    if (out_frames > 0) {
+        audio_ring_push(ctx, (const unsigned char *)out_chunk, out_frames * 4u);
+    }
+    if (!silent) {
+        decode_stereo_sample(data + (size_t)(num_frames - 1) * stride, fmt, is_float, &ctx->prev_l, &ctx->prev_r);
+        ctx->has_prev = true;
+    } else {
+        ctx->prev_l = 0.0f;
+        ctx->prev_r = 0.0f;
+        ctx->has_prev = true;
+    }
+    ctx->resample_pos = pos - (double)num_frames;
+}
+
+static DWORD WINAPI wasapi_loopback_thread_proc(LPVOID param) {
+    AudioLoopbackCtx *ctx = (AudioLoopbackCtx *)param;
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool we_com = SUCCEEDED(com_hr);
+
+    IMMDeviceEnumerator *enumerator = NULL;
+    IMMDevice *device = NULL;
+    IAudioClient *client = NULL;
+    IAudioCaptureClient *capture = NULL;
+    WAVEFORMATEX *mix_fmt = NULL;
+    bool started = false;
+
+    HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &IID_IMMDeviceEnumerator, (void **)&enumerator);
+    if (FAILED(hr) || !enumerator) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "IMMDeviceEnumerator failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device);
+    if (FAILED(hr) || !device) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "GetDefaultAudioEndpoint(eRender) failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+    if (FAILED(hr) || !client) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "IAudioClient Activate failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    hr = client->lpVtbl->GetMixFormat(client, &mix_fmt);
+    if (FAILED(hr) || !mix_fmt) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "IAudioClient::GetMixFormat failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    /* 100 ms shared loopback buffer (1000000 x 100ns units). */
+    hr = client->lpVtbl->Initialize(
+        client,
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
+        1000000,
+        0,
+        mix_fmt,
+        NULL);
+    if (FAILED(hr)) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "IAudioClient::Initialize(LOOPBACK) failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    hr = client->lpVtbl->GetService(client, &IID_IAudioCaptureClient, (void **)&capture);
+    if (FAILED(hr) || !capture) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "GetService(IAudioCaptureClient) failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    hr = client->lpVtbl->Start(client);
+    if (FAILED(hr)) {
+        snprintf(ctx->init_err, sizeof(ctx->init_err), "IAudioClient::Start failed (0x%08lx)", (unsigned long)hr);
+        goto fail_init;
+    }
+    started = true;
+    ctx->init_ok = true;
+    SetEvent(ctx->ready_event);
+
+    while (WaitForSingleObject(ctx->stop_event, 5) == WAIT_TIMEOUT) {
+        UINT32 packet_frames = 0;
+        hr = capture->lpVtbl->GetNextPacketSize(capture, &packet_frames);
+        if (FAILED(hr)) break;
+        while (packet_frames > 0 && InterlockedCompareExchange(&ctx->closed, 0, 0) == 0) {
+            BYTE *data = NULL;
+            UINT32 num_frames = 0;
+            DWORD flags = 0;
+            hr = capture->lpVtbl->GetBuffer(capture, &data, &num_frames, &flags, NULL, NULL);
+            if (FAILED(hr)) break;
+            convert_and_push_wasapi_packet(ctx, (const unsigned char *)data, num_frames, flags, mix_fmt);
+            capture->lpVtbl->ReleaseBuffer(capture, num_frames);
+            packet_frames = 0;
+            hr = capture->lpVtbl->GetNextPacketSize(capture, &packet_frames);
+            if (FAILED(hr)) break;
+        }
+    }
+
+    goto cleanup;
+
+fail_init:
+    ctx->init_ok = false;
+    SetEvent(ctx->ready_event);
+
+cleanup:
+    if (started && client) client->lpVtbl->Stop(client);
+    if (capture) capture->lpVtbl->Release(capture);
+    if (client) client->lpVtbl->Release(client);
+    if (device) device->lpVtbl->Release(device);
+    if (enumerator) enumerator->lpVtbl->Release(enumerator);
+    if (mix_fmt) CoTaskMemFree(mix_fmt);
+    if (we_com) CoUninitialize();
+    return 0;
+}
+
+static void audio_loopback_cleanup(AudioLoopbackCtx *ctx) {
+    if (!ctx) return;
+    if (InterlockedExchange(&ctx->closed, 1) != 0) return;
+    audio_registry_remove(ctx);
+    if (ctx->stop_event) {
+        SetEvent(ctx->stop_event);
+    }
+    if (ctx->thread) {
+        WaitForSingleObject(ctx->thread, 3000);
+        CloseHandle(ctx->thread);
+        ctx->thread = NULL;
+    }
+    if (ctx->stop_event) {
+        CloseHandle(ctx->stop_event);
+        ctx->stop_event = NULL;
+    }
+    if (ctx->ready_event) {
+        CloseHandle(ctx->ready_event);
+        ctx->ready_event = NULL;
+    }
+    if (ctx->ring_lock_init) {
+        EnterCriticalSection(&ctx->ring_lock);
+        free(ctx->ring_buf);
+        ctx->ring_buf = NULL;
+        ctx->ring_count = 0;
+        LeaveCriticalSection(&ctx->ring_lock);
+        DeleteCriticalSection(&ctx->ring_lock);
+        ctx->ring_lock_init = false;
+    } else if (ctx->ring_buf) {
+        free(ctx->ring_buf);
+        ctx->ring_buf = NULL;
+    }
+}
+
+static void destroy_all_audio_loopbacks(void) {
+    audio_registry_ensure();
+    AudioLoopbackCtx *snapshot[YOYO_MAX_AUDIO_HANDLES];
+    int count = 0;
+    EnterCriticalSection(&g_audio_registry_lock);
+    count = g_audio_handle_count;
+    for (int i = 0; i < count; i++) snapshot[i] = g_audio_handles[i];
+    LeaveCriticalSection(&g_audio_registry_lock);
+    for (int i = 0; i < count; i++) {
+        audio_loopback_cleanup(snapshot[i]);
+    }
+}
+
+static void audio_loopback_finalizer(napi_env env, void *data, void *hint) {
+    (void)env; (void)hint;
+    AudioLoopbackCtx *ctx = (AudioLoopbackCtx *)data;
+    audio_loopback_cleanup(ctx);
+    free(ctx);
+}
+
+static AudioLoopbackCtx *unwrap_audio_ctx(napi_env env, napi_value arg) {
+    if (!arg) return NULL;
+    napi_valuetype t;
+    if (napi_typeof(env, arg, &t) != napi_ok) return NULL;
+    napi_value ext = NULL;
+    if (t == napi_external) {
+        ext = arg;
+    } else if (t == napi_object) {
+        if (napi_get_named_property(env, arg, "_native", &ext) != napi_ok) return NULL;
+        napi_valuetype et;
+        if (napi_typeof(env, ext, &et) != napi_ok || et != napi_external) return NULL;
+    } else {
+        return NULL;
+    }
+    void *data = NULL;
+    if (napi_get_value_external(env, ext, &data) != napi_ok) return NULL;
+    return (AudioLoopbackCtx *)data;
+}
+
+static napi_value fn_open_audio_loopback(napi_env env, napi_callback_info info) {
+    (void)info;
+    AudioLoopbackCtx *ctx = (AudioLoopbackCtx *)calloc(1, sizeof(AudioLoopbackCtx));
+    if (!ctx) return throw_err(env, "openAudioLoopback: out of memory");
+    ctx->sample_rate = YOYO_AUDIO_SAMPLE_RATE;
+    ctx->channels = YOYO_AUDIO_CHANNELS;
+    ctx->ring_cap = YOYO_AUDIO_RING_CAPACITY;
+    ctx->ring_buf = (unsigned char *)calloc(1, ctx->ring_cap);
+    if (!ctx->ring_buf) {
+        free(ctx);
+        return throw_err(env, "openAudioLoopback: failed to allocate ring buffer");
+    }
+    InitializeCriticalSection(&ctx->ring_lock);
+    ctx->ring_lock_init = true;
+    ctx->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ctx->ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ctx->stop_event || !ctx->ready_event) {
+        audio_loopback_cleanup(ctx);
+        free(ctx);
+        return throw_err(env, "openAudioLoopback: CreateEventW failed");
+    }
+    ctx->thread = CreateThread(NULL, 0, wasapi_loopback_thread_proc, ctx, 0, NULL);
+    if (!ctx->thread) {
+        audio_loopback_cleanup(ctx);
+        free(ctx);
+        return throw_err(env, "openAudioLoopback: CreateThread failed");
+    }
+    DWORD w = WaitForSingleObject(ctx->ready_event, 5000);
+    if (w != WAIT_OBJECT_0 || !ctx->init_ok) {
+        char errbuf[300];
+        snprintf(errbuf, sizeof(errbuf), "openAudioLoopback: %s",
+                 ctx->init_err[0] ? ctx->init_err : "WASAPI loopback init timed out");
+        audio_loopback_cleanup(ctx);
+        free(ctx);
+        return throw_err(env, errbuf);
+    }
+    audio_registry_add(ctx);
+
+    napi_value ext;
+    if (napi_create_external(env, ctx, audio_loopback_finalizer, NULL, &ext) != napi_ok) {
+        audio_loopback_cleanup(ctx);
+        free(ctx);
+        return throw_err(env, "openAudioLoopback: napi_create_external failed");
+    }
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "sampleRate", js_uint32(env, YOYO_AUDIO_SAMPLE_RATE));
+    set_prop(env, obj, "channels", js_uint32(env, YOYO_AUDIO_CHANNELS));
+    set_prop(env, obj, "frameSamples", js_uint32(env, YOYO_AUDIO_FRAME_SAMPLES));
+    set_prop(env, obj, "frameBytes", js_uint32(env, YOYO_AUDIO_FRAME_BYTES));
+    set_prop(env, obj, "_native", ext);
+    return obj;
+}
+
+static napi_value fn_read_audio_frame(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "readAudioFrame: handle required");
+    }
+    AudioLoopbackCtx *ctx = unwrap_audio_ctx(env, argv[0]);
+    if (!ctx || InterlockedCompareExchange(&ctx->closed, 0, 0) != 0) {
+        return throw_err(env, "readAudioFrame: audio loopback is closed or invalid");
+    }
+    unsigned char frame[YOYO_AUDIO_FRAME_BYTES];
+    if (!audio_ring_pop_frame(ctx, frame, YOYO_AUDIO_FRAME_BYTES)) {
+        napi_value nul;
+        napi_get_null(env, &nul);
+        return nul;
+    }
+    void *buf_data = NULL;
+    napi_value buf;
+    if (napi_create_buffer_copy(env, YOYO_AUDIO_FRAME_BYTES, frame, &buf_data, &buf) != napi_ok) {
+        return throw_err(env, "readAudioFrame: buffer creation failed");
+    }
+    return buf;
+}
+
+static napi_value fn_close_audio_loopback(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "closeAudioLoopback: handle required");
+    }
+    AudioLoopbackCtx *ctx = unwrap_audio_ctx(env, argv[0]);
+    if (!ctx) return js_bool(env, false);
+    audio_loopback_cleanup(ctx);
+    return js_bool(env, true);
+}
+
+/* ------------------------------------------------------------------ */
 /* listWindows() + grabWindowRgba(hwnd)                                */
 /* ------------------------------------------------------------------ */
 
@@ -1616,6 +2175,9 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_FN(exports, "closePointerDevices", fn_close_pointer_devices);
     EXPORT_FN(exports, "setPrivacyCurtain", fn_set_privacy_curtain);
     EXPORT_FN(exports, "setHostMute", fn_set_host_mute);
+    EXPORT_FN(exports, "openAudioLoopback", fn_open_audio_loopback);
+    EXPORT_FN(exports, "readAudioFrame", fn_read_audio_frame);
+    EXPORT_FN(exports, "closeAudioLoopback", fn_close_audio_loopback);
     EXPORT_FN(exports, "listWindows", fn_list_windows);
     EXPORT_FN(exports, "grabWindowRgba", fn_grab_window_rgba);
     EXPORT_FN(exports, "setDisplayMode", fn_set_display_mode);
@@ -1659,6 +2221,9 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_STUB("closePointerDevices");
     EXPORT_STUB("setPrivacyCurtain");
     EXPORT_STUB("setHostMute");
+    EXPORT_STUB("openAudioLoopback");
+    EXPORT_STUB("readAudioFrame");
+    EXPORT_STUB("closeAudioLoopback");
     EXPORT_STUB("listWindows");
     EXPORT_STUB("grabWindowRgba");
     EXPORT_STUB("setDisplayMode");

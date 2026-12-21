@@ -32,6 +32,12 @@ export const FRAMEWORKS = [
   "AudioToolbox",
 ];
 
+/** Frameworks linked weakly so yoyo_macos.node still loads on macOS < 13. */
+export const WEAK_FRAMEWORKS = [
+  "ScreenCaptureKit",
+  "CoreMedia",
+];
+
 const here = dirname(fileURLToPath(import.meta.url)); // packages/native-core
 const outDir = join(here, "build");
 const outFile = join(outDir, "yoyo_macos.node");
@@ -69,6 +75,7 @@ export function buildArgs(includeDir) {
     "-o",
     outFile,
     ...FRAMEWORKS.flatMap((f) => ["-framework", f]),
+    ...WEAK_FRAMEWORKS.flatMap((f) => ["-weak_framework", f]),
   ];
 }
 

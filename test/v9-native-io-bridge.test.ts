@@ -756,12 +756,15 @@ describe("NativeAudioBridge windows/macOS", () => {
     assert.equal(dryRes.error, "blackhole-not-probed");
   });
 
-  it("windows/macOS capture specs target helpers", () => {
-    const win = buildAudioCaptureSpec("windows", { helperPath: "h.exe" });
-    assert.equal(win.cmd, "h.exe");
-    assert.deepEqual(win.args.slice(0, 2), ["--wasapi-loopback", "--sample-rate"]);
+  it("windows/macOS capture specs default to in-process native addons and honor explicit helperPath", () => {
+    const winDefault = buildAudioCaptureSpec("windows", {});
+    assert.equal(winDefault.cmd, "in-process:yoyo_win32");
+    assert.deepEqual(winDefault.args.slice(0, 2), ["--wasapi-loopback", "--sample-rate"]);
+    const winHelper = buildAudioCaptureSpec("windows", { helperPath: "h.exe" });
+    assert.equal(winHelper.cmd, "h.exe");
+    assert.deepEqual(winHelper.args.slice(0, 2), ["--wasapi-loopback", "--sample-rate"]);
     const mac = buildAudioCaptureSpec("macos", {});
-    assert.equal(mac.cmd, "yoyoremote-sck-helper");
+    assert.equal(mac.cmd, "in-process:yoyo_macos");
     assert.equal(mac.args[0], "--screencapturekit-audio");
   });
 });

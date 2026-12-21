@@ -718,7 +718,7 @@ export type AgentMessage =
 export type ServerToAgentMessage =
   | { v: 1; type: "auth.ok"; token: string; deviceId: string; pairingCode: string }
   | { v: 1; type: "auth.fail"; reason: string }
-  | { v: 1; type: "room.request"; roomId: string; quality: Quality }
+  | { v: 1; type: "room.request"; roomId: string; quality: Quality; viewOnly?: boolean }
   | { v: 1; type: "room.cancel"; roomId: string; reason: string }
   | { v: 1; type: "room.end"; roomId: string }
   | { v: 1; type: "room.ended"; roomId: string; reason: string }

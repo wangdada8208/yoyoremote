@@ -847,18 +847,25 @@ export class RelayHub {
     return this.controllers.has(ws) || this.assistGuestTickets.has(ws);
   }
 
+  /** Whether `ws` has effective control capability for `room` (guest-assist input, owner, or share with canInput). */
+  private canSocketHoldControl(ws: RoleSocket, room: Room): boolean {
+    const ticketId = this.assistGuestTickets.get(ws);
+    if (ticketId) return this.guestAssist.canGuestInput(ticketId);
+    const state = this.controllers.get(ws);
+    if (!state) return false;
+    const dev = this.store.getDeviceById(room.deviceId);
+    const owner = dev?.ownerId ?? room.owner;
+    if (state.username === owner) return true;
+    return this.hasShareActionPermission(room.deviceId, state.username, "canInput");
+  }
+
   /** V13-13: whether this sender is view-only for `room` (see guide in onControllerV11Message). */
   private isViewOnlySender(ws: RoleSocket, room: Room): boolean {
     const ticketId = this.assistGuestTickets.get(ws);
     if (ticketId) return !this.guestAssist.canGuestInput(ticketId);
     const member = this.rooms.memberOf(room, ws);
-    if (!member || member.role === "viewer") return true;
-    const state = this.controllers.get(ws);
-    if (!state) return true;
-    const dev = this.store.getDeviceById(room.deviceId);
-    const owner = dev?.ownerId ?? room.owner;
-    if (state.username === owner) return false;
-    return !this.hasShareActionPermission(room.deviceId, state.username, "canInput");
+    if (!member || member.role === "viewer" || !this.rooms.isController(room, ws)) return true;
+    return !this.canSocketHoldControl(ws, room);
   }
 
   /** Send the canonical view-only rejection (mirrors the v11 gate shape). */
@@ -867,16 +874,15 @@ export class RelayHub {
   }
 
   /**
-   * Viewer-escalation gate: when `ws` is a room MEMBER but not the active
-   * controller, it is read-only in this session — privileged/mutating
-   * actions must be rejected with VIEW_ONLY and never forwarded to the
-   * agent. Non-members and room-less (device-scoped) senders are unaffected:
-   * their own owner/share checks apply. Returns true when blocked.
+   * Viewer-escalation gate: delegates to `isViewOnlySender` whenever `ws` is a
+   * room MEMBER so controller promotion can never bypass read-only enforcement.
+   * Non-members and room-less (device-scoped) senders are unaffected: their
+   * own owner/share checks apply. Returns true when blocked.
    */
   private blockViewerIfMember(ws: RoleSocket, room: Room | null | undefined): boolean {
     if (!room) return false;
     if (!this.rooms.memberOf(room, ws)) return false;
-    if (this.rooms.isController(room, ws)) return false;
+    if (!this.isViewOnlySender(ws, room)) return false;
     this.sendViewOnly(ws);
     return true;
   }
@@ -1174,6 +1180,10 @@ export class RelayHub {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.DEVICE_OFFLINE, message: "设备不在线" });
         }
 
+        const canControlDevice =
+          device.ownerId === state.username ||
+          this.hasShareActionPermission(device.id, state.username, "canInput");
+
         // v6 UU session policy gate: remote toggle, busy conflict, takeover & multi-viewer.
         const existingRoom = this.rooms.getByDevice(device.id);
         const hasLiveExisting = Boolean(
@@ -1183,6 +1193,14 @@ export class RelayHub {
           existingRoom.controller !== ws,
         );
         const wantsTakeover = Boolean((msg as unknown as Record<string, unknown>).takeover);
+        if (wantsTakeover && !canControlDevice) {
+          return this.send(ws, {
+            v: 1,
+            type: "error",
+            code: ErrorCodes.PERMISSION_DENIED,
+            message: "共享权限不允许抢占当前远控会话",
+          });
+        }
         const decision = this.policy.canJoinDevice(device.id, {
           hasActiveRoom: hasLiveExisting,
           takeover: wantsTakeover,
@@ -1219,15 +1237,26 @@ export class RelayHub {
           this.unregisterRelayRoom(state.roomId);
         }
         const quality = msg.quality && isQuality(msg.quality) ? msg.quality : "hd";
-        const room = this.rooms.create(device.id, device.name, state.username, quality);
+        const room = this.rooms.create(device.id, device.name, device.ownerId, quality);
         this.registerRoomHash(room);
-        const member = this.rooms.addController(room, ws, state.memberName);
+        const member = canControlDevice
+          ? this.rooms.addController(room, ws, state.memberName)
+          : this.rooms.addViewer(room, ws, state.memberName);
         this.registerRelayViewer(room, member);
         this.rooms.attachAgent(room, agentWs);
         state.roomId = room.id;
         state.memberId = member.id;
-        this.store.audit("room.start", state.username, { deviceId: device.id, detail: `room=${room.id} quality=${quality}` });
-        this.send(agentWs, { v: 1, type: "room.request", roomId: room.id, quality });
+        this.store.audit("room.start", state.username, {
+          deviceId: device.id,
+          detail: `room=${room.id} quality=${quality}${canControlDevice ? "" : " viewOnly=true"}`,
+        });
+        this.send(agentWs, {
+          v: 1,
+          type: "room.request",
+          roomId: room.id,
+          quality,
+          ...(canControlDevice ? {} : { viewOnly: true }),
+        });
         console.log(`[hub] room ${room.id.slice(0, 8)} -> ${device.name}`);
         break;
       }
@@ -1242,10 +1271,21 @@ export class RelayHub {
       }
       case "room.command": {
         const room = this.rooms.get(msg.roomId);
-        if (!room || room.controller !== ws || !isRoomCommand(msg.command)) return;
-        if (state && msg.command.kind === "power" && !this.hasShareActionPermission(room.deviceId, state.username, "canPowerControl")) {
-          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许电源控制" });
+        if (!room) return;
+        if (this.isViewOnlySender(ws, room)) {
+          return this.sendViewOnly(ws);
         }
+        const cmdKind = (msg.command as { kind?: unknown } | undefined)?.kind;
+        if (cmdKind === "power") {
+          if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canPowerControl")) {
+            return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许电源控制" });
+          }
+        } else {
+          if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
+            return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许控制命令" });
+          }
+        }
+        if (!isRoomCommand(msg.command)) return;
         if (room.agent && room.agent.readyState === room.agent.OPEN) {
           this.send(room.agent, { v: 1, type: "room.command.set", roomId: room.id, command: msg.command });
         }
@@ -1253,7 +1293,10 @@ export class RelayHub {
       }
       case "input": {
         const room = this.rooms.get(msg.roomId);
-        if (!room || room.controller !== ws) return;
+        if (!room) return;
+        if (this.isViewOnlySender(ws, room)) {
+          return this.sendViewOnly(ws);
+        }
         if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许远程输入" });
         }
@@ -1419,8 +1462,11 @@ export class RelayHub {
         const mode = msg.mode === "view" ? "view" : "control";
         if (mode === "control") {
           const targetId = typeof msg.controllerId === "string" && msg.controllerId ? msg.controllerId : member.id;
-          // Current active controller can transfer to anyone; or anyone can claim if nobody holds control.
-          if (room.controller === ws || room.controller === null) {
+          const target = this.rooms.findMember(room, targetId);
+          const senderCanControl = this.canSocketHoldControl(ws, room);
+          const targetCanControl = target ? this.canSocketHoldControl(target.ws as RoleSocket, room) : false;
+          // Only control-capable members may claim or receive the controller seat.
+          if ((room.controller === ws || room.controller === null) && senderCanControl && targetCanControl) {
             this.rooms.setControl(room, targetId);
           } else {
             return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "无权切换控制权" });
@@ -1832,15 +1878,18 @@ export class RelayHub {
         // Legacy fallback: state roomId membership via roomsOfController.
         if (!this.rooms.roomsOfController(ws).some((r) => r.id === room.id)) return;
       }
-      if (header.type === FrameType.FILE_CHUNK || header.type === FrameType.TUNNEL_DATA) {
+      if (header.type === FrameType.FILE_CHUNK) {
+        if (this.isViewOnlySender(ws, room)) return;
         if (!this.rooms.isController(room, ws)) return;
+        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canTransferFiles")) return;
+      } else if (header.type === FrameType.TUNNEL_DATA) {
+        if (this.isViewOnlySender(ws, room)) return;
+        if (!this.rooms.isController(room, ws)) return;
+        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) return;
       } else if (header.type === FrameType.AUDIO_MIC_OPUS || header.type === FrameType.E2EE_WRAPPED) {
-        // Mic and E2EE_WRAPPED require controller or input-capable permission (view-only guests/members cannot inject).
-        const ticketId = this.assistGuestTickets.get(ws);
-        const guestCan = ticketId ? this.guestAssist.canGuestInput(ticketId) : false;
-        if (!guestCan && !ticketId && this.rooms.memberOf(room, ws) && !this.rooms.isController(room, ws)) return;
-        const shareOk = state ? this.hasShareActionPermission(room.deviceId, state.username, "canInput") : false;
-        if (!guestCan && !shareOk && !this.rooms.isController(room, ws)) return;
+        // Mic and E2EE_WRAPPED require a non-view-only sender (handles guest-assist
+        // tickets with canGuestInput, active controller check, owner, and share canInput).
+        if (this.isViewOnlySender(ws, room)) return;
       }
       room.agent.send(buf, { binary: true });
       this.stats.bytes += buf.length;
@@ -2016,7 +2065,7 @@ export class RelayHub {
     for (const r of affected) {
       if (r.members.size <= 1) this.maybeLockOnDisconnect(r, state.username);
     }
-    this.rooms.detachController(ws);
+    this.rooms.detachController(ws, (r, member) => this.canSocketHoldControl(member.ws as RoleSocket, r));
     for (const r of affected) {
       if (this.rooms.get(r.id)) this.broadcastMembers(r);
       else this.unregisterRelayRoom(r.id);
@@ -2200,7 +2249,17 @@ export class RelayHub {
   }
 
   private requiredSharePermissionFor(type: string): keyof SharePermissions | null {
-    if (type === "input.stylus" || type === "input.touch" || type === "input.shortcut" || type === "gamepad.state") {
+    if (
+      type === "input.stylus" ||
+      type === "input.touch" ||
+      type === "input.shortcut" ||
+      type === "gamepad.state" ||
+      type === "tunnel.open" ||
+      type === "tunnel.close" ||
+      type === "clipboard.sync" ||
+      type === "clipboard.image" ||
+      type === "clipboard.history.pin"
+    ) {
       return "canInput";
     }
     if (type.startsWith("file.") || type === "clipboard.files") return "canTransferFiles";
@@ -2352,7 +2411,7 @@ export class RelayHub {
           this.unregisterRelayViewer(r.id, member.wsId);
         }
       }
-      this.rooms.detachController(sock);
+      this.rooms.detachController(sock, (r, member) => this.canSocketHoldControl(member.ws as RoleSocket, r));
       for (const r of affected) {
         if (this.rooms.get(r.id)) this.broadcastMembers(r);
         else this.unregisterRelayRoom(r.id);
@@ -3458,6 +3517,10 @@ export class RelayHub {
       if (!V8_CONTROLLER_ORIGIN_TYPES.has(type)) return true; // agent-only replies from controllers: drop
       const room = this.v8RoomFor(msg, state);
       if (!room) return this.v8Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在"), true;
+      if (this.isViewOnlySender(ws, room)) {
+        this.sendViewOnly(ws);
+        return true;
+      }
       if (V8_CONTROLLER_ONLY.has(type) && !this.rooms.isController(room, ws)) {
         return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权执行此操作"), true;
       }
@@ -3478,7 +3541,7 @@ export class RelayHub {
     if (type.startsWith("fs.") || type === "file.transfer.config") return "canTransferFiles";
     if (type.startsWith("pty.") || type === "proc.list.req" || type === "proc.kill") return "canRunTerminal";
     if (type === "input.mouse_mode" || type === "audio.mixer.set" || type === "keymap.profile.sync") return "canInput";
-    if (type === "app.catalog.query") return "canInput";
+    if (type === "app.catalog.query" || type === "plugin.command") return "canInput";
     return null;
   }
 

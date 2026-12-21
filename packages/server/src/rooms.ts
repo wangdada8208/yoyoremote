@@ -176,9 +176,15 @@ export class RoomRegistry {
     return true;
   }
 
-  /** Drop the current controller (e.g. it disconnected). If viewers remain,
-   *  the first one is promoted; otherwise the room has no controller. */
-  removeMember(room: Room, ws: WebSocket): RoomMember | null {
+  /** Drop the current controller (e.g. it disconnected). Only promotes a
+   *  remaining member when the caller supplies a `canPromote` predicate that
+   *  approves it; otherwise the room has no controller (never auto-promote
+   *  read-only viewers). */
+  removeMember(
+    room: Room,
+    ws: WebSocket,
+    canPromote?: (member: RoomMember) => boolean,
+  ): RoomMember | null {
     const key = wsId(ws);
     const member = room.members.get(key);
     if (!member) return null;
@@ -186,12 +192,15 @@ export class RoomRegistry {
     if (room.controllerId !== member.id) return member; // plain viewer left
     room.controller = null;
     room.controllerId = null;
-    // promote first remaining viewer to keep the room usable
-    const next = room.members.values().next().value as RoomMember | undefined;
-    if (next) {
-      room.controller = next.ws;
-      room.controllerId = next.id;
-      for (const m of room.members.values()) m.role = m.id === next.id ? "controller" : "viewer";
+    if (canPromote) {
+      for (const candidate of room.members.values()) {
+        if (canPromote(candidate)) {
+          room.controller = candidate.ws;
+          room.controllerId = candidate.id;
+          for (const m of room.members.values()) m.role = m.id === candidate.id ? "controller" : "viewer";
+          break;
+        }
+      }
     }
     return member;
   }
@@ -243,9 +252,11 @@ export class RoomRegistry {
   }
 
   /** Remove a controller socket from every room it is attached to. */
-  detachController(ws: WebSocket) {
+  detachController(ws: WebSocket, canPromote?: (room: Room, member: RoomMember) => boolean) {
     for (const s of [...this.rooms.values()]) {
-      if (s.members.has(wsId(ws))) this.removeMember(s, ws);
+      if (s.members.has(wsId(ws))) {
+        this.removeMember(s, ws, canPromote ? (m) => canPromote(s, m) : undefined);
+      }
       if (s.members.size === 0 && s.controller === null) {
         // nobody left in this room at all -> tear it down
         this.end(s.id, "controller disconnected");

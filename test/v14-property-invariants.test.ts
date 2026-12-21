@@ -228,12 +228,13 @@ describe("Property 1: frame codec round-trip & fuzz safety", () => {
       } else if (mode === 2) {
         // Valid YRM1 header with overflow / lying payloadLen + short body.
         const body = rngBytes(rng, randInt(rng, 0, 64));
-        buf = Buffer.alloc(HEADER_SIZE + body.length);
-        buf.writeUInt32BE(FRAME_MAGIC, 0);
-        buf.writeUInt8(1, 4);
-        buf.writeUInt8(FrameType.VIDEO_TILE_DIFF, 5);
-        buf.writeUInt32BE(pick(rng, OVERFLOW), 28);
-        body.copy(buf, HEADER_SIZE);
+        const b = Buffer.alloc(HEADER_SIZE + body.length);
+        b.writeUInt32BE(FRAME_MAGIC, 0);
+        b.writeUInt8(1, 4);
+        b.writeUInt8(FrameType.VIDEO_TILE_DIFF, 5);
+        b.writeUInt32BE(pick(rng, OVERFLOW), 28);
+        body.copy(b, HEADER_SIZE);
+        buf = b;
       } else if (mode === 3) {
         // Tile payload with hostile tile headers (OOB coords, huge dataLen,
         // unknown codec) over a short body.
@@ -282,19 +283,21 @@ describe("Property 1: frame codec round-trip & fuzz safety", () => {
         surface = decodeTileDiff(buf, new Uint8Array(64 * 64 * 4), 64, 64);
       }, `iter ${iter} mode=${mode}: decoder threw on malformed input (seed=${PROP_SEED ^ 0x5eed})`);
 
-      if (parsed) {
+      const parsedVal = parsed as ReturnType<typeof decodeTileDiffPayload>;
+      if (parsedVal) {
         accepted++;
-        for (const t of parsed.tiles) {
+        for (const t of parsedVal.tiles) {
           // byteOffset is pool-relative; the slice span must fit the input.
           const rel = t.data.byteOffset - buf.byteOffset;
           assert.ok(rel >= 0 && rel + t.data.byteLength <= buf.length, `iter ${iter}: tile data slice out of bounds`);
           assert.ok(t.data.byteLength <= buf.length, `iter ${iter}: tile length exceeds buffer`);
         }
       }
-      if (surface) {
+      const surfaceVal = surface as Uint8Array | null;
+      if (surfaceVal) {
         accepted++;
         // A decoded surface is always exactly the requested frame size.
-        assert.equal(surface.length, 64 * 64 * 4, `iter ${iter}: surface size`);
+        assert.equal(surfaceVal.length, 64 * 64 * 4, `iter ${iter}: surface size`);
       }
     }
     // Sanity: the fuzzer must actually be exercising acceptance sometimes
@@ -490,7 +493,7 @@ describe("Property 3: relay engine winner invariants", () => {
 
     const ROOMS = 20;
     const roomIds: string[] = [];
-    const healthy: Array<{ id: string; room: string; got: Uint8Array[]; closed: boolean }> = [];
+    const healthy: Array<{ id: string; got: Uint8Array[]; gotText: string[]; closed: boolean }> = [];
     for (let r = 0; r < ROOMS; r++) {
       const roomId = `prop-room-${r}`;
       roomIds.push(roomId);

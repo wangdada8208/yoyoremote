@@ -28,7 +28,7 @@ const scriptPath = join(here, "..", "apps", "controller", "v6-uu-ux.js");
 const source = readFileSync(scriptPath, "utf8");
 
 /** Fresh happy-dom Window with the module eval'd, exposing window.YoYoUU. */
-function createEnv() {
+function createEnv(): any {
   const win = new Window();
   win.eval(source);
   return win;
@@ -132,7 +132,7 @@ test("FloatingToolbar auto-hide timer collapses after idle timeout", (t) => {
     });
     assert.equal(ft.collapsed, false);
     assert.ok(timerFn, "idle timer armed");
-    timerFn!(); // fire the auto-hide
+    (timerFn as unknown as () => void)(); // fire the auto-hide
     assert.equal(ft.collapsed, true);
     assert.equal(toolbar.hasAttribute("hidden"), true);
     assert.equal(pill.hasAttribute("hidden"), false);

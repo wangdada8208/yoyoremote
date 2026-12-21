@@ -308,7 +308,7 @@ export function createArenaEngine(opts?: Arena2Options): ArenaEngine {
       stats.invalid++;
       return { delivered: 0, dropped: 0, coalesced: 0, evicted: 0, invalid: true };
     }
-    const isKeyframe = ((rawBuf[6] << 8) | rawBuf[7]) & KEYFRAME_FLAG !== 0;
+    const isKeyframe = (((rawBuf[6] << 8) | rawBuf[7]) & KEYFRAME_FLAG) !== 0;
 
     // ---- Shared-buffer fanout (same reference to every viewer) ----------
     let delivered = 0;

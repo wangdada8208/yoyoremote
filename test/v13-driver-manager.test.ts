@@ -306,7 +306,7 @@ test("uninstall dry-run does nothing; apply needs consent", async () => {
   assert.equal(noConsent.reason, "consent-required");
   const applied = await mgr.uninstall("win-virtual-gamepad", { dryRun: false, consent: true });
   assert.equal(applied.ok, true);
-  assert.ok(state.calls.includes("runUninstaller"));
+  assert.ok((state.calls as string[]).includes("runUninstaller"));
 });
 
 // --- status + degraded mode ---------------------------------------------------------

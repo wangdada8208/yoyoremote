@@ -20,7 +20,9 @@
     "e2e:v11:chromium": "node scripts/v11-real-chromium-e2e.mjs",
     "build:native:win32": "node packages/native-core/build-win32.mjs",
     "build:native:macos": "node packages/native-core/build-macos.mjs",
-    "build:mobile:dry-run": "bash apps/mobile-android/build-apk.sh --dry-run"
+    "build:mobile:dry-run": "bash apps/mobile-android/build-apk.sh --dry-run",
+    "typecheck": "tsc --noEmit",
+    "bundle:runtime:check": "node scripts/bundle-runtime.mjs --out /tmp/yoyo-runtime-check --skip-native && node --check /tmp/yoyo-runtime-check/agent/index.mjs && node --check /tmp/yoyo-runtime-check/server/index.mjs"
   },
   "dependencies": {
     "werift": "^0.29.3",
@@ -30,6 +32,9 @@
     "node": ">=22.6.0"
   },
   "devDependencies": {
-    "happy-dom": "^21.0.4"
+    "@types/node": "^22.20.8",
+    "esbuild": "^0.25.0",
+    "happy-dom": "^21.0.4",
+    "typescript": "^5.9.3"
   }
 }

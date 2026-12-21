@@ -263,7 +263,7 @@ export class MetricsRegistry {
     this.ensureSeries(name, "gauge", labels);
     return new GaugeHandle(this, name, labels);
   }
-  histogram(name: string, labels: MetricLabels = {}, buckets: number = DEFAULT_HISTOGRAM_BUCKETS as never, help?: string): HistogramHandle {
+  histogram(name: string, labels: MetricLabels = {}, buckets: number[] = DEFAULT_HISTOGRAM_BUCKETS, help?: string): HistogramHandle {
     const b = Array.isArray(buckets) && buckets.length > 0 ? buckets : DEFAULT_HISTOGRAM_BUCKETS;
     this.family(name, "histogram", help ?? name, b);
     this.ensureHistogram(name, labels);
@@ -1137,13 +1137,14 @@ export function createOps(opts: CreateOpsOptions = {}): Ops {
   }
 
   // Event-loop lag histogram (disabled on shutdown so tests/processes exit cleanly).
-  let eventLoopMonitor: { enable(): void; disable(): void; reset(): void; mean: number; max: number; unref?: () => void } | null = null;
+  type EventLoopMonitorLike = { enable(): void; disable(): void; reset(): void; mean: number; max: number; unref?: () => void };
+  let eventLoopMonitor: EventLoopMonitorLike | null = null;
   if (opts.collectEventLoopLag !== false) {
     try {
-      const mon = monitorEventLoopDelay({ resolution: 20 }) as unknown as typeof eventLoopMonitor;
+      const mon = monitorEventLoopDelay({ resolution: 20 }) as unknown as EventLoopMonitorLike;
       eventLoopMonitor = mon;
-      mon!.enable();
-      mon!.unref?.();
+      mon.enable();
+      mon.unref?.();
       metrics.addCollector(() => {
         if (!eventLoopMonitor) return;
         // Histogram mean/max are nanoseconds; convert to seconds.

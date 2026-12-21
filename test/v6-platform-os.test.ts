@@ -350,10 +350,11 @@ test("controller: schedulePower records scheduledPower; cancel runs cancel spec 
   assert.equal(c.scheduledPower, null);
   const before = Date.now();
   await c.schedulePower("shutdown", 30);
-  assert.ok(c.scheduledPower !== null);
-  assert.equal(c.scheduledPower.action, "shutdown");
-  assert.ok(c.scheduledPower.triggerAtMs >= before + 30 * 60_000 - 5000);
-  assert.ok(c.scheduledPower.triggerAtMs <= Date.now() + 30 * 60_000 + 5000);
+  const sp = c.scheduledPower as { action: string; triggerAtMs: number } | null;
+  assert.ok(sp !== null);
+  assert.equal(sp.action, "shutdown");
+  assert.ok(sp.triggerAtMs >= before + 30 * 60_000 - 5000);
+  assert.ok(sp.triggerAtMs <= Date.now() + 30 * 60_000 + 5000);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].cmd, "shutdown");
   assert.deepEqual(calls[0].args, ["+30"]);
@@ -431,7 +432,7 @@ test("controller: runner exception is caught and reported as failure", async () 
 
 test("controller: getStatus reflects state", async () => {
   const { runner } = makeMockRunner();
-  const c = new PlatformOsController({ platform: "darwin", runner, dryRun: false });
+  const c = new PlatformOsController({ platform: "darwin" as any, runner, dryRun: false });
   let st = c.getStatus();
   assert.equal(st.platform, "darwin");
   assert.equal(st.hostMutedBySession, false);

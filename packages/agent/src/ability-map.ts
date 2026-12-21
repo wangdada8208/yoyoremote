@@ -521,7 +521,7 @@ export const UU_ABILITY_KEYS_BY_CATEGORY: Readonly<Record<AbilityCategory, reado
         );
         return acc;
       },
-      {} as Record<AbilityCategory, string[]>,
+      {} as Record<AbilityCategory, readonly string[]>,
     ),
   );/** 协商结果：宿主能力映射。 */
 export interface ControlledAbilityMap {
@@ -623,8 +623,8 @@ export function toBooleanAbilityRecord(
   map: ControlledAbilityMap | Record<string, AbilityDescriptor>,
 ): Record<string, boolean> {
   const source: Record<string, AbilityDescriptor> =
-    map && typeof map === "object" && "abilities" in map
-      ? map.abilities
+    map && typeof map === "object" && "abilities" in map && typeof (map as ControlledAbilityMap).total === "number"
+      ? (map as ControlledAbilityMap).abilities
       : (map as Record<string, AbilityDescriptor>);
   const out: Record<string, boolean> = {};
   for (const [key, descriptor] of Object.entries(source)) {

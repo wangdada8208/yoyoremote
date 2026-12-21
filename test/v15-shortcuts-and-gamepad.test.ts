@@ -606,7 +606,7 @@ describe("VirtualGamepadInjector — gamepad.rumble feedback through GamepadRumb
 
     // Trigger from host driver callback
     assert.ok(driverRumbleCb !== null);
-    driverRumbleCb!({ padIndex: 0, strongMagnitude: 0.8, weakMagnitude: 0.4, durationMs: 250 });
+    (driverRumbleCb as unknown as (ev: Record<string, unknown>) => void)({ padIndex: 0, strongMagnitude: 0.8, weakMagnitude: 0.4, durationMs: 250 });
     assert.equal(emitted.length, 1);
     assert.equal(emitted[0].type, "gamepad.rumble");
     assert.equal(emitted[0].roomId, "room-rumble");
@@ -812,7 +812,7 @@ describe("Native Windows ViGEmClient bridge (win_capture_hid.c + NativeWin32ViGE
 
     // Rumble notification from ViGEmClient.dll forwards through GamepadRumbleRouter
     assert.ok(registeredRumbleCb !== null);
-    registeredRumbleCb!({ padIndex: 1, strongMagnitude: 0.75, weakMagnitude: 0.25, durationMs: 250 });
+    (registeredRumbleCb as unknown as (ev: Record<string, unknown>) => void)({ padIndex: 1, strongMagnitude: 0.75, weakMagnitude: 0.25, durationMs: 250 });
     assert.equal(emittedRumble.length, 1);
     assert.equal(emittedRumble[0].padIndex, 1);
     assert.equal(emittedRumble[0].strongMagnitude, 0.75);
@@ -828,7 +828,7 @@ describe("Native Windows ViGEmClient bridge (win_capture_hid.c + NativeWin32ViGE
     // Exit closes bridge, clears rumble callback, and disconnects all remaining targets
     injector.close();
     assert.equal(registeredRumbleCb, null);
-    assert.ok(disconnected.includes(undefined));
+    assert.ok((disconnected as Array<number | undefined>).includes(undefined));
   });
 
   it("degrades cleanly to keyboard-mouse when ViGEmClient.dll or yoyo_win32.node is unavailable", async () => {

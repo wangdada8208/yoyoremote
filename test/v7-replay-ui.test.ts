@@ -33,7 +33,7 @@ const uiSource = readFileSync(uiPath, "utf8");
 const uxSource = readFileSync(uxPath, "utf8");
 
 /** Fresh happy-dom Window with v6-uu-ux + v7-replay-ui eval'd in order. */
-function createEnv() {
+function createEnv(): any {
   const win = new Window();
   win.eval(uxSource);
   win.eval(uiSource);
@@ -69,7 +69,7 @@ const threeFrames = () => [
 ];
 
 /** Build a controller over a modal skeleton appended to document.body. */
-function makeModal(win: Window) {
+function makeModal(win: any): any {
   win.document.body.innerHTML = `
     <div id="modal" hidden>
       <div id="replay-meta"></div>

@@ -449,11 +449,11 @@ describe("probeWebCodecsSupport — isConfigSupported matrix sweep", () => {
     assert.deepEqual(report.supportedByCodec.h264, ["avc1.640032", "avc1.42E01E", "avc1.F40032"]);
     assert.equal(report.prefer, "av1");
     // 4:4:4 row is tagged 444, 10-bit rows are tagged 10.
-    const byString = new Map(report.codecs.map((c: AnyObj) => [c.codecString, c]));
-    assert.equal(byString.get("avc1.F40032").chroma, 444);
-    assert.equal(byString.get("av01.0.08M.10").bitDepth, 10);
-    assert.equal(byString.get("hvc1.2.4.L123.B0").bitDepth, 10);
-    assert.equal(byString.get("hvc1.1.6.L120.90").bitDepth, 8);
+    const byString = new Map<string, AnyObj>(report.codecs.map((c: AnyObj) => [c.codecString, c]));
+    assert.equal(byString.get("avc1.F40032")!.chroma, 444);
+    assert.equal(byString.get("av01.0.08M.10")!.bitDepth, 10);
+    assert.equal(byString.get("hvc1.2.4.L123.B0")!.bitDepth, 10);
+    assert.equal(byString.get("hvc1.1.6.L120.90")!.bitDepth, 8);
   });
 
   it("marks unsupported rows and drops them from the offer", async () => {

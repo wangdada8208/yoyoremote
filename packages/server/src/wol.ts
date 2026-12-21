@@ -51,7 +51,8 @@ export function broadcastAddresses(): string[] {
   const out: string[] = [];
   for (const addrs of Object.values(networkInterfaces())) {
     for (const a of addrs ?? []) {
-      if (a.broadcast) out.push(a.broadcast);
+      const bcast = (a as { broadcast?: string }).broadcast;
+      if (bcast) out.push(bcast);
     }
   }
   return [...new Set(out)];

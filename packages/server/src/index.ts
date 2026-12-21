@@ -91,7 +91,7 @@ const opsEnv = parseOpsEnv(process.env);
 const ops: Ops = createOps({
   env: process.env,
   service: "yoyoremote",
-  store: store as unknown as Parameters<typeof createOps>[0]["store"],
+  store: store as unknown as NonNullable<Parameters<typeof createOps>[0]>["store"],
   trustedProxies: TRUSTED_PROXIES,
   rateLimit: {
     // REST-wide ops bucket is a high flood guard on top of the tight
@@ -816,10 +816,10 @@ function embeddedTurnUrls(): string[] {
     process.env.YOYO_TURN_RELAY_IP?.trim() ||
     "127.0.0.1";
   const urls: string[] = [`turn:${host}:${turnServer.port}`];
-  if (turnServer.isTcpListening && turnServer.tcpPort > 0) {
+  if (turnServer.isTcpListening && turnServer.tcpPort !== null && turnServer.tcpPort > 0) {
     urls.push(`turn:${host}:${turnServer.tcpPort}?transport=tcp`);
   }
-  if (turnServer.isTlsListening && turnServer.tlsPort > 0) {
+  if (turnServer.isTlsListening && turnServer.tlsPort !== null && turnServer.tlsPort > 0) {
     urls.push(`turns:${host}:${turnServer.tlsPort}`);
   }
   return urls;
@@ -1951,7 +1951,14 @@ async function handleApi(
         disconnectLock: typeof body.disconnectLock === "boolean" ? body.disconnectLock : undefined,
         autoUnlock: typeof body.autoUnlock === "boolean" ? body.autoUnlock : undefined,
         privacyEnhanced: typeof body.privacyEnhanced === "boolean" ? body.privacyEnhanced : undefined,
-        defaultQuality: body.defaultQuality,
+        defaultQuality:
+          body.defaultQuality === "auto" ||
+          body.defaultQuality === "saver" ||
+          body.defaultQuality === "hd" ||
+          body.defaultQuality === "uhd" ||
+          body.defaultQuality === "master"
+            ? body.defaultQuality
+            : undefined,
         defaultCodec: typeof body.defaultCodec === "string" ? body.defaultCodec : undefined,
         customFps: typeof body.customFps === "number" ? body.customFps : undefined,
         customBitrateKbps: typeof body.customBitrateKbps === "number" ? body.customBitrateKbps : undefined,
@@ -2376,7 +2383,7 @@ async function handleApi(
     const username = requireAuth(req, res);
     if (!username) return;
     const verdict = hub.zeroTrust.audit.verifyChain();
-    return json(res, 200, { ok: true, valid: verdict.ok, ...verdict });
+    return json(res, 200, { ...verdict, ok: true, valid: verdict.ok });
   }
 
   if (pathname === "/api/v1/security/cidr") {
@@ -2758,7 +2765,7 @@ async function handleApi(
     const cancelled = hub.guestAssist.cancelRemoteAssist({ roomId, deviceId, reason: typeof body.reason === "string" ? body.reason : undefined });
     hub.zeroTrust.auditEvent("assist.cancel", username, { deviceId, detail: `revoked=${cancelled.revokedTickets}` });
     store.audit("assist.cancel", username, { deviceId, detail: `room=${roomId ?? "-"} revoked=${cancelled.revokedTickets}` });
-    return json(res, 200, { ok: true, ...cancelled });
+    return json(res, 200, { ...cancelled, ok: true });
   }
 
   // ------------------------- v8 RemoteApp & Fleet REST -------------------------

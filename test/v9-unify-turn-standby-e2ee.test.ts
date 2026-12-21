@@ -444,12 +444,12 @@ describe("3. Agent RealWebRtcPeer TURN standby, make-before-break, and agent/hub
 
       // Make-before-break failover to standby
       const t0 = performance.now();
-      const switched = agentPeer.failoverToStandby("heartbeat_timeout");
+      const switched = agentPeer.failoverToStandby("heartbeat_timeout" as any);
       const elapsedMs = performance.now() - t0;
 
       assert.equal(switched, true);
       assert.ok(elapsedMs < 50, `agent make-before-break took ${elapsedMs.toFixed(2)}ms (expected <50ms)`);
-      assert.equal(agentPeer.activePath(), "turn_relay");
+      assert.equal((agentPeer as any).activePath(), "turn_relay");
       assert.equal(failovers.length, 1);
       assert.equal(failovers[0].makeBeforeBreak, true);
 
@@ -656,11 +656,11 @@ describe("5. Embedded TURN server: relayAddress, TCP/TLS framing, and per-user q
 
       const cred = broker.issueCredential("user-relay", { ttlSec: 300 });
       const clientExt = new TurnUdpClient({
-        serverHost: "127.0.0.1",
+        serverAddress: "127.0.0.1",
         serverPort: extPort,
       });
       const clientLocal = new TurnUdpClient({
-        serverHost: "127.0.0.1",
+        serverAddress: "127.0.0.1",
         serverPort: localPort,
       });
       try {
@@ -697,7 +697,7 @@ describe("5. Embedded TURN server: relayAddress, TCP/TLS framing, and per-user q
       // 2 allocations for alice succeed
       for (let i = 0; i < 2; i++) {
         const c = new TurnUdpClient({
-          serverHost: "127.0.0.1",
+          serverAddress: "127.0.0.1",
           serverPort: port,
         });
         clients.push(c);
@@ -706,7 +706,7 @@ describe("5. Embedded TURN server: relayAddress, TCP/TLS framing, and per-user q
 
       // 3rd allocation for alice must fail with 486 Allocation Quota Reached
       const c3 = new TurnUdpClient({
-        serverHost: "127.0.0.1",
+        serverAddress: "127.0.0.1",
         serverPort: port,
       });
       clients.push(c3);
@@ -720,7 +720,7 @@ describe("5. Embedded TURN server: relayAddress, TCP/TLS framing, and per-user q
 
       // Different user (bob) can still allocate
       const cBob = new TurnUdpClient({
-        serverHost: "127.0.0.1",
+        serverAddress: "127.0.0.1",
         serverPort: port,
       });
       clients.push(cBob);
@@ -758,20 +758,20 @@ describe("5. Embedded TURN server: relayAddress, TCP/TLS framing, and per-user q
       await server.listen();
       assert.equal(server.isTcpListening, true);
       assert.equal(server.isTlsListening, true);
-      assert.ok(server.tcpPort > 0);
-      assert.ok(server.tlsPort > 0);
+      assert.ok(server.tcpPort !== null && server.tcpPort > 0);
+      assert.ok(server.tlsPort !== null && server.tlsPort > 0);
 
       for (const mode of ["tcp", "tls"] as const) {
         const cred = broker.issueCredential(`stream-${mode}`, { ttlSec: 300 });
         const sock: net.Socket | tls.TLSSocket =
           mode === "tcp"
             ? await new Promise<net.Socket>((resolve, reject) => {
-                const s = net.connect(server.tcpPort, "127.0.0.1", () => resolve(s));
+                const s = net.connect(server.tcpPort!, "127.0.0.1", () => resolve(s));
                 s.once("error", reject);
               })
             : await new Promise<tls.TLSSocket>((resolve, reject) => {
                 const s = tls.connect(
-                  { port: server.tlsPort, host: "127.0.0.1", rejectUnauthorized: false },
+                  { port: server.tlsPort!, host: "127.0.0.1", rejectUnauthorized: false },
                   () => resolve(s),
                 );
                 s.once("error", reject);

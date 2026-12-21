@@ -354,7 +354,7 @@ describe("DeviceWallProV12 live thumbnails, WOL, instant control, wall modes", (
     assert.equal(controlled, null);
     const ok = wall.instantControl("dev-1");
     assert.equal(ok.ok, true);
-    assert.equal(controlled.deviceId, "dev-1");
+    assert.equal((controlled as { deviceId: string } | null)?.deviceId, "dev-1");
   });
 
   it("supports 2x2 / 3x3 wall modes and pauses auto-refresh when tab hidden", () => {

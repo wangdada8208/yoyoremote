@@ -32,7 +32,7 @@ function startStunServer(mappedIp = "203.0.113.7", mappedPort = 54321): Promise<
         sock.send(resp, rinfo.port, rinfo.address);
       } catch { /* ignore garbage */ }
     });
-    sock.bind(0, "127.0.0.1", () => resolve({ port: (sock.address() as dgram.AddressInfo).port, close: () => sock.close(), get hits() { return hits; } }));
+    sock.bind(0, "127.0.0.1", () => resolve({ port: (sock.address() as { port: number }).port, close: () => sock.close(), get hits() { return hits; } }));
   });
 }
 

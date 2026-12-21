@@ -216,10 +216,11 @@ async function connectController(wsBase: string, token: string): Promise<WsClien
 function makeRoomFrame(type: FrameTypeValue, roomId: string, payload = Buffer.from([1, 2, 3, 4])): Buffer {
   return encodeMediaFrame({
     type,
-    roomId: roomIdHash(roomId),
+    roomId,
     seq: 1,
     timestampMs: Date.now() >>> 0,
-    flags: 0,
+    width: 0,
+    height: 0,
     payload,
   });
 }

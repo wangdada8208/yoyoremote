@@ -691,7 +691,7 @@ class JsonFileStore implements V13Store {
     if (this.file && existsSync(this.file)) {
       copyFileSync(this.file, path);
     } else {
-      writeFileSync(path, JSON.stringify({ version: 2, ...this.data, thumbnails: [...this.thumbnailsMap.values()] }, null, 2));
+      writeFileSync(path, JSON.stringify({ ...this.data, version: 2, thumbnails: [...this.thumbnailsMap.values()] }, null, 2));
     }
     return { path, bytes: statSync(path).size };
   }
@@ -751,7 +751,7 @@ class JsonFileStore implements V13Store {
   }
 
   /** Insert-or-ignore import of a normalized legacy shape. Counts actual inserts. */
-  private importShape(shape: LegacyShape): { imported: ImportCounts; skipped: ImportCounts } {
+  importShape(shape: LegacyShape): { imported: ImportCounts; skipped: ImportCounts } {
     const imported = emptyCounts();
     const skipped = emptyCounts();
     for (const a of shape.accounts) {
@@ -1366,7 +1366,7 @@ class SqliteStore implements V13Store {
     return { sourceFile, backupPath, imported, skipped };
   }
 
-  private importShape(shape: LegacyShape): { imported: ImportCounts; skipped: ImportCounts } {
+  importShape(shape: LegacyShape): { imported: ImportCounts; skipped: ImportCounts } {
     const imported = emptyCounts();
     const skipped = emptyCounts();
     this.withTx(() => {

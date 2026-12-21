@@ -403,8 +403,8 @@ describe("v17 Store backend Zero-Trust persistence & backward compatibility", ()
 });
 
 for (const backend of [
-  { name: "SQLite", env: { YOYO_STORE: "sqlite" } },
-  { name: "JSON", env: {} },
+  { name: "SQLite", env: { YOYO_STORE: "sqlite" } as Record<string, string> },
+  { name: "JSON", env: {} as Record<string, string> },
 ]) {
   describe(`v17 Zero-Trust Server Restart Persistence (${backend.name} backend)`, () => {
     test("TOTP enrollment, replay-step guard, recovery code consumption, and CIDR policy survive full server restart", async () => {

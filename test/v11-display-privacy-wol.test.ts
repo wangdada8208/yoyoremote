@@ -867,7 +867,7 @@ describe("PowerActionController", () => {
 
     const lock = await pc.lock();
     assert.equal(lock.status, "executed");
-    assert.ok(seen.some((s) => s.startsWith("LOCK:")));
+    assert.ok((seen as string[]).some((s) => s.startsWith("LOCK:")));
   });
 
   it("buildPowerCommand maps every action portably (argv, lowercase accepted)", () => {

@@ -165,7 +165,7 @@ export class E2eeSession {
   }
 }
 
-function decryptWithKey(key: Buffer, iv: Buffer, tag: Buffer, ciphertext: Buffer): Buffer | null {
+function decryptWithKey(key: Buffer, iv: Uint8Array, tag: Uint8Array, ciphertext: Uint8Array): Buffer | null {
   try {
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);

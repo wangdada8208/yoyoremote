@@ -257,12 +257,12 @@ const V3_NEW_TYPES = [
 
 test("v3 new message types are in V2_MESSAGE_TYPES / V3_MESSAGE_TYPES", () => {
   for (const t of V3_NEW_TYPES) {
-    assert.ok(P.V2_MESSAGE_TYPES.includes(t), `V2_MESSAGE_TYPES missing ${t}`);
-    assert.ok(P.V3_MESSAGE_TYPES.includes(t), `V3_MESSAGE_TYPES missing ${t}`);
+    assert.ok((P.V2_MESSAGE_TYPES as readonly string[]).includes(t), `V2_MESSAGE_TYPES missing ${t}`);
+    assert.ok((P.V3_MESSAGE_TYPES as readonly string[]).includes(t), `V3_MESSAGE_TYPES missing ${t}`);
   }
   // backward compatibility: v2 types still present
   for (const t of ["rtc.offer", "media.feedback", "gamepad.state", "input.shortcut"]) {
-    assert.ok(P.V2_MESSAGE_TYPES.includes(t), `V2_MESSAGE_TYPES dropped ${t}`);
+    assert.ok((P.V2_MESSAGE_TYPES as readonly string[]).includes(t), `V2_MESSAGE_TYPES dropped ${t}`);
   }
   // no duplicates
   assert.equal(new Set(P.V2_MESSAGE_TYPES).size, P.V2_MESSAGE_TYPES.length);

@@ -45,7 +45,7 @@ import {
 describe("Hub bidirectional media.color.config relay", () => {
   it("relays controller->agent and agent->controller media.color.config without echo and preserves view-only gating", () => {
     const server = http.createServer();
-    const store = new Store(":memory:");
+    const store = new Store({ YOYO_DATA_DIR: "memory" });
     const auth = new Auth(store);
     const rooms = new RoomRegistry();
     const hub = new Hub(server, store, auth, rooms);

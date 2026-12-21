@@ -671,7 +671,7 @@ describe("End-to-end Agent/Hub RemoteApp message flow", () => {
         ["minimize", "minimized"],
         ["maximize", "maximized"],
       ] as const) {
-        const ackP = ctrl.waitFor(
+        const ackP: Promise<Record<string, unknown>> = ctrl.waitFor(
           (m) =>
             m.type === "app.action.ack" &&
             m.appId === "terminal" &&
@@ -686,7 +686,7 @@ describe("End-to-end Agent/Hub RemoteApp message flow", () => {
           appId: "terminal",
           action: act,
         });
-        const ack = await ackP;
+        const ack: Record<string, unknown> = await ackP;
         assert.equal(ack.ok, true);
         assert.equal(ack.pid, launchAck.pid);
       }

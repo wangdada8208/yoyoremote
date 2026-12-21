@@ -25,7 +25,7 @@ const scriptPath = join(here, "..", "apps", "controller", "v7-collab.js");
 const source = readFileSync(scriptPath, "utf8");
 
 /** Fresh happy-dom Window with the module eval'd, exposing window.YoYoCollab. */
-function createEnv() {
+function createEnv(): any {
   const win = new Window();
   win.eval(source);
   return win;

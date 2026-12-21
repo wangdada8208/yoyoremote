@@ -260,14 +260,14 @@ export class RealWebRtcPeer {
   private readonly maxSwitchesPerWindow: number;
   private readonly switchWindowMs: number;
 
-  private mediaDc: RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never | null = null;
-  private ctrlDc: typeof this.mediaDc = null;
+  private mediaDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
+  private ctrlDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
   private readonly attached = new Set<object>();
 
   // Pre-connected TURN standby RTCPeerConnection (iceTransportPolicy: "relay")
   private standbyPc: RTCPeerConnection | null = null;
-  private standbyMediaDc: typeof this.mediaDc = null;
-  private standbyCtrlDc: typeof this.mediaDc = null;
+  private standbyMediaDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
+  private standbyCtrlDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
   private standbyMediaOpen = false;
   private standbyCtrlOpen = false;
   private standbyRemoteDescriptionSet = false;
@@ -385,7 +385,7 @@ export class RealWebRtcPeer {
       this.emitSignal(msg);
     };
 
-    this.pc.ondatachannel = (ev: { channel: NonNullable<typeof this.mediaDc> }) => {
+    this.pc.ondatachannel = (ev: { channel: NonNullable<RealWebRtcPeer["mediaDc"]> }) => {
       this.attachChannel(ev.channel);
     };
 
@@ -552,7 +552,7 @@ export class RealWebRtcPeer {
       });
     };
 
-    spc.ondatachannel = (ev: { channel: NonNullable<typeof this.mediaDc> }) => {
+    spc.ondatachannel = (ev: { channel: NonNullable<RealWebRtcPeer["mediaDc"]> }) => {
       this.attachStandbyChannel(ev.channel);
     };
 

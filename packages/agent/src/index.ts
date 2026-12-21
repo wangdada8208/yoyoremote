@@ -4000,7 +4000,7 @@ function applySingleEngineEvent(ev: EngineEvent): void {
       input.apply({ kind: "mouse.up", button: 0, x: Math.round(ev.x), y: Math.round(ev.y) });
       break;
     case "touch.pinch":
-      input.apply({ kind: "mouse.wheel", dx: 0, dy: Math.round((1 - ev.scale) * 240) });
+      input.apply({ kind: "mouse.wheel", deltaX: 0, deltaY: Math.round((1 - ev.scale) * 240), x: 0, y: 0 });
       break;
     default:
       break;
@@ -5207,7 +5207,7 @@ let shuttingDown = false;
 let reconnectDelay = 1000;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-function send(msg: AgentMessage | Record<string, unknown>) {
+function send(msg: AgentMessage | object) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
@@ -6171,13 +6171,13 @@ function handleMessage(msg: Record<string, unknown>) {
         input.apply({ kind: "mouse.up", button: 2, x, y });
       } else if (kind === "two_finger_scroll") {
         const sign = inputModeState.naturalScroll ? -1 : 1;
-        const dx = Number(msg.deltaX ?? 0) * sign * 120;
-        const dy = Number(msg.deltaY ?? 0) * sign * 120;
-        input.apply({ kind: "mouse.wheel", dx, dy });
+        const deltaX = Number(msg.deltaX ?? 0) * sign * 120;
+        const deltaY = Number(msg.deltaY ?? 0) * sign * 120;
+        input.apply({ kind: "mouse.wheel", deltaX, deltaY, x: 0, y: 0 });
       } else if (kind === "pinch") {
         const scale = Number(msg.scale ?? 1);
-        const dy = (1 - scale) * 240;
-        input.apply({ kind: "mouse.wheel", dx: 0, dy });
+        const deltaY = (1 - scale) * 240;
+        input.apply({ kind: "mouse.wheel", deltaX: 0, deltaY, x: 0, y: 0 });
       }
       inputCount++;
       break;
@@ -6946,7 +6946,7 @@ function captureAndSend() {
   const w = Math.max(16, Math.round(capture.width * scale));
   const h = Math.max(16, Math.round(capture.height * scale));
   const grabT0 = performance.now();
-  let full: Uint8Array;
+  let full!: Uint8Array;
   let frameW = capture.width;
   let frameH = capture.height;
   try {

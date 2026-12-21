@@ -622,7 +622,7 @@ test("crash recovery: child killed mid-transaction rolls back, committed rows su
 
     // the uncommitted ghost row was rolled back by WAL recovery
     const require = createRequire(import.meta.url);
-    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string) => any };
+    const { DatabaseSync } = require("node:sqlite") as { DatabaseSync: new (p: string, opts?: Record<string, unknown>) => any };
     const raw = new DatabaseSync(dbPath, { readOnly: true });
     const ghost = raw.prepare("SELECT username FROM accounts WHERE username = 'ghost'").get();
     assert.equal(ghost, undefined);

@@ -299,7 +299,7 @@ export interface HwEncoderConfig {
   codec?: string;
   /** ffmpeg encoder name override, e.g. "h264_nvenc" / "libx265" (vendor+codec are derived from it). */
   encoder?: string;
-  ffmpegEncoder?: string;
+  ffmpegEncoder?: string | null;
   width?: number;
   height?: number;
   fps?: number;
@@ -399,7 +399,7 @@ function parsePrimaries(raw: string | undefined): V9ColorPrimaries {
 export function resolveHwConfig(config: HwEncoderConfig = {}): ResolvedHwEncoderConfig {
   const encoderName = config.encoder ?? config.ffmpegEncoder;
   let parsed: { vendor: HwVendor; codec: HwCodec } | null = null;
-  if (encoderName !== undefined) {
+  if (encoderName !== undefined && encoderName !== null) {
     parsed = parseFfmpegEncoderName(encoderName);
     if (!parsed) {
       throw new Error(`unknown ffmpeg encoder "${encoderName}" (not in HwEncoderCatalog; e.g. h264_nvenc, hevc_qsv, libx264)`);

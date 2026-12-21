@@ -259,16 +259,22 @@ jobs:
           if [ -z "${CSC_LINK:-}" ]; then echo "::warning::produced UNSIGNED artifacts (no CSC_LINK) — end users will see OS security prompts"; fi
 
       - name: Smoke-launch the packaged app (--smoke)
-        if: matrix.platform != 'mac'
         run: |
           set -euo pipefail
           APP=""
           if [ "$PLATFORM" = "win" ]; then
             APP="$(find apps/desktop-shell/dist -name 'YoYoRemote.exe' | head -n1)"
+          elif [ "$PLATFORM" = "mac" ]; then
+            if [ "$ARCH" = "x64" ] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              echo "::notice::skipping macos-x64 --smoke on arm64 runner (Rosetta 2 unavailable)"
+              exit 0
+            fi
+            APP="$(find apps/desktop-shell/dist -path '*.app/Contents/MacOS/YoYoRemote' -type f | head -n1)"
           else
             APP="$(find apps/desktop-shell/dist -name 'yoyoremote' -type f | head -n1)"
             if [ -z "$APP" ]; then APP="$(find apps/desktop-shell/dist -name '*.AppImage' | head -n1)"; fi
           fi
+          test -n "$APP"
           echo "Smoke-launching: $APP"
           if [ "$PLATFORM" = "linux" ]; then
             sudo apt-get install -y xvfb >/dev/null 2>&1 || true
@@ -278,7 +284,12 @@ jobs:
           elif [ "$PLATFORM" = "win" ]; then
             timeout 120 "$APP" --smoke || timeout 120 ./"$APP" --smoke
           else
-            timeout 120 "$APP" --smoke
+            node -e '
+              const { spawnSync } = require("node:child_process");
+              const res = spawnSync(process.argv[1], ["--smoke"], { stdio: "inherit", timeout: 120000 });
+              if (res.error) { console.error(res.error); process.exit(1); }
+              process.exit(res.status ?? 1);
+            ' "$APP"
           fi
           echo "smoke OK ($PLATFORM)"
 

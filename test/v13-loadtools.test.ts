@@ -200,28 +200,28 @@ describe("evaluateGates", () => {
   it("passes a healthy report", () => {
     const gates = evaluateGates(baseReport(), { ...LOAD_DEFAULTS });
     assert.equal(gates.length, 5);
-    assert.ok(gates.every((g) => g.pass), gates.filter((g) => !g.pass).map((g) => g.name).join(","));
+    assert.ok(gates.every((g: any) => g.pass), gates.filter((g: any) => !g.pass).map((g: any) => g.name).join(","));
   });
   it("fails when p99 breaches the SLA", () => {
     const gates = evaluateGates(baseReport({ latencyMs: { count: 10, min: 1, max: 900, mean: 100, p50: 50, p95: 400, p99: 800 } }), { ...LOAD_DEFAULTS });
-    const g = gates.find((x) => x.name.includes("p99"));
+    const g = gates.find((x: any) => x.name.includes("p99"));
     assert.equal(g.pass, false);
   });
   it("fails with no latency samples", () => {
     const gates = evaluateGates(baseReport({ latencyMs: { count: 0, min: null, max: null, mean: null, p50: null, p95: null, p99: null } }), { ...LOAD_DEFAULTS });
-    assert.equal(gates.find((x) => x.name.includes("p99")).pass, false);
+    assert.equal(gates.find((x: any) => x.name.includes("p99")).pass, false);
   });
   it("skips (passes) the RSS gate when no /proc sampling exists", () => {
     const gates = evaluateGates(baseReport({ rssBaselineBytes: null, rssEndBytes: null, rssGrowthPct: null }), { ...LOAD_DEFAULTS });
-    const g = gates.find((x) => x.name.includes("RSS"));
+    const g = gates.find((x: any) => x.name.includes("RSS"));
     assert.equal(g.pass, true);
     assert.match(g.detail, /skipped/);
   });
   it("fails on crashes, bad connect rate, and high drop rate", () => {
     const gates = evaluateGates(baseReport({ serverCrashes: 1, connectRate: 0.5, droppedFrameRate: 0.5, droppedFrames: 5000 }), { ...LOAD_DEFAULTS });
-    assert.equal(gates.find((x) => x.name.includes("crashes")).pass, false);
-    assert.equal(gates.find((x) => x.name.includes("connect+auth")).pass, false);
-    assert.equal(gates.find((x) => x.name.includes("drop rate")).pass, false);
+    assert.equal(gates.find((x: any) => x.name.includes("crashes")).pass, false);
+    assert.equal(gates.find((x: any) => x.name.includes("connect+auth")).pass, false);
+    assert.equal(gates.find((x: any) => x.name.includes("drop rate")).pass, false);
   });
 });
 
@@ -256,12 +256,12 @@ describe("buildQdiscCommands", () => {
   });
   it("scope=udp is HTB + netem child + u32 UDP filters, rate on the class", () => {
     const cmds = buildQdiscCommands("wifi", { scope: "udp" });
-    assert.ok(cmds.some((c) => c.includes("htb")));
-    assert.ok(cmds.some((c) => c.includes("netem")));
-    assert.ok(cmds.some((c) => c.includes("filter")));
-    assert.ok(cmds.some((c) => c.includes("1:2")), "impaired class referenced");
+    assert.ok(cmds.some((c: any) => c.includes("htb")));
+    assert.ok(cmds.some((c: any) => c.includes("netem")));
+    assert.ok(cmds.some((c: any) => c.includes("filter")));
+    assert.ok(cmds.some((c: any) => c.includes("1:2")), "impaired class referenced");
     const g3 = buildQdiscCommands("3g", { scope: "udp" });
-    assert.ok(g3.some((c) => c.join(" ").includes("rate 2mbit")), "3G rate lands on the HTB class");
+    assert.ok(g3.some((c: any) => c.join(" ").includes("rate 2mbit")), "3G rate lands on the HTB class");
     // every command targets the requested device
     for (const c of cmds) assert.ok(c.includes("dev") && c[c.indexOf("dev") + 1] === "lo", c.join(" "));
   });
@@ -373,7 +373,7 @@ describe("parseE2eRun", () => {
 // Soak verdicts
 // ---------------------------------------------------------------------------
 
-function rssSeries({ n = 19, startMiB = 100, slopeMiBPerMin = 0, sampleSec = 10, noise = () => 0 }) {
+function rssSeries({ n = 19, startMiB = 100, slopeMiBPerMin = 0, sampleSec = 10, noise = (_i: number) => 0 }: { n?: number; startMiB?: number; slopeMiBPerMin?: number; sampleSec?: number; noise?: (i: number) => number }) {
   const out = [];
   for (let i = 0; i < n; i++) {
     const tSec = i * sampleSec;
@@ -398,7 +398,7 @@ describe("judgeSoakSamples", () => {
     assert.ok(v.growthPct > 5);
   });
   it("does not call a noisy-but-flat series a leak", () => {
-    const v = judgeSoakSamples(rssSeries({ noise: (i) => (i % 2 === 0 ? 2 : -2) }));
+    const v = judgeSoakSamples(rssSeries({ noise: (i: number) => (i % 2 === 0 ? 2 : -2) }));
     assert.notEqual(v.verdict, "leak");
   });
   it("reports insufficient-data for <3 usable samples and ignores nulls", () => {

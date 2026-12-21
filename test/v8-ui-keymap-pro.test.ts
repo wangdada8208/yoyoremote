@@ -30,7 +30,7 @@ const keymapSource = readFileSync(keymapPath, "utf8");
 const proSource = readFileSync(proPath, "utf8");
 const cssSource = readFileSync(cssPath, "utf8");
 
-function createEnv() {
+function createEnv(): any {
   const win = new Window();
   const errors: unknown[] = [];
   const origError = (win as any).console?.error;
@@ -49,7 +49,7 @@ function createEnv() {
   return win;
 }
 
-function makeStudio(win: InstanceType<typeof Window>, opts: Record<string, unknown> = {}) {
+function makeStudio(win: any, opts: Record<string, unknown> = {}) {
   const stage = win.document.createElement("div");
   win.document.body.append(stage);
   return new (win as any).YoYoKeymapStudioV8.KeymapStudioV2({

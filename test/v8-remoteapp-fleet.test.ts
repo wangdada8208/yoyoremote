@@ -636,7 +636,7 @@ test("broadcast rate cap rejects excess fan-outs (RATE_LIMITED)", () => {
     broadcastRateWindowMs: 60_000,
     now: () => now,
   });
-  const msg = (fid: string) => ({ v: 1, type: "fleet.broadcast.input", fleetId: fid, deviceIds: ["d1", "d2"], input: { kind: "key" } }) as const;
+  const msg = (fid: string) => ({ v: 1 as const, type: "fleet.broadcast.input" as const, fleetId: fid, deviceIds: ["d1", "d2"], input: { kind: "key" } });
   assert.deepEqual(wall.broadcastInput(msg("f1"), "alice").delivered, ["d1", "d2"]);
   assert.deepEqual(wall.broadcastInput(msg("f2"), "alice").delivered, ["d1", "d2"]);
   const third = wall.broadcastInput(msg("f3"), "alice");

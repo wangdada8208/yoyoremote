@@ -66,7 +66,7 @@ function loadViaCjs() {
 
 const VmApi = loadViaVm();
 
-function makeEnv() {
+function makeEnv(): { win: any; doc: any; container: any } {
   const win = new Window({ url: "http://localhost/" });
   const doc = win.document;
   const container = doc.createElement("div");

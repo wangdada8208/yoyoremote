@@ -488,7 +488,7 @@ describe("3. Server relay engine backpressure tuning & Hub event-driven viewer s
 
     // Functional test with a real Hub instance (no real network needed):
     const server = http.createServer();
-    const store = new Store(":memory:");
+    const store = new Store({ YOYO_DATA_DIR: "memory" });
     const auth = new Auth(store);
     const rooms = new RoomRegistry();
     const hub = new Hub(server, store, auth, rooms);

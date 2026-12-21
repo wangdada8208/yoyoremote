@@ -473,7 +473,7 @@ describe("SecurityPanel live API wiring against server", () => {
       assert.equal(cidrDenied.ok, false);
       assert.equal(cidrDenied.status, 403);
       assert.deepEqual(memberPanel.getIpAllowlist(), []);
-      const noticeEl = memberContainer.querySelector("[data-ip-notice]") as HTMLElement;
+      const noticeEl = memberContainer.querySelector("[data-ip-notice]") as unknown as HTMLElement;
       assert.ok(noticeEl && noticeEl.textContent && noticeEl.textContent.length > 0, "expected 403 CIDR permission notice");
 
       const memberAudit = await memberPanel.loadAuditLogs();

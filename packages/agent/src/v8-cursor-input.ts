@@ -760,7 +760,8 @@ export type EngineEvent =
   | InputEvent
   | RelativeMoveEvent
   | PinchEvent
-  | TouchPointEvent;
+  | TouchPointEvent
+  | SyntheticReleaseEvent;
 
 export interface ViewportRect {
   x: number;

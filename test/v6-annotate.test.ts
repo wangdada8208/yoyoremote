@@ -20,7 +20,7 @@ function loadModule() {
 const YoYoAnnotate = loadModule();
 const { COLORS, WIDTHS, COPY, AnnotationBoard } = YoYoAnnotate;
 
-function makeMockCanvas(doc, width = 1000, height = 500) {
+function makeMockCanvas(doc: any, width = 1000, height = 500) {
   const canvas = doc.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -45,7 +45,7 @@ function makeMockCanvas(doc, width = 1000, height = 500) {
   return { canvas, ops, ctx };
 }
 
-function makeToolbar(doc) {
+function makeToolbar(doc: any) {
   const bar = doc.createElement("div");
   bar.innerHTML = `
     <button data-annotate-color="#ff4d4f"></button>

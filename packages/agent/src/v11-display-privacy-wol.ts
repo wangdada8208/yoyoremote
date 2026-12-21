@@ -717,7 +717,7 @@ export class LinuxXrandrBackend implements OsDisplayBackend {
     return {
       stdout: res.stdout ?? "",
       stderr: res.stderr ?? "",
-      exitCode: res.exitCode ?? res.code ?? 0,
+      exitCode: res.exitCode ?? ("code" in res ? res.code : undefined) ?? 0,
     };
   }
   /** Alias. */
@@ -3082,7 +3082,7 @@ export class WakeOnLanSender {
         if (typeof socket.bind === "function") {
           try {
             if (innerIp) socket.bind(0, innerIp, doSend);
-            else socket.bind(0, doSend);
+            else socket.bind(0, undefined, doSend);
           } catch (err) {
             done(err instanceof Error ? err : new Error(String(err)));
           }

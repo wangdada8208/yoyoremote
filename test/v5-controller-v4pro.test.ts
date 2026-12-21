@@ -17,7 +17,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { Window } from "happy-dom";
+import { Window as HappyWindow } from "happy-dom";
+const Window: any = HappyWindow;
 
 const here = dirname(fileURLToPath(import.meta.url));
 const scriptPath = join(here, "..", "apps", "controller", "v4-pro.js");
@@ -36,7 +37,7 @@ const MOUNT_HTML = `
 `;
 
 /** Build a fresh happy-dom Window with the minimal mount DOM + eval'd module. */
-function createEnv() {
+function createEnv(): any {
   const win = new Window();
   win.document.body.innerHTML = MOUNT_HTML;
   // Run the classic IIFE with window as its root, exposing window.YoYoV4.
@@ -148,13 +149,13 @@ test("PtyMuxPanel detach/attach/close buttons fire hooks with the exact ptyId", 
   const win = new Window();
   win.document.body.innerHTML = MOUNT_HTML;
   win.eval(source);
-  const calls = [];
+  const calls: any[] = [];
   const panel = new win.YoYoV4.PtyMuxPanel({
     doc: win.document,
     hooks: {
-      detach: (id) => calls.push(["detach", id]),
-      attach: (id) => calls.push(["attach", id]),
-      close: (id) => calls.push(["close", id]),
+      detach: (id: any) => calls.push(["detach", id]),
+      attach: (id: any) => calls.push(["attach", id]),
+      close: (id: any) => calls.push(["close", id]),
     },
   });
   panel.setSessions([
@@ -182,7 +183,7 @@ test("PtyMuxPanel binds #btn-pty-list/#btn-pty-new toolbar hooks", () => {
   const win = new Window();
   win.document.body.innerHTML = MOUNT_HTML;
   win.eval(source);
-  const calls = [];
+  const calls: any[] = [];
   new win.YoYoV4.PtyMuxPanel({
     doc: win.document,
     hooks: {
@@ -212,7 +213,7 @@ test("DisconnectBanner renders graded severity + zh copy for all 8 canonical cod
   const win = new Window();
   win.document.body.innerHTML = MOUNT_HTML;
   win.eval(source);
-  const counts = { info: 0, warn: 0, error: 0 };
+  const counts: Record<string, number> = { info: 0, warn: 0, error: 0 };
   const expected = [
     ["peer_disconnected", "info", "对方已断开连接"],
     ["kicked", "warn", "你已被移出会话"],
@@ -344,12 +345,12 @@ test("RecordControl toggles recording state with stats and active class", () => 
   const win = new Window();
   win.document.body.innerHTML = MOUNT_HTML;
   win.eval(source);
-  const calls = [];
+  const calls: any[] = [];
   const ctrl = new win.YoYoV4.RecordControl({
     doc: win.document,
     hooks: {
-      recordOn: (on) => calls.push(["on", on]),
-      recordOff: (on) => calls.push(["off", on]),
+      recordOn: (on: any) => calls.push(["on", on]),
+      recordOff: (on: any) => calls.push(["off", on]),
     },
   });
   const btn = win.document.getElementById("btn-record-toggle");

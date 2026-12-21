@@ -154,7 +154,7 @@ function isComprehensionRequired(attrType: number): boolean {
  * multiple of 4, or length inconsistent with the datagram size.
  */
 export function parseStunMessage(
-  buf: Buffer,
+  buf: Buffer | Uint8Array,
 ): StunParsedRequest | null {
   if (!Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) return null;
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
@@ -1120,7 +1120,7 @@ export class IceTopologyRouter {
     room.updatedAt = this.nowFn();
     if (room.state === "new") room.state = "gathering";
     this.callbacks.offer?.(msg);
-    return msg;
+    return msg as unknown as Record<string, unknown>;
   }
 
   relayAnswer(msg: unknown): Record<string, unknown> | null {
@@ -1129,14 +1129,14 @@ export class IceTopologyRouter {
     room.updatedAt = this.nowFn();
     if (room.state === "gathering") room.state = "checking";
     this.callbacks.answer?.(msg);
-    return msg;
+    return msg as unknown as Record<string, unknown>;
   }
 
   relayCandidate(msg: unknown): Record<string, unknown> | null {
     if (!isRtcCandidateMsg(msg)) return null;
     this.ensureRoom(msg.roomId).updatedAt = this.nowFn();
     this.callbacks.candidate?.(msg);
-    return msg;
+    return msg as unknown as Record<string, unknown>;
   }
 
   relayState(msg: unknown): Record<string, unknown> | null {
@@ -1147,7 +1147,7 @@ export class IceTopologyRouter {
     if (msg.selectedPair) room.selectedPair = { ...msg.selectedPair };
     room.updatedAt = this.nowFn();
     this.callbacks.state?.(msg);
-    return msg;
+    return msg as unknown as Record<string, unknown>;
   }
 
   relayFailover(msg: unknown): Record<string, unknown> | null {
@@ -1164,7 +1164,7 @@ export class IceTopologyRouter {
     }
     room.updatedAt = this.nowFn();
     this.callbacks.failover?.(msg);
-    return msg;
+    return msg as unknown as Record<string, unknown>;
   }
 
   relayStats(msg: unknown): Record<string, unknown> | null {
@@ -1175,7 +1175,7 @@ export class IceTopologyRouter {
     this.callbacks.stats?.(msg);
     // Feed the probe into the RelayPool so selection uses live data.
     this.recordProbe(msg.roomId, { rttMs: msg.rttMs, lossPct: msg.lossPct, nowMs: room.updatedAt });
-    return msg;
+    return msg as unknown as Record<string, unknown>;
   }
 
   /** Build a protocol-valid `rtc.state` message for a room (server-originated). */

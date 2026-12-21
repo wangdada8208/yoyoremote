@@ -105,9 +105,9 @@ describe("v7 100 concurrent sessions stress test", () => {
         { id: "ap-sg-1", region: "ap-sg", host: "10.0.3.1:8787", protocol: "wss", capacity: 60 },
       ],
     });
-    pool.recordProbe("cn-east-1", { ok: true, rttMs: 12 });
-    pool.recordProbe("cn-north-1", { ok: true, rttMs: 24 });
-    pool.recordProbe("ap-sg-1", { ok: true, rttMs: 38 });
+    pool.recordProbe("cn-east-1", 12, true);
+    pool.recordProbe("cn-north-1", 24, true);
+    pool.recordProbe("ap-sg-1", 38, true);
 
     const t0 = performance.now();
     const createdIds: string[] = [];

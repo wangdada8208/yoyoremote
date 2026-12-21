@@ -147,7 +147,7 @@ describe("local safeJoinPath jail oracle", () => {
           "ok.txt",
           "sub/dir/file.txt",
         ]);
-        const byProbe = new Map(results.map((r: { probe: string }) => [r.probe, r]));
+        const byProbe = new Map<string, any>(results.map((r: any) => [r.probe, r]));
         for (const bad of ["../../etc/passwd", "/etc/passwd", "link/escape.txt"]) {
           const r = byProbe.get(bad);
           assert.ok(r && (r.denied || !r.inside), `${bad} must be denied or outside`);
@@ -280,7 +280,7 @@ describe("live rat gauntlet smoke (14 matches)", () => {
         seedDir: replayDir,
         quiet: true,
       });
-      const byId = new Map(report.results.map((r: { matchId: number }) => [r.matchId, r]));
+      const byId = new Map<number, any>(report.results.map((r: any) => [r.matchId, r]));
       for (const [matchId, orig] of originals) {
         const replayed = byId.get(matchId);
         assert.ok(replayed, `match ${matchId} (${orig.strategy}) did not replay`);

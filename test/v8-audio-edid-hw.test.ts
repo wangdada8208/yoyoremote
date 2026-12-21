@@ -290,7 +290,7 @@ describe("BidirectionalAudioMixer — queues, jitter, loss", () => {
     assert.equal(stats.lastJitterMs, 10);
     assert.ok(Math.abs(stats.meanJitterMs - 6.8) < 1e-9, `mean=${stats.meanJitterMs}`);
     assert.equal(stats.lastSeq, 5);
-    assert.equal(mixer.getJitterStats("system").packetsReceived, 0);
+    assert.equal((mixer.getJitterStats("system") as { packetsReceived: number }).packetsReceived, 0);
     const both = mixer.getStats();
     assert.equal(both.mic.packetsReceived, 3);
     assert.equal(both.system.packetsReceived, 0);

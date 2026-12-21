@@ -128,6 +128,33 @@
 #define YOYO_WIN32_VERSION "12.0.0"
 #define CURTAIN_CLASSW L"YoYoRemotePrivacyCurtainV12"
 
+/* Explicit COM/DXGI/WASAPI GUIDs so MSVC C mode (/TC) links with zero
+ * unresolved external GUID symbols regardless of SDK header/uuid.lib layout. */
+static const GUID YOYO_IID_IDXGIDevice = {
+    0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}
+};
+static const GUID YOYO_IID_IDXGIOutput1 = {
+    0x00cddea8, 0x939b, 0x4b83, {0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc}
+};
+static const GUID YOYO_IID_ID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}
+};
+static const GUID YOYO_IID_IMMDeviceEnumerator = {
+    0xa95664d2, 0x9614, 0x4f35, {0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}
+};
+static const GUID YOYO_CLSID_MMDeviceEnumerator = {
+    0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}
+};
+static const GUID YOYO_IID_IAudioClient = {
+    0x1cb9ad4c, 0xdbfa, 0x4c32, {0xb1, 0x78, 0xc2, 0xf5, 0x68, 0xa7, 0x03, 0xb2}
+};
+static const GUID YOYO_IID_IAudioCaptureClient = {
+    0xc8adbd64, 0xe71e, 0x48a0, {0xa4, 0xde, 0x18, 0x5c, 0x39, 0x5c, 0xd3, 0x17}
+};
+static const GUID YOYO_IID_IAudioEndpointVolume = {
+    0x5cdf2c82, 0x841e, 0x4546, {0x97, 0x22, 0x0c, 0xf7, 0x40, 0x78, 0x22, 0x9a}
+};
+
 /* ------------------------------------------------------------------ */
 /* Capture context                                                     */
 /* ------------------------------------------------------------------ */
@@ -308,8 +335,8 @@ static int wasapi_endpoint_count(void) {
     bool we_init = SUCCEEDED(hr);
     int count = 0;
     IMMDeviceEnumerator *en = NULL;
-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                          &IID_IMMDeviceEnumerator, (void **)&en);
+    hr = CoCreateInstance(&YOYO_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                          &YOYO_IID_IMMDeviceEnumerator, (void **)&en);
     if (SUCCEEDED(hr) && en) {
         IMMDeviceCollection *coll = NULL;
         if (SUCCEEDED(en->lpVtbl->EnumAudioEndpoints(en, eRender, DEVICE_STATE_ACTIVE, &coll)) && coll) {
@@ -326,8 +353,8 @@ static int wasapi_endpoint_count(void) {
 /* Caller is responsible for COM initialization/uninitialization. */
 static IMMDevice *default_render_device(void) {
     IMMDeviceEnumerator *en = NULL;
-    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                                &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
+    if (FAILED(CoCreateInstance(&YOYO_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                &YOYO_IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
         return NULL;
     }
     IMMDevice *dev = NULL;
@@ -383,13 +410,13 @@ static napi_value fn_probe_capabilities(napi_env env, napi_callback_info info) {
                                        D3D11_SDK_VERSION, &dev, &fl, &dc);
         if (SUCCEEDED(hr) && dev) {
             IDXGIDevice *dx = NULL;
-            if (SUCCEEDED(dev->lpVtbl->QueryInterface(dev, &IID_IDXGIDevice, (void **)&dx)) && dx) {
+            if (SUCCEEDED(dev->lpVtbl->QueryInterface(dev, &YOYO_IID_IDXGIDevice, (void **)&dx)) && dx) {
                 IDXGIAdapter *ad = NULL;
                 if (SUCCEEDED(dx->lpVtbl->GetAdapter(dx, &ad)) && ad) {
                     IDXGIOutput *out = NULL;
                     if (SUCCEEDED(ad->lpVtbl->EnumOutputs(ad, 0, &out)) && out) {
                         IDXGIOutput1 *o1 = NULL;
-                        if (SUCCEEDED(out->lpVtbl->QueryInterface(out, &IID_IDXGIOutput1, (void **)&o1)) && o1) {
+                        if (SUCCEEDED(out->lpVtbl->QueryInterface(out, &YOYO_IID_IDXGIOutput1, (void **)&o1)) && o1) {
                             IDXGIOutputDuplication *dup = NULL;
                             DXGI_OUTPUT_DESC desc; memset(&desc, 0, sizeof(desc));
                             if (SUCCEEDED(out->lpVtbl->GetDesc(out, &desc)) && desc.AttachedToDesktop) {
@@ -532,7 +559,7 @@ static bool dxgi_prepare(CaptureCtx *ctx) {
         if (FAILED(hr)) return false;
     }
     IDXGIDevice *dx = NULL;
-    if (FAILED(ctx->d3d_device->lpVtbl->QueryInterface(ctx->d3d_device, &IID_IDXGIDevice, (void **)&dx))) return false;
+    if (FAILED(ctx->d3d_device->lpVtbl->QueryInterface(ctx->d3d_device, &YOYO_IID_IDXGIDevice, (void **)&dx))) return false;
     IDXGIAdapter1 *ad = NULL;
     if (FAILED(dx->lpVtbl->GetAdapter(dx, (IDXGIAdapter **)&ad))) { dx->lpVtbl->Release(dx); return false; }
     ctx->dxgi_adapter = ad;
@@ -554,7 +581,7 @@ static bool dxgi_prepare(CaptureCtx *ctx) {
     if (!found) return false;
     ctx->dxgi_output = found;
     IDXGIOutput1 *o1 = NULL;
-    if (FAILED(found->lpVtbl->QueryInterface(found, &IID_IDXGIOutput1, (void **)&o1))) return false;
+    if (FAILED(found->lpVtbl->QueryInterface(found, &YOYO_IID_IDXGIOutput1, (void **)&o1))) return false;
     HRESULT hr2 = o1->lpVtbl->DuplicateOutput(o1, (IUnknown *)ctx->d3d_device, &ctx->duplication);
     o1->lpVtbl->Release(o1);
     if (FAILED(hr2)) return false;
@@ -590,7 +617,7 @@ static DxgiGrabStatus dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out, size_t
         return DXGI_GRAB_FAILED;
     }
     ID3D11Texture2D *tex = NULL;
-    if (FAILED(res->lpVtbl->QueryInterface(res, &IID_ID3D11Texture2D, (void **)&tex))) {
+    if (FAILED(res->lpVtbl->QueryInterface(res, &YOYO_IID_ID3D11Texture2D, (void **)&tex))) {
         res->lpVtbl->Release(res);
         ctx->duplication->lpVtbl->ReleaseFrame(ctx->duplication);
         return DXGI_GRAB_FAILED;
@@ -1374,7 +1401,7 @@ static napi_value fn_set_host_mute(napi_env env, napi_callback_info info) {
     IMMDevice *dev = default_render_device();
     if (!dev) { if (we_init) CoUninitialize(); return js_bool(env, false); }
     IAudioEndpointVolume *vol = NULL;
-    HRESULT hr = dev->lpVtbl->Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&vol);
+    HRESULT hr = dev->lpVtbl->Activate(dev, &YOYO_IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&vol);
     dev->lpVtbl->Release(dev);
     if (FAILED(hr) || !vol) { if (we_init) CoUninitialize(); return js_bool(env, false); }
     hr = vol->lpVtbl->SetMute(vol, muted ? TRUE : FALSE, NULL);
@@ -1690,8 +1717,8 @@ static DWORD WINAPI wasapi_loopback_thread_proc(LPVOID param) {
     WAVEFORMATEX *mix_fmt = NULL;
     bool started = false;
 
-    HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                                  &IID_IMMDeviceEnumerator, (void **)&enumerator);
+    HRESULT hr = CoCreateInstance(&YOYO_CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &YOYO_IID_IMMDeviceEnumerator, (void **)&enumerator);
     if (FAILED(hr) || !enumerator) {
         snprintf(ctx->init_err, sizeof(ctx->init_err), "IMMDeviceEnumerator failed (0x%08lx)", (unsigned long)hr);
         goto fail_init;
@@ -1701,7 +1728,7 @@ static DWORD WINAPI wasapi_loopback_thread_proc(LPVOID param) {
         snprintf(ctx->init_err, sizeof(ctx->init_err), "GetDefaultAudioEndpoint(eRender) failed (0x%08lx)", (unsigned long)hr);
         goto fail_init;
     }
-    hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
+    hr = device->lpVtbl->Activate(device, &YOYO_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&client);
     if (FAILED(hr) || !client) {
         snprintf(ctx->init_err, sizeof(ctx->init_err), "IAudioClient Activate failed (0x%08lx)", (unsigned long)hr);
         goto fail_init;
@@ -1724,7 +1751,7 @@ static DWORD WINAPI wasapi_loopback_thread_proc(LPVOID param) {
         snprintf(ctx->init_err, sizeof(ctx->init_err), "IAudioClient::Initialize(LOOPBACK) failed (0x%08lx)", (unsigned long)hr);
         goto fail_init;
     }
-    hr = client->lpVtbl->GetService(client, &IID_IAudioCaptureClient, (void **)&capture);
+    hr = client->lpVtbl->GetService(client, &YOYO_IID_IAudioCaptureClient, (void **)&capture);
     if (FAILED(hr) || !capture) {
         snprintf(ctx->init_err, sizeof(ctx->init_err), "GetService(IAudioCaptureClient) failed (0x%08lx)", (unsigned long)hr);
         goto fail_init;

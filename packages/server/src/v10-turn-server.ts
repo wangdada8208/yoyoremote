@@ -788,7 +788,7 @@ export class EmbeddedTurnServer {
         }
       },
     };
-    let rxBuf = Buffer.alloc(0);
+    let rxBuf: Buffer = Buffer.alloc(0);
     sock.on("data", (chunk: Buffer) => {
       rxBuf = rxBuf.length === 0 ? Buffer.from(chunk) : Buffer.concat([rxBuf, chunk]);
       const { frames, remainder, malformed } = extractTurnStreamFrames(rxBuf, this.maxRequestBytes);

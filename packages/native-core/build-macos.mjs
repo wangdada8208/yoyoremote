@@ -19,8 +19,8 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { homedir } from "node:os";
 
 export const FRAMEWORKS = [
@@ -47,10 +47,18 @@ function warn(msg) {
   console.warn(`[@yoyoremote/native-core] ${msg}`);
 }
 
-export function findNodeIncludeDir() {
+/** Return true when strict CI mode is requested (--strict or CI=true/1). */
+export function isStrictMode(argv = process.argv, env = process.env) {
+  return argv.includes("--strict") || env.CI === "true" || env.CI === "1";
+}
+
+export function findNodeIncludeDir(env = process.env, execPath = process.execPath) {
+  const nodeVer = process.versions?.node ?? process.version.replace(/^v/, "");
   const candidates = [
-    process.env.NODE_INCLUDE_DIR ?? "",
-    join(dirname(dirname(process.execPath)), "include", "node"),
+    env.NODE_INCLUDE_DIR ?? "",
+    join(dirname(dirname(execPath)), "include", "node"),
+    join(homedir(), "Library", "Caches", "node-gyp", nodeVer, "include", "node"),
+    join(homedir(), ".cache", "node-gyp", nodeVer, "include", "node"),
     join(homedir(), ".cache", "node-gyp", process.version, "include", "node"),
     "/opt/homebrew/include/node",
     "/usr/local/include/node",
@@ -59,7 +67,7 @@ export function findNodeIncludeDir() {
   for (const dir of candidates) {
     if (existsSync(join(dir, "node_api.h"))) return dir;
   }
-  return candidates[1];
+  return candidates[1] ?? candidates[0] ?? "";
 }
 
 export function buildArgs(includeDir) {
@@ -79,38 +87,47 @@ export function buildArgs(includeDir) {
   ];
 }
 
-export function main() {
-  if (process.platform !== "darwin") {
+export function main({
+  strict = isStrictMode(),
+  platform,
+  env = process.env,
+  execPath = process.execPath,
+  spawn = spawnSync,
+  includeDir: includeDirOverride,
+  sourcePath = source,
+} = {}) {
+  const effectivePlatform = platform ?? process.platform;
+  if (platform !== undefined ? platform !== "darwin" : process.platform !== "darwin") {
     console.log(
-      `[@yoyoremote/native-core] yoyo_macos.node is macOS-only (platform=${process.platform}); skipping build.`,
+      `[@yoyoremote/native-core] yoyo_macos.node is macOS-only (platform=${effectivePlatform}); skipping build.`,
     );
     return 0;
   }
-  const includeDir = findNodeIncludeDir();
-  if (!existsSync(join(includeDir, "node_api.h"))) {
-    warn(`Node-API headers not found under ${includeDir}; skipping macOS build.`);
-    return 0;
+  const includeDir = includeDirOverride ?? findNodeIncludeDir(env, execPath);
+  if (!includeDir || !existsSync(join(includeDir, "node_api.h"))) {
+    warn(`Node-API headers not found under ${includeDir || "<none>"}; ${strict ? "failing (strict mode)" : "skipping macOS build"}.`);
+    return strict ? 1 : 0;
   }
-  if (!existsSync(source)) {
-    warn(`macOS source missing at ${source}; skipping macOS build.`);
-    return 0;
+  if (!existsSync(sourcePath)) {
+    warn(`macOS source missing at ${sourcePath}; ${strict ? "failing (strict mode)" : "skipping macOS build"}.`);
+    return strict ? 1 : 0;
   }
   mkdirSync(outDir, { recursive: true });
-  const clang = process.env.CC || "clang";
+  const clang = env.CC || "clang";
   const args = buildArgs(includeDir);
   console.log(`[@yoyoremote/native-core] ${clang} ${args.join(" ")}`);
-  const res = spawnSync(clang, args, { stdio: "inherit" });
+  const res = spawn(clang, args, { stdio: "inherit" });
   if (res.error) {
-    warn(`failed to spawn ${clang} (${res.error.message}); skipping macOS build.`);
-    return 0;
+    warn(`failed to spawn ${clang} (${res.error.message}); ${strict ? "failing (strict mode)" : "skipping macOS build"}.`);
+    return strict ? 1 : 0;
   }
   if (res.status !== 0) {
-    warn(`clang exited with status ${res.status}; skipping macOS build.`);
-    return 0;
+    warn(`clang exited with status ${res.status}; ${strict ? "failing (strict mode)" : "skipping macOS build"}.`);
+    return strict ? 1 : 0;
   }
   console.log(`[@yoyoremote/native-core] built ${outFile}`);
   return 0;
 }
 
-const isMain = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 if (isMain) process.exit(main());

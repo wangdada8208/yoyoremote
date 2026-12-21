@@ -35,7 +35,7 @@ const fileMgrSource = readFileSync(join(here, "..", "apps", "controller", "v8-fi
 const muxSource = readFileSync(join(here, "..", "apps", "controller", "v8-terminal-mux.js"), "utf8");
 
 /** Fresh happy-dom Window with both modules eval'd as classic scripts. */
-function createEnv() {
+function createEnv(): any {
   const win = new Window();
   win.eval(fileMgrSource);
   win.eval(muxSource);

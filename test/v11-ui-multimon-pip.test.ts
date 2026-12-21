@@ -421,7 +421,7 @@ describe("MultiMonitorPopoutManagerV11 popouts + BroadcastChannel", () => {
     // Native window close event from main process cleans up renderer popout state
     mgr.popoutMonitor("s1", { displayId: "1" });
     assert.ok(mgr.getPopout("s1"));
-    closedCb?.({ displayId: "1", screenId: "s1", roomId: "room-1" });
+    (closedCb as ((ev: AnyObj) => void) | null)?.({ displayId: "1", screenId: "s1", roomId: "room-1" });
     assert.equal(mgr.getPopout("s1"), null);
     assert.ok(events.some((e: AnyObj) => e.type === "popout.closed" && e.screenId === "s1" && e.native === true));
     mgr.teardown();

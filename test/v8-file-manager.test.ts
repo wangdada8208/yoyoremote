@@ -771,7 +771,7 @@ describe("Conflict Resolution Engine", () => {
       // decision is attached for clean caller handling
       try {
         engine.beginTransfer({ destPath: "keep.txt", size: 5 }, { conflictPolicy: "skip" });
-        assert.unreachable("skip must throw");
+        assert.fail("skip must throw");
       } catch (e) {
         assert.equal((e as FsError & { decision?: { action: string } }).decision?.action, "skip");
       }

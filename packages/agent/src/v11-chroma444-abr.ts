@@ -1465,7 +1465,7 @@ export const FACTORY_DEFAULT_BITRATES = { minBps: 300_000, startBps: 8_100_000, 
  * Byte-volume factor of a format vs 420/8 at equal fps.
  * 4:4:4 = 1.35x (task-parity scaling), 10-bit = 1.15x, combined multiplicative.
  */
-export function formatByteFactor(chromaSampling?: V11ChromaSampling | string, bitDepthMinus8?: V11BitDepthMinus8 | number): number {
+export function formatByteFactor(chromaSampling?: V11ChromaSampling | string | number, bitDepthMinus8?: V11BitDepthMinus8 | number): number {
   let f = 1;
   if (chromaSampling === "444" || chromaSampling === 444) f *= 1.35;
   if (bitDepthMinus8 === 2) f *= 1.15;

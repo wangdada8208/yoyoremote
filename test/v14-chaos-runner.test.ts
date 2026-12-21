@@ -53,7 +53,7 @@ const HARD_FAILURE_KINDS = new Set([
   "health-failed", "drain-failed", "local-parser-threw", "path-escape", "proto-pollution",
 ]);
 
-function sequence(seed, n) {
+function sequence(seed: number, n: number) {
   const rng = mulberry32(seed);
   return Array.from({ length: n }, () => rng());
 }
@@ -113,7 +113,7 @@ describe("planBot determinism", () => {
         ownRoomHash: 12345,
         nowMs: 1700000000000,
       };
-      const forged = planBot(7, CTX).actions.find((a) => a.kind === "binary" && a.variant === "forgedCanary");
+      const forged = planBot(7, CTX).actions.find((a: any) => a.kind === "binary" && a.variant === "forgedCanary");
       if (forged) {
         const buf = buildChaosFrame(forged, runtime);
         assert.deepEqual(buf, buildChaosFrame(forged, runtime));
@@ -124,7 +124,7 @@ describe("planBot determinism", () => {
         // Find any seed <= 200 with a forgedCanary action (deterministic search).
         let found = null;
         for (let s = 1; s <= 200 && !found; s++) {
-          found = planBot(s, CTX).actions.find((a) => a.kind === "binary" && a.variant === "forgedCanary") ?? null;
+          found = planBot(s, CTX).actions.find((a: any) => a.kind === "binary" && a.variant === "forgedCanary") ?? null;
           if (found) {
             const buf = buildChaosFrame(found, { ...runtime, marker: `V14CHAOS-${s}` });
             assert.equal(decodeHeader(buf)?.roomId, roomIdHash(CTX.canaryRoomId));
@@ -159,7 +159,7 @@ describe("planBot determinism", () => {
       }
     }
     assert.ok(sawProto && sawDeep, "expected proto + deepNest variants within seeds 1..200");
-    assert.equal({}.polluted, undefined, "client Object.prototype must stay clean");
+    assert.equal(({} as Record<string, unknown>).polluted, undefined, "client Object.prototype must stay clean");
   });
 });
 
@@ -249,11 +249,11 @@ describe("live chaos gauntlet smoke", () => {
       assert.equal(report.health.readyz, 200);
       assert.ok(report.durationMs < 60000, `50-seed smoke hung (${report.durationMs}ms)`);
 
-      const hard = report.failures.filter((f) => HARD_FAILURE_KINDS.has(f.kind));
+      const hard = report.failures.filter((f: any) => HARD_FAILURE_KINDS.has(f.kind));
       assert.deepEqual(hard, [], `hard invariant failures: ${JSON.stringify(hard.slice(0, 5))}`);
 
       // Every reported per-seed failure must have a repro file on disk.
-      const failedSeeds = [...new Set(report.failures.filter((f) => f.seed >= 1).map((f) => f.seed))];
+      const failedSeeds = [...new Set(report.failures.filter((f: any) => f.seed >= 1).map((f: any) => f.seed))];
       for (const seed of failedSeeds) {
         const file = join(seedDir, `seed-${seed}.json`);
         assert.ok(existsSync(file), `missing repro file for seed ${seed}`);

@@ -22,7 +22,7 @@ import {
   type V9PermissionStatus,
   type V9ServiceManager,
 } from "../../protocol/src/v9-types.ts";
-import { renderTrayHtml, formatAssistCode, type TraySessionView, type TrayStatusView } from "./tray-ui.ts";
+import { renderTrayHtml, formatAssistCode, type TrayPermissionView, type TraySessionView, type TrayStatusView } from "./tray-ui.ts";
 
 export const TRAY_TOKEN_HEADER = "x-yoyo-tray-token";
 export const LOOPBACK_HOST = "127.0.0.1";

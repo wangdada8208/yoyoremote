@@ -40,6 +40,11 @@ function log(msg) {
   console.log(`[@yoyoremote/native-core/win32] ${msg}`);
 }
 
+/** Return true when strict CI mode is requested (--strict or CI=true/1). */
+export function isStrictMode(argv = process.argv, env = process.env) {
+  return argv.includes("--strict") || env.CI === "true" || env.CI === "1";
+}
+
 /** Candidate directories that may contain `node_api.h`. */
 export function candidateIncludeDirs(env = process.env, execPath = process.execPath) {
   const dirs = [];
@@ -47,8 +52,12 @@ export function candidateIncludeDirs(env = process.env, execPath = process.execP
   dirs.push(join(dirname(dirname(execPath)), "include", "node"));
   const version = process.versions?.node;
   if (version) {
-    if (env.LOCALAPPDATA) dirs.push(join(env.LOCALAPPDATA, "node-gyp", version, "include", "node"));
+    if (env.LOCALAPPDATA) {
+      dirs.push(join(env.LOCALAPPDATA, "node-gyp", "Cache", version, "include", "node"));
+      dirs.push(join(env.LOCALAPPDATA, "node-gyp", version, "include", "node"));
+    }
     dirs.push(join(homedir(), ".cache", "node-gyp", version, "include", "node"));
+    dirs.push(join(homedir(), "AppData", "Local", "node-gyp", "Cache", version, "include", "node"));
     dirs.push(join(homedir(), "AppData", "Local", "node-gyp", version, "include", "node"));
   }
   return [...new Set(dirs)];
@@ -65,25 +74,30 @@ export function findNodeApiHeader(env = process.env, execPath = process.execPath
 /** Locate the MSVC import library for the Node-API symbols. */
 export function findNodeLib(env = process.env, execPath = process.execPath, includeDir = null) {
   const candidates = [];
+  const archDir = process.arch === "arm64" ? "arm64" : process.arch === "ia32" ? "x86" : "x64";
   if (env.NODE_LIB) candidates.push(env.NODE_LIB);
   const exeDir = dirname(execPath);
   candidates.push(join(exeDir, "node.lib"));
   candidates.push(join(exeDir, "lib", "node.lib"));
   if (includeDir) {
     candidates.push(join(dirname(dirname(includeDir)), "node.lib"));
+    candidates.push(join(includeDir, "..", "..", archDir, "node.lib"));
     candidates.push(join(includeDir, "..", "..", "x64", "node.lib"));
   }
   const version = process.versions?.node;
   if (version) {
     if (env.LOCALAPPDATA) {
+      candidates.push(join(env.LOCALAPPDATA, "node-gyp", "Cache", version, archDir, "node.lib"));
+      candidates.push(join(env.LOCALAPPDATA, "node-gyp", "Cache", version, "x64", "node.lib"));
+      candidates.push(join(env.LOCALAPPDATA, "node-gyp", version, archDir, "node.lib"));
       candidates.push(join(env.LOCALAPPDATA, "node-gyp", version, "x64", "node.lib"));
       candidates.push(join(env.LOCALAPPDATA, "node-gyp", version, "include", "node", "node.lib"));
     }
+    candidates.push(join(homedir(), "AppData", "Local", "node-gyp", "Cache", version, archDir, "node.lib"));
+    candidates.push(join(homedir(), ".cache", "node-gyp", version, archDir, "node.lib"));
     candidates.push(join(homedir(), ".cache", "node-gyp", version, "x64", "node.lib"));
   }
-  const archDir = process.arch === "arm64" ? "arm64" : process.arch === "ia32" ? "x86" : "x64";
   for (const c of candidates) if (existsSync(c)) return c;
-  void archDir;
   return null;
 }
 
@@ -188,17 +202,17 @@ export function compilerArgs(kind, { includeDir, nodeLib, source, outFile }) {
  *   nodeLib:string|null, compiler:{kind:string|null,path:string|null},
  *   source:string, outFile:string, args:string[], canBuild:boolean}}
  */
-export function planBuild(env = process.env) {
-  const isWindows = process.platform === "win32";
-  const includeDir = findNodeApiHeader(env);
+export function planBuild(env = process.env, platform = process.platform, execPath = process.execPath) {
+  const isWindows = platform === "win32";
+  const includeDir = findNodeApiHeader(env, execPath);
   const compiler = findCompiler(env);
-  const nodeLib = findNodeLib(env, process.execPath, includeDir);
+  const nodeLib = findNodeLib(env, execPath, includeDir);
   const canBuild = isWindows && Boolean(includeDir) && Boolean(compiler.kind) && existsSync(WIN32_SOURCE);
   const args = compiler.kind && includeDir
     ? compilerArgs(compiler.kind, { includeDir, nodeLib, source: WIN32_SOURCE, outFile: WIN32_OUT_FILE })
     : [];
   return {
-    platform: process.platform,
+    platform,
     isWindows,
     includeDir,
     nodeLib,
@@ -211,34 +225,43 @@ export function planBuild(env = process.env) {
 }
 
 /**
- * Build yoyo_win32.node. Returns a result object; never throws for the
- * expected "cannot build here" cases (non-Windows / no compiler / no
- * headers) so callers and CI stay clean.
+ * Build yoyo_win32.node. On non-Windows hosts this always skips gracefully
+ * (even in strict/CI mode). On Windows hosts, missing prerequisites or spawn
+ * errors skip in local mode and fail in strict mode (--strict or CI=true).
  * @returns {{status:"built"|"skipped"|"failed", reason?:string, plan:object}}
  */
-export function buildWin32Addon({ dryRun = false } = {}) {
-  const plan = planBuild();
+export function buildWin32Addon({
+  dryRun = false,
+  strict = isStrictMode(),
+  platform = process.platform,
+  env = process.env,
+  execPath = process.execPath,
+  spawn = spawnSync,
+  plan: planOverride,
+} = {}) {
+  const plan = planOverride ?? planBuild(env, platform, execPath);
   if (!plan.isWindows) {
-    return { status: "skipped", reason: `non-Windows host (${process.platform}); yoyo_win32.node builds on win32 only`, plan };
-  }
-  if (!existsSync(plan.source)) {
-    return { status: "skipped", reason: `C source missing at ${plan.source}`, plan };
-  }
-  if (!plan.includeDir) {
-    return { status: "skipped", reason: "node_api.h not found (set NODE_INCLUDE_DIR or install via node-gyp)", plan };
-  }
-  if (!plan.compiler.kind) {
-    return { status: "skipped", reason: "no MSVC cl.exe or MinGW gcc.exe found on PATH (set CC)", plan };
+    return { status: "skipped", reason: `non-Windows host (${plan.platform}); yoyo_win32.node builds on win32 only`, plan };
   }
   if (dryRun) return { status: "skipped", reason: "dry-run: compiler not invoked", plan };
+  const failOrSkip = strict ? "failed" : "skipped";
+  if (!existsSync(plan.source)) {
+    return { status: failOrSkip, reason: `C source missing at ${plan.source}`, plan };
+  }
+  if (!plan.includeDir) {
+    return { status: failOrSkip, reason: "node_api.h not found (set NODE_INCLUDE_DIR or install via node-gyp)", plan };
+  }
+  if (!plan.compiler.kind) {
+    return { status: failOrSkip, reason: "no MSVC cl.exe or MinGW gcc.exe found on PATH (set CC)", plan };
+  }
 
   mkdirSync(WIN32_OUT_DIR, { recursive: true });
   const cmd = plan.compiler.path;
   log(`${cmd} ${plan.args.join(" ")}`);
-  const res = spawnSync(cmd, plan.args, { stdio: "inherit", shell: false });
+  const res = spawn(cmd, plan.args, { stdio: "inherit", shell: false });
   if (res.error) {
-    warn(`failed to spawn ${cmd} (${res.error.message}); skipping (win32 capture will be unavailable).`);
-    return { status: "skipped", reason: `spawn failed: ${res.error.message}`, plan };
+    warn(`failed to spawn ${cmd} (${res.error.message}); ${strict ? "failing (strict mode)" : "skipping (win32 capture will be unavailable)"}.`);
+    return { status: failOrSkip, reason: `spawn failed: ${res.error.message}`, plan };
   }
   if (res.status !== 0) {
     warn(`compiler exited with status ${res.status}; yoyo_win32.node not built.`);
@@ -255,10 +278,15 @@ if (isMain) {
     console.log(JSON.stringify(planBuild(), null, 2));
     process.exit(0);
   }
-  const result = buildWin32Addon();
+  const strict = isStrictMode(process.argv, process.env);
+  const result = buildWin32Addon({ strict });
   if (result.status === "skipped") {
     log(`skipping native Win32 build: ${result.reason}`);
     process.exit(0);
   }
-  process.exit(result.status === "built" ? 0 : 1);
+  if (result.status === "failed") {
+    warn(`native Win32 build failed: ${result.reason}`);
+    process.exit(1);
+  }
+  process.exit(0);
 }

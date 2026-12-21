@@ -379,10 +379,10 @@ export function detectCapabilities(): HostCapabilities {
   const pactl = probe("pactl", ["--version"]);
 
   const platform =
-    process.platform === "linux" ? "linux" : process.platform === "darwin" ? "macos" : process.platform === "windows" ? "windows" : process.platform;
+    process.platform === "linux" ? "linux" : process.platform === "darwin" ? "macos" : process.platform === "win32" ? "windows" : process.platform;
   const cores = cpus().length || 1;
   const wayland = detectWayland();
-  const displayServer = process.platform === "linux" ? Boolean(process.env.DISPLAY || wayland) : process.platform !== "windows";
+  const displayServer = process.platform === "linux" ? Boolean(process.env.DISPLAY || wayland) : process.platform !== "win32";
 
   const h264 = enc.libx264 || hasHwH264Encoder(enc);
   const clipboard = wlCopy.available || xclip.available;

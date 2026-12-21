@@ -173,6 +173,7 @@ export class TunnelEngine {
       width: tunnelIdHash(session.tunnelId),
       height: 0,
       seq,
+      timestampMs: Date.now(),
     });
   }
 }

@@ -37,6 +37,12 @@ jobs:
       - name: Install npm dependencies
         run: npm ci --ignore-scripts
 
+      - name: Typecheck (TypeScript)
+        run: npm run typecheck
+
+      - name: Verify runtime bundle (esbuild, no Electron)
+        run: npm run bundle:runtime:check
+
       - name: Build native addons
         run: |
           npm run build:native
@@ -52,3 +58,47 @@ jobs:
 
       - name: Run test suite
         run: xvfb-run -a -n 199 node --test "test/**/*.test.ts"
+
+  native-compile:
+    name: Native Compile (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x64
+            os: windows-latest
+            platform: win32
+            build_script: build:native:win32
+            addon_path: packages/native-core/build/yoyo_win32.node
+          - label: macos-arm64
+            os: macos-15
+            platform: darwin
+            build_script: build:native:macos
+            addon_path: packages/native-core/build/yoyo_macos.node
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Set up MSVC developer environment (Windows)
+        if: matrix.platform == 'win32'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Node-API headers via node-gyp (Windows)
+        if: matrix.platform == 'win32'
+        shell: bash
+        run: npx --yes node-gyp@11 install
+
+      - name: Compile platform native addon (strict)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run ${{ matrix.build_script }} -- --strict
+          test -f "${{ matrix.addon_path }}"
+          ls -l "${{ matrix.addon_path }}"

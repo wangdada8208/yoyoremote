@@ -524,7 +524,7 @@ const SECOND_PEER_STATE = (() => {
   return { privateKey, spkiB64: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
 })();
 
-function peerSession(_roomId: string, agentPubB64: string, peerKey?: { privateKey: ReturnType<typeof generateKeyPairSync>["privateKey"] }): { unwrapPayload(payload: Uint8Array): Buffer | null } {
+function peerSession(_roomId: string, agentPubB64: string, peerKey?: ReturnType<typeof generateKeyPairSync>["privateKey"]): { unwrapPayload(payload: Uint8Array): Buffer | null } {
   const agentPub = createPublicKey({ key: Buffer.from(agentPubB64, "base64"), format: "der", type: "spki" });
   const priv = peerKey ?? PEER_STATE.privateKey;
   const shared = diffieHellman({ privateKey: priv, publicKey: agentPub });

@@ -158,7 +158,7 @@ test("V6_MESSAGE_TYPES contains the 17 UU-parity type literals, all unique", () 
     "host.unlock.ack",
     "power.cancel",
   ]);
-  for (const t of expected) assert.ok(V6_MESSAGE_TYPES.includes(t), `missing type ${t}`);
+  for (const t of expected) assert.ok((V6_MESSAGE_TYPES as readonly string[]).includes(t), `missing type ${t}`);
 });
 
 test("isV6Message accepts every declared type and rejects unknown/non-objects", () => {
@@ -464,7 +464,7 @@ test("isInputModeMsg accepts valid mode switches and rejects malformed ones", ()
 });
 
 test("isV6Message dispatches to per-type validators consistently", () => {
-  for (const type of Object.keys(V6_VALIDATORS)) {
+  for (const type of Object.keys(V6_VALIDATORS) as Array<keyof typeof V6_VALIDATORS>) {
     const payload = valid(type);
     assert.ok(V6_VALIDATORS[type](payload), `V6_VALIDATORS rejected valid ${type}`);
     const broken = { ...payload, v: 0 };

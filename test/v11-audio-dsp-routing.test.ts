@@ -122,7 +122,7 @@ describe("AudioDspPipeline HPF (80 Hz)", () => {
 
   it("removes a DC offset after settling", () => {
     const dsp = hpfOnly();
-    let last = new Float32Array(N);
+    let last: Float32Array = new Float32Array(N);
     for (let f = 0; f < 20; f++) last = dsp.processFrame(dcFrame(0.5));
     assert.ok(frameRms(last) < 0.005, `DC residual RMS ${frameRms(last)} should be < 0.005`);
     assert.ok(meanAbs(last) < 0.005, `DC residual mean ${meanAbs(last)} should be < 0.005`);
@@ -130,14 +130,14 @@ describe("AudioDspPipeline HPF (80 Hz)", () => {
 
   it("attenuates 20 Hz hum by >16 dB while passing a 1 kHz tone near-unity", () => {
     const hum = hpfOnly();
-    let humLast = new Float32Array(N);
+    let humLast: Float32Array = new Float32Array(N);
     for (let f = 0; f < 20; f++) humLast = hum.processFrame(tone(20, 0.5, f * N));
     const humInRms = 0.5 / Math.SQRT2;
     const humAttenDb = linearToDb(frameRms(humLast) / humInRms);
     assert.ok(humAttenDb < -16, `20 Hz attenuation ${humAttenDb.toFixed(1)} dB should be < -16 dB`);
 
     const pass = hpfOnly();
-    let passLast = new Float32Array(N);
+    let passLast: Float32Array = new Float32Array(N);
     for (let f = 0; f < 10; f++) passLast = pass.processFrame(tone(1000, 0.4, f * N));
     const ratio = frameRms(passLast) / (0.4 / Math.SQRT2);
     assert.ok(ratio > 0.9 && ratio < 1.1, `1 kHz pass ratio ${ratio.toFixed(3)} should be ~1`);
@@ -145,7 +145,7 @@ describe("AudioDspPipeline HPF (80 Hz)", () => {
 
   it("recovers the tone from DC + tone (rumble) input", () => {
     const dsp = hpfOnly();
-    let last = new Float32Array(N);
+    let last: Float32Array = new Float32Array(N);
     for (let f = 0; f < 15; f++) {
       const frame = tone(1000, 0.3, f * N);
       for (let i = 0; i < frame.length; i++) frame[i]! += 0.4; // +DC offset
@@ -225,7 +225,7 @@ describe("AudioDspPipeline AGC2 + limiter", () => {
   it("boosts quiet −45 dBFS speech toward −24 dBFS", () => {
     const dsp = agcOnly();
     const amp = dbToLinear(-45) * Math.SQRT2;
-    let last = new Float32Array(N);
+    let last: Float32Array = new Float32Array(N);
     for (let f = 0; f < 12; f++) last = dsp.processFrame(tone(440, amp, f * N));
     const outDb = linearToDb(frameRms(last));
     assert.ok(outDb > -29 && outDb < -19, `boosted level ${outDb.toFixed(1)} dBFS should approach −24`);
@@ -235,7 +235,7 @@ describe("AudioDspPipeline AGC2 + limiter", () => {
   it("AGC target is configurable (−18 dBFS)", () => {
     const dsp = agcOnly({ agcTargetLevelDbfs: -18, agcMaxGainDb: 30 });
     const amp = dbToLinear(-45) * Math.SQRT2;
-    let last = new Float32Array(N);
+    let last: Float32Array = new Float32Array(N);
     for (let f = 0; f < 12; f++) last = dsp.processFrame(tone(440, amp, f * N));
     const outDb = linearToDb(frameRms(last));
     assert.ok(outDb > -21 && outDb < -15, `level ${outDb.toFixed(1)} dBFS should approach −18`);
@@ -245,7 +245,7 @@ describe("AudioDspPipeline AGC2 + limiter", () => {
 
   it("limits loud +0 dBFS tones to the −1 dBFS ceiling", () => {
     const dsp = agcOnly();
-    let last = new Float32Array(N);
+    let last: Float32Array = new Float32Array(N);
     for (let f = 0; f < 8; f++) last = dsp.processFrame(tone(440, 1.0, f * N));
     const ceiling = dbToLinear(-1);
     assert.ok(framePeak(last) <= ceiling + 1e-6, `peak ${framePeak(last)} should be ≤ ${ceiling}`);
@@ -370,8 +370,8 @@ describe("AudioDspPipeline AEC (NLMS)", () => {
 
   it("attenuates correlated far-end echo (ERLE > 10 dB after convergence)", () => {
     const dsp = aecOnly(true);
-    let lastOut = new Float32Array(N);
-    let lastMic = new Float32Array(N);
+    let lastOut: Float32Array = new Float32Array(N);
+    let lastMic: Float32Array = new Float32Array(N);
     for (let f = 0; f < 40; f++) {
       lastMic = echoFrame(f * N);
       lastOut = dsp.processFrame(lastMic, farFrame(f * N));
@@ -384,8 +384,8 @@ describe("AudioDspPipeline AEC (NLMS)", () => {
 
   it("control: with AEC off the same echo passes through untouched", () => {
     const dsp = aecOnly(false);
-    let lastOut = new Float32Array(N);
-    let lastMic = new Float32Array(N);
+    let lastOut: Float32Array = new Float32Array(N);
+    let lastMic: Float32Array = new Float32Array(N);
     for (let f = 0; f < 5; f++) {
       lastMic = echoFrame(f * N);
       lastOut = dsp.processFrame(lastMic, farFrame(f * N));
@@ -1008,7 +1008,7 @@ describe("AudioRoutingManager Opus profiles & signalling", () => {
     assert.equal(msg.t, "stats");
     if (msg.t === "stats") {
       assert.equal(msg.jitter.targetDelayMs, 40);
-      assert.equal(msg.apm.framesProcessed, 1);
+      assert.equal((msg.apm as unknown as { framesProcessed: number }).framesProcessed, 1);
     }
   });
 });

@@ -1595,7 +1595,7 @@ async function cmdUpdateVerify(ctx: CmdCtx): Promise<CmdResult> {
     });
   let artifactsVerified = false;
   try {
-    updater.verifyPackage({ manifest: manifest as UpdateManifest, signatureBase64, files });
+    updater.verifyPackage({ manifest: manifest as unknown as UpdateManifest, signatureBase64, files });
     artifactsVerified = true;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -1609,7 +1609,7 @@ async function cmdUpdateVerify(ctx: CmdCtx): Promise<CmdResult> {
     try {
       signatureValid = cryptoVerify(
         null,
-        mod.canonicalManifestBytes(manifest as UpdateManifest),
+        mod.canonicalManifestBytes(manifest as unknown as UpdateManifest),
         publicKey,
         Buffer.from(signatureBase64, "base64"),
       );

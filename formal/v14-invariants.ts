@@ -1014,7 +1014,9 @@ function crossAntiStuck(ctx: CrossCtx): void {
   crossCheck(ctx, "I3", model, "press after disconnect refused (no stuck revival)", guard.press("E") === false && guard.size === 0, "sealed guard accepted a press");
 
   guard.reset(t);
-  crossCheck(ctx, "I3", model, "reset(reconnect) reopens the guard (bounded recovery)", guard.press("F") && guard.size === 1 && guard.releaseAll("manual").length === 1 && guard.size === 0, "guard did not recover after reset");
+  const pressedF = guard.press("F") && guard.size === 1;
+  const releasedF = guard.releaseAll("manual").length === 1 && guard.size === 0;
+  crossCheck(ctx, "I3", model, "reset(reconnect) reopens the guard (bounded recovery)", pressedF && releasedF, "guard did not recover after reset");
 }
 
 function patternedBytes(n: number, seed = 0x1234abcd): Buffer {

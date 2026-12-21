@@ -173,7 +173,7 @@ function makeFrame(fill: number): Uint8Array {
 // 1. libsvtav1 bitrate control flags in buildLiveFfmpegArgs()
 // ---------------------------------------------------------------------------
 describe("1. buildLiveFfmpegArgs() libsvtav1 bitrate flags", () => {
-  it("passes explicit -b:v and -bufsize for libsvtav1 instead of hardcoding -crf 40", () => {
+  it("passes explicit rc=2 CBR, -b:v, and -bufsize for libsvtav1 instead of hardcoding -crf 40", () => {
     const args = buildLiveFfmpegArgs({
       codec: "av1",
       vendor: "software",
@@ -185,7 +185,12 @@ describe("1. buildLiveFfmpegArgs() libsvtav1 bitrate flags", () => {
     });
     assert.ok(args.includes("libsvtav1"));
     assert.equal(args.includes("-crf"), false, "libsvtav1 must not hardcode -crf 40");
-    assert.equal(args.includes("-maxrate"), false, "libsvtav1 rejects -maxrate in RA mode");
+    assert.equal(args.includes("-maxrate"), false, "libsvtav1 1.7 rejects -maxrate == -b:v");
+    const paramsIdx = args.indexOf("-svtav1-params");
+    assert.ok(
+      paramsIdx >= 0 && args[paramsIdx + 1] === "rc=2:intra-period=30:hierarchical-levels=0:lookahead=0:pred-struct=1",
+      `expected -svtav1-params with rc=2, got ${args.join(" ")}`,
+    );
     const bvIdx = args.indexOf("-b:v");
     assert.ok(bvIdx >= 0 && args[bvIdx + 1] === "3200k", `expected -b:v 3200k, got ${args.join(" ")}`);
     const bufIdx = args.indexOf("-bufsize");

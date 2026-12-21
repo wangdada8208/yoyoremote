@@ -267,12 +267,13 @@ export function buildLiveFfmpegArgs(opts: {
       "-f", "hevc", "pipe:1",
     );
   } else if (enc === "libsvtav1") {
-    // SVT-AV1 rejects CBR/-maxrate in random-access mode: use target bitrate
-    // (`-b:v`) + VBV `-bufsize` so AV1 honors GCC bitrate decisions.
+    // Low-delay streaming (`pred-struct=1`, `lookahead=0`) with `-b:v` + VBV
+    // `-bufsize` requires explicit CBR (`rc=2`) in SVT-AV1 2.3+ / FFmpeg 8+.
+    // Omit `-maxrate` because SVT-AV1 1.7 rejects `max_bit_rate == target_bit_rate`.
     args.push(
       "-preset", "12",
       "-g", String(gop),
-      "-svtav1-params", `intra-period=${gop}:hierarchical-levels=0:lookahead=0:pred-struct=1`,
+      "-svtav1-params", `rc=2:intra-period=${gop}:hierarchical-levels=0:lookahead=0:pred-struct=1`,
       "-b:v", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
       "-pix_fmt", is10 ? "yuv420p10le" : "yuv420p",
       ...hdrTags,

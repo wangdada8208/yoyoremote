@@ -5327,7 +5327,7 @@ function handleMessage(msg: Record<string, unknown>) {
       ws?.close();
       break;
     case "room.request":
-      startSession(String(msg.roomId), (msg.quality as Quality) ?? "hd");
+      startSession(String(msg.roomId), (msg.quality as Quality) ?? "hd", Boolean(msg.viewOnly));
       break;
     case "room.cancel":
       stopSession(String(msg.reason ?? "cancelled"));
@@ -6469,7 +6469,7 @@ function effectivePreset(quality: Quality): { fps: number; scale: number; keyfra
   return { fps: Math.max(1, preset.fps), scale: preset.scale || 1, keyframeEvery: 60, compress: true };
 }
 
-function startSession(roomId: string, quality: Quality) {
+function startSession(roomId: string, quality: Quality, viewOnly = false) {
   stopSession("replaced");
   abr.reset();
   abrV2.reset();
@@ -6491,13 +6491,14 @@ function startSession(roomId: string, quality: Quality) {
       platform: hostCapabilities.platform,
     }),
   );
+  const initialViewOnly = Boolean(viewOnly);
   session = {
     id: roomId,
     quality,
     timer: null,
     seq: 0,
     framesSent: 0,
-    viewOnly: false,
+    viewOnly: initialViewOnly,
     privacyScreen: false,
     startedAt: Date.now(),
     codec: CODEC,
@@ -6506,6 +6507,7 @@ function startSession(roomId: string, quality: Quality) {
     customScale: null,
     audioEnabled: false,
   };
+  input.setViewOnly?.(initialViewOnly);
   healthTelemetry?.setRoomId(roomId);
   healthTelemetry?.recordHeartbeat();
   void healthdClient.persistAndReport(buildHealthdReportPayload("lifecycle", { roomId }));

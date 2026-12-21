@@ -127,6 +127,26 @@ describe("v12 native macOS ObjC source structure", () => {
     assert.match(src, /fn_inject_key/);
   });
 
+  it("tracks pressed mouse button bitmask and emits dragged CGEvents during drags", () => {
+    const moveFn = src.slice(
+      src.indexOf("fn_inject_mouse_move("),
+      src.indexOf("fn_inject_mouse_button("),
+    );
+    const btnFn = src.slice(
+      src.indexOf("fn_inject_mouse_button("),
+      src.indexOf("fn_inject_mouse_wheel("),
+    );
+    assert.match(src, /g_mac_pressed_buttons/);
+    assert.match(btnFn, /g_mac_pressed_buttons\s*\|=/);
+    assert.match(btnFn, /g_mac_pressed_buttons\s*&=\s*~/);
+    assert.match(moveFn, /kCGEventLeftMouseDragged/);
+    assert.match(moveFn, /kCGEventRightMouseDragged/);
+    assert.match(moveFn, /kCGEventOtherMouseDragged/);
+    assert.match(moveFn, /kCGMouseButtonLeft/);
+    assert.match(moveFn, /kCGMouseButtonRight/);
+    assert.match(moveFn, /kCGMouseButtonCenter/);
+  });
+
   it("privacy curtain is a capture-excluded NSWindow on the main thread", () => {
     for (const sym of [
       "NSWindow",

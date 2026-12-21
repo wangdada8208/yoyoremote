@@ -45,9 +45,10 @@ typedef void *yoyo_lib_handle_t;
 #define OPUS_APPLICATION_RESTRICTED_LOWDELAY 2051
 
 #define OPUS_SET_BITRATE_REQUEST 4002
-#define OPUS_SET_INBAND_FEC_REQUEST 4012
-#define OPUS_SET_DTX_REQUEST 4016
 #define OPUS_SET_COMPLEXITY_REQUEST 4010
+#define OPUS_SET_INBAND_FEC_REQUEST 4012
+#define OPUS_SET_PACKET_LOSS_PERC_REQUEST 4014
+#define OPUS_SET_DTX_REQUEST 4016
 
 #define OPUS_OK 0
 #define OPUS_BAD_ARG -1
@@ -390,10 +391,13 @@ static napi_value fn_create_encoder(napi_env env, napi_callback_info info) {
     return NULL;
   }
 
-  if (p_opus_encoder_ctl != NULL && bitrate_kbps > 0) {
-    p_opus_encoder_ctl(st, OPUS_SET_BITRATE_REQUEST, (int32_t)(bitrate_kbps * 1000));
+  if (p_opus_encoder_ctl != NULL) {
+    if (bitrate_kbps > 0) {
+      p_opus_encoder_ctl(st, OPUS_SET_BITRATE_REQUEST, (int32_t)(bitrate_kbps * 1000));
+    }
     p_opus_encoder_ctl(st, OPUS_SET_COMPLEXITY_REQUEST, 5);
-    p_opus_encoder_ctl(st, OPUS_SET_INBAND_FEC_REQUEST, 0);
+    p_opus_encoder_ctl(st, OPUS_SET_INBAND_FEC_REQUEST, 1);
+    p_opus_encoder_ctl(st, OPUS_SET_PACKET_LOSS_PERC_REQUEST, 5);
     p_opus_encoder_ctl(st, OPUS_SET_DTX_REQUEST, 0);
   }
 
@@ -444,21 +448,44 @@ static napi_value fn_encode_frame(napi_env env, napi_callback_info info) {
     return NULL;
   }
 
-  int frame_size;
+  int frame_size = 0;
+  size_t bytes_per_sample = (size_t)wrap->channels * sizeof(int16_t);
   if (argc >= 3 && argv[2] != NULL) {
     napi_valuetype type;
     if (napi_typeof(env, argv[2], &type) == napi_ok && type == napi_number) {
-      int32_t fs = 0;
-      get_int32_arg(env, argv[2], &fs);
-      frame_size = (int)fs;
+      double fs_d = 0.0;
+      if (!get_number(env, argv[2], &fs_d) || !(fs_d > 0.0) || fs_d > (double)INT32_MAX ||
+          fs_d != (double)(int32_t)fs_d) {
+        throw_error(env, "encodeFrame: frameSamples must be a positive 32-bit integer");
+        return NULL;
+      }
+      frame_size = (int)(int32_t)fs_d;
+    } else if (type != napi_undefined && type != napi_null) {
+      throw_error(env, "encodeFrame: frameSamples must be a number");
+      return NULL;
     } else {
-      frame_size = (int)(pcm_bytes / 2 / (size_t)wrap->channels);
+      size_t derived = pcm_bytes / bytes_per_sample;
+      if (derived == 0 || derived > (size_t)INT32_MAX) {
+        throw_error(env, "encodeFrame: frameSamples must be > 0");
+        return NULL;
+      }
+      frame_size = (int)derived;
     }
   } else {
-    frame_size = (int)(pcm_bytes / 2 / (size_t)wrap->channels);
+    size_t derived = pcm_bytes / bytes_per_sample;
+    if (derived == 0 || derived > (size_t)INT32_MAX) {
+      throw_error(env, "encodeFrame: frameSamples must be > 0");
+      return NULL;
+    }
+    frame_size = (int)derived;
   }
   if (frame_size <= 0) {
     throw_error(env, "encodeFrame: frameSamples must be > 0");
+    return NULL;
+  }
+  if ((size_t)frame_size > SIZE_MAX / bytes_per_sample ||
+      (size_t)frame_size * bytes_per_sample > pcm_bytes) {
+    throw_error(env, "encodeFrame: pcmBuffer too small for frameSamples");
     return NULL;
   }
 

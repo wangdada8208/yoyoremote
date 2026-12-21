@@ -267,10 +267,13 @@ export function buildLiveFfmpegArgs(opts: {
       "-f", "hevc", "pipe:1",
     );
   } else if (enc === "libsvtav1") {
+    // SVT-AV1 rejects CBR/-maxrate in random-access mode: use target bitrate
+    // (`-b:v`) + VBV `-bufsize` so AV1 honors GCC bitrate decisions.
     args.push(
-      "-preset", "12", "-crf", "40",
+      "-preset", "12",
       "-g", String(gop),
       "-svtav1-params", `intra-period=${gop}:hierarchical-levels=0:lookahead=0:pred-struct=1`,
+      "-b:v", `${bitrateKbps}k`, "-bufsize", `${bitrateKbps}k`,
       "-pix_fmt", is10 ? "yuv420p10le" : "yuv420p",
       ...hdrTags,
       "-f", "ivf", "pipe:1",
@@ -440,6 +443,12 @@ export class LiveVideoStreamEncoder {
 
   private proc: ChildProcess | null = null;
   private splitter: AnnexBFrameSplitter | HevcAnnexBFrameSplitter | IvfAv1FrameSplitter | null = null;
+  /** Monotonic generation id; fences off stdout from superseded overlapping children. */
+  private generation = 0;
+  /** Most recent RGBA frame buffered while a cutover/switch is in progress. */
+  private bufferedFrame: Buffer | null = null;
+  /** Old ffmpeg children retiring asynchronously after fast overlapping cutovers. */
+  private retiringProcs = new Set<{ proc: ChildProcess; done: Promise<void>; forceKill: () => void }>();
   /**
    * Access-unit listeners. Additive (v13): the primary frame callback and
    * the HW-fallback watchdog both observe every AU — registering the
@@ -450,6 +459,8 @@ export class LiveVideoStreamEncoder {
   private framesPushed = 0;
   private framesEmitted = 0;
   private keyframesEmitted = 0;
+  private keyframeRequests = 0;
+  private lastKeyframeReason: string | null = null;
   private stopped = false;
   private switching = false;
   private pendingSwitches = 0;
@@ -492,6 +503,8 @@ export class LiveVideoStreamEncoder {
       framesPushed: this.framesPushed,
       framesEmitted: this.framesEmitted,
       keyframesEmitted: this.keyframesEmitted,
+      keyframeRequests: this.keyframeRequests,
+      lastKeyframeReason: this.lastKeyframeReason,
       pid: this.pid,
       running: this.running,
       lastError: this.lastError,
@@ -527,13 +540,17 @@ export class LiveVideoStreamEncoder {
   private ensureProc(): boolean {
     if (this.proc && !this.stopped) return true;
     this.stopped = false;
-    this.splitter = this.codec === "h264"
+    this.stopPromise = null;
+    const gen = ++this.generation;
+    const codec = this.codec;
+    const splitter = codec === "h264"
       ? new AnnexBFrameSplitter("h264")
-      : this.codec === "h265"
+      : codec === "h265"
         ? new HevcAnnexBFrameSplitter()
         : new IvfAv1FrameSplitter();
+    this.splitter = splitter;
     const args = buildLiveFfmpegArgs({
-      codec: this.codec, vendor: this.vendor, encoder: this.encoderOverride,
+      codec, vendor: this.vendor, encoder: this.encoderOverride,
       width: this.width, height: this.height, fps: this.fps,
       bitrateKbps: this.bitrateKbps, gop: this.gop,
       chromaSampling: this.chromaSampling,
@@ -554,22 +571,29 @@ export class LiveVideoStreamEncoder {
       const s = d.toString().trim();
       if (s) this.lastError = s.slice(-500);
     });
-    proc.stdout?.on("data", (d: Buffer) => this.onStdout(d));
+    proc.stdout?.on("data", (d: Buffer) => {
+      // Ignore late stdout from superseded generations during overlapping cutover.
+      if (gen !== this.generation || this.proc !== proc) return;
+      this.onStdoutFor(splitter, codec, d);
+    });
     proc.on("error", (e: Error) => { this.lastError = e.message; if (this.proc === proc) this.proc = null; });
     proc.on("exit", () => { if (this.proc === proc) this.proc = null; });
     return true;
   }
 
-  private onStdout(chunk: Buffer): void {
-    if (!this.splitter) return;
-    const ready = this.splitter.push(chunk);
-    for (const unit of ready) this.emit(unit.data, unit.keyframe);
+  private onStdoutFor(
+    splitter: AnnexBFrameSplitter | HevcAnnexBFrameSplitter | IvfAv1FrameSplitter,
+    codec: LiveCodec,
+    chunk: Buffer,
+  ): void {
+    const ready = splitter.push(chunk);
+    for (const unit of ready) this.emitFor(codec, unit.data, unit.keyframe);
   }
 
-  private emit(data: Buffer, keyframe: boolean): void {
+  private emitFor(codec: LiveCodec, data: Buffer, keyframe: boolean): void {
     if (data.length === 0) return;
-    const type = this.codec === "h264" ? FrameType.VIDEO_H264
-      : this.codec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
+    const type = codec === "h264" ? FrameType.VIDEO_H264
+      : codec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
     const frame = encodeMediaFrame({
       type, payload: data,
       seq: this.seq, timestampMs: Math.round((this.seq * 1000) / this.fps),
@@ -577,7 +601,7 @@ export class LiveVideoStreamEncoder {
       keyframe, lowLatency: true,
     });
     const out: LiveEncodedFrame = {
-      codec: this.codec, data, frame, keyframe,
+      codec, data, frame, keyframe,
       seq: this.seq, payloadBytes: data.length,
     };
     this.seq++;
@@ -586,9 +610,32 @@ export class LiveVideoStreamEncoder {
     this.emitFrame(out);
   }
 
+  /** Write a single already-validated RGBA buffer directly to the active child stdin. */
+  private writeFrameToProc(frameBuf: Buffer): boolean {
+    if (!this.proc?.stdin) return false;
+    this.framesPushed++;
+    try {
+      this.proc.stdin.write(frameBuf);
+      return true;
+    } catch (e) {
+      this.lastError = e instanceof Error ? e.message : String(e);
+      return false;
+    }
+  }
+
+  /** Flush the latest buffered RGBA frame (if any) into the newly spawned child. */
+  private flushBufferedFrame(): void {
+    if (!this.bufferedFrame || this.stopped || !this.proc?.stdin) return;
+    const frameBuf = this.bufferedFrame;
+    this.bufferedFrame = null;
+    this.writeFrameToProc(frameBuf);
+  }
+
   /**
    * Push one raw RGBA8888 frame (width*height*4 bytes). Spawns ffmpeg on
    * first use. Encoded access units arrive asynchronously via onFrame().
+   * While a cutover/switch is in progress, the most recent RGBA frame is
+   * buffered and immediately delivered to the replacement child once spawned.
    */
   pushRgbaFrame(rgba: Uint8Array): boolean {
     if (rgba.length !== this.width * this.height * 4) {
@@ -596,19 +643,123 @@ export class LiveVideoStreamEncoder {
         `pushRgbaFrame: expected ${this.width * this.height * 4} bytes ` +
         `(${this.width}x${this.height} RGBA), got ${rgba.length}`);
     }
-    // Hold incoming frames while switchCodec is queued or draining the previous
-    // child so pushRgbaFrame can never spawn a child with stale codec/vendor.
-    if (this.switching || this.pendingSwitches > 0) return false;
-    if (this.stopped) this.stopped = false;
-    if (!this.ensureProc() || !this.proc?.stdin) return false;
-    this.framesPushed++;
-    try {
-      this.proc.stdin.write(Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength));
-      return true;
-    } catch (e) {
-      this.lastError = e instanceof Error ? e.message : String(e);
+    // Buffer the most recent RGBA frame while a switch/cutover is queued or
+    // running so active scenes are not dropped and stale children are never
+    // respawned during a drain.
+    if (this.switching || this.pendingSwitches > 0) {
+      this.bufferedFrame = Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength);
       return false;
     }
+    if (this.stopped) {
+      this.stopped = false;
+      this.stopPromise = null;
+    }
+    if (!this.ensureProc() || !this.proc?.stdin) return false;
+    return this.writeFrameToProc(Buffer.from(rgba.buffer, rgba.byteOffset, rgba.byteLength));
+  }
+
+  /**
+   * Force an immediate keyframe-first generation cutover (PLI, FIR, GCC
+   * keyframeDue, E2EE hello/rekey) without waiting for a 1500 ms drain
+   * timeout. Spawns the replacement ffmpeg child before retiring the old
+   * child asynchronously so output continuity is preserved.
+   */
+  forceKeyframe(reason = "pli"): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    this.keyframeRequests++;
+    this.lastKeyframeReason = reason;
+    this.pendingSwitches++;
+    const run = this.switchChain
+      .then(() => this.performFastCutover())
+      .finally(() => {
+        this.pendingSwitches = Math.max(0, this.pendingSwitches - 1);
+      });
+    this.switchChain = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Fast overlapping cutover: spawns the replacement ffmpeg child BEFORE
+   * draining/terminating the previous child, feeds any buffered RGBA frame
+   * immediately, and retires the old child asynchronously without blocking
+   * the event loop or waiting 1500 ms.
+   */
+  private performFastCutover(updates?: {
+    bitrateKbps?: number;
+    chromaSampling?: LiveChromaSampling;
+    bitDepthMinus8?: LiveBitDepthMinus8;
+    hdr?: boolean;
+  }): void {
+    if (this.stopped) return;
+    this.switching = true;
+    const oldProc = this.proc;
+    try {
+      if (updates) {
+        if (updates.bitrateKbps !== undefined) this.bitrateKbps = updates.bitrateKbps;
+        if (updates.chromaSampling !== undefined) this.chromaSampling = updates.chromaSampling;
+        if (updates.bitDepthMinus8 !== undefined) this.bitDepthMinus8 = updates.bitDepthMinus8;
+        if (updates.hdr !== undefined) this.hdr = updates.hdr;
+      }
+      // Fence off oldProc stdout and detach it before spawning replacement.
+      this.generation++;
+      this.proc = null;
+      this.splitter = null;
+      this.stopped = false;
+      this.stopPromise = null;
+      // Spawn replacement child FIRST so continuity is preserved.
+      this.ensureProc();
+      // Immediately feed the most recent buffered frame (if any) to the new child.
+      this.flushBufferedFrame();
+    } finally {
+      this.switching = false;
+      // Retire old child asynchronously in the background (never leaks or blocks).
+      if (oldProc) {
+        this.retireChildInBackground(oldProc, 250);
+      }
+    }
+  }
+
+  /**
+   * Retire a superseded ffmpeg child asynchronously: close stdin, wait up to
+   * `timeoutMs` for graceful exit, then SIGKILL. Tracked in `retiringProcs`
+   * so `stop()` never leaves orphaned processes.
+   */
+  private retireChildInBackground(proc: ChildProcess, timeoutMs = 250): void {
+    let doneFlag = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => { resolveDone = resolve; });
+
+    const entry = {
+      proc,
+      done,
+      forceKill: () => {
+        if (doneFlag) return;
+        try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+        finish();
+      },
+    };
+
+    const finish = () => {
+      if (doneFlag) return;
+      doneFlag = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      this.retiringProcs.delete(entry);
+      resolveDone();
+    };
+
+    this.retiringProcs.add(entry);
+    proc.once("exit", finish);
+    proc.once("error", finish);
+    try { proc.stdin?.end(); } catch { /* ignore */ }
+    timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* ignore */ }
+      finish();
+    }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
   }
 
   /**
@@ -651,9 +802,10 @@ export class LiveVideoStreamEncoder {
       bitrateKbps?: number;
     },
   ): Promise<void> {
+    if (this.stopped) return;
     const next = normCodec(codec);
     const nextVendor = opts.vendor ? normVendor(String(opts.vendor)) : this.vendor;
-    const nextEncoder = opts.encoder;
+    const nextEncoder = opts.encoder !== undefined ? opts.encoder : this.encoderOverride;
     const nextChroma = opts.chromaSampling ?? this.chromaSampling;
     const nextDepth = opts.bitDepthMinus8 ?? this.bitDepthMinus8;
     const nextHdr = opts.hdr ?? this.hdr;
@@ -663,6 +815,18 @@ export class LiveVideoStreamEncoder {
         nextHdr === this.hdr && nextBitrate === this.bitrateKbps && this.proc) {
       return;
     }
+    // Same codec/vendor/encoder (e.g. GCC bitrate or colour reconfigure): use
+    // fast overlapping cutover so the replacement child spawns before the old
+    // child drains/terminates, avoiding a 1500 ms stall.
+    if (next === this.codec && nextVendor === this.vendor && nextEncoder === this.encoderOverride) {
+      this.performFastCutover({
+        bitrateKbps: nextBitrate,
+        chromaSampling: nextChroma,
+        bitDepthMinus8: nextDepth,
+        hdr: nextHdr,
+      });
+      return;
+    }
     this.switching = true;
     try {
       // Capture the old generation's splitter so its tail AU still emits
@@ -670,25 +834,12 @@ export class LiveVideoStreamEncoder {
       const oldCodec = this.codec;
       const oldSplitter = this.splitter;
       await this.drainAndStopChild();
+      if (this.stopped) return;
       // Flush old tail under oldCodec before committing the new generation.
       {
         const tail = oldSplitter?.flush();
         if (tail) {
-          const type = oldCodec === "h264" ? FrameType.VIDEO_H264
-            : oldCodec === "h265" ? FrameType.VIDEO_H265 : FrameType.VIDEO_AV1;
-          const frame = encodeMediaFrame({
-            type, payload: tail.data,
-            seq: this.seq, timestampMs: Math.round((this.seq * 1000) / this.fps),
-            roomId: this.roomId, width: this.width, height: this.height,
-            keyframe: tail.keyframe, lowLatency: true,
-          });
-          const out: LiveEncodedFrame = {
-            codec: oldCodec, data: tail.data, frame, keyframe: tail.keyframe,
-            seq: this.seq, payloadBytes: tail.data.length,
-          };
-          this.seq++; this.framesEmitted++;
-          if (tail.keyframe) this.keyframesEmitted++;
-          this.emitFrame(out);
+          this.emitFor(oldCodec, tail.data, tail.keyframe);
         }
       }
       // Commit the full next tuple BEFORE ensureProc() runs.
@@ -700,7 +851,9 @@ export class LiveVideoStreamEncoder {
       this.hdr = nextHdr;
       this.bitrateKbps = nextBitrate;
       this.stopped = false;
+      this.stopPromise = null;
       this.ensureProc();
+      this.flushBufferedFrame();
     } finally {
       this.switching = false;
     }
@@ -736,7 +889,7 @@ export class LiveVideoStreamEncoder {
   flush(): void {
     if (!this.splitter) return;
     const rest = this.splitter.flush();
-    if (rest) this.emit(rest.data, rest.keyframe);
+    if (rest) this.emitFor(this.codec, rest.data, rest.keyframe);
   }
 
   private drainAndStopChild(): Promise<void> {
@@ -762,22 +915,34 @@ export class LiveVideoStreamEncoder {
     });
   }
 
-  /** Clean stop: end stdin, flush final AUs, SIGKILL after timeout. Idempotent. */
+  /** Clean stop: end stdin, flush final AUs, terminate active & retiring children. Idempotent. */
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
     this.stopped = true;
+    this.bufferedFrame = null;
+    this.generation++;
     const proc = this.proc;
     this.proc = null;
+
+    // Terminate any background-retiring children so zero processes leak.
+    const retiring = [...this.retiringProcs];
+    for (const r of retiring) r.forceKill();
+    const waitRetiring = retiring.length > 0
+      ? Promise.allSettled(retiring.map((r) => r.done)).then(() => {})
+      : Promise.resolve();
+
     if (!proc) {
       this.flush();
-      this.stopPromise = Promise.resolve();
+      this.stopPromise = waitRetiring;
       return this.stopPromise;
     }
-    this.stopPromise = new Promise<void>((resolve) => {
+    const stopActive = new Promise<void>((resolve) => {
       let done = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const finish = () => {
         if (done) return;
         done = true;
+        if (timer) clearTimeout(timer);
         // stdout 'end'/'close' may lag 'exit'; flush synchronously here so
         // the tail AU (held back waiting for the next AU boundary) emits.
         this.flush();
@@ -786,10 +951,160 @@ export class LiveVideoStreamEncoder {
       proc.once("exit", finish);
       proc.once("error", finish);
       try { proc.stdin?.end(); } catch { /* ignore */ }
-      setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* ignore */ } finish(); }, 1500);
+      timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* ignore */ } finish(); }, 1500);
     });
+    this.stopPromise = Promise.all([stopActive, waitRetiring]).then(() => {});
     return this.stopPromise;
   }
+}
+
+// ---------------------------------------------------------------------------
+// GCC ABR Hysteresis & Cooldown Gate + Shared Keyframe Dispatcher
+// ---------------------------------------------------------------------------
+
+export interface GccAbrHysteresisOptions {
+  /** Minimum relative bitrate change (fraction, e.g. 0.20 = 20%) to reconfigure. */
+  deadbandRatio?: number;
+  /** Minimum cooldown window (ms) between non-severe reconfigurations. */
+  cooldownMs?: number;
+  /** Downward drop ratio (fraction, e.g. 0.30 = >30% cut) that bypasses cooldown. */
+  severeCutRatio?: number;
+  /** Consecutive ticks required above +deadband before ramping up. */
+  rampUpTicks?: number;
+}
+
+export interface GccAbrGateDecision {
+  reconfigure: boolean;
+  reason: "seed" | "deadband" | "hysteresis" | "cooldown" | "severe_cut" | "threshold";
+  prevBitrateKbps: number;
+  targetBitrateKbps: number;
+  relativeChange: number;
+}
+
+/**
+ * Rate-limits GCC bitrate reconfigurations for LiveVideoStreamEncoder using:
+ *   - >=20% relative deadband (absorbs small fluctuations),
+ *   - upward hysteresis (requires 2 consecutive ticks above +20% before ramping),
+ *   - >=4000 ms minimum cooldown window between non-severe reconfigurations,
+ *   - immediate bypass for severe congestion cuts exceeding 30%.
+ */
+export class GccAbrHysteresisGate {
+  readonly deadbandRatio: number;
+  readonly cooldownMs: number;
+  readonly severeCutRatio: number;
+  readonly rampUpTicks: number;
+
+  private lastAppliedKbps: number | null = null;
+  private lastReconfigureAtMs = Number.NEGATIVE_INFINITY;
+  private pendingDir: -1 | 0 | 1 = 0;
+  private pendingStreak = 0;
+
+  constructor(opts: GccAbrHysteresisOptions = {}) {
+    this.deadbandRatio = Math.max(0.20, opts.deadbandRatio ?? 0.20);
+    this.cooldownMs = Math.max(4000, opts.cooldownMs ?? 4000);
+    this.severeCutRatio = opts.severeCutRatio ?? 0.30;
+    this.rampUpTicks = Math.max(1, opts.rampUpTicks ?? 2);
+  }
+
+  get appliedBitrateKbps(): number | null { return this.lastAppliedKbps; }
+  get lastReconfigureMs(): number { return this.lastReconfigureAtMs; }
+
+  /** Seed or sync the current encoder bitrate (e.g. on initial start or manual preset). */
+  syncBitrate(bitrateKbps: number, atMs?: number): void {
+    this.lastAppliedKbps = Math.max(200, Math.round(bitrateKbps));
+    if (atMs !== undefined) this.lastReconfigureAtMs = atMs;
+    this.pendingDir = 0;
+    this.pendingStreak = 0;
+  }
+
+  reset(): void {
+    this.lastAppliedKbps = null;
+    this.lastReconfigureAtMs = Number.NEGATIVE_INFINITY;
+    this.pendingDir = 0;
+    this.pendingStreak = 0;
+  }
+
+  evaluate(targetBitrateKbps: number, nowMs: number, fallbackBaselineKbps?: number): GccAbrGateDecision {
+    const target = Math.max(200, Math.round(targetBitrateKbps));
+    if (this.lastAppliedKbps === null) {
+      const base = Math.max(200, Math.round(fallbackBaselineKbps ?? target));
+      this.lastAppliedKbps = base;
+      const rel = base > 0 ? (target - base) / base : 0;
+      if (Math.abs(rel) < this.deadbandRatio) {
+        return { reconfigure: false, reason: "seed", prevBitrateKbps: base, targetBitrateKbps: target, relativeChange: rel };
+      }
+      // Initial target already diverges significantly from baseline; evaluate normally.
+    }
+
+    const prev = this.lastAppliedKbps;
+    const rel = prev > 0 ? (target - prev) / prev : 0;
+    const absRel = Math.abs(rel);
+
+    // Severe congestion cut (>30% downward drop) bypasses cooldown and hysteresis.
+    if (rel < -this.severeCutRatio) {
+      this.lastAppliedKbps = target;
+      this.lastReconfigureAtMs = nowMs;
+      this.pendingDir = 0;
+      this.pendingStreak = 0;
+      return { reconfigure: true, reason: "severe_cut", prevBitrateKbps: prev, targetBitrateKbps: target, relativeChange: rel };
+    }
+
+    // Deadband: absorb changes smaller than deadbandRatio (default 20%).
+    if (absRel < this.deadbandRatio) {
+      this.pendingDir = 0;
+      this.pendingStreak = 0;
+      return { reconfigure: false, reason: "deadband", prevBitrateKbps: prev, targetBitrateKbps: target, relativeChange: rel };
+    }
+
+    // Hysteresis: track consecutive direction ticks above deadband.
+    const dir: -1 | 1 = rel > 0 ? 1 : -1;
+    if (this.pendingDir === dir) {
+      this.pendingStreak++;
+    } else {
+      this.pendingDir = dir;
+      this.pendingStreak = 1;
+    }
+
+    const requiredTicks = dir > 0 ? this.rampUpTicks : 1;
+    if (this.pendingStreak < requiredTicks) {
+      return { reconfigure: false, reason: "hysteresis", prevBitrateKbps: prev, targetBitrateKbps: target, relativeChange: rel };
+    }
+
+    // Cooldown window (default >=4000 ms) for non-severe transitions.
+    if (nowMs - this.lastReconfigureAtMs < this.cooldownMs) {
+      return { reconfigure: false, reason: "cooldown", prevBitrateKbps: prev, targetBitrateKbps: target, relativeChange: rel };
+    }
+
+    this.lastAppliedKbps = target;
+    this.lastReconfigureAtMs = nowMs;
+    this.pendingDir = 0;
+    this.pendingStreak = 0;
+    return { reconfigure: true, reason: "threshold", prevBitrateKbps: prev, targetBitrateKbps: target, relativeChange: rel };
+  }
+}
+
+export interface ActiveEncoderKeyframeTarget {
+  liveEncoder: Pick<LiveVideoStreamEncoder, "forceKeyframe"> | null;
+  tileEncoder: { forceKeyframe(): void };
+}
+
+/**
+ * Shared keyframe dispatcher: routes PLI, FIR, GCC keyframeDue, e2ee.rekey,
+ * and e2ee.hello to `liveEncoder.forceKeyframe(reason)` when live encoding is
+ * active, or `tileEncoder.forceKeyframe()` when tile encoding is active.
+ */
+export function dispatchActiveEncoderKeyframe(
+  target: ActiveEncoderKeyframeTarget,
+  reason: string,
+): "live" | "tile" {
+  if (target.liveEncoder) {
+    void target.liveEncoder.forceKeyframe(reason).catch(() => {
+      /* keyframe cutover is best-effort */
+    });
+    return "live";
+  }
+  target.tileEncoder.forceKeyframe();
+  return "tile";
 }
 
 // ---------------------------------------------------------------------------

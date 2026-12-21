@@ -275,6 +275,8 @@ import { InterleavedFecCodec } from "./v9-weaknet-harness.ts";
 // ---------------------------------------------------------------------------
 import {
   LiveVideoStreamEncoder,
+  GccAbrHysteresisGate,
+  dispatchActiveEncoderKeyframe,
   ffmpegEncoderForLive,
   type LiveCodec,
   type LiveEncodedFrame,
@@ -1377,6 +1379,8 @@ interface V11SessionEngines {
   lastGccDecision: GccDecision | null;
   /** Last GCC target bitrate (kbps) applied to live encoder. */
   lastAppliedBitrateKbps: number | null;
+  /** Hysteresis + deadband + cooldown gate for GCC bitrate reconfigurations. */
+  abrGate: GccAbrHysteresisGate;
   /** Last GCC target FPS applied to capture timer. */
   lastAppliedFps: number | null;
 }
@@ -1537,6 +1541,7 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       lastQosAtMs: 0,
       lastGccDecision: null,
       lastAppliedBitrateKbps: null,
+      abrGate: new GccAbrHysteresisGate(),
       lastAppliedFps: null,
     };
     // Seed the rich clipboard from the legacy system clipboard so a
@@ -1600,24 +1605,32 @@ function v11SendQuirksReport(eng: V11SessionEngines): void {
   }
 }
 
+/**
+ * Shared keyframe trigger helper: routes PLI, FIR, GCC keyframeDue,
+ * e2ee.rekey, and e2ee.hello to `v10LiveEncoder.forceKeyframe(reason)` when
+ * live encoding is active, or `encoder.forceKeyframe()` for tile encoding.
+ */
+function requestActiveEncoderKeyframe(reason: string): "live" | "tile" {
+  return dispatchActiveEncoderKeyframe(
+    { liveEncoder: v10LiveEncoder, tileEncoder: encoder },
+    reason,
+  );
+}
+
 /** Apply a GccDecision to the live encoder, capture timer, and keyframe state. */
 function v11ApplyGccDecision(eng: V11SessionEngines, decision: GccDecision): void {
   if (!session || session.id !== eng.roomId) return;
   const targetBitrateKbps = Math.max(200, Math.round(decision.targetBps / 1000));
-  const prevBitrateKbps = eng.lastAppliedBitrateKbps ?? session.customBitrateKbps ?? Math.max(200, Math.round(eng.gcc.getBitRate().start_bps / 1000));
-  const bitrateDelta = Math.abs(targetBitrateKbps - prevBitrateKbps);
-  if (eng.lastAppliedBitrateKbps === null || bitrateDelta >= Math.max(50, Math.round(prevBitrateKbps * 0.05))) {
-    eng.lastAppliedBitrateKbps = targetBitrateKbps;
-    session.customBitrateKbps = targetBitrateKbps;
+  const baselineBitrateKbps =
+    eng.lastAppliedBitrateKbps ??
+    v10LiveEncoder?.bitrateKbps ??
+    session.customBitrateKbps ??
+    Math.max(200, Math.round(eng.gcc.getBitRate().start_bps / 1000));
+  const gate = eng.abrGate.evaluate(targetBitrateKbps, decision.atMs, baselineBitrateKbps);
+  if (gate.reconfigure) {
+    eng.lastAppliedBitrateKbps = gate.targetBitrateKbps;
+    session.customBitrateKbps = gate.targetBitrateKbps;
     if (v10LiveEncoder) {
-      // Keep v10LiveEncoderKey aligned so captureAndSend does not respawn twice.
-      if (v10LiveEncoderKey) {
-        const parts = v10LiveEncoderKey.split("|");
-        if (parts.length >= 4) {
-          parts[3] = String(targetBitrateKbps);
-          v10LiveEncoderKey = parts.join("|");
-        }
-      }
       void v10LiveEncoder
         .reconfigure({
           ...(eng.negotiated
@@ -1627,12 +1640,14 @@ function v11ApplyGccDecision(eng: V11SessionEngines, decision: GccDecision): voi
                 hdr: eng.negotiated.hdr,
               }
             : {}),
-          bitrateKbps: targetBitrateKbps,
+          bitrateKbps: gate.targetBitrateKbps,
         })
         .catch(() => {
           /* encoder reconfigure is best-effort; capture loop rebuilds anyway */
         });
     }
+  } else if (eng.lastAppliedBitrateKbps === null) {
+    eng.lastAppliedBitrateKbps = gate.prevBitrateKbps;
   }
 
   const targetFps = Math.max(5, Math.min(144, Math.round(decision.targetFps)));
@@ -1645,7 +1660,7 @@ function v11ApplyGccDecision(eng: V11SessionEngines, decision: GccDecision): voi
   }
 
   if (decision.keyframeDue) {
-    encoder.forceKeyframe();
+    requestActiveEncoderKeyframe("gcc");
     try {
       rtxRing.noteKeyframeSent();
     } catch {
@@ -4389,7 +4404,7 @@ function handleV8Pli(msg: MediaPliMsg): void {
     }
     const decision = rtxRing.requestKeyframe("pli");
     if (!decision.send) return; // throttled — loss bursts must not flood IDRs
-    encoder.forceKeyframe();
+    requestActiveEncoderKeyframe("pli");
     try {
       rtxRing.noteKeyframeSent();
     } catch {
@@ -4734,8 +4749,7 @@ function handleV8E2eeRekey(msg: E2eeRekeyMsg): void {
       message: `hkdf-sha256 epoch ${room.rekeyEpoch} ack tag ${confirmTagHex}`,
     };
     send(ack);
-    encoder.forceKeyframe();
-    if (v10LiveEncoder) void v10StopLiveEncoder();
+    requestActiveEncoderKeyframe("e2ee.rekey");
   } catch (err) {
     const ack: E2eeRekeyAckMsg = { v: 1, type: "e2ee.rekey.ack", roomId, epoch, ok: false, message: err instanceof Error ? err.message : String(err) };
     send(ack);
@@ -4751,13 +4765,26 @@ function handleV8MediaFeedbackFrame(frame: ReturnType<typeof decodeMediaFrame>):
   } else if (decoded.kind === MediaFeedbackKind.PLI) {
     handleV8Pli({ v: 1, type: "media.pli", roomId: session.id, seq: frame.seq });
   } else if (decoded.kind === MediaFeedbackKind.FIR) {
-    // FIR is the stronger RFC 5104 signal: throttle at the FIR interval and
-    // force an IDR on the tile path; on the H.264 path the next frame is a
-    // keyframe by construction of H264Encoder's keyframe cadence + restart.
+    // FIR is the stronger RFC 5104 signal: respect GCC's 600 ms floor and
+    // RtxPacketRing's FIR throttle, then force an immediate IDR on the active
+    // live or tile encoder.
     try {
+      const now = Date.now();
+      if (v11 && v11.roomId === session.id) {
+        const gccAllowed = v11.gcc.requestKeyframe(now, "fir");
+        if (!gccAllowed) return;
+      }
       const decision = rtxRing.requestKeyframe("fir");
       if (decision.send) {
-        encoder.forceKeyframe();
+        requestActiveEncoderKeyframe("fir");
+        try {
+          rtxRing.noteKeyframeSent();
+        } catch {
+          /* throttle bookkeeping only */
+        }
+        if (v11 && v11.roomId === session.id) {
+          v11.gcc.onFrameSent(now, true);
+        }
         restartCaptureTimer();
       }
     } catch {
@@ -5687,9 +5714,8 @@ function handleMessage(msg: Record<string, unknown>) {
         e2ee = E2eeSession.fromHello(session.id, sessionId, pubKey);
         v8RoomState(session.id).rekeyEpoch = 0;
         const sas = e2ee.computeSasFingerprint();
-        encoder.forceKeyframe();
         send({ v: PROTOCOL_VERSION, type: "e2ee.ack", roomId: session.id, pubKey: e2ee.publicKeyBase64, sessionId });
-        if (v10LiveEncoder) void v10StopLiveEncoder();
+        requestActiveEncoderKeyframe("e2ee.hello");
         console.log(`[agent] E2EE active for room ${session.id.slice(0, 8)} (SAS ${sas.code} / ${sas.hex})`);
       } catch (err) {
         console.error("[agent] e2ee.hello failed:", err);
@@ -5791,6 +5817,15 @@ function handleMessage(msg: Record<string, unknown>) {
         session.codec = codec as ActiveSession["codec"];
         session.customFps = fps;
         session.customBitrateKbps = bitrate;
+        if (bitrate != null) {
+          if (v11 && v11.roomId === roomId) {
+            v11.lastAppliedBitrateKbps = bitrate;
+            v11.abrGate.syncBitrate(bitrate, Date.now());
+          }
+          if (v10LiveEncoder && v10LiveCodecOf(codec) === v10LiveEncoder.currentCodec) {
+            void v10LiveEncoder.reconfigure({ bitrateKbps: bitrate }).catch(() => {});
+          }
+        }
         encoder.forceKeyframe();
         restartCaptureTimer();
         const liveSel = v10LiveCodecOf(codec);
@@ -6128,6 +6163,15 @@ function handleMessage(msg: Record<string, unknown>) {
       session.customFps = fps;
       session.customBitrateKbps = bitrateKbps;
       session.customScale = scale;
+      if (bitrateKbps != null) {
+        if (v11 && v11.roomId === session.id) {
+          v11.lastAppliedBitrateKbps = bitrateKbps;
+          v11.abrGate.syncBitrate(bitrateKbps, Date.now());
+        }
+        if (v10LiveEncoder) {
+          void v10LiveEncoder.reconfigure({ bitrateKbps }).catch(() => {});
+        }
+      }
       if (tier === "auto") {
         session.quality = "auto";
         abr.reset();
@@ -6863,7 +6907,10 @@ function captureAndSend() {
       const effectiveBitrateKbps =
         session.customBitrateKbps ??
         (v11?.lastGccDecision ? Math.max(200, Math.round(v11.lastGccDecision.targetBps / 1000)) : 2500);
-      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}|${effectiveBitrateKbps}${colorKey}|${hwSel?.candidate.ffmpegEncoder ?? ""}`;
+      // Decouple v10LiveEncoderKey from transient bitrate changes handled in
+      // place by v10LiveEncoder.reconfigure(), so captureAndSend never
+      // destroys and recreates LiveVideoStreamEncoder redundantly.
+      const key = `${session.id}|${liveCodec}|${w}x${h}@${fps}${colorKey}|${hwSel?.candidate.ffmpegEncoder ?? ""}`;
       if (!v10LiveEncoder || v10LiveEncoderKey !== key) {
         void v10StopLiveEncoder();
         const enc = new LiveVideoStreamEncoder({

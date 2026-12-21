@@ -22,10 +22,12 @@
     "dist:mac": "electron-builder --config electron-builder.yml --publish never --mac --arm64 --x64",
     "dist:linux": "electron-builder --config electron-builder.yml --publish never --linux --x64"
   },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
   "devDependencies": {
     "electron": "36.9.5",
     "electron-builder": "^26.0.12",
-    "electron-updater": "^6.3.9",
     "esbuild": "^0.25.0"
   }
 }

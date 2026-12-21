@@ -32,6 +32,9 @@ const IPC_CHANNELS = Object.freeze({
   GET_QUICK_ASSIST_CODE: 'yoyo:get-quick-assist-code',
   SET_FULLSCREEN_LOCK: 'yoyo:set-fullscreen-lock',
   CHECK_FOR_UPDATES: 'yoyo:check-for-updates',
+  DOWNLOAD_UPDATE: 'yoyo:download-update',
+  QUIT_AND_INSTALL: 'yoyo:quit-and-install',
+  GET_UPDATE_STATUS: 'yoyo:get-update-status',
   SHOW_MAIN_WINDOW: 'yoyo:show-main-window',
   GET_AUTOSTART: 'yoyo:get-autostart',
   SET_AUTOSTART: 'yoyo:set-autostart',
@@ -42,6 +45,7 @@ const IPC_CHANNELS = Object.freeze({
   PRIVACY_CURTAIN: 'yoyo:privacy-curtain',
   DISPLAYS_CHANGED: 'yoyo:displays-changed',
   POPOUT_CLOSED: 'yoyo:monitor-popout-closed',
+  UPDATE_STATUS: 'yoyo:update-status',
 });
 
 /** Must mirror `DEFAULT_ALLOWLISTED_EXTERNAL_HOSTS` in main.cjs. */
@@ -165,6 +169,42 @@ function sanitizePopoutClosedEvent(payload) {
   });
 }
 
+const UPDATE_STATUS_STATES = Object.freeze([
+  'idle',
+  'checking',
+  'available',
+  'not-available',
+  'downloading',
+  'downloaded',
+  'error',
+]);
+
+function sanitizeUpdateStatus(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  const rawStatus = typeof payload.status === 'string' ? payload.status : '';
+  if (!UPDATE_STATUS_STATES.includes(rawStatus)) return null;
+  const toOptString = (v) => (typeof v === 'string' && v.length > 0 ? v.slice(0, 512) : null);
+  const toOptNumber = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const rawPercent = toOptNumber(payload.percent);
+  const percent = rawPercent !== null ? Math.max(0, Math.min(100, rawPercent)) : null;
+  return Object.freeze({
+    status: rawStatus,
+    currentVersion: toOptString(payload.currentVersion),
+    latestVersion: toOptString(payload.latestVersion),
+    releaseName: toOptString(payload.releaseName),
+    releaseDate: toOptString(payload.releaseDate),
+    percent,
+    bytesPerSecond: toOptNumber(payload.bytesPerSecond),
+    transferred: toOptNumber(payload.transferred),
+    total: toOptNumber(payload.total),
+    feedUrl: toOptString(payload.feedUrl),
+    channel: toOptString(payload.channel),
+    checkedAt: toOptString(payload.checkedAt),
+    error: toOptString(payload.error),
+    reason: toOptString(payload.reason),
+  });
+}
+
 /**
  * Build the frozen `window.yoyoDesktopShell` bridge around an `ipcRenderer`-shaped
  * object (`invoke`/`on`/`removeListener`). Exported for tests; in real Electron the
@@ -237,6 +277,9 @@ function createDesktopShellBridge(ipcRendererImpl, opts = {}) {
       });
     },
     checkForUpdates: () => ipc.invoke(IPC_CHANNELS.CHECK_FOR_UPDATES),
+    downloadUpdate: () => ipc.invoke(IPC_CHANNELS.DOWNLOAD_UPDATE),
+    quitAndInstall: () => ipc.invoke(IPC_CHANNELS.QUIT_AND_INSTALL),
+    getUpdateStatus: () => ipc.invoke(IPC_CHANNELS.GET_UPDATE_STATUS),
     showMainWindow: () => ipc.invoke(IPC_CHANNELS.SHOW_MAIN_WINDOW),
     /** Query OS launch-at-login autostart state. */
     getAutostart: () => ipc.invoke(IPC_CHANNELS.GET_AUTOSTART),
@@ -259,6 +302,8 @@ function createDesktopShellBridge(ipcRendererImpl, opts = {}) {
     onMonitorPopout: subscribe(IPC_CHANNELS.POPOUT_MONITOR, sanitizePopoutEvent),
     /** Subscribe to native popout window close notifications for renderer state cleanup. */
     onMonitorPopoutClosed: subscribe(IPC_CHANNELS.POPOUT_CLOSED, sanitizePopoutClosedEvent),
+    /** Subscribe to sanitized auto-updater lifecycle status updates. */
+    onUpdateStatus: subscribe(IPC_CHANNELS.UPDATE_STATUS, sanitizeUpdateStatus),
     /** Frozen channel map (diagnostics/tests; not an IPC escape hatch). */
     channels: IPC_CHANNELS,
   };
@@ -292,6 +337,7 @@ module.exports = {
   sanitizeDeepLink,
   sanitizePopoutEvent,
   sanitizePopoutClosedEvent,
+  sanitizeUpdateStatus,
   createDesktopShellBridge,
   exposeDesktopShellBridge,
   // Convenience alias matching the window global name.

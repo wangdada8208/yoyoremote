@@ -6144,6 +6144,8 @@ function ensureDesktopShellState() {
       autostart: null,
       permissions: null,
       hostdStatus: null,
+      updateStatus: null,
+      _lastRuntimeDegraded: false,
       privacyCurtain: false,
       fullscreenLock: false,
       lastDeepLink: null,
@@ -6161,6 +6163,9 @@ function exposeDesktopShellState() {
       window.__yoyoDesktopShellActions = {
         refreshDesktopShellDiagnostics,
         toggleDesktopShellAutostart,
+        checkDesktopShellUpdates,
+        downloadDesktopShellUpdate,
+        installDesktopShellUpdate,
       };
     }
   } catch {}
@@ -6275,6 +6280,68 @@ function renderDesktopShellStatusPanel() {
     }
     if (detailEl) {
       detailEl.textContent = formatHostdDetail(ds.hostdStatus);
+    }
+
+    // 2b. Application update banner & Check / Download / Restart to Install controls
+    const updateBannerEl = document.getElementById("desktop-update-banner");
+    const updateStatusEl = document.getElementById("desktop-update-status");
+    const checkBtn = document.getElementById("btn-desktop-update-check");
+    const downloadBtn = document.getElementById("btn-desktop-update-download");
+    const installBtn = document.getElementById("btn-desktop-update-install");
+    const upd = ds.updateStatus && typeof ds.updateStatus === "object" ? ds.updateStatus : null;
+    const updState = upd && typeof upd.status === "string" ? upd.status : "idle";
+    if (updateBannerEl) {
+      updateBannerEl.dataset.status = updState;
+    }
+    if (updateStatusEl) {
+      const ver = upd && upd.latestVersion ? `v${upd.latestVersion}` : "";
+      if (updState === "checking") {
+        updateStatusEl.textContent = "正在检查更新…";
+      } else if (updState === "available") {
+        updateStatusEl.textContent = ver ? `发现新版本 ${ver}，可下载更新` : "发现新版本，可下载更新";
+      } else if (updState === "downloading") {
+        const pct = typeof upd.percent === "number" && Number.isFinite(upd.percent)
+          ? `${Math.round(Math.max(0, Math.min(100, upd.percent)))}%`
+          : "…";
+        updateStatusEl.textContent = `正在下载更新 (${pct})`;
+      } else if (updState === "downloaded") {
+        updateStatusEl.textContent = ver ? `更新 ${ver} 已下载完成，重启即可安装` : "更新已下载完成，重启即可安装";
+      } else if (updState === "not-available") {
+        updateStatusEl.textContent = "当前已是最新版本";
+      } else if (updState === "error") {
+        updateStatusEl.textContent = `更新失败: ${upd.error || upd.reason || "未知错误"}`;
+      } else if (upd && upd.reason === "no-update-feed-configured") {
+        updateStatusEl.textContent = "未配置更新源 (YOYO_UPDATE_URL)";
+      } else {
+        updateStatusEl.textContent = "点击检查更新";
+      }
+    }
+    if (checkBtn) {
+      checkBtn.disabled = typeof shell.checkForUpdates !== "function" || updState === "checking" || updState === "downloading";
+    }
+    if (downloadBtn) {
+      downloadBtn.hidden = updState !== "available";
+      downloadBtn.disabled = typeof shell.downloadUpdate !== "function";
+    }
+    if (installBtn) {
+      installBtn.hidden = updState !== "downloaded";
+      installBtn.disabled = typeof shell.quitAndInstall !== "function";
+    }
+
+    // 2c. Embedded runtime crash circuit-breaker alert
+    const runtimeAlertEl = document.getElementById("desktop-runtime-alert");
+    if (runtimeAlertEl) {
+      const agentSt = ds.agentStatus && typeof ds.agentStatus === "object" ? ds.agentStatus : null;
+      const degradedRoles = [];
+      if (agentSt && agentSt.agentCircuitOpen) degradedRoles.push("Agent");
+      if (agentSt && agentSt.serverCircuitOpen) degradedRoles.push("Server");
+      if (degradedRoles.length > 0) {
+        runtimeAlertEl.hidden = false;
+        runtimeAlertEl.textContent = `内置运行环境异常 (${degradedRoles.join(" / ")})：连续崩溃触发熔断，已暂停自动重启，请检查日志后手动重启。`;
+      } else {
+        runtimeAlertEl.hidden = true;
+        runtimeAlertEl.textContent = "";
+      }
     }
 
     // 3. OS Permission Preflight summary & remediation banner
@@ -6462,6 +6529,72 @@ async function toggleDesktopShellAutostart(enabled) {
   }
 }
 
+async function checkDesktopShellUpdates() {
+  const ds = ensureDesktopShellState();
+  const shell = getDesktopShellBridge();
+  if (!shell || typeof shell.checkForUpdates !== "function") return null;
+  try {
+    const res = await Promise.resolve(shell.checkForUpdates());
+    if (res && typeof res === "object") {
+      if (res.reason === "no-update-feed-configured") {
+        ds.updateStatus = { status: "idle", reason: "no-update-feed-configured", currentVersion: res.currentVersion || null };
+        if (typeof toast === "function") toast("未配置更新源 (YOYO_UPDATE_URL)");
+      } else if (res.reason === "updater-unavailable" || res.reason === "check-failed") {
+        ds.updateStatus = { status: "error", reason: res.reason, error: res.error || res.reason };
+        if (typeof toast === "function") toast(`检查更新失败: ${res.error || res.reason}`);
+      } else if (res.updateAvailable) {
+        if (!ds.updateStatus || ds.updateStatus.status === "idle" || ds.updateStatus.status === "checking") {
+          ds.updateStatus = { status: "available", latestVersion: res.latestVersion || null, currentVersion: res.currentVersion || null };
+        }
+      } else if (!ds.updateStatus || ds.updateStatus.status === "checking") {
+        ds.updateStatus = { status: "not-available", currentVersion: res.currentVersion || null };
+      }
+      exposeDesktopShellState();
+      renderDesktopShellStatusPanel();
+    }
+    return res;
+  } catch (err) {
+    ds.updateStatus = { status: "error", error: err && err.message ? err.message : String(err) };
+    exposeDesktopShellState();
+    renderDesktopShellStatusPanel();
+    try { if (typeof toast === "function") toast(`检查更新失败: ${ds.updateStatus.error}`); } catch {}
+    return null;
+  }
+}
+
+async function downloadDesktopShellUpdate() {
+  const ds = ensureDesktopShellState();
+  const shell = getDesktopShellBridge();
+  if (!shell || typeof shell.downloadUpdate !== "function") return null;
+  try {
+    const res = await Promise.resolve(shell.downloadUpdate());
+    if (res && res.ok === false) {
+      ds.updateStatus = { ...(ds.updateStatus || {}), status: "error", error: res.error || res.reason || "download-failed" };
+      exposeDesktopShellState();
+      renderDesktopShellStatusPanel();
+      try { if (typeof toast === "function") toast(`下载更新失败: ${res.error || res.reason}`); } catch {}
+    }
+    return res;
+  } catch (err) {
+    ds.updateStatus = { ...(ds.updateStatus || {}), status: "error", error: err && err.message ? err.message : String(err) };
+    exposeDesktopShellState();
+    renderDesktopShellStatusPanel();
+    try { if (typeof toast === "function") toast(`下载更新失败: ${ds.updateStatus.error}`); } catch {}
+    return null;
+  }
+}
+
+async function installDesktopShellUpdate() {
+  const shell = getDesktopShellBridge();
+  if (!shell || typeof shell.quitAndInstall !== "function") return null;
+  try {
+    return await Promise.resolve(shell.quitAndInstall());
+  } catch (err) {
+    try { if (typeof toast === "function") toast(`安装更新失败: ${err && err.message ? err.message : String(err)}`); } catch {}
+    return null;
+  }
+}
+
 function applyPopoutViewerMode(meta) {
   if (!meta || typeof meta !== "object") return;
   state.popoutMode = {
@@ -6636,6 +6769,24 @@ function bindDesktopShellBridge() {
           void refreshDesktopShellDiagnostics();
         });
       }
+      const updateCheckBtn = document.getElementById("btn-desktop-update-check");
+      if (updateCheckBtn) {
+        updateCheckBtn.addEventListener("click", () => {
+          void checkDesktopShellUpdates();
+        });
+      }
+      const updateDownloadBtn = document.getElementById("btn-desktop-update-download");
+      if (updateDownloadBtn) {
+        updateDownloadBtn.addEventListener("click", () => {
+          void downloadDesktopShellUpdate();
+        });
+      }
+      const updateInstallBtn = document.getElementById("btn-desktop-update-install");
+      if (updateInstallBtn) {
+        updateInstallBtn.addEventListener("click", () => {
+          void installDesktopShellUpdate();
+        });
+      }
     } catch {}
   }
 
@@ -6663,7 +6814,17 @@ function bindDesktopShellBridge() {
   const applyAgentStatus = (status) => {
     if (!status || typeof status !== "object") return;
     ds.agentStatus = status;
+    const degraded = Boolean(status.agentCircuitOpen || status.serverCircuitOpen || status.degraded);
+    if (degraded && !ds._lastRuntimeDegraded) {
+      try {
+        if (typeof toast === "function") {
+          toast("内置运行环境连续崩溃已触发熔断，自动重启已暂停");
+        }
+      } catch {}
+    }
+    ds._lastRuntimeDegraded = degraded;
     renderDesktopShellAgentControl();
+    renderDesktopShellStatusPanel();
     exposeDesktopShellState();
   };
   if (typeof shell.getAgentStatus === "function") {
@@ -6671,6 +6832,32 @@ function bindDesktopShellBridge() {
   }
   if (typeof shell.onAgentStatus === "function") {
     try { ds.unsubscribers.push(shell.onAgentStatus(applyAgentStatus)); } catch {}
+  }
+
+  // Application auto-updater status + live progress updates
+  const applyUpdateStatus = (status) => {
+    if (!status || typeof status !== "object") return;
+    const prev = ds.updateStatus && ds.updateStatus.status;
+    ds.updateStatus = status;
+    renderDesktopShellStatusPanel();
+    exposeDesktopShellState();
+    try {
+      if (typeof toast === "function" && prev !== status.status) {
+        if (status.status === "available") {
+          toast(status.latestVersion ? `发现新版本 v${status.latestVersion}` : "发现新版本可用");
+        } else if (status.status === "downloaded") {
+          toast("更新已下载完成，可点击“重启并安装”");
+        } else if (status.status === "error" && status.error) {
+          toast(`更新失败: ${status.error}`);
+        }
+      }
+    } catch {}
+  };
+  if (typeof shell.getUpdateStatus === "function") {
+    Promise.resolve(shell.getUpdateStatus()).then(applyUpdateStatus).catch(() => {});
+  }
+  if (typeof shell.onUpdateStatus === "function") {
+    try { ds.unsubscribers.push(shell.onUpdateStatus(applyUpdateStatus)); } catch {}
   }
 
   // Deep links (`yoyoremote://connect/<deviceId>?code=<9digit>`)

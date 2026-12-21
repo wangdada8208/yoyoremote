@@ -508,4 +508,91 @@ describe("Controller Desktop Host Status & Preflight UI", () => {
       await win.happyDOM.close();
     }
   });
+
+  it("drives Check, Download, progress, and Restart to Install controls and shows degraded runtime alert", async () => {
+    const updateListeners: Array<(status: AnyObj) => void> = [];
+    const agentListeners: Array<(status: AnyObj) => void> = [];
+    const updateCalls: string[] = [];
+    const mock = makeMockDesktopShell();
+    mock.bridge.getUpdateStatus = async () => ({ status: "idle", currentVersion: "0.1.0" });
+    mock.bridge.onUpdateStatus = (fn: (status: AnyObj) => void) => {
+      updateListeners.push(fn);
+      return () => {};
+    };
+    mock.bridge.onAgentStatus = (fn: (status: AnyObj) => void) => {
+      agentListeners.push(fn);
+      return () => {};
+    };
+    mock.bridge.checkForUpdates = async () => {
+      updateCalls.push("check");
+      for (const fn of updateListeners) fn({ status: "available", latestVersion: "0.2.0", currentVersion: "0.1.0" });
+      return { updateAvailable: true, latestVersion: "0.2.0", currentVersion: "0.1.0", reason: "ok" };
+    };
+    mock.bridge.downloadUpdate = async () => {
+      updateCalls.push("download");
+      for (const fn of updateListeners) fn({ status: "downloading", percent: 55, latestVersion: "0.2.0" });
+      for (const fn of updateListeners) fn({ status: "downloaded", percent: 100, latestVersion: "0.2.0" });
+      return { ok: true, status: "downloaded", latestVersion: "0.2.0" };
+    };
+    mock.bridge.quitAndInstall = async () => {
+      updateCalls.push("install");
+      return { ok: true, installing: true };
+    };
+
+    const win = bootController({ desktopShell: mock.bridge });
+    try {
+      await waitFor(
+        () => win.document.getElementById("desktop-host-status")?.hidden === false,
+        5000,
+        10,
+        "desktop host status visible",
+      );
+
+      const banner = win.document.getElementById("desktop-update-banner");
+      const statusText = win.document.getElementById("desktop-update-status");
+      const checkBtn = win.document.getElementById("btn-desktop-update-check");
+      const downloadBtn = win.document.getElementById("btn-desktop-update-download");
+      const installBtn = win.document.getElementById("btn-desktop-update-install");
+      assert.equal(downloadBtn.hidden, true);
+      assert.equal(installBtn.hidden, true);
+
+      // 1. Click Check for Updates -> shows Download button
+      checkBtn.click();
+      await waitFor(
+        () => banner.dataset.status === "available" && downloadBtn.hidden === false,
+        5000,
+        10,
+        "update available state",
+      );
+      assert.match(statusText.textContent, /0\.2\.0/);
+      assert.equal(installBtn.hidden, true);
+
+      // 2. Click Download -> transitions to downloaded and shows Restart to Install button
+      downloadBtn.click();
+      await waitFor(
+        () => banner.dataset.status === "downloaded" && installBtn.hidden === false,
+        5000,
+        10,
+        "update downloaded state",
+      );
+      assert.equal(downloadBtn.hidden, true);
+
+      // 3. Click Restart to Install
+      installBtn.click();
+      await waitFor(() => updateCalls.includes("install"), 5000, 10, "quitAndInstall invoked");
+      assert.deepEqual(updateCalls, ["check", "download", "install"]);
+
+      // 4. Circuit-breaker degraded status shows runtime alert
+      const runtimeAlert = win.document.getElementById("desktop-runtime-alert");
+      assert.equal(runtimeAlert.hidden, true);
+      for (const fn of agentListeners) {
+        fn({ agentRunning: false, serverRunning: true, agentCircuitOpen: true, serverCircuitOpen: false, degraded: true });
+      }
+      await waitFor(() => runtimeAlert.hidden === false, 5000, 10, "degraded runtime alert shown");
+      assert.match(runtimeAlert.textContent, /Agent/);
+      assert.match(runtimeAlert.textContent, /熔断/);
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
 });

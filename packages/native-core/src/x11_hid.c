@@ -1031,6 +1031,193 @@ static bool uinput_ensure_touch(Ctx *ctx) {
     return true;
 }
 
+/* ------------------------------------------------------------------ */
+/* Standalone /dev/uinput virtual Xbox 360 gamepad (no X11 required)   */
+/* ------------------------------------------------------------------ */
+
+#define YOYO_GAMEPAD_MAGIC 0x59594750u /* 'YYGP' */
+
+#ifndef BTN_DPAD_UP
+#define BTN_DPAD_UP 0x220
+#endif
+#ifndef BTN_DPAD_DOWN
+#define BTN_DPAD_DOWN 0x221
+#endif
+#ifndef BTN_DPAD_LEFT
+#define BTN_DPAD_LEFT 0x222
+#endif
+#ifndef BTN_DPAD_RIGHT
+#define BTN_DPAD_RIGHT 0x223
+#endif
+
+typedef struct {
+    uint32_t magic;
+    int fd;
+    bool closed;
+} UinputGamepadCtx;
+
+static napi_value js_null(napi_env env);
+
+static void cleanup_uinput_gamepad(UinputGamepadCtx *gp) {
+    if (!gp || gp->closed) return;
+    if (gp->fd >= 0) {
+        (void)ioctl(gp->fd, UI_DEV_DESTROY);
+        close(gp->fd);
+        gp->fd = -1;
+    }
+    gp->closed = true;
+}
+
+static void uinput_gamepad_finalizer(napi_env env, void *data, void *hint) {
+    (void)env;
+    (void)hint;
+    UinputGamepadCtx *gp = (UinputGamepadCtx *)data;
+    if (!gp) return;
+    cleanup_uinput_gamepad(gp);
+    gp->magic = 0;
+    free(gp);
+}
+
+static UinputGamepadCtx *unwrap_uinput_gamepad(napi_env env, napi_value arg) {
+    if (!arg) return NULL;
+    napi_valuetype t;
+    if (napi_typeof(env, arg, &t) != napi_ok) return NULL;
+    napi_value ext = NULL;
+    if (t == napi_external) {
+        ext = arg;
+    } else if (t == napi_object) {
+        if (napi_get_named_property(env, arg, "_native", &ext) != napi_ok) return NULL;
+        napi_valuetype et;
+        if (napi_typeof(env, ext, &et) != napi_ok || et != napi_external) return NULL;
+    } else {
+        return NULL;
+    }
+    void *data = NULL;
+    if (napi_get_value_external(env, ext, &data) != napi_ok || !data) return NULL;
+    UinputGamepadCtx *gp = (UinputGamepadCtx *)data;
+    if (gp->magic != YOYO_GAMEPAD_MAGIC) return NULL;
+    return gp;
+}
+
+static napi_value fn_open_uinput_gamepad(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    (void)napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+
+    char path[256] = "/dev/uinput";
+    if (argc >= 1 && argv[0]) {
+        napi_valuetype t;
+        if (napi_typeof(env, argv[0], &t) == napi_ok && t == napi_string) {
+            size_t len = 0;
+            if (napi_get_value_string_utf8(env, argv[0], path, sizeof(path), &len) != napi_ok || len == 0) {
+                snprintf(path, sizeof(path), "/dev/uinput");
+            }
+        }
+    }
+
+    int fd = open(path, O_WRONLY | O_NONBLOCK);
+    if (fd < 0) {
+        return js_null(env);
+    }
+
+    static const uint16_t kGamepadButtons[] = {
+        BTN_SOUTH, BTN_EAST, BTN_WEST, BTN_NORTH,
+        BTN_TL, BTN_TR, BTN_TL2, BTN_TR2,
+        BTN_SELECT, BTN_START, BTN_MODE,
+        BTN_THUMBL, BTN_THUMBR,
+        BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT,
+    };
+
+    bool ok = true;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0;
+    ok = ok && ioctl(fd, UI_SET_EVBIT, EV_ABS) == 0;
+
+    for (size_t i = 0; ok && i < sizeof(kGamepadButtons) / sizeof(kGamepadButtons[0]); i++) {
+        ok = ok && ioctl(fd, UI_SET_KEYBIT, kGamepadButtons[i]) == 0;
+    }
+
+    ok = ok && uinput_setup_abs(fd, ABS_X, -32768, 32767, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_Y, -32768, 32767, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_RX, -32768, 32767, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_RY, -32768, 32767, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_Z, 0, 255, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_RZ, 0, 255, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_HAT0X, -1, 1, 0);
+    ok = ok && uinput_setup_abs(fd, ABS_HAT0Y, -1, 1, 0);
+
+    if (ok) {
+        struct uinput_setup usetup;
+        memset(&usetup, 0, sizeof(usetup));
+        usetup.id.bustype = BUS_VIRTUAL;
+        usetup.id.vendor = 0x045e;  /* Microsoft Xbox 360 compatible ID */
+        usetup.id.product = 0x028e;
+        usetup.id.version = 0x0110;
+        snprintf(usetup.name, sizeof(usetup.name), "YoYoRemote Virtual Xbox 360 Gamepad");
+        ok = ioctl(fd, UI_DEV_SETUP, &usetup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0;
+    }
+
+    if (!ok) {
+        close(fd);
+        return js_null(env);
+    }
+
+    UinputGamepadCtx *gp = (UinputGamepadCtx *)calloc(1, sizeof(UinputGamepadCtx));
+    if (!gp) {
+        (void)ioctl(fd, UI_DEV_DESTROY);
+        close(fd);
+        return js_null(env);
+    }
+    gp->magic = YOYO_GAMEPAD_MAGIC;
+    gp->fd = fd;
+    gp->closed = false;
+
+    napi_value ext;
+    if (napi_create_external(env, gp, uinput_gamepad_finalizer, NULL, &ext) != napi_ok) {
+        cleanup_uinput_gamepad(gp);
+        gp->magic = 0;
+        free(gp);
+        return js_null(env);
+    }
+
+    napi_value obj;
+    napi_create_object(env, &obj);
+    set_prop(env, obj, "fd", js_int32(env, gp->fd));
+    set_prop(env, obj, "path", js_string(env, path));
+    set_prop(env, obj, "_native", ext);
+    return obj;
+}
+
+static napi_value fn_emit_uinput_gamepad_event(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value argv[4] = {NULL, NULL, NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 4) {
+        return js_bool(env, false);
+    }
+    UinputGamepadCtx *gp = unwrap_uinput_gamepad(env, argv[0]);
+    if (!gp || gp->closed || gp->fd < 0) return js_bool(env, false);
+
+    uint32_t type = 0, code = 0;
+    int32_t value = 0;
+    if (!get_uint32(env, argv[1], &type) || !get_uint32(env, argv[2], &code) || !get_int32(env, argv[3], &value)) {
+        return js_bool(env, false);
+    }
+    bool ok = uinput_emit(gp->fd, (uint16_t)(type & 0xffffu), (uint16_t)(code & 0xffffu), value);
+    return js_bool(env, ok);
+}
+
+static napi_value fn_close_uinput_gamepad(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return js_bool(env, false);
+    }
+    UinputGamepadCtx *gp = unwrap_uinput_gamepad(env, argv[0]);
+    if (!gp) return js_bool(env, false);
+    cleanup_uinput_gamepad(gp);
+    return js_bool(env, true);
+}
+
 static bool get_prop_double(napi_env env, napi_value obj, const char *key, double *out) {
     napi_value v;
     if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
@@ -1500,6 +1687,9 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("releasePointers", fn_release_pointers);
     EXPORT_FN("closeDisplay", fn_close_display);
     EXPORT_FN("probeUinput", fn_probe_uinput);
+    EXPORT_FN("openUinputGamepad", fn_open_uinput_gamepad);
+    EXPORT_FN("emitUinputGamepadEvent", fn_emit_uinput_gamepad_event);
+    EXPORT_FN("closeUinputGamepad", fn_close_uinput_gamepad);
     EXPORT_FN("listWindows", fn_list_windows);
     EXPORT_FN("grabWindowRgba", fn_grab_window_rgba);
     EXPORT_FN("getCursorShape", fn_get_cursor_shape);

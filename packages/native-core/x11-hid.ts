@@ -148,6 +148,19 @@ export interface NativeX11TouchContact {
   phase: "start" | "move" | "end" | "cancel";
 }
 
+export interface NativeUinputGamepadHandle {
+  fd: number;
+  path: string;
+  _native: unknown;
+}
+
+export interface NativeUinputEvent {
+  type: number;
+  code: number;
+  value: number;
+  buffer?: Buffer;
+}
+
 interface X11HidAddon {
   version: string;
   openDisplay(displayName?: string): NativeHandle;
@@ -162,6 +175,9 @@ interface X11HidAddon {
   releasePointers?(handle: unknown): boolean;
   closeDisplay(handle: unknown): boolean;
   probeUinput(): NativeUinputProbe;
+  openUinputGamepad?(devicePath?: string): NativeUinputGamepadHandle | null;
+  emitUinputGamepadEvent?(handle: unknown, type: number, code: number, value: number): boolean;
+  closeUinputGamepad?(handle: unknown): boolean;
   listWindows(handle: unknown): NativeWindowInfo[];
   grabWindowRgba(handle: unknown, windowId: number): NativeWindowFrameRgba;
   getCursorShape(handle: unknown): NativeCursorShape | null;
@@ -361,5 +377,78 @@ export class NativeX11Input {
     const ok = this.#addon.closeDisplay(this.#handle);
     this.#handle = null;
     return ok;
+  }
+}
+
+export interface NativeUinputGamepadAddonLike {
+  openUinputGamepad?(devicePath?: string): NativeUinputGamepadHandle | null;
+  emitUinputGamepadEvent?(handle: unknown, type: number, code: number, value: number): boolean;
+  closeUinputGamepad?(handle: unknown): boolean;
+}
+
+/**
+ * Standalone Linux `/dev/uinput` virtual Xbox 360 gamepad sink backed by
+ * `yoyo_x11_hid.node` kernel ioctls (`UI_SET_EVBIT`, `UI_SET_KEYBIT`,
+ * `UI_SET_ABSBIT`, `UI_ABS_SETUP`, `UI_DEV_SETUP`, `UI_DEV_CREATE`,
+ * `UI_DEV_DESTROY`). Requires no X11 display handle and satisfies
+ * `UinputDeviceSink`.
+ */
+export class NativeUinputGamepadSink {
+  readonly path: string;
+  #handle: NativeUinputGamepadHandle | null = null;
+  #addon: NativeUinputGamepadAddonLike;
+
+  constructor(devicePath = "/dev/uinput", addon?: NativeUinputGamepadAddonLike) {
+    this.path = devicePath;
+    this.#addon = addon ?? loadX11HidAddon();
+    if (
+      typeof this.#addon.openUinputGamepad !== "function" ||
+      typeof this.#addon.emitUinputGamepadEvent !== "function" ||
+      typeof this.#addon.closeUinputGamepad !== "function"
+    ) {
+      throw new Error(
+        "yoyo_x11_hid.node does not export uinput gamepad functions (openUinputGamepad/emitUinputGamepadEvent/closeUinputGamepad)",
+      );
+    }
+    const handle = this.#addon.openUinputGamepad(devicePath);
+    if (!handle) {
+      throw new Error(`NativeUinputGamepadSink: failed to initialize uinput gamepad at ${devicePath}`);
+    }
+    this.#handle = handle;
+  }
+
+  /**
+   * Attempt to open and configure a virtual uinput gamepad, returning `null`
+   * without throwing when the native addon or `/dev/uinput` is unavailable.
+   */
+  static tryOpen(
+    devicePath = "/dev/uinput",
+    addon?: NativeUinputGamepadAddonLike,
+  ): NativeUinputGamepadSink | null {
+    try {
+      return new NativeUinputGamepadSink(devicePath, addon);
+    } catch {
+      return null;
+    }
+  }
+
+  get ready(): boolean {
+    return this.#handle !== null;
+  }
+
+  emit(ev: NativeUinputEvent): boolean {
+    if (!this.#handle || typeof this.#addon.emitUinputGamepadEvent !== "function") return false;
+    return this.#addon.emitUinputGamepadEvent(this.#handle, ev.type, ev.code, ev.value) === true;
+  }
+
+  close(): void {
+    if (!this.#handle) return;
+    const handle = this.#handle;
+    this.#handle = null;
+    try {
+      this.#addon.closeUinputGamepad?.(handle);
+    } catch {
+      /* ignore teardown errors */
+    }
   }
 }

@@ -37,7 +37,7 @@
  */
 import { WebSocket } from "ws";
 import { createHash, createPublicKey, hkdfSync, verify as edVerify, type KeyObject } from "node:crypto";
-import { Module } from "node:module";
+import { Module, createRequire } from "node:module";
 import { mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,7 +49,12 @@ import {
   NativeX11InputAdapter,
   type InputAdapter,
 } from "./input.ts";
-import { VirtualGamepadInjector, type GamepadStateInput } from "./v11-gamepad-injector.ts";
+import {
+  VirtualGamepadInjector,
+  type GamepadStateInput,
+  type UinputDeviceSink,
+  type ViGEmBridgeLike,
+} from "./v11-gamepad-injector.ts";
 import { TileDiffEncoder, downscaleRgbaFast } from "./encoder.ts";
 import { AbrController } from "./abr.ts";
 import { listDisplays, selectDisplay, activeIndexGet } from "./displays.ts";
@@ -1181,20 +1186,54 @@ let v8TransferConfig: { maxBytesPerSec?: number; parallelStreams?: number; chunk
 // transferId (or "" for the session default) -> clamped config.
 const v8TransferConfigs = new Map<string, { conflictPolicy: ConflictPolicy; maxBytesPerSec?: number; parallelStreams?: number; chunkSize?: number }>();
 
+function createNativeUinputGamepadSink(): UinputDeviceSink | null {
+  if (process.platform !== "linux" || !isOsExecEnabled()) return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/x11-hid.ts") as {
+      NativeUinputGamepadSink?: { tryOpen?: (path?: string) => UinputDeviceSink | null };
+    };
+    return mod?.NativeUinputGamepadSink?.tryOpen?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function createNativeWin32ViGEmBridge(): ViGEmBridgeLike | null {
+  if (process.platform !== "win32" || !isOsExecEnabled()) return null;
+  try {
+    const req = createRequire(import.meta.url);
+    const mod = req("../../native-core/win32.ts") as {
+      NativeWin32ViGEmBridge?: { tryCreate?: () => ViGEmBridgeLike | null };
+    };
+    return mod?.NativeWin32ViGEmBridge?.tryCreate?.() ?? null;
+  } catch {
+    return null;
+  }
+}
+
 const pressedGuard = new PressedStateGuard();
 const inputModeEngine = new InputModeEngine({ guard: pressedGuard, clientId: "default" });
 const gamepadRumbleRouter = new GamepadRumbleRouter();
+const osExecForGamepad = isOsExecEnabled();
 const virtualGamepad = new VirtualGamepadInjector({
   input,
   guard: pressedGuard,
   driverManager: new DriverManager(),
-  dryRun: !isOsExecEnabled(),
+  createUinputSink: osExecForGamepad && process.platform === "linux" ? createNativeUinputGamepadSink : undefined,
+  vigemBridge: osExecForGamepad && process.platform === "win32" ? createNativeWin32ViGEmBridge() : null,
+  dryRun: !osExecForGamepad,
   getRumbleRouter: () => (session ? v8RoomState(session.id).rumbleRouter : gamepadRumbleRouter),
   onRumble: (msg) => {
     if (session) send(msg);
   },
   log,
 });
+if (osExecForGamepad) {
+  void virtualGamepad.probeDriverStatus().catch((err) => {
+    log(`[v11-gamepad] driver status probe failed: ${err instanceof Error ? err.message : String(err)}`);
+  });
+}
 const audioMixer = new BidirectionalAudioMixer();
 const edidManager = new EdidDisplayProfileManager({
   backend: selectEdidBackend({ osExecEnabled: isOsExecEnabled(), platform: process.platform }),
@@ -7496,6 +7535,11 @@ function shutdownAgent(): Promise<void> {
   // v10: close realtime engines + X11 adapters cleanly on shutdown.
   v12IdleThumbnails.stop();
   v10TeardownSessionEngines();
+  try {
+    virtualGamepad.close();
+  } catch {
+    /* gamepad teardown is best-effort */
+  }
   try {
     input.close();
   } catch {

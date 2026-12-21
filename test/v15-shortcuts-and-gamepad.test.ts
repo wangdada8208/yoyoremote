@@ -33,6 +33,17 @@ import type { CommandRunResult, CommandSpec } from "../packages/agent/src/platfo
 import { GamepadRumbleRouter, PressedStateGuard } from "../packages/agent/src/v8-cursor-input.ts";
 import { DriverManager, type DriverRunner } from "../packages/agent/src/v13-driver-manager.ts";
 import {
+  NativeUinputGamepadSink,
+  loadX11HidAddon,
+  type NativeUinputGamepadAddonLike,
+} from "../packages/native-core/x11-hid.ts";
+import {
+  NativeWin32ViGEmBridge,
+  type Win32ViGEmAddonLike,
+  type Win32ViGEmReport,
+  type Win32ViGEmRumbleEvent,
+} from "../packages/native-core/win32.ts";
+import {
   EV_ABS,
   EV_KEY,
   EV_SYN,
@@ -629,5 +640,264 @@ describe("Agent index.ts wiring verification", () => {
     assert.match(src, /virtualGamepad\.releaseAll\(/);
     assert.match(src, /case "input\.shortcut":[\s\S]*?executeSystemShortcut\(/);
     assert.match(src, /case "gamepad\.state":[\s\S]*?virtualGamepad\.inject\(/);
+    assert.match(src, /NativeUinputGamepadSink/);
+    assert.match(src, /NativeWin32ViGEmBridge/);
+    assert.match(src, /virtualGamepad\.probeDriverStatus\(/);
+    assert.match(src, /virtualGamepad\.close\(/);
+  });
+});
+
+describe("Native Linux uinput gamepad bridge (x11_hid.c + NativeUinputGamepadSink)", () => {
+  it("exports standalone uinput gamepad functions from yoyo_x11_hid.node and degrades cleanly when device is unavailable", () => {
+    const addon = loadX11HidAddon();
+    assert.equal(typeof addon.openUinputGamepad, "function");
+    assert.equal(typeof addon.emitUinputGamepadEvent, "function");
+    assert.equal(typeof addon.closeUinputGamepad, "function");
+
+    // Nonexistent device path returns null without throwing
+    assert.equal(addon.openUinputGamepad!("/dev/nonexistent-yoyo-uinput"), null);
+    assert.equal(NativeUinputGamepadSink.tryOpen("/dev/nonexistent-yoyo-uinput"), null);
+    assert.equal(addon.emitUinputGamepadEvent!(null, EV_KEY, UINPUT_GAMEPAD_BUTTONS.A, 1), false);
+    assert.equal(addon.closeUinputGamepad!(null), false);
+  });
+
+  it("wraps openUinputGamepad/emitUinputGamepadEvent/closeUinputGamepad via NativeUinputGamepadSink and destroys device on connected:false and exit", () => {
+    const events: Array<{ type: number; code: number; value: number }> = [];
+    let openCalls = 0;
+    let closeCalls = 0;
+    const mockAddon: NativeUinputGamepadAddonLike = {
+      openUinputGamepad: (path) => {
+        openCalls++;
+        return { fd: 42 + openCalls, path: path ?? "/dev/uinput", _native: { id: openCalls } };
+      },
+      emitUinputGamepadEvent: (_handle, type, code, value) => {
+        events.push({ type, code, value });
+        return true;
+      },
+      closeUinputGamepad: () => {
+        closeCalls++;
+        return true;
+      },
+    };
+
+    const { adapter } = createRecordingInput();
+    const injector = new VirtualGamepadInjector({
+      input: adapter,
+      platform: "linux",
+      isUinputWritable: () => true,
+      createUinputSink: () => NativeUinputGamepadSink.tryOpen("/dev/uinput", mockAddon),
+    });
+
+    assert.equal(injector.backend, "uinput");
+    assert.equal(openCalls, 1);
+
+    const r1 = injector.inject({
+      roomId: "room-native-uinput",
+      padIndex: 0,
+      buttons: 1 << 0, // A
+      axes: [0.5, 0, 0, 0],
+    });
+    assert.equal(r1.applied, true);
+    assert.equal(r1.backend, "uinput");
+    assert.ok(events.some((e) => e.type === EV_KEY && e.code === UINPUT_GAMEPAD_BUTTONS.A && e.value === 1));
+    assert.equal(events.at(-1)?.type, EV_SYN);
+
+    // Pad disconnect (connected: false) zeroes active inputs and destroys the virtual uinput device
+    const beforeDisconnect = events.length;
+    const rDisc = injector.inject({
+      roomId: "room-native-uinput",
+      padIndex: 0,
+      connected: false,
+      buttons: 0,
+      axes: [0, 0, 0, 0],
+    });
+    assert.equal(rDisc.applied, true);
+    const discEvents = events.slice(beforeDisconnect);
+    assert.ok(discEvents.some((e) => e.type === EV_KEY && e.code === UINPUT_GAMEPAD_BUTTONS.A && e.value === 0));
+    assert.equal(closeCalls, 1);
+
+    // Subsequent gamepad.state reopens the native uinput device cleanly
+    const r2 = injector.inject({
+      roomId: "room-native-uinput",
+      padIndex: 0,
+      buttons: 1 << 1, // B
+      axes: [0, 0, 0, 0],
+    });
+    assert.equal(r2.backend, "uinput");
+    assert.equal(openCalls, 2);
+
+    // Agent exit closes the owned sink cleanly (idempotent)
+    injector.close();
+    assert.equal(closeCalls, 2);
+    injector.close();
+    assert.equal(closeCalls, 2);
+  });
+
+  it("never opens unconfigured raw /dev/uinput on Linux when no native sink factory is provided", () => {
+    const { adapter } = createRecordingInput();
+    const injector = new VirtualGamepadInjector({
+      input: adapter,
+      platform: "linux",
+      isUinputWritable: () => true,
+      dryRun: false,
+    });
+    assert.equal(injector.backend, "keyboard-mouse");
+    assert.equal(injector.usingFallback, true);
+  });
+});
+
+describe("Native Windows ViGEmClient bridge (win_capture_hid.c + NativeWin32ViGEmBridge)", () => {
+  it("wires NativeWin32ViGEmBridge with probeDriverStatus, forwards rumble callbacks, and removes targets on connected:false and exit", async () => {
+    const connected: number[] = [];
+    const disconnected: Array<number | undefined> = [];
+    const reports: Win32ViGEmReport[] = [];
+    let registeredRumbleCb: ((ev: Win32ViGEmRumbleEvent) => void) | null = null;
+
+    const mockAddon: Win32ViGEmAddonLike = {
+      vigemConnect: (padIndex) => {
+        connected.push(padIndex);
+        return true;
+      },
+      vigemSubmitReport: (rep) => {
+        reports.push(rep);
+        return true;
+      },
+      vigemDisconnect: (padIndex) => {
+        disconnected.push(padIndex);
+        return true;
+      },
+      vigemSetRumbleCallback: (cb) => {
+        registeredRumbleCb = cb;
+        return true;
+      },
+    };
+
+    const bridge = NativeWin32ViGEmBridge.tryCreate(mockAddon);
+    assert.ok(bridge !== null);
+
+    const emittedRumble: GamepadRumbleMsg[] = [];
+    const router = new GamepadRumbleRouter({ roomId: "room-win-vigem", minIntervalMs: 0 });
+    const driverManager = new DriverManager({
+      runner: createMockDriverRunner(
+        "win32",
+        "Published Name : oem12.inf\nOriginal Name : ViGEmBus.inf\nProvider : Nefarius",
+      ),
+    });
+    const { adapter } = createRecordingInput();
+    const injector = new VirtualGamepadInjector({
+      input: adapter,
+      platform: "win32",
+      driverManager,
+      vigemBridge: bridge,
+      rumbleRouter: router,
+      onRumble: (msg) => emittedRumble.push(msg),
+    });
+
+    const status = await injector.probeDriverStatus();
+    assert.equal(status?.present, true);
+    assert.equal(injector.backend, "vigem");
+
+    const r1 = injector.inject({
+      roomId: "room-win-vigem",
+      padIndex: 1,
+      buttons: (1 << 0) | (1 << 3), // A + Y
+      axes: [0, -1, 0, 0],
+    });
+    assert.equal(r1.backend, "vigem");
+    assert.deepEqual(connected, [1]);
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].padIndex, 1);
+    assert.equal(reports[0].buttons, 0x1000 | 0x8000);
+    assert.equal(reports[0].thumbLY, 32767);
+
+    // Rumble notification from ViGEmClient.dll forwards through GamepadRumbleRouter
+    assert.ok(registeredRumbleCb !== null);
+    registeredRumbleCb!({ padIndex: 1, strongMagnitude: 0.75, weakMagnitude: 0.25, durationMs: 250 });
+    assert.equal(emittedRumble.length, 1);
+    assert.equal(emittedRumble[0].padIndex, 1);
+    assert.equal(emittedRumble[0].strongMagnitude, 0.75);
+    assert.equal(emittedRumble[0].weakMagnitude, 0.25);
+
+    // connected: false zeroes active report and disconnects target to prevent ghost controller
+    injector.inject({ roomId: "room-win-vigem", padIndex: 1, connected: false, buttons: 0, axes: [0, 0, 0, 0] });
+    assert.equal(reports.length, 2);
+    assert.equal(reports[1].buttons, 0);
+    assert.equal(reports[1].thumbLY, 0);
+    assert.deepEqual(disconnected, [1]);
+
+    // Exit closes bridge, clears rumble callback, and disconnects all remaining targets
+    injector.close();
+    assert.equal(registeredRumbleCb, null);
+    assert.ok(disconnected.includes(undefined));
+  });
+
+  it("degrades cleanly to keyboard-mouse when ViGEmClient.dll or yoyo_win32.node is unavailable", async () => {
+    // Non-Windows host or missing addon -> tryCreate returns null without throwing
+    assert.equal(NativeWin32ViGEmBridge.tryCreate({}), null);
+    if (process.platform !== "win32") {
+      assert.equal(NativeWin32ViGEmBridge.tryCreate(), null);
+    }
+
+    // Even when ViGEmBus driver is detected, if ViGEmClient.dll load fails (submitReport returns false),
+    // VirtualGamepadInjector falls back cleanly to keyboard-mouse.
+    const missingDllAddon: Win32ViGEmAddonLike = {
+      vigemConnect: () => false,
+      vigemSubmitReport: () => false,
+      vigemDisconnect: () => true,
+      vigemSetRumbleCallback: () => true,
+    };
+    const bridge = NativeWin32ViGEmBridge.tryCreate(missingDllAddon)!;
+    const { adapter, events } = createRecordingInput();
+    const driverManager = new DriverManager({
+      runner: createMockDriverRunner("win32", "Original Name : ViGEmBus.inf"),
+    });
+    const injector = new VirtualGamepadInjector({
+      input: adapter,
+      platform: "win32",
+      driverManager,
+      vigemBridge: bridge,
+    });
+    await injector.probeDriverStatus();
+    assert.equal(injector.backend, "vigem");
+
+    const r = injector.inject({
+      roomId: "room-win-fallback",
+      padIndex: 0,
+      buttons: 1 << 0, // A -> Space
+      axes: [0, 0, 0, 0],
+    });
+    assert.equal(r.backend, "keyboard-mouse");
+    assert.equal(r.fallback, true);
+    assert.ok(events.some((e) => e.kind === "key.down" && e.code === "Space"));
+    injector.close();
+  });
+
+  it("defines dynamic ViGEmClient.dll loading, cleanup hook, and non-Windows stubs in win_capture_hid.c", () => {
+    const winC = readFileSync(join(ROOT, "packages/native-core/src/win_capture_hid.c"), "utf8");
+    for (const sym of [
+      'LoadLibraryW(L"ViGEmClient.dll")',
+      '"vigem_alloc"',
+      '"vigem_free"',
+      '"vigem_connect"',
+      '"vigem_disconnect"',
+      '"vigem_target_x360_alloc"',
+      '"vigem_target_free"',
+      '"vigem_target_add"',
+      '"vigem_target_remove"',
+      '"vigem_target_x360_update"',
+      '"vigem_target_x360_register_notification"',
+      '"vigem_target_x360_unregister_notification"',
+      "destroy_vigem_all();",
+      '"vigemConnect"',
+      '"vigemSubmitReport"',
+      '"vigemDisconnect"',
+      '"vigemSetRumbleCallback"',
+    ]) {
+      assert.ok(winC.includes(sym), `win_capture_hid.c includes ${sym}`);
+    }
+    const stub = winC.slice(winC.indexOf("#else /* !_WIN32 */"));
+    for (const fn of ["vigemConnect", "vigemSubmitReport", "vigemDisconnect", "vigemSetRumbleCallback"]) {
+      assert.ok(stub.includes(`EXPORT_STUB("${fn}")`), `non-Windows stub exports ${fn}`);
+    }
   });
 });

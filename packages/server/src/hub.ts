@@ -1814,9 +1814,9 @@ export class RelayHub {
       header.type === FrameType.MEDIA_FEEDBACK || header.type === FrameType.AUDIO_MIC_OPUS;
 
     // Controller -> Agent binary frames: FILE_CHUNK uploads, v3 TUNNEL_DATA,
-    // and v8 MEDIA_FEEDBACK (NACK/PLI/FIR/FEC) + AUDIO_MIC_OPUS.
+    // v8 MEDIA_FEEDBACK (NACK/PLI/FIR/FEC) + AUDIO_MIC_OPUS, and bidirectional E2EE_WRAPPED.
     if (ws.__role === "controller") {
-      const allowedTypes = new Set<number>([FrameType.FILE_CHUNK, FrameType.TUNNEL_DATA]);
+      const allowedTypes = new Set<number>([FrameType.FILE_CHUNK, FrameType.TUNNEL_DATA, FrameType.E2EE_WRAPPED]);
       if (isV8ControllerToAgent) allowedTypes.add(header.type);
       if (!allowedTypes.has(header.type)) return;
       // V13-10: unauthenticated controller sockets must not relay binary either.
@@ -1834,14 +1834,13 @@ export class RelayHub {
       }
       if (header.type === FrameType.FILE_CHUNK || header.type === FrameType.TUNNEL_DATA) {
         if (!this.rooms.isController(room, ws)) return;
-      } else if (header.type === FrameType.AUDIO_MIC_OPUS) {
-        // Mic needs input-capable controller (or a live control guest ticket).
+      } else if (header.type === FrameType.AUDIO_MIC_OPUS || header.type === FrameType.E2EE_WRAPPED) {
+        // Mic and E2EE_WRAPPED require controller or input-capable permission (view-only guests/members cannot inject).
         const ticketId = this.assistGuestTickets.get(ws);
         const guestCan = ticketId ? this.guestAssist.canGuestInput(ticketId) : false;
         if (!guestCan && !ticketId && this.rooms.memberOf(room, ws) && !this.rooms.isController(room, ws)) return;
         const shareOk = state ? this.hasShareActionPermission(room.deviceId, state.username, "canInput") : false;
         if (!guestCan && !shareOk && !this.rooms.isController(room, ws)) return;
-        if (!this.rooms.isController(room, ws) && !guestCan && state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) return;
       }
       room.agent.send(buf, { binary: true });
       this.stats.bytes += buf.length;

@@ -70,7 +70,7 @@ import {
 } from "./v11-clip-transfer-handlers.ts";
 import { FileTransferManager, CHUNK_SIZE } from "./files.ts";
 import { PtyMuxManager } from "./pty-mux.ts";
-import { E2eeSession } from "./e2ee.ts";
+import { E2eeSession, wrapOutboundYrmFrame, unwrapInboundYrmFrame } from "./e2ee.ts";
 import { H264Encoder } from "./h264.ts";
 import { AudioStreamer } from "./audio.ts";
 import {
@@ -5022,7 +5022,7 @@ let h264 = new H264Encoder({
     // async ffmpeg delivery: send as a standalone H.264 frame (E2EE-wrapped like video)
     const seq = session ? session.seq++ : (Date.now() & 0x7fffffff);
     const timestampMs = Date.now() % 0x100000000;
-    let buf: Buffer = encodeMediaFrame({
+    const buf: Buffer = encodeMediaFrame({
       type: FrameType.VIDEO_H264,
       payload: f.annexb,
       seq,
@@ -5033,9 +5033,7 @@ let h264 = new H264Encoder({
       keyframe: f.keyframe,
       lowLatency: true,
     });
-    if (e2ee) {
-      buf = e2ee.wrapYrmFrame(buf, { seq, timestampMs, width: f.width, height: f.height, keyframe: f.keyframe, lowLatency: true });
-    }
+    const wireBuf = sendBinary(buf);
     if (session) {
       session.framesSent++;
       if (session.framesSent % 30 === 0) {
@@ -5045,10 +5043,9 @@ let h264 = new H264Encoder({
           /* telemetry must never break encoding */
         }
       }
-      qos.feed({ bytesSent: buf.length });
-      storeFrameForRtxFec(seq, buf, f.keyframe);
+      qos.feed({ bytesSent: wireBuf.length });
+      storeFrameForRtxFec(seq, wireBuf, f.keyframe);
     }
-    sendBinary(buf);
   },
 });
 let h264FrameCount = 0;
@@ -5096,10 +5093,11 @@ function v10PeerMediaOpen(peer: RealWebRtcPeer): boolean {
   return p.isOpen === true;
 }
 
-function sendBinary(buf: Buffer) {
-  if (recorder && recorder.stats.recording) {
+function sendBinary(buf: Buffer): Buffer {
+  if (!v10SendBinaryInPeer && recorder && recorder.stats.recording) {
     recorder.recordFrame(buf);
   }
+  const wireBuf = wrapOutboundYrmFrame(buf, e2ee);
   // True P2P offload: when the SCTP media channel is open the frame goes
   // over P2P ONLY (no duplicate WS copy — the old mirror-everywhere path
   // also recursed through the peer's WS fallback when P2P was closed).
@@ -5112,7 +5110,7 @@ function sendBinary(buf: Buffer) {
   if (!v10SendBinaryInPeer && peer && session && v10PeerRoomId === session.id && v10PeerMediaOpen(peer)) {
     v10SendBinaryInPeer = true;
     try {
-      if (peer.sendMedia(buf) === true) return;
+      if (peer.sendMedia(wireBuf) === true) return wireBuf;
     } catch {
       /* fall through to the WS relay below */
     } finally {
@@ -5121,11 +5119,12 @@ function sendBinary(buf: Buffer) {
   }
   if (ws && ws.readyState === WebSocket.OPEN) {
     try {
-      ws.send(buf, { binary: true });
+      ws.send(wireBuf, { binary: true });
     } catch {
       /* control socket dying; the frame is lost, the session is not */
     }
   }
+  return wireBuf;
 }
 
 function connect() {
@@ -5224,7 +5223,7 @@ void initPluginsAndConnect();
 
 function handleBinary(buf: Buffer) {
   if (!session) return;
-  const frame = decodeMediaFrame(buf);
+  const frame = unwrapInboundYrmFrame(buf, e2ee);
   if (!frame) return;
   if (frame.type === FrameType.TUNNEL_DATA) {
     handleTunnelFrame(frame);
@@ -6922,20 +6921,10 @@ function captureAndSend() {
           } catch {
             /* keep encoder-stamped frame */
           }
-          if (e2ee) {
-            buf = e2ee.wrapYrmFrame(buf, {
-              seq: s,
-              timestampMs: frameTs,
-              width: frameW,
-              height: frameH,
-              keyframe: f.keyframe,
-              lowLatency: true,
-            });
-          }
+          const wireBuf = sendBinary(buf);
           liveSession.framesSent++;
-          qos.feed({ bytesSent: buf.length });
-          storeFrameForRtxFec(s, buf, f.keyframe);
-          sendBinary(buf);
+          qos.feed({ bytesSent: wireBuf.length });
+          storeFrameForRtxFec(s, wireBuf, f.keyframe);
         });
         if (hwSel) v13AttachWatchdog(enc, hwSel);
         v10LiveEncoder = enc;
@@ -6973,9 +6962,6 @@ function captureAndSend() {
       keyframe,
       lowLatency: true,
     });
-    if (e2ee) {
-      wireBuf = e2ee.wrapYrmFrame(wireBuf, { seq, timestampMs, width: w, height: h, keyframe, lowLatency: true });
-    }
   } else {
     seq = session.seq++;
     const encoded = encoder.encodeFrame({
@@ -6991,9 +6977,7 @@ function captureAndSend() {
       keyframeEvery: eff.keyframeEvery,
     });
     keyframe = encoded.keyframe;
-    wireBuf = e2ee
-      ? e2ee.wrapYrmFrame(encoded.buf, { seq, timestampMs, width: w, height: h, keyframe, lowLatency })
-      : encoded.buf;
+    wireBuf = encoded.buf;
   }
 
   // v9: mirror the live frame into the HW pipeline + interleaved FEC so
@@ -7027,8 +7011,9 @@ function captureAndSend() {
       /* telemetry must never break the capture loop */
     }
   }
+  const sentBuf = sendBinary(wireBuf);
   healthTelemetry?.recordHeartbeat();
-  qos.feed({ encodeMs: performance.now() - t0, bytesSent: wireBuf.length });
+  qos.feed({ encodeMs: performance.now() - t0, bytesSent: sentBuf.length });
   // v11: record the real capture+encode durations for media.qos.stats.
   if (v11) {
     const nowMs = performance.now();
@@ -7042,11 +7027,9 @@ function captureAndSend() {
     });
   }
   // v8: retain recent frames for NACK retransmission + XOR-FEC grouping.
-  // Store the cleartext inner frame (RTX resends must be sendable as-is);
-  // when E2EE is active wireBuf is the wrapped frame — still storable and
-  // resendable verbatim, so store exactly what went on the wire.
-  storeFrameForRtxFec(seq, wireBuf, keyframe);
-  sendBinary(wireBuf);
+  // sendBinary wraps plaintext into E2EE_WRAPPED when E2EE is active, so
+  // sentBuf is always the exact wire frame storable and resendable verbatim.
+  storeFrameForRtxFec(seq, sentBuf, keyframe);
   if (v8Room && v8Room.layoutSyncPending) {
     v8Room.layoutSyncPending = false;
     emitPtyLayoutSync(v8Room.roomId);

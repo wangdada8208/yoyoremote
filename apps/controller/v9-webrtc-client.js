@@ -38,6 +38,8 @@
 
   var MEDIA_CHANNEL = "yoyo-media";
   var CTRL_CHANNEL = "yoyo-ctrl";
+  var KEYFRAME_CHANNEL = "yoyo-keyframe";
+  var KEYFRAME_MAX_RETRANSMITS = 2;
 
   var DEFAULT_STATS_INTERVAL_MS = 500;
   var DEFAULT_HEARTBEAT_INTERVAL_MS = 20;
@@ -145,7 +147,7 @@
   var REASSEMBLY_MAGIC_0 = 0x59; // "Y"
   var REASSEMBLY_MAGIC_1 = 0x43; // "C"
   var MAX_ASSEMBLED_LEN = 16 * 1024 * 1024;
-  var ASSEMBLY_TTL_MS = 5000;
+  var ASSEMBLY_TTL_MS = 400;
   var MAX_ASSEMBLIES = 32;
 
   function isYcChunk(bytes) {
@@ -292,7 +294,8 @@
     this._offerSdp = null;
     this.mediaChannel = null;
     this.ctrlChannel = null;
-    this.dataChannels = { media: null, ctrl: null };
+    this.keyframeChannel = null;
+    this.dataChannels = { media: null, ctrl: null, keyframe: null };
     this.channels = this.dataChannels;
 
     // Pre-connected TURN standby RTCPeerConnection (iceTransportPolicy:"relay")
@@ -300,6 +303,7 @@
     this._standbyPcGen = 0;
     this.standbyMediaChannel = null;
     this.standbyCtrlChannel = null;
+    this.standbyKeyframeChannel = null;
     this.standbyState = "idle";
     this.standbyReady = false;
     this.usingStandby = false;
@@ -307,6 +311,7 @@
     this._standbyPendingCandidates = [];
     this._standbyMediaAssembly = new Map();
     this._standbyCtrlAssembly = new Map();
+    this._standbyKeyframeAssembly = new Map();
 
     // 20ms heartbeat state (primary + standby)
     this._heartbeatTimer = null;
@@ -338,8 +343,9 @@
     this._lastStateKey = null;
     this._statsTimer = null;
     this._lossSpikeSamples = 0;
-    // v10 YC reassembly stores (media binary frames + ctrl JSON text).
+    // v10 YC reassembly stores (media binary frames, keyframe binary frames, + ctrl JSON text).
     this._mediaAssembly = new Map();
+    this._keyframeAssembly = new Map();
     this._ctrlAssembly = new Map();
     this._mediaFrameSeqOut = 0;
     this._ctrlFrameSeqOut = 0;
@@ -536,18 +542,24 @@
     this._remoteDescriptionSet = false;
     this._wirePc(pc, this._room());
 
-    // Offerer side creates both channels before the offer: media is
-    // unordered/unreliable, control ordered/reliable.
+    // Offerer side creates channels before the offer: media is
+    // unordered/unreliable, control ordered/reliable, keyframe is
+    // unordered with bounded partial reliability.
     try {
       this.mediaChannel = pc.createDataChannel(MEDIA_CHANNEL, { ordered: false, maxRetransmits: 0 });
     } catch (e) { this.mediaChannel = null; }
     try {
       this.ctrlChannel = pc.createDataChannel(CTRL_CHANNEL, { ordered: true });
     } catch (e) { this.ctrlChannel = null; }
+    try {
+      this.keyframeChannel = pc.createDataChannel(KEYFRAME_CHANNEL, { ordered: false, maxRetransmits: KEYFRAME_MAX_RETRANSMITS });
+    } catch (e) { this.keyframeChannel = null; }
     this.dataChannels.media = this.mediaChannel;
     this.dataChannels.ctrl = this.ctrlChannel;
+    this.dataChannels.keyframe = this.keyframeChannel;
     if (this.mediaChannel) this._wireChannel(this.mediaChannel, "media");
     if (this.ctrlChannel) this._wireChannel(this.ctrlChannel, "ctrl");
+    if (this.keyframeChannel) this._wireChannel(this.keyframeChannel, "keyframe");
 
     var started = false;
     var offerPromise = null;
@@ -644,8 +656,12 @@
     try {
       this.standbyCtrlChannel = spc.createDataChannel(CTRL_CHANNEL, { ordered: true });
     } catch (e) { this.standbyCtrlChannel = null; }
+    try {
+      this.standbyKeyframeChannel = spc.createDataChannel(KEYFRAME_CHANNEL, { ordered: false, maxRetransmits: KEYFRAME_MAX_RETRANSMITS });
+    } catch (e) { this.standbyKeyframeChannel = null; }
     if (this.standbyMediaChannel) this._wireStandbyChannel(this.standbyMediaChannel, "media", spc, sgen);
     if (this.standbyCtrlChannel) this._wireStandbyChannel(this.standbyCtrlChannel, "ctrl", spc, sgen);
+    if (this.standbyKeyframeChannel) this._wireStandbyChannel(this.standbyKeyframeChannel, "keyframe", spc, sgen);
 
     var offerPromise = null;
     try { offerPromise = spc.createOffer(); } catch (e) { offerPromise = null; }
@@ -741,6 +757,9 @@
     if (plane === "media") {
       this.standbyMediaChannel = ch;
       try { ch.binaryType = "arraybuffer"; } catch (e) {}
+    } else if (plane === "keyframe") {
+      this.standbyKeyframeChannel = ch;
+      try { ch.binaryType = "arraybuffer"; } catch (e) {}
     } else {
       this.standbyCtrlChannel = ch;
       try { ch.binaryType = "arraybuffer"; } catch (e) {}
@@ -782,7 +801,8 @@
       }
       if (!self.usingStandby) return;
       var u8 = toU8(data);
-      var assembled = u8 ? self._reassemble(self._standbyMediaAssembly, u8) : null;
+      var mstore = plane === "keyframe" ? self._standbyKeyframeAssembly : self._standbyMediaAssembly;
+      var assembled = u8 ? self._reassemble(mstore, u8) : null;
       if (assembled !== null && assembled !== undefined) {
         try { self.onMedia(assembled, ch.label); } catch (e) {}
         try { self.onMessage(assembled, ch.label); } catch (e) {}
@@ -963,8 +983,8 @@
     var total = (bytes[2] << 16) | (bytes[3] << 8) | bytes[4];
     var seq = bytes[7];
     if (total <= MEDIA_DIRECT_MAX || total > MAX_ASSEMBLED_LEN) return null;
-    var now = Date.now();
-    store.forEach(function (a, k) { if (now - a.createdAt > ASSEMBLY_TTL_MS) store.delete(k); });
+    var now = this._now();
+    store.forEach(function (a, k) { if (now - a.createdAt >= ASSEMBLY_TTL_MS) store.delete(k); });
     var key = seq + ":" + total;
     var assembly = store.get(key);
     if (!assembly) {
@@ -1016,6 +1036,7 @@
   };
 
   WebRtcP2pClient.prototype._planeForLabel = function (label) {
+    if (label === KEYFRAME_CHANNEL) return "keyframe";
     if (label === MEDIA_CHANNEL || label === "yoyo.media" || label === "media") return "media";
     return "ctrl";
   };
@@ -1031,6 +1052,10 @@
     if (plane === "media") {
       this.mediaChannel = ch;
       this.dataChannels.media = ch;
+      try { ch.binaryType = "arraybuffer"; } catch (e) {}
+    } else if (plane === "keyframe") {
+      this.keyframeChannel = ch;
+      this.dataChannels.keyframe = ch;
       try { ch.binaryType = "arraybuffer"; } catch (e) {}
     } else {
       this.ctrlChannel = ch;
@@ -1064,12 +1089,13 @@
     ch.onmessage = function (ev) {
       if (isStaleChannel()) return;
       var data = ev ? ev.data : undefined;
-      if (plane === "media") {
+      if (plane === "media" || plane === "keyframe") {
         if (self.usingStandby) return;
         // v10: reassemble YC chunked frames (idx 0 / non-YC pass through
         // untouched); incomplete chunks are held until the set completes.
         var u8 = toU8(data);
-        var assembled = u8 ? self._reassemble(self._mediaAssembly, u8) : null;
+        var mstore = plane === "keyframe" ? self._keyframeAssembly : self._mediaAssembly;
+        var assembled = u8 ? self._reassemble(mstore, u8) : null;
         if (assembled !== null && assembled !== undefined) {
           try { self.onMedia(assembled, ch.label); } catch (e) {}
           try { self.onMessage(assembled, ch.label); } catch (e) {}
@@ -1990,17 +2016,20 @@
   WebRtcP2pClient.prototype.closeStandbyPcOnly = function () {
     try { if (this.standbyMediaChannel) this.standbyMediaChannel.close(); } catch (e) {}
     try { if (this.standbyCtrlChannel) this.standbyCtrlChannel.close(); } catch (e) {}
+    try { if (this.standbyKeyframeChannel) this.standbyKeyframeChannel.close(); } catch (e) {}
     try { if (this.standbyPc) this.standbyPc.close(); } catch (e) {}
     this.standbyPc = null;
     this._standbyPcGen += 1;
     this.standbyMediaChannel = null;
     this.standbyCtrlChannel = null;
+    this.standbyKeyframeChannel = null;
     this.standbyState = "idle";
     this.standbyReady = false;
     this.usingStandby = false;
     this._standbyRemoteDescriptionSet = false;
     this._standbyPendingCandidates = [];
     if (this._standbyMediaAssembly) this._standbyMediaAssembly.clear();
+    if (this._standbyKeyframeAssembly) this._standbyKeyframeAssembly.clear();
     if (this._standbyCtrlAssembly) this._standbyCtrlAssembly.clear();
   };
 
@@ -2010,6 +2039,7 @@
     this.closeStandbyPcOnly();
     try { if (this.mediaChannel) this.mediaChannel.close(); } catch (e) {}
     try { if (this.ctrlChannel) this.ctrlChannel.close(); } catch (e) {}
+    try { if (this.keyframeChannel) this.keyframeChannel.close(); } catch (e) {}
     try { if (this.pc) this.pc.close(); } catch (e) {}
     this.pc = null;
     // Invalidate any in-flight async callbacks from the torn-down PC:
@@ -2020,11 +2050,14 @@
     this._offerSdp = null;
     this.mediaChannel = null;
     this.ctrlChannel = null;
+    this.keyframeChannel = null;
     this.dataChannels.media = null;
     this.dataChannels.ctrl = null;
+    this.dataChannels.keyframe = null;
     this._remoteDescriptionSet = false;
     this._pendingCandidates = [];
     if (this._mediaAssembly) this._mediaAssembly.clear();
+    if (this._keyframeAssembly) this._keyframeAssembly.clear();
     if (this._ctrlAssembly) this._ctrlAssembly.clear();
   };
 
@@ -2050,6 +2083,7 @@
     CHUNK_PAYLOAD_MAX: CHUNK_PAYLOAD_MAX,
     MAX_ASSEMBLED_LEN: MAX_ASSEMBLED_LEN,
     ASSEMBLY_TTL_MS: ASSEMBLY_TTL_MS,
+    MAX_ASSEMBLIES: MAX_ASSEMBLIES,
     isYcChunk: isYcChunk,
     toU8: toU8,
     encodeUtf8: encodeUtf8,
@@ -2061,6 +2095,8 @@
     isP2pPath: isP2pPath,
     MEDIA_CHANNEL: MEDIA_CHANNEL,
     CTRL_CHANNEL: CTRL_CHANNEL,
+    KEYFRAME_CHANNEL: KEYFRAME_CHANNEL,
+    KEYFRAME_MAX_RETRANSMITS: KEYFRAME_MAX_RETRANSMITS,
     DEFAULT_STATS_INTERVAL_MS: DEFAULT_STATS_INTERVAL_MS,
     DEFAULT_HEARTBEAT_INTERVAL_MS: DEFAULT_HEARTBEAT_INTERVAL_MS,
     DEFAULT_HEARTBEAT_TIMEOUT_MS: DEFAULT_HEARTBEAT_TIMEOUT_MS,

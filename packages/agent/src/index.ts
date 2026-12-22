@@ -5273,7 +5273,8 @@ function sendBinary(buf: Buffer): Buffer {
   if (allowP2pOffload && !v10SendBinaryInPeer && peer && session && v10PeerRoomId === session.id && v10PeerMediaOpen(peer)) {
     v10SendBinaryInPeer = true;
     try {
-      if (peer.sendMedia(wireBuf) === true) return wireBuf;
+      const prevShed = peer.getStats().mediaFramesShed;
+      if (peer.sendMedia(wireBuf) === true || peer.getStats().mediaFramesShed > prevShed) return wireBuf;
     } catch {
       /* fall through to the WS relay below */
     } finally {
@@ -5539,6 +5540,10 @@ function handleMessage(msg: Record<string, unknown>) {
         packetsReceived,
         totalPackets,
       });
+      const transportBufferedAmount =
+        v10Peer && v10PeerMediaOpen(v10Peer)
+          ? v10Peer.getMediaBufferedAmount()
+          : (ws?.bufferedAmount ?? 0);
       const changed = abr.feed(
         {
           rttMs,
@@ -5548,7 +5553,7 @@ function handleMessage(msg: Record<string, unknown>) {
           targetFps: typeof msg.targetFps === "number" ? msg.targetFps : undefined,
           targetBitrateKbps: typeof msg.targetBitrateKbps === "number" ? msg.targetBitrateKbps : undefined,
         },
-        ws?.bufferedAmount ?? 0,
+        transportBufferedAmount,
       );
       // v8: feed ABR v2 once + FEC governor (legacy ABR still drives the
       // capture timer above — ABR v2 is advisory/degraded-safe).

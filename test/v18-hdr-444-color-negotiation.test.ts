@@ -438,7 +438,7 @@ describe("Controller routeV11Message and FlagshipSessionCapsuleV11 color reconci
     assert.equal(handled, true);
     assert.deepEqual(glCalls, [{ hdrMode: 1 }], "enableV10WebGl2Renderer must be called with hdrMode: 1");
     assert.deepEqual(wcCalls, [
-      { enabled: true, transfer: "pq_hdr10", primaries: "bt2020", tonemapFallback: true },
+      { enabled: true, transfer: "pq_hdr10", colorPrimaries: "bt2020", fullRange: false, tonemapFallback: true },
     ]);
     assert.equal(hudMsgs.length, 1);
     assert.equal(capsule.getState().chroma444, true);

@@ -228,6 +228,86 @@
     return null;
   }
 
+  /**
+   * Normalize a codec family name ("h264" | "h265" | "av1") from short names,
+   * aliases ("hevc", "avc"), or RFC 6381 codec strings.
+   */
+  function normalizeCodecFamily(codec, codecString) {
+    if (typeof codec === "string") {
+      var low = codec.trim().toLowerCase();
+      if (low === "h264" || low === "avc") return "h264";
+      if (low === "h265" || low === "hevc") return "h265";
+      if (low === "av1") return "av1";
+      var fromCodec = codecNameFromCodecString(codec);
+      if (fromCodec && Object.prototype.hasOwnProperty.call(DEFAULT_CODEC_STRING, fromCodec)) return fromCodec;
+    }
+    if (typeof codecString === "string") {
+      var fromString = codecNameFromCodecString(codecString);
+      if (fromString && Object.prototype.hasOwnProperty.call(DEFAULT_CODEC_STRING, fromString)) return fromString;
+    }
+    return null;
+  }
+
+  /**
+   * Profile-aware RFC 6381 codec string resolver mapping codec family,
+   * `bitDepthMinus8` (or `bitDepth`), and `chromaSampling` (or `chroma`)
+   * to the matching WebCodecs codec string instead of always falling back
+   * to 8-bit 4:2:0 defaults.
+   *
+   * Accepts either an options object `{ codec, codecString?, bitDepthMinus8?,
+   * bitDepth?, chromaSampling?, chroma?, hdr? }` or `(codec, opts)`.
+   */
+  function resolveCodecStringForProfile(input, extraOpts) {
+    var opts =
+      typeof input === "string"
+        ? Object.assign({ codec: input }, extraOpts || {})
+        : (input && typeof input === "object" ? input : {});
+    if (typeof opts.codecString === "string" && opts.codecString) return opts.codecString;
+    if (typeof opts.codec === "string" && opts.codec.indexOf(".") !== -1) return opts.codec;
+
+    var family = normalizeCodecFamily(opts.codec, opts.codecString);
+    if (!family) return null;
+
+    var rawChroma = opts.chromaSampling !== undefined ? opts.chromaSampling : opts.chroma;
+    var chromaStr = rawChroma !== undefined && rawChroma !== null ? String(rawChroma).replace(/:/g, "").trim() : "420";
+    var chroma = chromaStr === "444" ? "444" : chromaStr === "422" ? "422" : "420";
+
+    var bitDepth = 8;
+    if (typeof opts.bitDepthMinus8 === "number" && isFinite(opts.bitDepthMinus8)) {
+      bitDepth = 8 + Math.max(0, Math.floor(opts.bitDepthMinus8));
+    } else if (typeof opts.bitDepth === "number" && isFinite(opts.bitDepth)) {
+      bitDepth = Math.max(8, Math.floor(opts.bitDepth));
+    } else if (opts.hdr === true && (family === "h265" || family === "av1")) {
+      bitDepth = 10;
+    }
+
+    if (family === "h264") {
+      if (chroma === "444") return "avc1.F40032"; // High 4:4:4 Predictive (profile_idc 244)
+      if (bitDepth >= 10) return "avc1.6E0032";   // High 10 (profile_idc 110)
+      return DEFAULT_CODEC_STRING.h264;           // Constrained Baseline 8-bit 4:2:0
+    }
+
+    if (family === "h265") {
+      if (chroma === "444") {
+        // HEVC Format Range Extensions (RExt, profile_idc = 4, compat = 0x10, Level 4.1)
+        return bitDepth >= 10 ? "hvc1.4.10.L123.9C" : "hvc1.4.10.L123.9E";
+      }
+      if (bitDepth >= 10) return "hvc1.2.4.L123.B0"; // HEVC Main 10 (10-bit 4:2:0)
+      return DEFAULT_CODEC_STRING.h265;              // HEVC Main (8-bit 4:2:0)
+    }
+
+    if (family === "av1") {
+      if (bitDepth >= 12) return "av01.2.08M.12"; // AV1 Professional 12-bit
+      if (chroma === "444") {
+        return bitDepth >= 10 ? "av01.1.08M.10" : "av01.1.08M.08"; // AV1 High 4:4:4
+      }
+      if (bitDepth >= 10) return "av01.0.08M.10"; // AV1 Main 10-bit 4:2:0
+      return DEFAULT_CODEC_STRING.av1;            // AV1 Main 8-bit 4:2:0
+    }
+
+    return DEFAULT_CODEC_STRING[family] || null;
+  }
+
   /** YRM1 frame type (4/9/10) for a codec name, or null when unsupported. */
   function frameTypeForCodec(codec) {
     return Object.prototype.hasOwnProperty.call(CODEC_TO_FRAME_TYPE, codec)
@@ -364,8 +444,16 @@
     } else {
       transfer = "bt709";
     }
-    var rawPrimaries = typeof cfg.colorPrimaries === "string" ? cfg.colorPrimaries.toLowerCase() : "bt709";
+    var rawPrimaries =
+      typeof cfg.colorPrimaries === "string"
+        ? cfg.colorPrimaries.toLowerCase()
+        : typeof cfg.primaries === "string"
+          ? cfg.primaries.toLowerCase()
+          : typeof cfg.colorEncoding === "string"
+            ? cfg.colorEncoding.toLowerCase()
+            : "bt709";
     var primaries = rawPrimaries.indexOf("bt2020") === 0 ? "bt2020" : "bt709";
+    var fullRange = cfg.fullRange === true;
     if (primaries === "bt2020" && !isHdr) {
       // Wide-gamut primaries without an HDR transfer still arrive as
       // PQ-sourced BT.2020 in practice; keep the transfer honest but
@@ -378,6 +466,8 @@
       enabled: enabled,
       transfer: transfer,
       primaries: primaries,
+      colorPrimaries: primaries,
+      fullRange: fullRange,
       isHdr: isHdr,
       tonemap: tonemap,
       cssFilter: tonemap ? TONEMAP_CSS_FILTER : "",
@@ -385,7 +475,7 @@
         primaries: primaries,
         transfer: transfer,
         matrix: primaries === "bt2020" ? "bt2020-ncl" : "bt709",
-        fullRange: false,
+        fullRange: fullRange,
       },
       maxCll: typeof cfg.maxCll === "number" ? cfg.maxCll : null,
       maxFall: typeof cfg.maxFall === "number" ? cfg.maxFall : null,
@@ -652,11 +742,16 @@
       this._pendingConfig = {
         codec: options.codec,
         codecString: options.codecString,
+        bitDepthMinus8: options.bitDepthMinus8,
+        bitDepth: options.bitDepth,
+        chromaSampling: options.chromaSampling,
+        chroma: options.chroma,
+        hdr: options.hdr,
         width: options.width,
         height: options.height,
       };
       this._codec = this._resolveCodecName(options.codec, options.codecString);
-      this._codecString = this._resolveCodecString(options.codec, options.codecString);
+      this._codecString = this._resolveCodecString(options.codec, options.codecString, options);
       this._width = options.width || 0;
       this._height = options.height || 0;
     }
@@ -771,11 +866,23 @@
     return null;
   };
 
-  WebCodecsPipeline.prototype._resolveCodecString = function (codec, codecString) {
+  WebCodecsPipeline.prototype._resolveCodecString = function (codec, codecString, profileOpts) {
     if (typeof codecString === "string" && codecString) return codecString;
     if (typeof codec === "string" && codec.indexOf(".") !== -1) return codec; // raw codec string passed as `codec`
     var name = this._resolveCodecName(codec, codecString);
-    return name ? DEFAULT_CODEC_STRING[name] : null;
+    if (!name) return null;
+    if (profileOpts && typeof profileOpts === "object") {
+      return resolveCodecStringForProfile({
+        codec: name,
+        codecString: codecString,
+        bitDepthMinus8: profileOpts.bitDepthMinus8,
+        bitDepth: profileOpts.bitDepth,
+        chromaSampling: profileOpts.chromaSampling,
+        chroma: profileOpts.chroma,
+        hdr: profileOpts.hdr,
+      });
+    }
+    return DEFAULT_CODEC_STRING[name];
   };
 
   WebCodecsPipeline.prototype._emitStatus = function (status) {
@@ -902,7 +1009,7 @@
   WebCodecsPipeline.prototype.configure = function (cfg) {
     if (this._destroyed) return false;
     var input = cfg || this._pendingConfig || this._config || {};
-    var codecString = this._resolveCodecString(input.codec, input.codecString);
+    var codecString = this._resolveCodecString(input.codec, input.codecString, input);
     if (!codecString) {
       this._emitError(new Error("v9-webcodecs: no codec/codecString configured"), "configure");
       return false;
@@ -1014,7 +1121,7 @@
     var Ctor = this._VideoDecoderCtor;
     if (!Ctor || typeof Ctor.isConfigSupported !== "function") return false;
     var input = cfg || this._pendingConfig || this._config || {};
-    var codecString = this._resolveCodecString(input.codec, input.codecString);
+    var codecString = this._resolveCodecString(input.codec, input.codecString, input);
     if (!codecString) return false;
     var probeCfg = {
       codec: codecString,
@@ -1432,6 +1539,7 @@
     DEFAULT_PLI_MIN_INTERVAL_MS: DEFAULT_PLI_MIN_INTERVAL_MS,
     NATIVE_SURFACE_CLASS: NATIVE_SURFACE_CLASS,
     codecNameFromCodecString: codecNameFromCodecString,
+    resolveCodecStringForProfile: resolveCodecStringForProfile,
     codecForFrameType: codecForFrameType,
     frameTypeForCodec: frameTypeForCodec,
     splitAnnexB: splitAnnexB,

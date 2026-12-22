@@ -161,7 +161,7 @@
     "  c = clamp(c, 0.0, 1.0);",
     "  vec3 lin = c * c / 3.0;",
     "  vec3 hi = (exp((c - cc) / a) + b) / 12.0;",
-    "  return c <= vec3(0.5) ? lin : hi;",
+    "  return mix(lin, hi, greaterThan(c, vec3(0.5)));",
     "}",
     "",
     "// --- Contrast-Adaptive Sharpening (CAS-style) ---",
@@ -466,13 +466,17 @@
       this._texture = tex;
 
       // Fullscreen quad: interleaved [x, y, u, v], 6 vertices.
+      // UNPACK_FLIP_Y_WEBGL is false for zero-copy VideoFrame uploads, so
+      // texture row 0 (top of image) sits at v=0 and row H-1 (bottom) at v=1;
+      // map top NDC (+1) to v=0 and bottom NDC (-1) to v=1 so frames render
+      // right-side up across all 0/90/180/270 degree rotations.
       var verts = new Float32Array([
-        -1, -1, 0, 0,
-         1, -1, 1, 0,
-         1,  1, 1, 1,
-        -1, -1, 0, 0,
-         1,  1, 1, 1,
-        -1,  1, 0, 1,
+        -1, -1, 0, 1,
+         1, -1, 1, 1,
+         1,  1, 1, 0,
+        -1, -1, 0, 1,
+         1,  1, 1, 0,
+        -1,  1, 0, 0,
       ]);
       var vao = typeof gl.createVertexArray === "function" ? gl.createVertexArray() : null;
       if (vao && typeof gl.bindVertexArray === "function") gl.bindVertexArray(vao);

@@ -386,7 +386,23 @@ html, body {
   overflow: hidden;
 }
 
-#remote-canvas { max-width: 100%; max-height: 100%; cursor: crosshair; }
+#remote-canvas {
+  grid-area: 1 / 1;
+  max-width: 100%;
+  max-height: 100%;
+  cursor: crosshair;
+}
+
+#remote-canvas.v10-webgl2-hidden {
+  opacity: 0;
+}
+
+#v10-webgl2-canvas {
+  grid-area: 1 / 1;
+  max-width: 100%;
+  max-height: 100%;
+  pointer-events: none;
+}
 
 .overlay {
   position: absolute;
@@ -1072,7 +1088,8 @@ html.yoyo-native-surface-active,
 html.yoyo-native-surface-active body,
 html.yoyo-native-surface-active #view-session,
 html.yoyo-native-surface-active .canvas-wrap,
-html.yoyo-native-surface-active #remote-canvas {
+html.yoyo-native-surface-active #remote-canvas,
+html.yoyo-native-surface-active #v10-webgl2-canvas {
   background: transparent;
 }
 

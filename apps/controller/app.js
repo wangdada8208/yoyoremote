@@ -1259,6 +1259,7 @@ function onSessionStarted(session) {
   state.canvasH = session.height || 720;
   els.canvas.width = state.canvasW;
   els.canvas.height = state.canvasH;
+  syncV10WebGl2CanvasSize(state.canvasW, state.canvasH);
   state.fpsWindow = [];
   state.byteWindow = [];
   sessionStart = Date.now();
@@ -1432,6 +1433,7 @@ function handleFrame(buf) {
       state.canvasH = height;
       els.canvas.width = width;
       els.canvas.height = height;
+      syncV10WebGl2CanvasSize(width, height);
     }
     const imageData = new ImageData(new Uint8ClampedArray(u8.buffer, u8.byteOffset + 32, payloadLen), width, height);
     state.ctx.putImageData(imageData, 0, 0);
@@ -1443,6 +1445,7 @@ function handleFrame(buf) {
       state.canvasH = height;
       els.canvas.width = width;
       els.canvas.height = height;
+      syncV10WebGl2CanvasSize(width, height);
     }
     const payload = u8.subarray(32, 32 + payloadLen);
     if (payload.byteLength < 2) return;
@@ -3905,7 +3908,10 @@ function bindV9WebCodecs() {
       onGlFrame: (frame) => {
         const v10 = state.v10;
         const r = v10 && v10.renderer;
-        if (r && v10.rendererActive && r.backend !== "none" && typeof r.renderVideoFrame === "function") {
+        if (r && v10.rendererActive && r.backend === "webgl2" && typeof r.renderVideoFrame === "function") {
+          const fw = (frame && (frame.displayWidth || frame.codedWidth || frame.width)) || 0;
+          const fh = (frame && (frame.displayHeight || frame.codedHeight || frame.height)) || 0;
+          if (fw > 0 && fh > 0) syncV10WebGl2CanvasSize(fw, fh);
           return r.renderVideoFrame(frame);
         }
         return false;
@@ -3966,9 +3972,58 @@ function v9CodecNameFromInfo(info) {
 }
 
 /**
+ * Derive the active WebCodecs color/codec profile and cache key from
+ * the current codec family + negotiated v11 `media.color.config` state.
+ */
+function v9ActiveColorProfile(codecName, overrideCfg) {
+  const v11 = state.v11 || null;
+  const colorCfg = overrideCfg || (v11 && v11.lastColorConfig) || null;
+  const rawChroma =
+    (colorCfg && (colorCfg.chromaSampling || colorCfg.chroma)) ||
+    (v11 && v11.chromaSampling) ||
+    "420";
+  const chromaStr = String(rawChroma).replace(/:/g, "").trim();
+  const chromaSampling = chromaStr === "444" ? "444" : chromaStr === "422" ? "422" : "420";
+  const hdrMode =
+    overrideCfg
+      ? hdrModeFromColorConfig(overrideCfg)
+      : v11 && typeof v11.hdrMode === "number"
+        ? v11.hdrMode
+        : hdrModeFromColorConfig(colorCfg);
+  const transfer = hdrMode === 2 ? "hlg" : hdrMode === 1 ? "pq_hdr10" : "sdr";
+  let bitDepthMinus8 = 0;
+  if (colorCfg && typeof colorCfg.bitDepthMinus8 === "number" && isFinite(colorCfg.bitDepthMinus8)) {
+    bitDepthMinus8 = Math.max(0, Math.floor(colorCfg.bitDepthMinus8));
+  } else if (v11 && typeof v11.bitDepthMinus8 === "number" && isFinite(v11.bitDepthMinus8)) {
+    bitDepthMinus8 = Math.max(0, Math.floor(v11.bitDepthMinus8));
+  } else if (hdrMode !== 0 && (codecName === "h265" || codecName === "av1")) {
+    bitDepthMinus8 = 2;
+  }
+  const rawPrimaries =
+    (colorCfg && (colorCfg.colorPrimaries || colorCfg.colorEncoding || colorCfg.primaries)) || "";
+  const colorPrimaries =
+    String(rawPrimaries).toLowerCase().indexOf("bt2020") === 0 || hdrMode !== 0 ? "bt2020" : "bt709";
+  const fullRange = Boolean(colorCfg && colorCfg.fullRange === true);
+  const bitDepth = 8 + bitDepthMinus8;
+  const key = `${codecName || ""}|${bitDepth}|${chromaSampling}|${transfer}|${colorPrimaries}|${fullRange ? "full" : "limited"}`;
+  return {
+    codec: codecName || null,
+    bitDepthMinus8,
+    bitDepth,
+    chromaSampling,
+    hdrMode,
+    transfer,
+    colorPrimaries,
+    fullRange,
+    key,
+  };
+}
+
+/**
  * Feed one decoder.js onVideoCodecFrame access unit (FrameTypes 4/9/10)
  * into the WebCodecs HW pipeline. Reconfigures the decoder when a keyframe
- * of a new codec family arrives; silently no-ops until bound.
+ * arrives for a new codec, bit depth, chroma sampling, or HDR transfer;
+ * silently no-ops until bound.
  */
 function routeVideoCodecFrameToV9(info) {
   try {
@@ -3995,11 +4050,46 @@ function routeVideoCodecFrameToV9(info) {
       keyframe: info.keyframe === true,
       payload: info.payload,
     };
-    if (frame.keyframe && name && typeof webcodecs.configure === "function" && state.v9._webcodecsCodec !== name) {
+    const profile = name ? v9ActiveColorProfile(name) : null;
+    if (
+      frame.keyframe &&
+      name &&
+      profile &&
+      typeof webcodecs.configure === "function" &&
+      state.v9._webcodecsCodec !== profile.key
+    ) {
+      const api = typeof window !== "undefined" ? window.YoYoWebCodecsV9 : null;
+      const codecString =
+        api && typeof api.resolveCodecStringForProfile === "function"
+          ? api.resolveCodecStringForProfile({
+              codec: name,
+              bitDepthMinus8: profile.bitDepthMinus8,
+              chromaSampling: profile.chromaSampling,
+              hdr: profile.hdrMode !== 0,
+            })
+          : undefined;
+      const colorSpace =
+        api && typeof api.colorSpaceForHdrConfig === "function"
+          ? api.colorSpaceForHdrConfig({
+              enabled: profile.hdrMode !== 0,
+              transfer: profile.transfer,
+              colorPrimaries: profile.colorPrimaries,
+              fullRange: profile.fullRange,
+            })
+          : undefined;
       try {
-        webcodecs.configure({ codec: name, width: frame.width, height: frame.height });
+        webcodecs.configure({
+          codec: name,
+          codecString,
+          bitDepthMinus8: profile.bitDepthMinus8,
+          chromaSampling: profile.chromaSampling,
+          hdr: profile.hdrMode !== 0,
+          colorSpace,
+          width: frame.width,
+          height: frame.height,
+        });
       } catch {}
-      state.v9._webcodecsCodec = name;
+      state.v9._webcodecsCodec = profile.key;
     }
     if (typeof webcodecs.decodeFrame === "function") webcodecs.decodeFrame(frame);
     else if (typeof webcodecs.decode === "function") webcodecs.decode(frame);
@@ -4269,6 +4359,7 @@ function routeV9Message(msg) {
         if (typeof wc.applyHdrConfig === "function") wc.applyHdrConfig(msg);
         else if (typeof wc.setHdrConfig === "function") wc.setHdrConfig(msg);
       }
+      v9._webcodecsCodec = null;
       enableV10WebGl2Renderer({ hdrMode: hdrModeFromColorConfig(msg) });
     }
   } catch {}
@@ -4517,11 +4608,53 @@ function sendV10MicFrame(frame) {
   } catch {}
 }
 
+/** Keep #v10-webgl2-canvas backing dimensions and GL viewport synced with #remote-canvas. */
+function syncV10WebGl2CanvasSize(width, height) {
+  try {
+    const v10 = state.v10;
+    const mainCanvas = els.canvas || (typeof document !== "undefined" ? document.getElementById("remote-canvas") : null);
+    const w = width > 0 ? Math.floor(width) : (mainCanvas && mainCanvas.width) || state.canvasW || 1280;
+    const h = height > 0 ? Math.floor(height) : (mainCanvas && mainCanvas.height) || state.canvasH || 720;
+    if (mainCanvas && width > 0 && height > 0) {
+      if (mainCanvas.width !== w) mainCanvas.width = w;
+      if (mainCanvas.height !== h) mainCanvas.height = h;
+      state.canvasW = w;
+      state.canvasH = h;
+    }
+    if (v10 && v10.rendererCanvas) {
+      if (v10.rendererCanvas.width !== w || v10.rendererCanvas.height !== h) {
+        if (v10.renderer && typeof v10.renderer.resize === "function") {
+          v10.renderer.resize(w, h);
+        } else {
+          v10.rendererCanvas.width = w;
+          v10.rendererCanvas.height = h;
+        }
+      }
+    }
+  } catch {}
+}
+
+function setRemoteCanvasWebGl2Hidden(hidden) {
+  try {
+    const mainCanvas = els.canvas || (typeof document !== "undefined" ? document.getElementById("remote-canvas") : null);
+    if (!mainCanvas) return;
+    if (mainCanvas.classList) {
+      if (hidden) mainCanvas.classList.add("v10-webgl2-hidden");
+      else mainCanvas.classList.remove("v10-webgl2-hidden");
+    }
+    if (mainCanvas.style) {
+      mainCanvas.style.opacity = hidden ? "0" : "";
+    }
+  } catch {}
+}
+
 /**
  * WebGL2 renderer on a DEDICATED overlay canvas (created lazily, hidden
  * until enableV10WebGl2Renderer()). The main #remote-canvas stays
  * 2D-compatible (getContext('2d') + getImageData keep working headless
- * and in happy-dom); enabling WebGL2 shows the overlay instance.
+ * and in happy-dom) and remains the primary pointer event target; enabling
+ * WebGL2 overlays #v10-webgl2-canvas with pointer-events: none and hides
+ * #remote-canvas visually via opacity: 0.
  */
 function bindV10WebGl2() {
   const v10 = state.v10;
@@ -4530,14 +4663,18 @@ function bindV10WebGl2() {
   const Ctor = api && api.WebGl2VideoRenderer;
   if (typeof Ctor !== "function") return;
   try {
+    const mainCanvas = els.canvas || (typeof document !== "undefined" ? document.getElementById("remote-canvas") : null);
     let canvas = document.getElementById("v10-webgl2-canvas");
     if (!canvas) {
       canvas = document.createElement("canvas");
       canvas.id = "v10-webgl2-canvas";
-      canvas.width = els.canvas.width || 1280;
-      canvas.height = els.canvas.height || 720;
+      canvas.width = (mainCanvas && mainCanvas.width) || 1280;
+      canvas.height = (mainCanvas && mainCanvas.height) || 720;
       canvas.style.display = "none";
-      if (els.canvas && els.canvas.parentNode) els.canvas.parentNode.insertBefore(canvas, els.canvas.nextSibling);
+      canvas.style.pointerEvents = "none";
+      if (mainCanvas && mainCanvas.parentNode) mainCanvas.parentNode.insertBefore(canvas, mainCanvas.nextSibling);
+    } else if (canvas.style) {
+      canvas.style.pointerEvents = "none";
     }
     v10.rendererCanvas = canvas;
     v10.renderer = new Ctor(canvas, {
@@ -4572,17 +4709,27 @@ function enableV10WebGl2Renderer(opts) {
   try {
     bindV10WebGl2();
     const v10 = state.v10;
-    if (!v10 || !v10.renderer || v10.renderer.backend === "none") {
+    if (!v10 || !v10.renderer || v10.renderer.backend !== "webgl2") {
       if (v10) v10.rendererActive = false;
+      if (v10 && v10.rendererCanvas && v10.rendererCanvas.style) {
+        v10.rendererCanvas.style.display = "none";
+      }
+      setRemoteCanvasWebGl2Hidden(false);
+      syncV10Telemetry({ rendererBackend: (v10 && v10.renderer && v10.renderer.backend) || "canvas2d" });
       return false;
     }
     const o = opts || {};
     if (typeof v10.renderer.setHdrMode === "function" && o.hdrMode !== undefined) v10.renderer.setHdrMode(o.hdrMode);
     if (typeof v10.renderer.setSharpness === "function" && o.sharpness !== undefined) v10.renderer.setSharpness(o.sharpness);
     if (typeof v10.renderer.setRotation === "function") v10.renderer.setRotation(state.rotationDeg || 0);
+    syncV10WebGl2CanvasSize();
     v10.rendererActive = true;
-    if (v10.rendererCanvas) v10.rendererCanvas.style.display = "";
-    syncV10Telemetry({ rendererBackend: v10.renderer.backend || "canvas2d" });
+    if (v10.rendererCanvas && v10.rendererCanvas.style) {
+      v10.rendererCanvas.style.pointerEvents = "none";
+      v10.rendererCanvas.style.display = "";
+    }
+    setRemoteCanvasWebGl2Hidden(true);
+    syncV10Telemetry({ rendererBackend: v10.renderer.backend || "webgl2" });
     return true;
   } catch {
     return false;
@@ -4593,7 +4740,8 @@ function disableV10WebGl2Renderer() {
   try {
     const v10 = state.v10;
     if (v10) v10.rendererActive = false;
-    if (v10 && v10.rendererCanvas) v10.rendererCanvas.style.display = "none";
+    if (v10 && v10.rendererCanvas && v10.rendererCanvas.style) v10.rendererCanvas.style.display = "none";
+    setRemoteCanvasWebGl2Hidden(false);
     syncV10Telemetry({ rendererBackend: "canvas2d" });
   } catch {}
 }
@@ -4868,9 +5016,7 @@ function teardownV10Session() {
     try { if (v10.gyro && typeof v10.gyro.detach === "function") v10.gyro.detach(); } catch {}
     try { if (v10.audioPlayer && typeof v10.audioPlayer.destroy === "function") v10.audioPlayer.destroy(); } catch {}
     try {
-      if (v10.renderer && v10.rendererCanvas) {
-        v10.rendererCanvas.style.display = "none";
-      }
+      disableV10WebGl2Renderer();
     } catch {}
     v10.audioPlayer = null;
     v10.micCapture = null;
@@ -5442,20 +5588,68 @@ function routeV11Message(msg) {
       handled = true;
       v11.lastColorConfig = msg;
       v11.chromaSampling = msg.chromaSampling || msg.chroma || v11.chromaSampling;
+      if (typeof msg.bitDepthMinus8 === "number" && isFinite(msg.bitDepthMinus8)) {
+        v11.bitDepthMinus8 = Math.max(0, Math.floor(msg.bitDepthMinus8));
+      }
       const hdrMode = hdrModeFromColorConfig(msg);
       v11.hdrMode = hdrMode;
+      const transfer = hdrMode === 2 ? "hlg" : hdrMode === 1 ? "pq_hdr10" : "sdr";
+      const rawPrimaries = msg.colorPrimaries || msg.colorEncoding || msg.primaries || "";
+      const colorPrimaries =
+        String(rawPrimaries).toLowerCase().indexOf("bt2020") === 0 || hdrMode !== 0 ? "bt2020" : "bt709";
+      const fullRange = msg.fullRange === true;
       try {
         enableV10WebGl2Renderer({ hdrMode });
       } catch {}
       try {
-        const wc = state.v9 && state.v9.webcodecs;
+        const v9 = state.v9;
+        const wc = v9 && v9.webcodecs;
         if (wc && typeof wc.setHdrConfig === "function") {
           wc.setHdrConfig({
             enabled: hdrMode !== 0,
-            transfer: hdrMode === 2 ? "hlg" : hdrMode === 1 ? "pq_hdr10" : "sdr",
-            primaries: hdrMode !== 0 ? "bt2020" : "bt709",
+            transfer,
+            colorPrimaries,
+            fullRange,
             tonemapFallback: true,
           });
+        }
+        if (v9) {
+          const prevProfileKey = v9._webcodecsCodec || null;
+          const targetCodec =
+            (typeof msg.codec === "string" && msg.codec) ||
+            (wc && typeof wc._codec === "string" && wc._codec) ||
+            state.lastCodec ||
+            "";
+          const nextChroma = String(v11.chromaSampling || "420").replace(/:/g, "").trim();
+          const normChroma = nextChroma === "444" ? "444" : nextChroma === "422" ? "422" : "420";
+          const nextDepth =
+            8 +
+            (typeof msg.bitDepthMinus8 === "number" && isFinite(msg.bitDepthMinus8)
+              ? Math.max(0, Math.floor(msg.bitDepthMinus8))
+              : typeof v11.bitDepthMinus8 === "number" && isFinite(v11.bitDepthMinus8)
+                ? Math.max(0, Math.floor(v11.bitDepthMinus8))
+                : hdrMode !== 0 && (targetCodec === "h265" || targetCodec === "av1")
+                  ? 2
+                  : 0);
+          const nextProfileKey = `${targetCodec}|${nextDepth}|${normChroma}|${transfer}|${colorPrimaries}|${fullRange ? "full" : "limited"}`;
+          const invalidatedActiveProfile = Boolean(prevProfileKey && prevProfileKey !== nextProfileKey);
+          if (invalidatedActiveProfile || !prevProfileKey) {
+            v9._webcodecsCodec = null;
+          }
+          if (invalidatedActiveProfile) {
+            if (wc && typeof wc.reset === "function") {
+              try { wc.reset(); } catch {}
+            }
+            if (typeof sendV9 === "function") {
+              try {
+                sendV9({
+                  type: "media.pli",
+                  reason: "color-config-changed",
+                  codec: targetCodec || undefined,
+                });
+              } catch {}
+            }
+          }
         }
       } catch {}
       try {

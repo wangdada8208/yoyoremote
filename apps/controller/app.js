@@ -1451,6 +1451,7 @@ function inflateTileFallback(x, y, w, h, bytes) {
       const expected = w * h * 4;
       if (ab.byteLength === expected) {
         state.ctx.putImageData(new ImageData(new Uint8ClampedArray(ab), w, h), x, y);
+        relayFrameToPopouts({ codec: "TILE-Z" });
       }
     })
     .catch(() => {});
@@ -1486,6 +1487,7 @@ function handleFrame(buf) {
     const imageData = new ImageData(new Uint8ClampedArray(u8.buffer, u8.byteOffset + 32, payloadLen), width, height);
     state.ctx.putImageData(imageData, 0, 0);
     recordFrameMetrics(u8.byteLength, performance.now() - t0, "RGBA");
+    relayFrameToPopouts({ codec: "RGBA" });
   } else if (type === 2) {
     // VIDEO_TILE_DIFF (13-byte big-endian tile header)
     if (width && height && (state.canvasW !== width || state.canvasH !== height)) {
@@ -1519,6 +1521,7 @@ function handleFrame(buf) {
       }
     }
     recordFrameMetrics(u8.byteLength, performance.now() - t0, "TILE-Z");
+    relayFrameToPopouts({ codec: "TILE-Z" });
   }
 }
 
@@ -1566,6 +1569,7 @@ function initV2SessionTools(roomId) {
           state.canvasH = frame.height;
         }
         recordFrameMetrics(wireBytes, decodeMs, codecLabel);
+        relayFrameToPopouts({ codec: codecLabel });
       },
       onFileChunk: onDownloadChunk,
       // v8 binary planes (FrameType 9-13): cursor shapes drive the hardware
@@ -1807,6 +1811,10 @@ function canvasToRemote(ev) {
 }
 
 function sendInput(event) {
+  if (isPopoutViewerMode()) {
+    forwardPopoutInput(event);
+    return;
+  }
   if (!state.roomId || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
   if (state.viewOnly) return; // 观看模式：本地拦截，不发送任何输入
   send({ v: 1, type: "input", roomId: state.roomId, seq: ++state.inputSeq, event });
@@ -1820,7 +1828,7 @@ els.canvas.addEventListener("mousemove", (ev) => {
 
 els.canvas.addEventListener("mousedown", (ev) => {
   ev.preventDefault();
-  if (state.roomId && state.inputEnabled.keyboard && !state.viewOnly && els.imeProxy) {
+  if ((state.roomId || isPopoutViewerMode()) && state.inputEnabled.keyboard && !state.viewOnly && els.imeProxy) {
     try {
       els.imeProxy.focus({ preventScroll: true });
     } catch {
@@ -1921,7 +1929,7 @@ function isImeIntermediateKeyEvent(ev) {
 
 function sendUnicodeText(text) {
   if (typeof text !== "string" || text.length === 0) return false;
-  if (!state.roomId || !state.inputEnabled.keyboard || state.viewOnly) return false;
+  if ((!state.roomId && !isPopoutViewerMode()) || !state.inputEnabled.keyboard || state.viewOnly) return false;
   sendInput({ kind: "text.input", text });
   return true;
 }
@@ -1978,7 +1986,7 @@ window.addEventListener("keydown", (ev) => {
     endSession();
     return;
   }
-  if (!state.roomId || !state.inputEnabled.keyboard || state.viewOnly) return;
+  if ((!state.roomId && !isPopoutViewerMode()) || !state.inputEnabled.keyboard || state.viewOnly) return;
   if (isImeIntermediateKeyEvent(ev)) return;
   if (
     isImeTarget &&
@@ -2006,7 +2014,7 @@ window.addEventListener("keyup", (ev) => {
   const isImeTarget = Boolean(els.imeProxy && ev.target === els.imeProxy);
   const tag = ev.target && ev.target.tagName;
   if (!isImeTarget && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return;
-  if (!state.roomId || !state.inputEnabled.keyboard || state.viewOnly) return;
+  if ((!state.roomId && !isPopoutViewerMode()) || !state.inputEnabled.keyboard || state.viewOnly) return;
   if (isImeIntermediateKeyEvent(ev)) return;
   if (
     isImeTarget &&
@@ -4090,6 +4098,7 @@ function bindV9WebCodecs() {
           if (typeof stats.decodedFrames === "number") {
             syncV10Telemetry({ decodedVideoFrames: stats.decodedFrames });
           }
+          relayFrameToPopouts({ codec: stats && typeof stats.codec === "string" ? stats.codec : undefined });
         } catch {}
       },
       onError: (err, stage) => {
@@ -5311,6 +5320,9 @@ function ensureV11State() {
       _pollTimer: null,
       _lastLocalSampleMs: 0,
       _boundRoomId: null,
+      _popoutFrameSeq: 0,
+      _popoutFrameInFlight: false,
+      activePopoutCount: 0,
     };
   }
   return state.v11;
@@ -5341,7 +5353,9 @@ function sendV11RoomId() {
     for (const key of ["capsule", "multiMon", "pip", "dropPaste", "touchStudio", "penBridge"]) {
       try {
         const w = v11[key];
-        if (w) w.roomId = state.roomId;
+        if (!w) continue;
+        if (typeof w.setRoomId === "function") w.setRoomId(state.roomId);
+        else w.roomId = state.roomId;
       } catch {}
     }
   }
@@ -5526,6 +5540,409 @@ function bindV11PerfHud() {
   }
 }
 
+function isPopoutViewerMode() {
+  return Boolean(state.popoutMode && state.popoutMode.active);
+}
+
+/**
+ * Primary -> popout BroadcastChannel frame relay.
+ * Zero-cost O(1) bailout when no popout windows are open.
+ */
+function relayFrameToPopouts(opts) {
+  try {
+    if (isPopoutViewerMode()) return false;
+    const v11 = state.v11;
+    const mm = v11 && v11.multiMon;
+    if (!mm || mm._destroyed || typeof mm.broadcastFrame !== "function") return false;
+    const hasActive = typeof mm.hasActivePopouts === "function"
+      ? mm.hasActivePopouts()
+      : (typeof mm.listPopouts === "function" && mm.listPopouts().length > 0);
+    if (!hasActive) {
+      v11.activePopoutCount = 0;
+      return false;
+    }
+    const popouts = typeof mm.listPopouts === "function" ? mm.listPopouts() : [];
+    v11.activePopoutCount = popouts.length;
+    if (popouts.length === 0) return false;
+    if (v11._popoutFrameInFlight) return false;
+
+    const v10 = state.v10;
+    const useGlCanvas = Boolean(v10 && v10.rendererActive && v10.glCanvas && v10.glCanvas.width > 0 && v10.glCanvas.height > 0);
+    const canvas = useGlCanvas ? v10.glCanvas : v11CanvasEl();
+    if (!canvas) return false;
+    const width = canvas.width || state.canvasW || 0;
+    const height = canvas.height || state.canvasH || 0;
+    if (!(width > 0) || !(height > 0)) return false;
+
+    const seq = ++v11._popoutFrameSeq;
+    const codec = (opts && typeof opts.codec === "string" && opts.codec) || state.lastCodec || undefined;
+
+    const resolveCrop = (screenId) => {
+      if (mm.viewMode !== "super_screen" || typeof mm.getScreen !== "function") return null;
+      const scr = mm.getScreen(screenId);
+      if (!scr || !scr.rect || !(scr.rect.w > 0) || !(scr.rect.h > 0)) return null;
+      const x = Math.max(0, Math.min(width, Math.round(scr.rect.x)));
+      const y = Math.max(0, Math.min(height, Math.round(scr.rect.y)));
+      const cw = Math.max(1, Math.min(width - x, Math.round(scr.rect.w)));
+      const ch = Math.max(1, Math.min(height - y, Math.round(scr.rect.h)));
+      return { x, y, width: cw, height: ch };
+    };
+
+    const postToAll = (payload) => {
+      if (!state.v11 || state.v11.multiMon !== mm || mm._destroyed) return;
+      const targets = typeof mm.listPopouts === "function" ? mm.listPopouts() : popouts;
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        if (!target) continue;
+        const crop = resolveCrop(target.screenId);
+        const frameMeta = {
+          width: crop ? crop.width : width,
+          height: crop ? crop.height : height,
+          seq,
+          codec,
+        };
+        if (crop) frameMeta.crop = crop;
+        if (payload.bitmap !== undefined) frameMeta.bitmap = payload.bitmap;
+        if (payload.rgba !== undefined) frameMeta.rgba = payload.rgba;
+        if (payload.imageData !== undefined) frameMeta.imageData = payload.imageData;
+        if (payload.dataUrl !== undefined) frameMeta.dataUrl = payload.dataUrl;
+        mm.broadcastFrame(target.screenId, frameMeta);
+      }
+    };
+
+    if (typeof createImageBitmap === "function") {
+      v11._popoutFrameInFlight = true;
+      Promise.resolve()
+        .then(() => createImageBitmap(canvas))
+        .then((bitmap) => {
+          try {
+            postToAll({ bitmap });
+          } finally {
+            try { if (bitmap && typeof bitmap.close === "function") bitmap.close(); } catch {}
+          }
+        })
+        .catch(() => {
+          // Fallback to ImageData if createImageBitmap fails on a mocked/tainted canvas
+          try {
+            const ctx = !useGlCanvas && state.ctx && typeof state.ctx.getImageData === "function" ? state.ctx : null;
+            const imgData = ctx ? ctx.getImageData(0, 0, width, height) : null;
+            if (imgData && imgData.data) postToAll({ rgba: imgData.data });
+            else postToAll({});
+          } catch {}
+        })
+        .finally(() => {
+          if (state.v11) state.v11._popoutFrameInFlight = false;
+        });
+      return true;
+    }
+
+    // Synchronous fallback for environments without createImageBitmap (e.g. Happy-DOM / headless tests)
+    let rgba = null;
+    try {
+      const ctx = !useGlCanvas && state.ctx && typeof state.ctx.getImageData === "function" ? state.ctx : null;
+      const imgData = ctx ? ctx.getImageData(0, 0, width, height) : null;
+      if (imgData && imgData.data && imgData.data.length > 0) rgba = imgData.data;
+    } catch {}
+    if (rgba) {
+      postToAll({ rgba });
+      return true;
+    }
+    let dataUrl = null;
+    try {
+      if (typeof canvas.toDataURL === "function") dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+    } catch {}
+    postToAll(dataUrl ? { dataUrl } : {});
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Secondary popout viewer: render an incoming BroadcastChannel frame onto #remote-canvas. */
+function renderPopoutFrame(msg) {
+  try {
+    if (!isPopoutViewerMode() || !msg || typeof msg !== "object") return false;
+    const targetScreenId = state.popoutMode.screenId;
+    if (
+      targetScreenId &&
+      msg.screenId != null &&
+      String(msg.screenId) !== "*" &&
+      String(msg.screenId) !== String(targetScreenId)
+    ) {
+      return false;
+    }
+    const canvas = v11CanvasEl();
+    const ctx = state.ctx || (canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null);
+    if (!canvas || !ctx) return false;
+
+    const crop = msg.crop && typeof msg.crop === "object" ? msg.crop : null;
+    const width = (typeof msg.width === "number" && msg.width > 0)
+      ? Math.round(msg.width)
+      : (msg.bitmap && msg.bitmap.width) || (msg.imageData && msg.imageData.width) || state.canvasW || 0;
+    const height = (typeof msg.height === "number" && msg.height > 0)
+      ? Math.round(msg.height)
+      : (msg.bitmap && msg.bitmap.height) || (msg.imageData && msg.imageData.height) || state.canvasH || 0;
+
+    if (width > 0 && height > 0 && (canvas.width !== width || canvas.height !== height || state.canvasW !== width || state.canvasH !== height)) {
+      canvas.width = width;
+      canvas.height = height;
+      state.canvasW = width;
+      state.canvasH = height;
+    }
+
+    let rendered = false;
+    if (msg.bitmap && typeof ctx.drawImage === "function") {
+      try {
+        if (crop && crop.width > 0 && crop.height > 0) {
+          ctx.drawImage(msg.bitmap, crop.x || 0, crop.y || 0, crop.width, crop.height, 0, 0, canvas.width || width, canvas.height || height);
+        } else {
+          ctx.drawImage(msg.bitmap, 0, 0, canvas.width || width, canvas.height || height);
+        }
+        rendered = true;
+      } finally {
+        try { if (typeof msg.bitmap.close === "function") msg.bitmap.close(); } catch {}
+      }
+    } else if (msg.imageData && typeof ctx.putImageData === "function") {
+      ctx.putImageData(msg.imageData, 0, 0);
+      rendered = true;
+    } else if (msg.rgba && width > 0 && height > 0 && typeof ctx.putImageData === "function") {
+      const clamped = msg.rgba instanceof Uint8ClampedArray
+        ? msg.rgba
+        : new Uint8ClampedArray(msg.rgba.buffer || msg.rgba, msg.rgba.byteOffset || 0, msg.rgba.byteLength || msg.rgba.length);
+      let imageDataObj = null;
+      if (typeof ImageData === "function") {
+        try {
+          imageDataObj = new ImageData(clamped, width, height);
+        } catch {
+          imageDataObj = null;
+        }
+      }
+      if (!imageDataObj && typeof ctx.createImageData === "function") {
+        imageDataObj = ctx.createImageData(width, height);
+        if (imageDataObj && imageDataObj.data && typeof imageDataObj.data.set === "function") {
+          imageDataObj.data.set(clamped.subarray(0, imageDataObj.data.length));
+        }
+      }
+      if (!imageDataObj) imageDataObj = { data: clamped, width, height };
+      ctx.putImageData(imageDataObj, 0, 0);
+      rendered = true;
+    } else if (typeof msg.dataUrl === "string" && msg.dataUrl && typeof Image === "function" && typeof ctx.drawImage === "function") {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          if (crop && crop.width > 0 && crop.height > 0) {
+            ctx.drawImage(img, crop.x || 0, crop.y || 0, crop.width, crop.height, 0, 0, canvas.width || width, canvas.height || height);
+          } else {
+            ctx.drawImage(img, 0, 0, canvas.width || width, canvas.height || height);
+          }
+        } catch {}
+      };
+      img.src = msg.dataUrl;
+      rendered = true;
+    }
+
+    state.popoutMode.framesReceived = (state.popoutMode.framesReceived || 0) + 1;
+    if (typeof msg.seq === "number") state.popoutMode.lastFrameSeq = msg.seq;
+    if (width > 0) state.popoutMode.lastFrameWidth = width;
+    if (height > 0) state.popoutMode.lastFrameHeight = height;
+    state.popoutMode.tornDown = false;
+    setOverlay("");
+    exposeDesktopShellState();
+    return rendered || (width > 0 && height > 0);
+  } catch {
+    return false;
+  }
+}
+
+/** Secondary popout viewer: cleanly reset/close when primary broadcasts multimon.teardown. */
+function handlePopoutTeardown(msg) {
+  try {
+    if (!isPopoutViewerMode()) return;
+    const targetScreenId = state.popoutMode.screenId;
+    if (msg && msg.screenId != null && targetScreenId && String(msg.screenId) !== String(targetScreenId)) {
+      return;
+    }
+    const canvas = v11CanvasEl();
+    const ctx = state.ctx || (canvas && typeof canvas.getContext === "function" ? canvas.getContext("2d") : null);
+    if (canvas && ctx && typeof ctx.clearRect === "function") {
+      try { ctx.clearRect(0, 0, canvas.width || state.canvasW || 0, canvas.height || state.canvasH || 0); } catch {}
+    }
+    setOverlay("主会话已断开");
+    state.popoutMode.tornDown = true;
+    exposeDesktopShellState();
+    const mm = state.v11 && state.v11.multiMon;
+    if (mm && typeof mm.teardown === "function" && !mm._destroyed) {
+      try { mm.teardown({ silent: true }); } catch {}
+    }
+    const shell = getDesktopShellBridge();
+    if (shell && typeof shell.closeMonitorPopout === "function") {
+      try {
+        Promise.resolve(shell.closeMonitorPopout({
+          screenId: state.popoutMode.screenId || undefined,
+          displayId: state.popoutMode.displayId || undefined,
+        })).catch(() => {});
+      } catch {}
+    } else if (typeof window !== "undefined" && window.opener && typeof window.close === "function") {
+      try { window.close(); } catch {}
+    }
+  } catch {}
+}
+
+/** Secondary popout viewer: forward local canvas/keyboard input over BroadcastChannel. */
+function forwardPopoutInput(event) {
+  try {
+    if (!isPopoutViewerMode() || !event || typeof event !== "object") return false;
+    if (state.popoutMode.tornDown) return false;
+    const mm = state.v11 && state.v11.multiMon;
+    if (!mm || mm._destroyed || typeof mm.broadcastInput !== "function") return false;
+    const screenId = state.popoutMode.screenId || state.popoutMode.displayId || "0";
+    const payload = { ...event };
+    if (typeof payload.x === "number" && typeof payload.y === "number") {
+      if (state.canvasW > 0) payload.canvasWidth = state.canvasW;
+      if (state.canvasH > 0) payload.canvasHeight = state.canvasH;
+    }
+    mm.broadcastInput(screenId, payload);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Unified BroadcastChannel event handler for MultiMonitorPopoutManagerV11:
+ *  - Primary handles: multimon.input (mapped + viewOnly gated -> sendInput),
+ *    popout.opened (tracks active count + pushes initial frame), popout.closed,
+ *    multimon.teardown.
+ *  - Secondary handles: multimon.frame (-> renderPopoutFrame),
+ *    multimon.teardown (-> handlePopoutTeardown).
+ */
+function handleV11MultiMonEvent(evt) {
+  try {
+    if (!evt || typeof evt !== "object") return;
+    const v11 = ensureV11State();
+    const mm = v11.multiMon;
+    const type = evt.type;
+
+    if (type === "multimon.frame") {
+      if (isPopoutViewerMode()) {
+        renderPopoutFrame(evt.message || evt);
+      }
+      return;
+    }
+
+    if (type === "multimon.input") {
+      if (isPopoutViewerMode()) return;
+      if (state.viewOnly) return;
+      const raw = (evt.message && evt.message.input && typeof evt.message.input === "object")
+        ? evt.message.input
+        : (evt.input && typeof evt.input === "object" ? evt.input : evt.message);
+      if (!raw || typeof raw.kind !== "string") return;
+      const mapped = { ...raw };
+      delete mapped.canvasWidth;
+      delete mapped.canvasHeight;
+      delete mapped.nx;
+      delete mapped.ny;
+      if (
+        (mapped.kind === "mouse.move" || mapped.kind === "mouse.down" || mapped.kind === "mouse.up" || mapped.kind === "mouse.wheel") &&
+        typeof raw.x === "number" &&
+        typeof raw.y === "number"
+      ) {
+        const screenId = evt.screenId != null ? evt.screenId : (evt.message && evt.message.screenId);
+        const screen = mm && typeof mm.getScreen === "function" ? mm.getScreen(screenId) : null;
+        if (mm && mm.viewMode === "super_screen" && screen && typeof mm.mapPointer === "function") {
+          const viewW = raw.canvasWidth > 0 ? raw.canvasWidth : (screen.width || state.canvasW || 1);
+          const viewH = raw.canvasHeight > 0 ? raw.canvasHeight : (screen.height || state.canvasH || 1);
+          const pt = mm.mapPointer(screenId, raw.x, raw.y, {
+            sourceWidth: screen.width || viewW,
+            sourceHeight: screen.height || viewH,
+            viewWidth: viewW,
+            viewHeight: viewH,
+          });
+          if (pt) {
+            mapped.x = Math.round(pt.x);
+            mapped.y = Math.round(pt.y);
+          }
+        } else if (
+          raw.canvasWidth > 0 &&
+          raw.canvasHeight > 0 &&
+          state.canvasW > 0 &&
+          state.canvasH > 0 &&
+          (raw.canvasWidth !== state.canvasW || raw.canvasHeight !== state.canvasH)
+        ) {
+          mapped.x = Math.round((raw.x / raw.canvasWidth) * state.canvasW);
+          mapped.y = Math.round((raw.y / raw.canvasHeight) * state.canvasH);
+        }
+      }
+      sendInput(mapped);
+      return;
+    }
+
+    if (type === "popout.opened") {
+      if (!isPopoutViewerMode() && mm) {
+        v11.activePopoutCount = typeof mm.listPopouts === "function" ? mm.listPopouts().length : 0;
+        exposeV11State();
+        // Push an initial snapshot frame immediately if a frame has already been rendered
+        if (state.canvasW > 0 && state.canvasH > 0) {
+          relayFrameToPopouts({ codec: state.lastCodec });
+        }
+      }
+      return;
+    }
+
+    if (type === "popout.closed") {
+      if (!isPopoutViewerMode() && mm) {
+        v11.activePopoutCount = typeof mm.listPopouts === "function" ? mm.listPopouts().length : 0;
+        exposeV11State();
+      }
+      return;
+    }
+
+    if (type === "multimon.teardown") {
+      if (isPopoutViewerMode()) {
+        handlePopoutTeardown(evt.message || evt);
+      } else if (mm) {
+        v11.activePopoutCount = typeof mm.listPopouts === "function" ? mm.listPopouts().length : 0;
+        exposeV11State();
+      }
+    }
+  } catch {}
+}
+
+/**
+ * Route popout window directly into the dedicated #remote-canvas viewer view
+ * without opening a WebSocket, repeating auth, or showing lobby/login.
+ */
+function enterPopoutViewer() {
+  if (!isPopoutViewerMode()) return false;
+  showView("session");
+  if (!state.popoutMode.framesReceived) {
+    setOverlay("等待主窗口画面…");
+  }
+  const v11 = ensureV11State();
+  const targetRoomId = state.popoutMode.roomId || "";
+  const targetScreenId = state.popoutMode.screenId || state.popoutMode.displayId || "0";
+  // If multiMon was previously constructed in primary mode before POPOUT_MONITOR arrived, recreate in secondary mode
+  if (v11.multiMon && !v11.multiMon.isSecondary) {
+    try {
+      if (typeof v11.multiMon.teardown === "function") v11.multiMon.teardown({ silent: true });
+    } catch {}
+    v11.multiMon = null;
+  }
+  bindV11MultiMonPip();
+  if (v11.multiMon) {
+    if (typeof v11.multiMon.setRoomId === "function" && targetRoomId) {
+      v11.multiMon.setRoomId(targetRoomId);
+    }
+    v11.multiMon.screenId = String(targetScreenId);
+    v11.multiMon.activeScreenId = String(targetScreenId);
+    if (typeof v11.multiMon.announcePopoutReady === "function" && targetRoomId) {
+      v11.multiMon.announcePopoutReady(targetScreenId);
+    }
+  }
+  exposeV11State();
+  return true;
+}
+
 /**
  * Multi-monitor popouts + PiP controller + canvas drag-drop/rich-paste.
  * All three emit protocol messages via their `send` option (sendV11);
@@ -5537,23 +5954,25 @@ function bindV11MultiMonPip() {
   const api = typeof window !== "undefined" ? window.YoYoMultiMonPipV11 : null;
   if (!api) return;
   const roomId = state.roomId || "";
+  const isPopoutViewer = isPopoutViewerMode();
   if (typeof api.MultiMonitorPopoutManagerV11 === "function" && !v11.multiMon) {
     try {
       const desktopShell = typeof window !== "undefined" ? (window.yoyoDesktopShell || null) : null;
-      const isPopoutViewer = Boolean(state.popoutMode && state.popoutMode.active);
       v11.multiMon = new api.MultiMonitorPopoutManagerV11({
         roomId: (isPopoutViewer && state.popoutMode.roomId) || roomId,
+        screenId: isPopoutViewer ? (state.popoutMode.screenId || state.popoutMode.displayId || null) : null,
         isSecondary: isPopoutViewer,
         desktopShell,
-        send: (msg) => sendV11(msg),
-        onSend: (msg) => sendV11(msg),
-        onEvent: () => {},
+        send: isPopoutViewer ? () => {} : (msg) => sendV11(msg),
+        onSend: isPopoutViewer ? () => {} : (msg) => sendV11(msg),
+        onEvent: (evt) => handleV11MultiMonEvent(evt),
       });
     } catch (err) {
       console.warn("[v11] MultiMonitorPopoutManagerV11 unavailable:", err);
       v11.multiMon = null;
     }
   }
+  if (isPopoutViewer) return;
   if (typeof api.PictureInPictureControllerV11 === "function" && !v11.pip) {
     try {
       v11.pip = new api.PictureInPictureControllerV11({
@@ -5984,6 +6403,9 @@ function teardownV11Session() {
     v11.touchStudioOpen = false;
     v11._boundRoomId = null;
     v11._lastLocalSampleMs = 0;
+    v11._popoutFrameSeq = 0;
+    v11._popoutFrameInFlight = false;
+    v11.activePopoutCount = 0;
     exposeV11State();
   } catch {}
 }
@@ -6010,6 +6432,11 @@ function v11AllBound() {
 function bindV11Features() {
   ensureV11State();
   exposeV11State();
+  if (isPopoutViewerMode()) {
+    bindV11MultiMonPip();
+    exposeV11State();
+    return;
+  }
   bindV11Capsule();
   bindV11PerfHud();
   bindV11MultiMonPip();
@@ -7033,6 +7460,11 @@ function applyPopoutViewerMode(meta) {
     label: typeof meta.label === "string" ? meta.label : ((state.popoutMode && state.popoutMode.label) || ""),
     mode: typeof meta.mode === "string" ? meta.mode : "popout",
     bounds: meta.bounds || null,
+    framesReceived: (state.popoutMode && state.popoutMode.framesReceived) || 0,
+    lastFrameSeq: (state.popoutMode && state.popoutMode.lastFrameSeq) || null,
+    lastFrameWidth: (state.popoutMode && state.popoutMode.lastFrameWidth) || 0,
+    lastFrameHeight: (state.popoutMode && state.popoutMode.lastFrameHeight) || 0,
+    tornDown: false,
   };
   const ds = ensureDesktopShellState();
   ds.popoutMeta = state.popoutMode;
@@ -7042,6 +7474,7 @@ function applyPopoutViewerMode(meta) {
         document.body.dataset.popoutMode = "1";
         if (state.popoutMode.screenId) document.body.dataset.popoutScreenId = state.popoutMode.screenId;
         if (state.popoutMode.displayId) document.body.dataset.popoutDisplayId = state.popoutMode.displayId;
+        if (state.popoutMode.roomId) document.body.dataset.popoutRoomId = state.popoutMode.roomId;
       }
       if (state.popoutMode.label) {
         document.title = `YoYo Remote — ${state.popoutMode.label}`;
@@ -7049,6 +7482,7 @@ function applyPopoutViewerMode(meta) {
     }
   } catch {}
   exposeDesktopShellState();
+  enterPopoutViewer();
 }
 
 function syncDesktopShellPrivacyCurtain(enabled) {
@@ -7364,9 +7798,13 @@ if (typeof document !== "undefined" && document.addEventListener) {
 renderDeviceGroups();
 
 bindV11Features();
-bindV12Features();
-if (state.token) {
-  enterApp();
+if (isPopoutViewerMode()) {
+  enterPopoutViewer();
 } else {
-  showView("login");
+  bindV12Features();
+  if (state.token) {
+    enterApp();
+  } else {
+    showView("login");
+  }
 }

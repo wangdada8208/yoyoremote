@@ -356,6 +356,9 @@
 
     this.isSecondary = options.isSecondary === true || options.role === "secondary" || options.secondary === true;
     this.role = this.isSecondary ? "secondary" : (typeof options.role === "string" ? options.role : "primary");
+    this.screenId = options.screenId !== undefined && options.screenId !== null && options.screenId !== ""
+      ? String(options.screenId)
+      : null;
     this.popoutUrl = typeof options.popoutUrl === "string" ? options.popoutUrl : "";
     this._desktopShell = options.desktopShell
       || (this._windowObj && this._windowObj.yoyoDesktopShell)
@@ -366,11 +369,13 @@
     this.screens = [];
     this._byId = new Map();
     this.viewMode = "single";
-    this.activeScreenId = null;
+    this.activeScreenId = this.isSecondary && this.screenId ? this.screenId : null;
     this.previousScreenId = null;
 
     this._popouts = new Map(); /* screenId -> {screenId, win, url, openedAtMs} */
     this._channel = null;
+    this._channelBoundName = null;
+    this._announcedKey = null;
     this._boundChannelMessage = null;
     this._boundCloseCleanup = null;
     this._destroyed = false;
@@ -450,13 +455,32 @@
     return BROADCAST_PREFIX + this.roomId;
   };
 
-  MultiMonitorPopoutManagerV11.prototype._openChannel = function () {
-    if (this._channel || !this._channelFactory) return this._channel;
+  MultiMonitorPopoutManagerV11.prototype._closeChannel = function () {
+    if (!this._channel) return;
     try {
-      this._channel = this._channelFactory(this._channelName());
+      if (typeof this._channel.removeEventListener === "function" && this._boundChannelMessage) {
+        this._channel.removeEventListener("message", this._boundChannelMessage);
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      if (typeof this._channel.close === "function") this._channel.close();
+    } catch (e) { this.errors++; }
+    this._channel = null;
+    this._channelBoundName = null;
+  };
+
+  MultiMonitorPopoutManagerV11.prototype._openChannel = function () {
+    var desired = this._channelName();
+    if (this._channel && this._channelBoundName === desired) return this._channel;
+    if (this._channel) this._closeChannel();
+    if (!this._channelFactory || this._destroyed) return null;
+    try {
+      this._channel = this._channelFactory(desired);
+      this._channelBoundName = desired;
     } catch (e) {
       this.errors++;
       this._channel = null;
+      this._channelBoundName = null;
       return null;
     }
     var ch = this._channel;
@@ -467,6 +491,34 @@
       } catch (e) { /* fake channel quirks */ }
     }
     return this._channel;
+  };
+
+  /** Update roomId and reopen BroadcastChannel when the channel name changes. */
+  MultiMonitorPopoutManagerV11.prototype.setRoomId = function (roomId) {
+    var next = typeof roomId === "string" ? roomId : (roomId != null ? String(roomId) : "");
+    var changed = next !== this.roomId;
+    this.roomId = next;
+    if (this._channelFactory && !this._destroyed && (!this._channel || this._channelBoundName !== this._channelName())) {
+      this._openChannel();
+    }
+    return changed;
+  };
+
+  /** Announce that a secondary popout window is ready on the room channel. */
+  MultiMonitorPopoutManagerV11.prototype.announcePopoutReady = function (screenId) {
+    if (!this.isSecondary && this.role !== "secondary") return false;
+    var sid = screenId !== undefined && screenId !== null && screenId !== ""
+      ? String(screenId)
+      : (this.screenId || this.activeScreenId || "0");
+    this.screenId = sid;
+    this.activeScreenId = sid;
+    var key = this.roomId + "::" + sid;
+    if (this._announcedKey === key) return false;
+    this._announcedKey = key;
+    return this._postChannel({
+      v: 1, type: "multimon.popout_opened", roomId: this.roomId,
+      screenId: sid, secondary: true, timestampMs: this._now(),
+    });
   };
 
   MultiMonitorPopoutManagerV11.prototype._postChannel = function (msg) {
@@ -622,15 +674,15 @@
    * screen focuses the existing window instead of duplicating it.
    */
   MultiMonitorPopoutManagerV11.prototype.popoutMonitor = function (screenId, popoutOpts) {
+    if (this.isSecondary || this.role === "secondary") {
+      this.cloneBlocked++;
+      this._fireEvent({ type: "popout.blocked", reason: "secondary_cannot_clone", screenId: screenId });
+      return { ok: false, reason: "secondary_cannot_clone", screenId: screenId };
+    }
     var screen = this.getScreen(screenId);
     if (!screen) {
       this._fireEvent({ type: "popout.rejected", reason: "invalid_screen", screenId: screenId });
       return { ok: false, reason: "invalid_screen", screenId: screenId };
-    }
-    if (this.isSecondary || this.role === "secondary") {
-      this.cloneBlocked++;
-      this._fireEvent({ type: "popout.blocked", reason: "secondary_cannot_clone", screenId: screen.screenId });
-      return { ok: false, reason: "secondary_cannot_clone", screenId: screen.screenId };
     }
     var existing = this._popouts.get(String(screen.screenId));
     if (existing && existing.win && !existing.win.closed) {
@@ -762,6 +814,30 @@
     return out;
   };
 
+  /**
+   * Prune browser popouts whose window has been closed and return whether
+   * at least one popout window is still active. Zero-cost O(1) when empty.
+   */
+  MultiMonitorPopoutManagerV11.prototype.hasActivePopouts = function () {
+    if (this._destroyed || this._popouts.size === 0) return false;
+    var closedKeys = [];
+    this._popouts.forEach(function (p, k) {
+      if (p && p.win && p.win.closed === true) closedKeys.push(k);
+    });
+    for (var i = 0; i < closedKeys.length; i++) {
+      var k = closedKeys[i];
+      var popout = this._popouts.get(k);
+      this._popouts.delete(k);
+      this.popoutsClosed++;
+      this._postChannel({
+        v: 1, type: "multimon.popout_closed", roomId: this.roomId,
+        screenId: popout ? popout.screenId : k, timestampMs: this._now(),
+      });
+      this._fireEvent({ type: "popout.closed", screenId: popout ? popout.screenId : k });
+    }
+    return this._popouts.size > 0;
+  };
+
   MultiMonitorPopoutManagerV11.prototype.closePopout = function (screenId) {
     var key = String(screenId);
     var popout = this._popouts.get(key);
@@ -788,9 +864,8 @@
   };
 
   /**
-   * Broadcast one frame heartbeat/meta to popouts + primary tabs.
-   * Frame bytes themselves travel the media path; this carries the
-   * sync metadata (screen, size, seq) popouts need to stay aligned.
+   * Broadcast one frame (metadata + optional pixel/bitmap payload) to
+   * popouts + primary tabs over BroadcastChannel.
    */
   MultiMonitorPopoutManagerV11.prototype.broadcastFrame = function (screenId, frameMeta) {
     var meta = frameMeta && typeof frameMeta === "object" ? frameMeta : {};
@@ -802,6 +877,12 @@
       seq: isFiniteNumber(meta.seq) ? meta.seq : null,
       timestampMs: isFiniteNumber(meta.timestampMs) ? meta.timestampMs : this._now(),
     };
+    if (meta.bitmap !== undefined) msg.bitmap = meta.bitmap;
+    if (meta.imageData !== undefined) msg.imageData = meta.imageData;
+    if (meta.rgba !== undefined) msg.rgba = meta.rgba;
+    if (typeof meta.dataUrl === "string") msg.dataUrl = meta.dataUrl;
+    if (meta.crop && typeof meta.crop === "object") msg.crop = meta.crop;
+    if (typeof meta.codec === "string") msg.codec = meta.codec;
     this.framesBroadcast++;
     this._postChannel(msg);
     return msg;
@@ -847,8 +928,27 @@
       this._fireEvent({ type: "multimon.teardown", screenId: msg.screenId, message: msg });
       return msg;
     }
+    if (msg.type === "multimon.popout_opened") {
+      if (!this.isSecondary && this.role !== "secondary" && msg.screenId !== undefined && msg.screenId !== null) {
+        var openKey = String(msg.screenId);
+        if (!this._popouts.has(openKey)) {
+          this._popouts.set(openKey, {
+            screenId: msg.screenId,
+            win: null,
+            window: null,
+            external: true,
+            openedAtMs: this._now(),
+          });
+          this.popoutsOpened++;
+        }
+      }
+      this._fireEvent({ type: "popout.opened", screenId: msg.screenId, message: msg });
+      return msg;
+    }
     if (msg.type === "multimon.popout_closed") {
-      this._popouts.delete(String(msg.screenId));
+      if (this._popouts.delete(String(msg.screenId))) {
+        this.popoutsClosed++;
+      }
       this._fireEvent({ type: "popout.closed", screenId: msg.screenId, message: msg });
       return msg;
     }
@@ -966,28 +1066,29 @@
   /** Tear down: broadcast teardown, close popouts + channel, detach
    *  the tab-close listener. Idempotent; also the `beforeunload`
    *  cleanup path so closing the primary tab never orphans popouts. */
-  MultiMonitorPopoutManagerV11.prototype.teardown = function () {
+  MultiMonitorPopoutManagerV11.prototype.teardown = function (opts) {
     if (this._destroyed) return false;
     this._destroyed = true;
-    this._postChannel({
-      v: 1, type: "multimon.teardown", roomId: this.roomId, timestampMs: this._now(),
-    });
+    var silent = Boolean(opts && opts.silent);
+    if (!silent) {
+      if (this.isSecondary || this.role === "secondary") {
+        this._postChannel({
+          v: 1, type: "multimon.popout_closed", roomId: this.roomId,
+          screenId: this.screenId || this.activeScreenId || null,
+          timestampMs: this._now(),
+        });
+      } else {
+        this._postChannel({
+          v: 1, type: "multimon.teardown", roomId: this.roomId, timestampMs: this._now(),
+        });
+      }
+    }
     this.closeAllPopouts();
     if (typeof this._unsubDesktopPopoutClosed === "function") {
       try { this._unsubDesktopPopoutClosed(); } catch (e) { /* ignore */ }
       this._unsubDesktopPopoutClosed = null;
     }
-    if (this._channel) {
-      try {
-        if (typeof this._channel.removeEventListener === "function" && this._boundChannelMessage) {
-          this._channel.removeEventListener("message", this._boundChannelMessage);
-        }
-      } catch (e) { /* ignore */ }
-      try {
-        if (typeof this._channel.close === "function") this._channel.close();
-      } catch (e) { this.errors++; }
-      this._channel = null;
-    }
+    this._closeChannel();
     var target = this._windowObj;
     if (target && typeof target.removeEventListener === "function" && this._boundCloseCleanup) {
       try { target.removeEventListener("beforeunload", this._boundCloseCleanup); } catch (e) { /* ignore */ }

@@ -397,6 +397,40 @@ html, body {
   opacity: 0;
 }
 
+body[data-popout-mode="1"] #view-login,
+body[data-popout-mode="1"] #view-devices,
+body[data-popout-mode="1"] #view-session > :not(#canvas-wrap),
+body[data-popout-mode="1"] #v8-viewport-controls,
+body[data-popout-mode="1"] #uu-floating-pill,
+body[data-popout-mode="1"] #annotate-toolbar,
+body[data-popout-mode="1"] #vkb-panel,
+body[data-popout-mode="1"] #trackpad-panel,
+body[data-popout-mode="1"] #gamepad-overlay {
+  display: none !important;
+}
+
+body[data-popout-mode="1"] {
+  overflow: hidden;
+  background: #000;
+}
+
+body[data-popout-mode="1"] #view-session {
+  height: 100vh;
+  width: 100vw;
+  background: #000;
+}
+
+body[data-popout-mode="1"] .canvas-wrap {
+  width: 100%;
+  height: 100%;
+}
+
+body[data-popout-mode="1"] #remote-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
 #v10-webgl2-canvas {
   grid-area: 1 / 1;
   max-width: 100%;

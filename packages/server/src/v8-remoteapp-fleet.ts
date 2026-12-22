@@ -926,6 +926,7 @@ export class FleetWallEngine {
     for (const id of deviceIds ?? []) {
       if (isNonEmptyString(id) && !seen.has(id)) {
         seen.add(id);
+        if (!this.access.getPermissions(id, userId)) continue;
         deduped.push(id);
       }
       if (deduped.length >= 512) break;
@@ -950,21 +951,35 @@ export class FleetWallEngine {
   }
 
   getWallLayout(userId: string): WallLayoutState | null {
+    if (!isNonEmptyString(userId)) return null;
     const w = this.walls.get(userId);
-    return w ? clone(w) : null;
+    if (!w) return null;
+    const deviceIds = w.deviceIds.filter((id) => this.access.getPermissions(id, userId) !== null);
+    const focusDeviceId =
+      w.focusDeviceId && deviceIds.includes(w.focusDeviceId)
+        ? w.focusDeviceId
+        : null;
+    return clone({ ...w, deviceIds, focusDeviceId });
   }
 
   /** Promote a device to the user's active/focus slot ("click tile ->
    *  promote" in evidence §6.1). The device joins the wall if absent. */
   promoteFocus(userId: string, deviceId: string): WallLayoutState {
+    if (!isNonEmptyString(userId)) {
+      throw new FleetError("INVALID_MESSAGE", "userId is required", 422);
+    }
     if (!isNonEmptyString(deviceId)) {
       throw new FleetError("INVALID_MESSAGE", "deviceId is required", 422);
+    }
+    if (!this.access.getPermissions(deviceId, userId)) {
+      throw new FleetError("FORBIDDEN", `actor ${userId} has no access to ${deviceId}`, 403);
     }
     let wall = this.walls.get(userId);
     if (!wall) {
       wall = { userId, layout: "9", deviceIds: [], focusDeviceId: null, updatedAt: this.now() };
       this.walls.set(userId, wall);
     }
+    wall.deviceIds = wall.deviceIds.filter((id) => this.access.getPermissions(id, userId) !== null);
     if (!wall.deviceIds.includes(deviceId)) wall.deviceIds.push(deviceId);
     wall.focusDeviceId = deviceId;
     wall.updatedAt = this.now();
@@ -1042,18 +1057,28 @@ export class FleetWallEngine {
 
   /** Full tile list for a user's wall (layout order, focus flagged). */
   getWallTiles(userId: string, at: number = this.now()): WallTile[] {
+    if (!isNonEmptyString(userId)) return [];
     const wall = this.walls.get(userId);
     if (!wall) return [];
-    return wall.deviceIds.map((id) => this.tileFor(id, wall.focusDeviceId === id, at));
+    return wall.deviceIds
+      .filter((id) => this.access.getPermissions(id, userId) !== null)
+      .map((id) => this.tileFor(id, wall.focusDeviceId === id, at));
   }
 
   /** Tile view restricted to `groupId` membership (evidence: `?groupId=`). */
-  getWallTilesForDevices(deviceIds: string[], focusDeviceId: string | null = null, at: number = this.now()): WallTile[] {
+  getWallTilesForDevices(
+    userId: string,
+    deviceIds: string[],
+    focusDeviceId: string | null = null,
+    at: number = this.now(),
+  ): WallTile[] {
+    if (!isNonEmptyString(userId)) return [];
     const seen = new Set<string>();
     const out: WallTile[] = [];
     for (const id of deviceIds) {
       if (!isNonEmptyString(id) || seen.has(id)) continue;
       seen.add(id);
+      if (!this.access.getPermissions(id, userId)) continue;
       out.push(this.tileFor(id, focusDeviceId === id, at));
     }
     return out;
@@ -1217,14 +1242,10 @@ export class FleetWallEngine {
         requestedBy: opts.requestedBy,
       };
       const perms = this.access.getPermissions(deviceId, opts.requestedBy);
-      if (!perms) {
+      const authError = this.authorizeJobLeg(deviceId, opts.requestedBy, opts.jobType, perms);
+      if (authError) {
         leg.status = "failed";
-        leg.error = `NO_ACCESS: actor ${opts.requestedBy} has no access to ${deviceId}`;
-        leg.finishedAt = at;
-        leg.durationMs = 0;
-      } else if (!perms.canInput && (opts.jobType === "launchApp" || opts.jobType === "closeApp")) {
-        leg.status = "failed";
-        leg.error = `VIEW_ONLY: viewer role cannot run ${opts.jobType} on ${deviceId}`;
+        leg.error = authError;
         leg.finishedAt = at;
         leg.durationMs = 0;
       } else if (!this.isOnline(deviceId) && failOffline) {
@@ -1252,6 +1273,59 @@ export class FleetWallEngine {
       `fleet=${opts.fleetId} job=${jobId} type=${opts.jobType} legs=${created.length}`,
     );
     return { jobId, legs: created };
+  }
+
+  /** Fail-closed capability RBAC table for fleet job dispatch.
+   *  Unknown/unmapped jobTypes default to owner-only so new job types cannot bypass RBAC. */
+  private authorizeJobLeg(
+    deviceId: string,
+    requestedBy: string,
+    jobType: string,
+    perms: SharePermissions | null,
+  ): string | null {
+    if (!perms) {
+      return `NO_ACCESS: actor ${requestedBy} has no access to ${deviceId}`;
+    }
+    const capabilityTable: Readonly<Record<string, keyof SharePermissions | "owner">> = {
+      shell: "canRunTerminal",
+      power: "canPowerControl",
+      reboot: "canPowerControl",
+      shutdown: "canPowerControl",
+      sleep: "canPowerControl",
+      wol: "canPowerControl",
+      launchApp: "canInput",
+      closeApp: "canInput",
+      file: "canTransferFiles",
+      fileTransfer: "canTransferFiles",
+      "file.transfer": "canTransferFiles",
+      transferFile: "canTransferFiles",
+      upload: "canTransferFiles",
+      download: "canTransferFiles",
+      update: "owner",
+      updateAgent: "owner",
+    };
+    const required = Object.prototype.hasOwnProperty.call(capabilityTable, jobType)
+      ? capabilityTable[jobType]
+      : undefined;
+    if (required === undefined) {
+      if (!this.access.isOwner(deviceId, requestedBy)) {
+        return `FORBIDDEN: actor ${requestedBy} lacks owner permission for jobType ${jobType} on ${deviceId}`;
+      }
+      return null;
+    }
+    if (required === "owner") {
+      if (!this.access.isOwner(deviceId, requestedBy)) {
+        return `FORBIDDEN: only device owner may run ${jobType} on ${deviceId}`;
+      }
+      return null;
+    }
+    if (!perms[required]) {
+      if (required === "canInput") {
+        return `VIEW_ONLY: viewer role cannot run ${jobType} on ${deviceId}`;
+      }
+      return `FORBIDDEN: actor ${requestedBy} lacks ${required} to run ${jobType} on ${deviceId}`;
+    }
+    return null;
   }
 
   /** Dispatch from a wire `fleet.job.dispatch` message (single-device leg). */
@@ -1307,6 +1381,14 @@ export class FleetWallEngine {
       updatedAt,
     };
     return { summary, legs: clone(legs) };
+  }
+
+  /** User-scoped job lookup: returns null when the job does not exist or belongs to another user. */
+  getJobForUser(jobId: string, userId: string): { summary: FleetJobSummary; legs: FleetJobLeg[] } | null {
+    if (!isNonEmptyString(userId)) return null;
+    const got = this.getJob(jobId);
+    if (!got || got.summary.requestedBy !== userId) return null;
+    return got;
   }
 
   getLeg(jobId: string, deviceId: string): FleetJobLeg | null {

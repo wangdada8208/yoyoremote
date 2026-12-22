@@ -93,6 +93,13 @@ export interface ShareGrantFilter {
   targetUser?: string;
 }
 
+export const SECURITY_ENGINE_NAMES = ["session_policy", "guest_assist", "remote_apps"] as const;
+export type SecurityEngineName = (typeof SECURITY_ENGINE_NAMES)[number];
+
+export function isSecurityEngineName(v: unknown): v is SecurityEngineName {
+  return v === "session_policy" || v === "guest_assist" || v === "remote_apps";
+}
+
 export interface RetentionOptions {
   /** Keep at most this many newest audit rows (default 2000, the legacy cap). */
   auditMaxRows?: number;
@@ -215,6 +222,10 @@ export interface V13Store {
   // v17: persistent Zero-Trust state (TOTP enrollments + CIDR policy)
   getZeroTrustState(): PersistedZeroTrustState | null;
   saveZeroTrustState(state: PersistedZeroTrustState): void;
+
+  // v18: persistent security engine snapshots (session_policy, guest_assist, remote_apps)
+  getEngineSnapshot(engine: SecurityEngineName): unknown | null;
+  saveEngineSnapshot(engine: SecurityEngineName, snapshot: unknown): void;
 
   // v13: durability / maintenance
   /** Flush pending writes (JSON) or checkpoint the WAL (SQLite). */
@@ -447,10 +458,11 @@ interface LegacyShape {
   shareGrants: DeviceShareGrant[];
   thumbnails: Array<{ deviceId: string; thumbnail: DeviceThumbnailRecord }>;
   zeroTrust?: PersistedZeroTrustState | null;
+  engineSnapshots?: Partial<Record<SecurityEngineName, unknown>>;
 }
 
 function emptyLegacyShape(): LegacyShape {
-  return { accounts: [], devices: [], deviceGroups: [], keymaps: [], guestInvites: [], audit: [], wolHistory: [], shareGrants: [], thumbnails: [], zeroTrust: null };
+  return { accounts: [], devices: [], deviceGroups: [], keymaps: [], guestInvites: [], audit: [], wolHistory: [], shareGrants: [], thumbnails: [], zeroTrust: null, engineSnapshots: {} };
 }
 
 function normalizeZeroTrustState(raw: unknown): PersistedZeroTrustState | null {
@@ -567,6 +579,18 @@ function normalizeLegacyShape(parsed: Record<string, unknown>): LegacyShape {
   if (parsed.zeroTrust !== undefined && parsed.zeroTrust !== null) {
     out.zeroTrust = normalizeZeroTrustState(parsed.zeroTrust);
   }
+  if (parsed.engineSnapshots !== undefined && parsed.engineSnapshots !== null) {
+    if (!isObj(parsed.engineSnapshots)) {
+      throw new Error("[v13-store] corrupt engineSnapshots: expected an object");
+    }
+    const snaps: Partial<Record<SecurityEngineName, unknown>> = {};
+    for (const key of SECURITY_ENGINE_NAMES) {
+      if (Object.prototype.hasOwnProperty.call(parsed.engineSnapshots, key) && parsed.engineSnapshots[key] !== undefined) {
+        snaps[key] = parsed.engineSnapshots[key];
+      }
+    }
+    out.engineSnapshots = snaps;
+  }
   return out;
 }
 
@@ -595,6 +619,7 @@ class JsonFileStore implements V13Store {
   private file: string | null;
   private saveTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  private corruptLoadError: Error | null = null;
 
   constructor(file: string | null) {
     this.file = file;
@@ -604,11 +629,12 @@ class JsonFileStore implements V13Store {
         const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
         const shape = normalizeLegacyShape(parsed);
         this.data = { version: SCHEMA_VERSION, ...shape };
-      } catch {
+      } catch (err) {
+        this.corruptLoadError = err instanceof Error ? err : new Error(String(err));
         try {
           renameSync(file, `${file}.corrupt.${Date.now()}`);
         } catch {
-          /* keep serving from an empty store */
+          /* keep backup error non-fatal; getEngineSnapshot fails closed */
         }
       }
     }
@@ -649,6 +675,9 @@ class JsonFileStore implements V13Store {
         shareGrants: this.data.shareGrants,
         thumbnails: [...this.thumbnailsMap.entries()].map(([deviceId, thumbnail]) => ({ deviceId, thumbnail })),
         ...(this.data.zeroTrust ? { zeroTrust: this.data.zeroTrust } : {}),
+        ...(this.data.engineSnapshots && Object.keys(this.data.engineSnapshots).length > 0
+          ? { engineSnapshots: this.data.engineSnapshots }
+          : {}),
       };
       mkdirSync(dirname(this.file), { recursive: true });
       const tmp = `${this.file}.tmp-${process.pid}`;
@@ -797,6 +826,14 @@ class JsonFileStore implements V13Store {
     }
     if (shape.zeroTrust && !this.data.zeroTrust) {
       this.data.zeroTrust = clone(shape.zeroTrust);
+    }
+    if (shape.engineSnapshots) {
+      this.data.engineSnapshots ??= {};
+      for (const key of SECURITY_ENGINE_NAMES) {
+        if (shape.engineSnapshots[key] !== undefined && this.data.engineSnapshots[key] === undefined) {
+          this.data.engineSnapshots[key] = clone(shape.engineSnapshots[key]);
+        }
+      }
     }
     this.scheduleSave();
     return { imported, skipped };
@@ -1161,6 +1198,29 @@ class JsonFileStore implements V13Store {
     this.data.zeroTrust = clone(normalized);
     this.scheduleSave();
   }
+
+  getEngineSnapshot(engine: SecurityEngineName): unknown | null {
+    if (!isSecurityEngineName(engine)) {
+      throw new Error(`[v13-store] unknown security engine: ${String(engine)}`);
+    }
+    if (this.corruptLoadError) {
+      throw new Error(`[v13-store] persisted store file is corrupt: ${this.corruptLoadError.message}`);
+    }
+    const snaps = this.data.engineSnapshots;
+    if (!snaps || !Object.prototype.hasOwnProperty.call(snaps, engine) || snaps[engine] === undefined) {
+      return null;
+    }
+    return clone(snaps[engine]);
+  }
+
+  saveEngineSnapshot(engine: SecurityEngineName, snapshot: unknown): void {
+    if (!isSecurityEngineName(engine)) {
+      throw new Error(`[v13-store] unknown security engine: ${String(engine)}`);
+    }
+    this.data.engineSnapshots ??= {};
+    this.data.engineSnapshots[engine] = clone(snapshot);
+    this.scheduleSave();
+  }
 }
 
 // --- SQLite backend ------------------------------------------------------------
@@ -1447,6 +1507,21 @@ class SqliteStore implements V13Store {
       }
       if (shape.zeroTrust && this.getZeroTrustState() === null) {
         this.saveZeroTrustState(shape.zeroTrust);
+      }
+      if (shape.engineSnapshots) {
+        for (const key of SECURITY_ENGINE_NAMES) {
+          if (
+            shape.engineSnapshots[key] !== undefined &&
+            this.get("SELECT 1 AS x FROM engine_snapshots WHERE engine = ?", key) === undefined
+          ) {
+            this.run(
+              "INSERT INTO engine_snapshots (engine, payload_json, updated_at) VALUES (?, ?, ?)",
+              key,
+              JSON.stringify(shape.engineSnapshots[key]),
+              Date.now(),
+            );
+          }
+        }
       }
     });
     return { imported, skipped };
@@ -2062,6 +2137,41 @@ class SqliteStore implements V13Store {
         JSON.stringify(normalized.cidr.denylist),
         JSON.stringify(normalized.cidr.trustedProxies),
         normalized.cidr.defaultAllow ? 1 : 0,
+        Date.now(),
+      );
+    });
+  }
+
+  getEngineSnapshot(engine: SecurityEngineName): unknown | null {
+    if (!isSecurityEngineName(engine)) {
+      throw new Error(`[v13-store] unknown security engine: ${String(engine)}`);
+    }
+    const row = this.get("SELECT payload_json FROM engine_snapshots WHERE engine = ?", engine);
+    if (!row) return null;
+    const raw = row.payload_json;
+    if (typeof raw !== "string") {
+      throw new Error(`[v13-store] corrupt engine_snapshots row for ${engine}: payload_json is not a string`);
+    }
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch (err) {
+      throw new Error(
+        `[v13-store] corrupt engine_snapshots JSON for ${engine}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  saveEngineSnapshot(engine: SecurityEngineName, snapshot: unknown): void {
+    if (!isSecurityEngineName(engine)) {
+      throw new Error(`[v13-store] unknown security engine: ${String(engine)}`);
+    }
+    const payloadJson = JSON.stringify(snapshot);
+    this.withTx(() => {
+      this.run(
+        "INSERT INTO engine_snapshots (engine, payload_json, updated_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(engine) DO UPDATE SET payload_json=excluded.payload_json, updated_at=excluded.updated_at",
+        engine,
+        payloadJson,
         Date.now(),
       );
     });

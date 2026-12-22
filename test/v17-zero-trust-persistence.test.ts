@@ -373,7 +373,7 @@ describe("v17 Store backend Zero-Trust persistence & backward compatibility", ()
 
       const upgraded = openStore({ url: `sqlite://${v2Path}` });
       try {
-        assert.equal(upgraded.getSchemaVersion(), 3);
+        assert.equal(upgraded.getSchemaVersion(), SCHEMA_VERSION);
         assert.equal(upgraded.getZeroTrustState(), null);
       } finally {
         upgraded.close();

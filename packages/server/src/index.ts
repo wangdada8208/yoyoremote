@@ -757,6 +757,7 @@ try {
   (hub as unknown as { attachOps?: (ops: Ops) => void }).attachOps?.(ops);
 } catch { /* hub ops attachment is best-effort */ }
 ops.shutdown.registerServer(server);
+ops.shutdown.onShutdown(() => hub.flushSecuritySnapshots(), "flush_security_snapshots");
 ops.shutdown.onShutdown(() => closeStun(), "close_stun");
 ops.shutdown.onShutdown(() => closeTurn(), "close_turn");
 ops.shutdown.onShutdown(() => {

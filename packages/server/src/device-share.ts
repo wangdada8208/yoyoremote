@@ -131,12 +131,33 @@ function allTrue(): SharePermissions {
   };
 }
 
+/** 共享状态变更事件，用于持久化协调器同步到 Store。 */
+export type DeviceShareChangeEvent =
+  | { type: "grant"; grant: DeviceShareGrant }
+  | { type: "revoke"; shareId: string };
+
+/** `DeviceShareEngine` 构造选项。 */
+export interface DeviceShareEngineOptions {
+  /** 每次授权或撤销成功时触发（`importSnapshot` 不触发）。 */
+  onChange?: (event: DeviceShareChangeEvent) => void;
+}
+
 /**
  * 设备共享引擎：授权发放、撤销、列表查询、有效访问判定与快照序列化的
  * 唯一事实来源。
  */
 export class DeviceShareEngine {
   private readonly grants = new Map<string, DeviceShareGrant>();
+  private onChange?: (event: DeviceShareChangeEvent) => void;
+
+  constructor(opts: DeviceShareEngineOptions = {}) {
+    this.onChange = opts.onChange;
+  }
+
+  /** 注册或替换状态变更回调（用于持久化协调器挂载）。 */
+  setOnChange(cb: ((event: DeviceShareChangeEvent) => void) | undefined): void {
+    this.onChange = cb;
+  }
 
   /**
    * 发放（或幂等更新）一条设备共享授权。
@@ -170,7 +191,9 @@ export class DeviceShareEngine {
       existing.permissions = permissions;
       existing.expiresAtMs = expiresAtMs;
       if (opts.note !== undefined) existing.note = opts.note;
-      return { ...existing };
+      const copy: DeviceShareGrant = { ...existing, permissions: { ...existing.permissions } };
+      this.onChange?.({ type: "grant", grant: { ...copy, permissions: { ...copy.permissions } } });
+      return copy;
     }
 
     const grant: DeviceShareGrant = {
@@ -185,7 +208,9 @@ export class DeviceShareEngine {
       ...(opts.note !== undefined ? { note: opts.note } : {}),
     };
     this.grants.set(grant.shareId, grant);
-    return { ...grant };
+    const copy: DeviceShareGrant = { ...grant, permissions: { ...grant.permissions } };
+    this.onChange?.({ type: "grant", grant: { ...copy, permissions: { ...copy.permissions } } });
+    return copy;
   }
 
   /**
@@ -205,6 +230,7 @@ export class DeviceShareEngine {
       return { ok: false, message: MSG_REVOKE_FORBIDDEN };
     }
     this.grants.delete(shareId);
+    this.onChange?.({ type: "revoke", shareId });
     return { ok: true, message: MSG_REVOKE_OK };
   }
 

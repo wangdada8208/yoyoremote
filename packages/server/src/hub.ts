@@ -42,6 +42,13 @@ import { roomIdHash } from "@yoyoremote/protocol";
 import { ZeroTrustEngine } from "./v8-zero-trust.ts";
 import { GuestAssistEngine, normalizeDeviceCode, type GuestAssistSnapshot, type GuestControlMode } from "./v8-guest-assist.ts";
 import {
+  authorizeAssistHost,
+  buildAssistAuthDeniedAudit,
+  buildAssistConfirmMismatchAudit,
+  type AssistHostActor,
+  type AssistHostOperation,
+} from "./assist-host-auth.ts";
+import {
   RemoteAppRegistry,
   FleetWallEngine,
   FleetError,
@@ -863,18 +870,89 @@ export class RelayHub {
     return Boolean(state && !state.isGuest);
   }
 
-  /** True when `ws` is the target device's agent or a verified account with owner/share access. */
-  private isAuthorizedAssistHost(ws: RoleSocket, deviceId: string, room?: Room | null): boolean {
-    if (ws.__role === "agent") {
-      if (room && room.agent === ws) return true;
-      return Boolean(deviceId && ws.__device?.id === deviceId && this.agents.get(deviceId) === ws);
-    }
+  private assistAuditActorLabel(ws: RoleSocket): string {
+    if (ws.__role === "agent") return `agent:${ws.__device?.id ?? "unknown"}`;
     const state = this.controllers.get(ws);
-    if (!this.isAccountController(state)) return false;
-    const dev = this.store.getDeviceById(deviceId);
-    if (!dev) return false;
-    if (dev.ownerId === state.username) return true;
-    return this.shares.getEffectiveAccess(deviceId, state.username, dev.ownerId).allowed;
+    if (state && !state.isGuest) return state.username;
+    if (state?.username) return state.username;
+    if (this.assistGuestTickets.has(ws)) return ws.__socketId ? `guest:${ws.__socketId}` : "guest";
+    return "-";
+  }
+
+  /**
+   * Evaluate the unified Assist host authorization policy for a WebSocket
+   * sender, emit structured audit + ops logs on denial, and reply with the
+   * canonical error code.
+   */
+  private authorizeWsAssistHost(
+    ws: RoleSocket,
+    operation: AssistHostOperation,
+    deviceId: string,
+    room?: Room | null,
+    deniedMessage?: string,
+  ): boolean {
+    const dev = deviceId ? this.store.getDeviceById(deviceId) : undefined;
+    let actor: AssistHostActor;
+    if (ws.__role === "agent") {
+      const agentDeviceId = ws.__device?.id ?? null;
+      const isTargetAgent = Boolean(
+        deviceId &&
+        agentDeviceId === deviceId &&
+        (room?.agent === ws || this.agents.get(deviceId) === ws),
+      );
+      actor = { kind: "agent", agentDeviceId, isTargetAgent };
+    } else {
+      const state = this.controllers.get(ws);
+      if (state && !state.isGuest) {
+        actor = { kind: "account", username: state.username };
+      } else if (this.assistGuestTickets.has(ws) || state?.isGuest) {
+        actor = { kind: "guest", username: state?.username };
+      } else {
+        actor = { kind: "unauthenticated" };
+      }
+    }
+
+    const decision = authorizeAssistHost({
+      operation,
+      deviceId,
+      deviceOwnerId: dev?.ownerId,
+      actor,
+      shares: this.shares,
+    });
+
+    if (decision.allowed) return true;
+
+    const audit = buildAssistAuthDeniedAudit({
+      transport: "ws",
+      operation,
+      actor: this.assistAuditActorLabel(ws),
+      deviceId: deviceId || undefined,
+      roomId: room?.id,
+      ip: ws.__ip,
+      decision,
+    });
+    this.zeroTrust.auditEvent(audit.kind, audit.actor, {
+      deviceId: audit.deviceId,
+      ip: audit.ip,
+      result: audit.result,
+      detail: audit.detail,
+    });
+    this.logOps("warn", `${operation} denied`, {
+      actor: audit.actor,
+      deviceId: deviceId || "-",
+      roomId: room?.id ?? "-",
+      role: ws.__role ?? "unknown",
+      reason: audit.result,
+    });
+
+    if (decision.reason === "UNAUTHENTICATED") {
+      this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
+    } else if (decision.reason === "DEVICE_NOT_FOUND") {
+      this.v8Error(ws, ErrorCodes.DEVICE_NOT_FOUND, "设备不存在");
+    } else {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, deniedMessage ?? "无权执行该协助操作");
+    }
+    return false;
   }
 
   /** Whether `ws` has effective control capability for `room` (guest-assist input, owner, or share with canInput). */
@@ -3163,23 +3241,35 @@ export class RelayHub {
   }
 
   private handleAssistConfirm(ws: RoleSocket, msg: Record<string, unknown>, fromAgent: Room | null) {
-    const body = msg as unknown as { requestId?: string; guestId?: string; roomId?: string; approved?: boolean; mode?: string; reason?: string };
-    const room = fromAgent ?? (typeof body.roomId === "string" ? this.rooms.get(body.roomId) : null);
+    const body = msg as unknown as { requestId?: string; guestId?: string; roomId?: string; deviceId?: string; approved?: boolean; mode?: string; reason?: string };
+    const room =
+      fromAgent ??
+      (typeof body.roomId === "string" && body.roomId ? this.rooms.get(body.roomId) : null) ??
+      this.v8RoomFor(msg, this.controllers.get(ws) ?? null) ??
+      (typeof body.deviceId === "string" && body.deviceId ? this.rooms.getByDevice(body.deviceId) : null);
     if (!room) return;
-    // V13-08 (assist twin): only the room's agent socket or the device owner
-    // may confirm/deny a pending assist guest — never the guest itself.
-    if (ws.__role === "controller" && this.blockViewerIfMember(ws, room)) return;
-    const isAgentSender = ws.__role === "agent" && room.agent === ws;
-    let isOwnerSender = false;
-    if (ws.__role !== "agent") {
-      const senderState = this.controllers.get(ws);
-      const senderDevice = this.store.getDeviceById(room.deviceId);
-      const ownerName = senderDevice?.ownerId ?? room.owner;
-      isOwnerSender = this.isAccountController(senderState) && senderState.username === ownerName;
+    if (!this.authorizeWsAssistHost(ws, "assist.confirm", room.deviceId, room, "无权确认协助请求")) {
+      return;
     }
-    if (!isAgentSender && !isOwnerSender) {
-      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权确认协助请求");
-      this.logOps("warn", "assist.confirm denied", { roomId: room.id, role: ws.__role ?? "unknown" });
+    const explicitDeviceId = typeof body.deviceId === "string" && body.deviceId ? body.deviceId : "";
+    if (explicitDeviceId && explicitDeviceId !== room.deviceId) {
+      const audit = buildAssistConfirmMismatchAudit({
+        transport: "ws",
+        actor: this.assistAuditActorLabel(ws),
+        requestId: typeof body.requestId === "string" ? body.requestId : "",
+        expectedDeviceId: room.deviceId,
+        pendingDeviceId: explicitDeviceId,
+        roomId: room.id,
+        ip: ws.__ip,
+      });
+      this.zeroTrust.auditEvent(audit.kind, audit.actor, {
+        deviceId: audit.deviceId,
+        ip: audit.ip,
+        result: audit.result,
+        detail: audit.detail,
+      });
+      this.logOps("warn", "assist.confirm device mismatch", audit.detail);
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "协助请求与目标设备不匹配");
       return;
     }
     // Accept either pending requestId (engine) or legacy guestId (room.confirm).
@@ -3191,11 +3281,42 @@ export class RelayHub {
       }
     }
     if (!requestId) return;
+    const pending = this.guestAssist.getPending(requestId);
+    if (!pending) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "请求不存在");
+      return;
+    }
+    if (pending.deviceId !== room.deviceId) {
+      const audit = buildAssistConfirmMismatchAudit({
+        transport: "ws",
+        actor: this.assistAuditActorLabel(ws),
+        requestId,
+        expectedDeviceId: room.deviceId,
+        pendingDeviceId: pending.deviceId,
+        roomId: room.id,
+        ip: ws.__ip,
+      });
+      this.zeroTrust.auditEvent(audit.kind, audit.actor, {
+        deviceId: audit.deviceId,
+        ip: audit.ip,
+        result: audit.result,
+        detail: audit.detail,
+      });
+      this.logOps("warn", "assist.confirm cross-device mismatch", audit.detail);
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "协助请求与目标设备不匹配");
+      return;
+    }
     const approved = body.approved === true;
     const mode = (body.mode === "view" || body.mode === "control" || body.mode === "disabled" ? body.mode : undefined) as GuestControlMode | undefined;
     if (!approved) {
-      const rejected = this.guestAssist.rejectPending(requestId, typeof body.reason === "string" ? body.reason : undefined);
-      void rejected;
+      const rejected = this.guestAssist.rejectPending(requestId, {
+        expectedDeviceId: room.deviceId,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      if (!rejected.ok) {
+        this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, rejected.message);
+        return;
+      }
       const parked = this.pendingAssistSockets.get(requestId);
       this.pendingAssistSockets.delete(requestId);
       if (parked && this.isOpen(parked.ws)) {
@@ -3204,7 +3325,10 @@ export class RelayHub {
       }
       return;
     }
-    const accepted = this.guestAssist.acceptPending(requestId, mode ? { mode } : {});
+    const accepted = this.guestAssist.acceptPending(requestId, {
+      expectedDeviceId: room.deviceId,
+      ...(mode ? { mode } : {}),
+    });
     if (!accepted.ok) {
       this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, accepted.message);
       return;
@@ -3247,9 +3371,7 @@ export class RelayHub {
       this.v8RoomFor(msg, this.controllers.get(ws) ?? null) ??
       (typeof msg.deviceId === "string" && msg.deviceId ? this.rooms.getByDevice(msg.deviceId) : null);
     if (!room) return;
-    if (!this.isAuthorizedAssistHost(ws, room.deviceId, room)) {
-      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权修改协助控制模式");
-      this.logOps("warn", "assist.control_mode denied", { roomId: room.id, role: ws.__role ?? "unknown" });
+    if (!this.authorizeWsAssistHost(ws, "assist.control_mode", room.deviceId, room, "无权修改协助控制模式")) {
       return;
     }
     const explicitTicketId = typeof msg.ticketId === "string" && msg.ticketId ? msg.ticketId : undefined;
@@ -3315,9 +3437,7 @@ export class RelayHub {
       this.v8Error(ws, ErrorCodes.DEVICE_NOT_FOUND, "无法解析目标设备");
       return;
     }
-    if (!this.isAuthorizedAssistHost(ws, deviceId, cancelRoom)) {
-      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权取消该设备协助");
-      this.logOps("warn", "assist.cancel denied", { deviceId, roomId: roomId ?? "-", role: ws.__role ?? "unknown" });
+    if (!this.authorizeWsAssistHost(ws, "assist.cancel", deviceId, cancelRoom, "无权取消该设备协助")) {
       return;
     }
     const res = this.guestAssist.cancelRemoteAssist({
@@ -3350,10 +3470,8 @@ export class RelayHub {
   private handleAssistRefresh(ws: RoleSocket, msg: Record<string, unknown>) {
     const state = this.controllers.get(ws) ?? null;
     const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : this.v8RoomFor(msg, state)?.deviceId ?? "";
-    if (!deviceId) return;
-    const refreshRoom = this.v8RoomFor(msg, state) ?? this.rooms.getByDevice(deviceId);
-    if (this.blockViewerIfMember(ws, refreshRoom)) return;
-    if (!this.requireV8DeviceAccess(ws, state, deviceId)) return;
+    const refreshRoom = this.v8RoomFor(msg, state) ?? (deviceId ? this.rooms.getByDevice(deviceId) : null);
+    if (!this.authorizeWsAssistHost(ws, "assist.refresh", deviceId, refreshRoom, "无权刷新该设备的协助凭据")) return;
     // pinMode toggle (UI) vs plain code rotation (button).
     const pinModeRaw = typeof msg.pinMode === "string" ? msg.pinMode : undefined;
     if (pinModeRaw !== undefined && pinModeRaw !== "") {
@@ -3500,8 +3618,7 @@ export class RelayHub {
     if (type === "assist.info") {
       const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : this.v8RoomFor(msg, state)?.deviceId ?? "";
       const infoRoom = this.v8RoomFor(msg, state) ?? (deviceId ? this.rooms.getByDevice(deviceId) : null);
-      if (this.blockViewerIfMember(ws, infoRoom)) return true;
-      if (!deviceId || !this.requireV8DeviceAccess(ws, state, deviceId)) return true;
+      if (!this.authorizeWsAssistHost(ws, "assist.info", deviceId, infoRoom, "无权查看该设备的协助凭据")) return true;
       this.sendAssistInfo(ws, deviceId);
       return true;
     }

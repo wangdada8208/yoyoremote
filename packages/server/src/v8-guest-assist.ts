@@ -991,12 +991,19 @@ export class GuestAssistEngine {
    * Host decision on a pending request (UU `remote_assist_request`).
    * Accept mints the live ticket (mode clamped to the identity default
    * ceiling when the guest asked for more than granted); reject/timeout
-   * discards it. Deciding an already-decided or expired request fails.
+   * discards it. Deciding an already-decided, expired, or cross-device
+   * request fails without mutating state.
    */
-  acceptPending(requestId: string, opts?: { mode?: GuestControlMode; nowMs?: number }): { ok: true; ticket: GuestTicket; pending: PendingJoin } | { ok: false; message: string } {
+  acceptPending(
+    requestId: string,
+    opts: { expectedDeviceId: string; mode?: GuestControlMode; nowMs?: number },
+  ): { ok: true; ticket: GuestTicket; pending: PendingJoin } | { ok: false; code?: "DEVICE_MISMATCH"; message: string } {
     const nowMs = opts?.nowMs ?? Date.now();
     const pending = this.pendings.get(requestId);
     if (!pending) return { ok: false, message: "请求不存在" };
+    if (!opts?.expectedDeviceId || pending.deviceId !== opts.expectedDeviceId) {
+      return { ok: false, code: "DEVICE_MISMATCH", message: "协助请求与目标设备不匹配" };
+    }
     if (pending.state !== "pending_confirm") {
       return { ok: false, message: `请求已处理（${pending.state}）` };
     }
@@ -1033,9 +1040,16 @@ export class GuestAssistEngine {
   }
 
   /** Host rejects a pending request (countdown reject button). */
-  rejectPending(requestId: string, reason?: string, nowMs: number = Date.now()): { ok: boolean; message: string } {
+  rejectPending(
+    requestId: string,
+    opts: { expectedDeviceId: string; reason?: string; nowMs?: number },
+  ): { ok: boolean; code?: "DEVICE_MISMATCH"; message: string } {
+    const nowMs = opts?.nowMs ?? Date.now();
     const pending = this.pendings.get(requestId);
     if (!pending) return { ok: false, message: "请求不存在" };
+    if (!opts?.expectedDeviceId || pending.deviceId !== opts.expectedDeviceId) {
+      return { ok: false, code: "DEVICE_MISMATCH", message: "协助请求与目标设备不匹配" };
+    }
     if (pending.state !== "pending_confirm") {
       return { ok: false, message: `请求已处理（${pending.state}）` };
     }
@@ -1046,7 +1060,7 @@ export class GuestAssistEngine {
       return { ok: false, message: MSG_CONFIRMATION_TIMEOUT };
     }
     pending.state = "rejected";
-    pending.decisionReason = reason ?? MSG_CONFIRMATION_DENIED;
+    pending.decisionReason = opts?.reason ?? MSG_CONFIRMATION_DENIED;
     pending.countdownSec = Math.max(0, Math.ceil((pending.expiresAtMs - nowMs) / 1000));
     this.notifyChange();
     return { ok: true, message: MSG_CONFIRMATION_DENIED };

@@ -1250,6 +1250,29 @@ function isActiveController() {
 }
 
 function onSessionStarted(session) {
+  if (!session || !session.roomId) return;
+  const isSameActiveRoom = Boolean(state.roomId && state.roomId === session.roomId);
+  if (isSameActiveRoom) {
+    if (session.deviceName && els.sessionDeviceName) {
+      els.sessionDeviceName.textContent = session.deviceName;
+    }
+    const nextW = typeof session.width === "number" && session.width > 0 ? session.width : state.canvasW || 1280;
+    const nextH = typeof session.height === "number" && session.height > 0 ? session.height : state.canvasH || 720;
+    state.canvasW = nextW;
+    state.canvasH = nextH;
+    if (els.canvas) {
+      els.canvas.width = state.canvasW;
+      els.canvas.height = state.canvasH;
+    }
+    syncV10WebGl2CanvasSize(state.canvasW, state.canvasH);
+    if (state.v8 && state.v8.viewport && typeof state.v8.viewport.setNaturalSize === "function") {
+      try {
+        state.v8.viewport.setNaturalSize(state.canvasW, state.canvasH);
+      } catch {}
+    }
+    updateStatsPanel();
+    return;
+  }
   state.roomId = session.roomId;
   showView("session");
   els.sessionDeviceName.textContent = session.deviceName || "设备";

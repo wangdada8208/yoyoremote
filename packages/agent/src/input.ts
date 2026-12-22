@@ -81,6 +81,8 @@ export interface InputAdapter {
   state(): RemoteState;
   /** Privacy mode: refuse all input (view_only / privacy_screen). */
   setViewOnly?(on: boolean): void;
+  /** Set active display origin (x, y) to offset absolute pointer injection on secondary monitors. */
+  setDisplayOrigin?(x: number, y: number): void;
   close(): void;
 }
 
@@ -193,9 +195,16 @@ import { NativeMacOsInput } from "../../native-core/macos.ts";
 
 export class XdotoolInput implements InputAdapter {
   private viewOnly = false;
+  private originX = 0;
+  private originY = 0;
 
   setViewOnly(on: boolean): void {
     this.viewOnly = on;
+  }
+
+  setDisplayOrigin(x: number, y: number): void {
+    this.originX = Number.isFinite(x) ? Math.round(x) : 0;
+    this.originY = Number.isFinite(y) ? Math.round(y) : 0;
   }
 
   apply(event: InputEvent): boolean {
@@ -210,7 +219,7 @@ export class XdotoolInput implements InputAdapter {
     };
     switch (event.kind) {
       case "mouse.move":
-        return run(["mousemove", "--sync", String(Math.round(event.x)), String(Math.round(event.y))]);
+        return run(["mousemove", "--sync", String(Math.round(this.originX + event.x)), String(Math.round(this.originY + event.y))]);
       case "mouse.down":
         return run(["mousedown", String(event.button + 1)]);
       case "mouse.up":
@@ -348,6 +357,8 @@ export class NativeX11InputAdapter implements InputAdapter {
   private closed = false;
   private dryRun: boolean;
   private capture: CaptureAdapter | null = null;
+  private originX = 0;
+  private originY = 0;
   private _state: RemoteState = { mouseX: 640, mouseY: 360, mouseDown: false, typed: "", scrollY: 0 };
   /** Events accepted (diagnostics/tests). */
   appliedCount = 0;
@@ -376,6 +387,11 @@ export class NativeX11InputAdapter implements InputAdapter {
     }
   }
 
+  setDisplayOrigin(x: number, y: number): void {
+    this.originX = Number.isFinite(x) ? Math.round(x) : 0;
+    this.originY = Number.isFinite(y) ? Math.round(y) : 0;
+  }
+
   private xbutton(button: number): number {
     // protocol: 0=left, 1=middle, 2=right → X11: 1,2,3
     const b = Number.isFinite(button) ? Math.round(button) : 0;
@@ -389,14 +405,14 @@ export class NativeX11InputAdapter implements InputAdapter {
         case "mouse.move": {
           this._state.mouseX = event.x;
           this._state.mouseY = event.y;
-          this.inner?.move(Math.round(event.x), Math.round(event.y));
+          this.inner?.move(Math.round(this.originX + event.x), Math.round(this.originY + event.y));
           break;
         }
         case "mouse.down": {
           this._state.mouseDown = true;
           this._state.mouseX = event.x;
           this._state.mouseY = event.y;
-          this.inner?.move(Math.round(event.x), Math.round(event.y));
+          this.inner?.move(Math.round(this.originX + event.x), Math.round(this.originY + event.y));
           this.inner?.button(this.xbutton(event.button), true);
           break;
         }
@@ -453,7 +469,7 @@ export class NativeX11InputAdapter implements InputAdapter {
         if (typeof this.inner.moveRelative === "function") {
           this.inner.moveRelative(rdx, rdy);
         } else {
-          this.inner.move(Math.round(this._state.mouseX), Math.round(this._state.mouseY));
+          this.inner.move(Math.round(this.originX + this._state.mouseX), Math.round(this.originY + this._state.mouseY));
         }
         if (wheel !== 0) {
           this._state.scrollY = Math.max(0, this._state.scrollY + wheel);
@@ -475,7 +491,11 @@ export class NativeX11InputAdapter implements InputAdapter {
       return false;
     }
     try {
-      const ok = this.inner.injectPen(pen);
+      const targetPen =
+        this.originX !== 0 || this.originY !== 0
+          ? { ...pen, x: Math.round(this.originX + pen.x), y: Math.round(this.originY + pen.y) }
+          : pen;
+      const ok = this.inner.injectPen(targetPen);
       if (!ok) return false;
       this._state.mouseX = pen.x;
       this._state.mouseY = pen.y;
@@ -493,7 +513,11 @@ export class NativeX11InputAdapter implements InputAdapter {
       return false;
     }
     try {
-      const ok = this.inner.injectTouch(contacts);
+      const targetContacts =
+        this.originX !== 0 || this.originY !== 0
+          ? contacts.map((c) => ({ ...c, x: Math.round(this.originX + c.x), y: Math.round(this.originY + c.y) }))
+          : contacts;
+      const ok = this.inner.injectTouch(targetContacts);
       if (!ok) return false;
       const first = contacts[0];
       if (first) {
@@ -623,6 +647,8 @@ export class NativeWin32InputAdapter implements InputAdapter {
   private closed = false;
   private dryRun: boolean;
   private capture: CaptureAdapter | null = null;
+  private originX = 0;
+  private originY = 0;
   private _state: RemoteState = { mouseX: 640, mouseY: 360, mouseDown: false, typed: "", scrollY: 0 };
   /** Events accepted (diagnostics/tests). */
   appliedCount = 0;
@@ -651,6 +677,11 @@ export class NativeWin32InputAdapter implements InputAdapter {
     }
   }
 
+  setDisplayOrigin(x: number, y: number): void {
+    this.originX = Number.isFinite(x) ? Math.round(x) : 0;
+    this.originY = Number.isFinite(y) ? Math.round(y) : 0;
+  }
+
   private winButton(button: number): number {
     // protocol: 0=left, 1=middle, 2=right -> SendInput: 1, 2, 3
     const b = Number.isFinite(button) ? Math.round(button) : 0;
@@ -664,14 +695,14 @@ export class NativeWin32InputAdapter implements InputAdapter {
         case "mouse.move": {
           this._state.mouseX = event.x;
           this._state.mouseY = event.y;
-          this.inner?.move(Math.round(event.x), Math.round(event.y), true);
+          this.inner?.move(Math.round(this.originX + event.x), Math.round(this.originY + event.y), true);
           break;
         }
         case "mouse.down": {
           this._state.mouseDown = true;
           this._state.mouseX = event.x;
           this._state.mouseY = event.y;
-          this.inner?.move(Math.round(event.x), Math.round(event.y), true);
+          this.inner?.move(Math.round(this.originX + event.x), Math.round(this.originY + event.y), true);
           this.inner?.button(this.winButton(event.button), true);
           break;
         }
@@ -741,7 +772,11 @@ export class NativeWin32InputAdapter implements InputAdapter {
       return false;
     }
     try {
-      const ok = this.inner.injectPen(pen);
+      const targetPen =
+        this.originX !== 0 || this.originY !== 0
+          ? { ...pen, x: Math.round(this.originX + pen.x), y: Math.round(this.originY + pen.y) }
+          : pen;
+      const ok = this.inner.injectPen(targetPen);
       if (!ok) return false;
       this._state.mouseX = pen.x;
       this._state.mouseY = pen.y;
@@ -759,7 +794,11 @@ export class NativeWin32InputAdapter implements InputAdapter {
       return false;
     }
     try {
-      const ok = this.inner.injectTouch(contacts);
+      const targetContacts =
+        this.originX !== 0 || this.originY !== 0
+          ? contacts.map((c) => ({ ...c, x: Math.round(this.originX + c.x), y: Math.round(this.originY + c.y) }))
+          : contacts;
+      const ok = this.inner.injectTouch(targetContacts);
       if (!ok) return false;
       const first = contacts[0];
       if (first) {
@@ -885,6 +924,8 @@ export class NativeMacOsInputAdapter implements InputAdapter {
   private closed = false;
   private dryRun: boolean;
   private capture: CaptureAdapter | null = null;
+  private originX = 0;
+  private originY = 0;
   private _state: RemoteState = { mouseX: 640, mouseY: 360, mouseDown: false, typed: "", scrollY: 0 };
   /** Events accepted (diagnostics/tests). */
   appliedCount = 0;
@@ -910,6 +951,11 @@ export class NativeMacOsInputAdapter implements InputAdapter {
     if (on) this._state.mouseDown = false;
   }
 
+  setDisplayOrigin(x: number, y: number): void {
+    this.originX = Number.isFinite(x) ? Math.round(x) : 0;
+    this.originY = Number.isFinite(y) ? Math.round(y) : 0;
+  }
+
   private macButton(button: number): number {
     // protocol: 0=left, 1=middle, 2=right -> macOS addon: 0=left, 1=right, 2=middle
     const b = Number.isFinite(button) ? Math.round(button) : 0;
@@ -923,14 +969,14 @@ export class NativeMacOsInputAdapter implements InputAdapter {
         case "mouse.move": {
           this._state.mouseX = event.x;
           this._state.mouseY = event.y;
-          this.inner?.move(Math.round(event.x), Math.round(event.y));
+          this.inner?.move(Math.round(this.originX + event.x), Math.round(this.originY + event.y));
           break;
         }
         case "mouse.down": {
           this._state.mouseDown = true;
           this._state.mouseX = event.x;
           this._state.mouseY = event.y;
-          this.inner?.move(Math.round(event.x), Math.round(event.y));
+          this.inner?.move(Math.round(this.originX + event.x), Math.round(this.originY + event.y));
           this.inner?.button(this.macButton(event.button), true);
           break;
         }
@@ -999,7 +1045,11 @@ export class NativeMacOsInputAdapter implements InputAdapter {
       return false;
     }
     try {
-      const ok = this.inner.injectPen(pen);
+      const targetPen =
+        this.originX !== 0 || this.originY !== 0
+          ? { ...pen, x: Math.round(this.originX + pen.x), y: Math.round(this.originY + pen.y) }
+          : pen;
+      const ok = this.inner.injectPen(targetPen);
       if (!ok) return false;
       this._state.mouseX = pen.x;
       this._state.mouseY = pen.y;

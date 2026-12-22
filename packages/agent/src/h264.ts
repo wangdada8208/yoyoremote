@@ -257,6 +257,14 @@ export class H264Encoder {
     return { annexb, keyframe: isKey, width, height };
   }
 
+  /** Force a fresh keyframe on the next encodeFrame (restarting ffmpeg if active). */
+  forceKeyframe(): void {
+    this.stop();
+    this.width = 0;
+    this.height = 0;
+    this.sinceKey = this.keyframeEvery;
+  }
+
   stop(): void {
     if (this.proc) {
       try {

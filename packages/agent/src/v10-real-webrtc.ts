@@ -42,6 +42,12 @@
  * this peer.
  */
 import { RTCPeerConnection, RTCSessionDescription, RTCIceCandidate } from "werift";
+import {
+  decodeHeader,
+  FrameFlags,
+  FrameType,
+  MediaFeedbackKind,
+} from "../../protocol/src/frame.ts";
 import type {
   RtcOfferMsg,
   RtcAnswerMsg,
@@ -55,6 +61,10 @@ import type {
 
 export const V10_MEDIA_LABEL = "yoyo-media";
 export const V10_CTRL_LABEL = "yoyo-ctrl";
+export const V10_KEYFRAME_LABEL = "yoyo-keyframe";
+export const V10_KEYFRAME_MAX_RETRANSMITS = 2;
+export const V10_MEDIA_HIGH_WATER_BYTES = 1024 * 1024;
+export const V10_MEDIA_LOW_WATER_BYTES = 256 * 1024;
 export const V10_HEARTBEAT_INTERVAL_MS = 20;
 export const V10_HEARTBEAT_TIMEOUT_MS = 60;
 export const V10_MAX_SWITCHES_PER_WINDOW = 3;
@@ -69,7 +79,9 @@ const CHUNK_PAYLOAD_MAX = V10_CHUNK_WIRE_MAX - V10_REASSEMBLY_HEADER_LEN;
 const REASSEMBLY_MAGIC_0 = 0x59; // "Y"
 const REASSEMBLY_MAGIC_1 = 0x43; // "C"
 const MAX_ASSEMBLED_LEN = 16 * 1024 * 1024;
-const ASSEMBLY_TTL_MS = 5000;
+export const V10_ASSEMBLY_TTL_MS = 400;
+export const V10_MAX_ASSEMBLIES = 32;
+const ASSEMBLY_TTL_MS = V10_ASSEMBLY_TTL_MS;
 
 export interface RtcStandbyOfferMsg {
   v: 1;
@@ -147,7 +159,11 @@ export interface RealWebRtcPeerOptions {
   maxSwitchesPerWindow?: number;
   /** Flap guard sliding window in ms (default 60_000). */
   switchWindowMs?: number;
-  /** Injectable clock for deterministic heartbeat/flap-guard tests. */
+  /** SCTP media DataChannel high-water mark in bytes before shedding droppable frames (default 1 MiB). */
+  mediaHighWaterBytes?: number;
+  /** SCTP media DataChannel low-water mark in bytes (bufferedAmountLowThreshold) to resume sending (default 256 KiB). */
+  mediaLowWaterBytes?: number;
+  /** Injectable clock for deterministic heartbeat/flap-guard/reassembly tests. */
   now?: () => number;
 }
 
@@ -155,6 +171,8 @@ export interface RealWebRtcStats {
   bytesSentViaSctp: number;
   bytesSentViaWs: number;
   mediaFramesSent: number;
+  mediaFramesShed: number;
+  keyframeChannelFramesSent: number;
   controlMsgsSent: number;
   mediaFramesReceived: number;
   controlMsgsReceived: number;
@@ -259,24 +277,31 @@ export class RealWebRtcPeer {
   private readonly heartbeatTimeoutMs: number;
   private readonly maxSwitchesPerWindow: number;
   private readonly switchWindowMs: number;
+  private readonly mediaHighWaterBytes: number;
+  private readonly mediaLowWaterBytes: number;
 
   private mediaDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
   private ctrlDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
+  private keyframeDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
   private readonly attached = new Set<object>();
 
   // Pre-connected TURN standby RTCPeerConnection (iceTransportPolicy: "relay")
   private standbyPc: RTCPeerConnection | null = null;
   private standbyMediaDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
   private standbyCtrlDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
+  private standbyKeyframeDc: (RTCPeerConnection["createDataChannel"] extends (...a: never) => infer R ? R : never) | null = null;
   private standbyMediaOpen = false;
   private standbyCtrlOpen = false;
+  private standbyKeyframeOpen = false;
   private standbyRemoteDescriptionSet = false;
   private readonly standbyPendingCandidates: Array<{ candidate: string; sdpMid?: string; sdpMLineIndex?: number }> = [];
   private readonly standbyMediaAssembly = new Map<string, Assembly>();
   private readonly standbyCtrlAssembly = new Map<string, Assembly>();
+  private readonly standbyKeyframeAssembly = new Map<string, Assembly>();
 
   private activeTransport: "primary" | "turn_standby" | "ws_relay" = "primary";
   private primaryTornDown = false;
+  private mediaBackpressureActive = false;
   private readonly switchTimestamps: number[] = [];
   private flapLatched = false;
 
@@ -294,6 +319,7 @@ export class RealWebRtcPeer {
 
   private mediaOpen = false;
   private ctrlOpen = false;
+  private keyframeOpen = false;
   private closedByUser = false;
   private closePromise: Promise<void> | null = null;
   private startedAt: number | null = null;
@@ -309,8 +335,10 @@ export class RealWebRtcPeer {
 
   private mediaFrameSeq = 0;
   private ctrlFrameSeq = 0;
+  private keyframeFrameSeq = 0;
   private readonly mediaAssembly = new Map<string, Assembly>();
   private readonly ctrlAssembly = new Map<string, Assembly>();
+  private readonly keyframeAssembly = new Map<string, Assembly>();
 
   private readonly openWaiters: Array<{ resolve: () => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }> = [];
 
@@ -318,6 +346,8 @@ export class RealWebRtcPeer {
     bytesSentViaSctp: 0,
     bytesSentViaWs: 0,
     mediaFramesSent: 0,
+    mediaFramesShed: 0,
+    keyframeChannelFramesSent: 0,
     controlMsgsSent: 0,
     mediaFramesReceived: 0,
     controlMsgsReceived: 0,
@@ -348,6 +378,11 @@ export class RealWebRtcPeer {
     this.heartbeatTimeoutMs = Math.max(this.heartbeatIntervalMs, opts.heartbeatTimeoutMs ?? V10_HEARTBEAT_TIMEOUT_MS);
     this.maxSwitchesPerWindow = Math.max(1, opts.maxSwitchesPerWindow ?? V10_MAX_SWITCHES_PER_WINDOW);
     this.switchWindowMs = Math.max(1000, opts.switchWindowMs ?? V10_SWITCH_WINDOW_MS);
+    this.mediaHighWaterBytes = Math.max(1, opts.mediaHighWaterBytes ?? V10_MEDIA_HIGH_WATER_BYTES);
+    this.mediaLowWaterBytes = Math.max(
+      0,
+      Math.min(this.mediaHighWaterBytes, opts.mediaLowWaterBytes ?? V10_MEDIA_LOW_WATER_BYTES),
+    );
     const hasStun = iceServers.some((s) => s.urls.some((u) => u.startsWith("stun:")));
     void hasStun;
     this.pc = new RTCPeerConnection({
@@ -413,9 +448,26 @@ export class RealWebRtcPeer {
   get controlChannel(): NonNullable<typeof this.mediaDc> | null {
     return this.activeTransport === "turn_standby" ? this.standbyCtrlDc : this.ctrlDc;
   }
+  get keyframeChannel(): NonNullable<typeof this.mediaDc> | null {
+    return this.activeTransport === "turn_standby" ? this.standbyKeyframeDc : this.keyframeDc;
+  }
   get standbyMediaChannel(): NonNullable<typeof this.mediaDc> | null { return this.standbyMediaDc; }
   get standbyControlChannel(): NonNullable<typeof this.mediaDc> | null { return this.standbyCtrlDc; }
+  get standbyKeyframeChannel(): NonNullable<typeof this.mediaDc> | null { return this.standbyKeyframeDc; }
   get currentTransport(): "primary" | "turn_standby" | "ws_relay" { return this.activeTransport; }
+  get isKeyframeChannelOpen(): boolean {
+    if (this.activeTransport === "turn_standby") return this.standbyKeyframeOpen;
+    if (this.activeTransport === "ws_relay") return false;
+    return this.keyframeOpen;
+  }
+  get isMediaBackpressured(): boolean { return this.mediaBackpressureActive; }
+  /** Return active media DataChannel bufferedAmount in bytes (primary or TURN standby). */
+  getMediaBufferedAmount(): number {
+    if (this.closedByUser || this.activeTransport === "ws_relay") return 0;
+    const mediaDc = this.activeTransport === "turn_standby" ? this.standbyMediaDc : this.mediaDc;
+    const keyframeDc = this.activeTransport === "turn_standby" ? this.standbyKeyframeDc : this.keyframeDc;
+    return readBufferedAmount(mediaDc) + readBufferedAmount(keyframeDc);
+  }
   get connectionState(): string {
     if (this.activeTransport === "turn_standby" && this.standbyPc) {
       return (this.standbyPc as unknown as { connectionState?: string }).connectionState ?? "closed";
@@ -443,6 +495,13 @@ export class RealWebRtcPeer {
     if (!this.ctrlDc) {
       this.ctrlDc = this.pc.createDataChannel(V10_CTRL_LABEL, { ordered: true });
       this.attachChannel(this.ctrlDc);
+    }
+    if (!this.keyframeDc) {
+      this.keyframeDc = this.pc.createDataChannel(V10_KEYFRAME_LABEL, {
+        ordered: false,
+        maxRetransmits: V10_KEYFRAME_MAX_RETRANSMITS,
+      });
+      this.attachChannel(this.keyframeDc);
     }
   }
 
@@ -576,6 +635,13 @@ export class RealWebRtcPeer {
       this.standbyCtrlDc = spc.createDataChannel(V10_CTRL_LABEL, { ordered: true });
       this.attachStandbyChannel(this.standbyCtrlDc);
     }
+    if (!this.standbyKeyframeDc) {
+      this.standbyKeyframeDc = spc.createDataChannel(V10_KEYFRAME_LABEL, {
+        ordered: false,
+        maxRetransmits: V10_KEYFRAME_MAX_RETRANSMITS,
+      });
+      this.attachStandbyChannel(this.standbyKeyframeDc);
+    }
     const offer = await spc.createOffer();
     await spc.setLocalDescription(offer);
     const local = spc.localDescription as unknown as { sdp?: string } | null;
@@ -659,23 +725,38 @@ export class RealWebRtcPeer {
     const label = (dc as unknown as { label: string }).label;
     if (label === V10_MEDIA_LABEL && !this.standbyMediaDc) this.standbyMediaDc = dc;
     if (label === V10_CTRL_LABEL && !this.standbyCtrlDc) this.standbyCtrlDc = dc;
+    if (label === V10_KEYFRAME_LABEL && !this.standbyKeyframeDc) this.standbyKeyframeDc = dc;
 
     const ch = dc as unknown as {
       label: string;
       readyState: string;
+      bufferedAmountLowThreshold?: number;
+      onbufferedamountlow?: () => void;
       onopen?: () => void;
       onclose?: () => void;
       onmessage?: (ev: { data: unknown }) => void;
       onerror?: (ev: unknown) => void;
     };
+    if (label === V10_MEDIA_LABEL || label === V10_KEYFRAME_LABEL) {
+      try { ch.bufferedAmountLowThreshold = this.mediaLowWaterBytes; } catch { /* noop */ }
+      if (label === V10_MEDIA_LABEL) {
+        ch.onbufferedamountlow = () => {
+          if (this.activeTransport === "turn_standby") {
+            this.mediaBackpressureActive = false;
+          }
+        };
+      }
+    }
     ch.onopen = () => {
       if (label === V10_MEDIA_LABEL) this.standbyMediaOpen = true;
       if (label === V10_CTRL_LABEL) this.standbyCtrlOpen = true;
+      if (label === V10_KEYFRAME_LABEL) this.standbyKeyframeOpen = true;
       if (this.standbyCtrlOpen) this.startHeartbeat();
     };
     ch.onclose = () => {
       if (label === V10_MEDIA_LABEL) this.standbyMediaOpen = false;
       if (label === V10_CTRL_LABEL) this.standbyCtrlOpen = false;
+      if (label === V10_KEYFRAME_LABEL) this.standbyKeyframeOpen = false;
     };
     ch.onerror = (ev: unknown) => this.reportError(ev);
     ch.onmessage = (ev: { data: unknown }) => {
@@ -685,6 +766,7 @@ export class RealWebRtcPeer {
     if (ch.readyState === "open") {
       if (label === V10_MEDIA_LABEL) this.standbyMediaOpen = true;
       if (label === V10_CTRL_LABEL) this.standbyCtrlOpen = true;
+      if (label === V10_KEYFRAME_LABEL) this.standbyKeyframeOpen = true;
       if (this.standbyCtrlOpen) this.startHeartbeat();
     }
   }
@@ -780,6 +862,7 @@ export class RealWebRtcPeer {
     const t0 = performance.now();
     const fromPath = this.activePath();
     this.activeTransport = "turn_standby";
+    this.mediaBackpressureActive = false;
     this.wsActivePath = false;
     this.outageNotified = false;
     const switchoverMs = Math.round((performance.now() - t0) * 1000) / 1000;
@@ -807,6 +890,7 @@ export class RealWebRtcPeer {
     const t0 = performance.now();
     const fromPath = this.activePath();
     this.activeTransport = "ws_relay";
+    this.mediaBackpressureActive = false;
     this.wsActivePath = true;
     this.outageNotified = true;
     const switchoverMs = Math.round((performance.now() - t0) * 1000) / 1000;
@@ -830,13 +914,15 @@ export class RealWebRtcPeer {
   async teardownPrimary(): Promise<void> {
     if (this.primaryTornDown) return;
     this.primaryTornDown = true;
-    for (const dc of [this.mediaDc, this.ctrlDc]) {
+    for (const dc of [this.mediaDc, this.ctrlDc, this.keyframeDc]) {
       try { (dc as unknown as { close?: () => void } | null)?.close?.(); } catch { /* noop */ }
     }
     this.mediaDc = null;
     this.ctrlDc = null;
+    this.keyframeDc = null;
     this.mediaOpen = false;
     this.ctrlOpen = false;
+    this.keyframeOpen = false;
     this.pendingCandidates.length = 0;
     try {
       const r = (this.pc as unknown as { close: () => unknown }).close();
@@ -917,18 +1003,32 @@ export class RealWebRtcPeer {
 
     if (label === V10_MEDIA_LABEL && !this.mediaDc) this.mediaDc = dc;
     if (label === V10_CTRL_LABEL && !this.ctrlDc) this.ctrlDc = dc;
+    if (label === V10_KEYFRAME_LABEL && !this.keyframeDc) this.keyframeDc = dc;
 
     const ch = dc as unknown as {
       label: string;
       readyState: string;
+      bufferedAmountLowThreshold?: number;
+      onbufferedamountlow?: () => void;
       onopen?: () => void;
       onclose?: () => void;
       onmessage?: (ev: { data: unknown }) => void;
       onerror?: (ev: unknown) => void;
     };
+    if (label === V10_MEDIA_LABEL || label === V10_KEYFRAME_LABEL) {
+      try { ch.bufferedAmountLowThreshold = this.mediaLowWaterBytes; } catch { /* noop */ }
+      if (label === V10_MEDIA_LABEL) {
+        ch.onbufferedamountlow = () => {
+          if (this.activeTransport === "primary") {
+            this.mediaBackpressureActive = false;
+          }
+        };
+      }
+    }
     ch.onopen = () => {
       if (label === V10_MEDIA_LABEL) this.mediaOpen = true;
       if (label === V10_CTRL_LABEL) this.ctrlOpen = true;
+      if (label === V10_KEYFRAME_LABEL) this.keyframeOpen = true;
       try { this.opts.onChannelOpen?.(label); } catch (err) { this.reportError(err); }
       if (this.mediaOpen && this.ctrlOpen) {
         this.wsActivePath = false;
@@ -941,6 +1041,7 @@ export class RealWebRtcPeer {
     ch.onclose = () => {
       if (label === V10_MEDIA_LABEL) this.mediaOpen = false;
       if (label === V10_CTRL_LABEL) this.ctrlOpen = false;
+      if (label === V10_KEYFRAME_LABEL) this.keyframeOpen = false;
     };
     ch.onerror = (ev: unknown) => this.reportError(ev);
     ch.onmessage = (ev: { data: unknown }) => {
@@ -951,6 +1052,7 @@ export class RealWebRtcPeer {
     if (ch.readyState === "open") {
       if (label === V10_MEDIA_LABEL) this.mediaOpen = true;
       if (label === V10_CTRL_LABEL) this.ctrlOpen = true;
+      if (label === V10_KEYFRAME_LABEL) this.keyframeOpen = true;
       if (this.mediaOpen && this.ctrlOpen) { this.noteFullyConnected(); this.resolveOpenWaiters(); }
     }
   }
@@ -995,40 +1097,82 @@ export class RealWebRtcPeer {
   // ---------------------------------------------------------------- sending
 
   /**
-   * Send a binary YRP frame. Over SCTP `yoyo-media` when open (chunked
-   * above 16 KiB), otherwise synchronously via `wsFallbackSend`.
+   * Send a binary YRP frame. Over SCTP `yoyo-keyframe` (for keyframes and
+   * FEC_REPAIR when open) or `yoyo-media` (chunked above 16 KiB), with
+   * SCTP high-water/low-water backpressure shedding for droppable frames;
+   * otherwise synchronously via `wsFallbackSend`.
    * Returns true when the frame was handed to either transport.
    */
   sendMedia(buf: Uint8Array): boolean {
     const t0 = performance.now();
     if (!buf || buf.length === 0) return false;
+    const frameClass = classifyOutboundMediaFrame(buf);
     if (!this.closedByUser && this.activeTransport !== "ws_relay") {
-      const activeDc = (this.activeTransport === "turn_standby" ? this.standbyMediaDc : this.mediaDc) as unknown as {
-        readyState?: string; send?: (d: unknown) => void;
-      } | null;
-      if (activeDc && activeDc.readyState === "open" && typeof activeDc.send === "function") {
+      const sendViaActive = (isStandby: boolean): "sent" | "shed" | "unavailable" => {
+        const mediaDc = (isStandby ? this.standbyMediaDc : this.mediaDc) as unknown as {
+          readyState?: string;
+          send?: (d: unknown) => void;
+          bufferedAmount?: number;
+          bufferedAmountLowThreshold?: number;
+        } | null;
+        const keyframeDc = (isStandby ? this.standbyKeyframeDc : this.keyframeDc) as unknown as {
+          readyState?: string;
+          send?: (d: unknown) => void;
+          bufferedAmount?: number;
+          bufferedAmountLowThreshold?: number;
+        } | null;
+        const mediaReady = Boolean(mediaDc && mediaDc.readyState === "open" && typeof mediaDc.send === "function");
+        const keyframeReady = Boolean(keyframeDc && keyframeDc.readyState === "open" && typeof keyframeDc.send === "function");
+        if (!mediaReady && !(frameClass.prefersKeyframeChannel && keyframeReady)) {
+          return "unavailable";
+        }
+        // Ensure bufferedAmountLowThreshold is configured on the active media channel.
+        if (mediaReady && mediaDc) {
+          try {
+            if (mediaDc.bufferedAmountLowThreshold !== this.mediaLowWaterBytes) {
+              mediaDc.bufferedAmountLowThreshold = this.mediaLowWaterBytes;
+            }
+          } catch { /* noop */ }
+        }
+        const buffered = readBufferedAmount(mediaDc);
+        if (buffered > this.mediaHighWaterBytes) {
+          this.mediaBackpressureActive = true;
+        } else if (buffered <= this.mediaLowWaterBytes) {
+          this.mediaBackpressureActive = false;
+        }
+        if (this.mediaBackpressureActive && frameClass.isDroppable) {
+          // Shed droppable non-keyframe video and best-effort FEC repair frames
+          // without falling back to WS relay or triggering false failover.
+          this.statsData.mediaFramesShed++;
+          return "shed";
+        }
+        const useKeyframeDc = frameClass.prefersKeyframeChannel && keyframeReady;
+        const targetDc = useKeyframeDc ? keyframeDc! : mediaDc!;
+        const getSeq = useKeyframeDc ? () => this.keyframeFrameSeq : () => this.mediaFrameSeq;
+        const setSeq = useKeyframeDc
+          ? (v: number) => { this.keyframeFrameSeq = v; }
+          : (v: number) => { this.mediaFrameSeq = v; };
         try {
-          this.sendChunked(activeDc as never, new Uint8Array(buf), () => this.mediaFrameSeq, (v) => { this.mediaFrameSeq = v; });
+          this.sendChunked(targetDc as never, new Uint8Array(buf), getSeq, setSeq);
           this.statsData.bytesSentViaSctp += buf.length;
           this.statsData.mediaFramesSent++;
-          return true;
+          if (useKeyframeDc) this.statsData.keyframeChannelFramesSent++;
+          return "sent";
         } catch (err) {
           this.reportError(err);
+          return "unavailable";
         }
-      }
+      };
+
+      const res = sendViaActive(this.activeTransport === "turn_standby");
+      if (res === "sent") return true;
+      if (res === "shed") return false;
+
       // Primary degraded/closed while TURN standby is open: promote standby synchronously.
       if (this.activeTransport === "primary" && this.isStandbyOpen && this.failoverToStandby("ice_failed")) {
-        const sdc = this.standbyMediaDc as unknown as { readyState?: string; send?: (d: unknown) => void } | null;
-        if (sdc && sdc.readyState === "open" && typeof sdc.send === "function") {
-          try {
-            this.sendChunked(sdc as never, new Uint8Array(buf), () => this.mediaFrameSeq, (v) => { this.mediaFrameSeq = v; });
-            this.statsData.bytesSentViaSctp += buf.length;
-            this.statsData.mediaFramesSent++;
-            return true;
-          } catch (err) {
-            this.reportError(err);
-          }
-        }
+        const sres = sendViaActive(true);
+        if (sres === "sent") return true;
+        if (sres === "shed") return false;
       }
     }
     return this.fallbackMedia(buf, t0);
@@ -1202,8 +1346,10 @@ export class RealWebRtcPeer {
       try { this.opts.onControlMsg?.(parsed); } catch (err) { this.reportError(err); }
       return;
     }
-    // Media (default for the media label and any unknown binary channel).
-    const mstore = source === "standby" ? this.standbyMediaAssembly : this.mediaAssembly;
+    // Media (yoyo-keyframe uses its own reassembly map; default for yoyo-media and any unknown binary channel).
+    const mstore = label === V10_KEYFRAME_LABEL
+      ? (source === "standby" ? this.standbyKeyframeAssembly : this.keyframeAssembly)
+      : (source === "standby" ? this.standbyMediaAssembly : this.mediaAssembly);
     const assembled = this.reassemble(mstore, bytes) ?? (isChunk(bytes) ? null : bytes);
     if (assembled === null) return;
     this.statsData.mediaFramesReceived++;
@@ -1221,11 +1367,22 @@ export class RealWebRtcPeer {
     const idx = (bytes[5] << 8) | bytes[6];
     const seq = bytes[7];
     if (total <= V10_MEDIA_DIRECT_MAX || total > MAX_ASSEMBLED_LEN) return null;
-    const now = Date.now();
-    for (const [k, a] of store) if (now - a.createdAt > ASSEMBLY_TTL_MS) store.delete(k);
+    const now = this.nowFn();
+    for (const [k, a] of store) if (now - a.createdAt >= ASSEMBLY_TTL_MS) store.delete(k);
     const key = `${seq}:${total}`;
     let assembly = store.get(key);
     if (!assembly) {
+      if (store.size >= V10_MAX_ASSEMBLIES) {
+        let oldestKey: string | null = null;
+        let oldestAt = Infinity;
+        for (const [k, a] of store) {
+          if (a.createdAt < oldestAt) {
+            oldestAt = a.createdAt;
+            oldestKey = k;
+          }
+        }
+        if (oldestKey !== null) store.delete(oldestKey);
+      }
       assembly = { total, parts: new Map(), createdAt: now };
       store.set(key, assembly);
     }
@@ -1316,23 +1473,30 @@ export class RealWebRtcPeer {
       if (this.wasEverConnected) {
         this.emitState("disconnected", "ws_relay");
       }
-      for (const dc of [this.mediaDc, this.ctrlDc, this.standbyMediaDc, this.standbyCtrlDc]) {
+      for (const dc of [this.mediaDc, this.ctrlDc, this.keyframeDc, this.standbyMediaDc, this.standbyCtrlDc, this.standbyKeyframeDc]) {
         try { (dc as unknown as { close?: () => void } | null)?.close?.(); } catch { /* noop */ }
       }
       this.mediaDc = null;
       this.ctrlDc = null;
+      this.keyframeDc = null;
       this.standbyMediaDc = null;
       this.standbyCtrlDc = null;
+      this.standbyKeyframeDc = null;
       this.mediaOpen = false;
       this.ctrlOpen = false;
+      this.keyframeOpen = false;
       this.standbyMediaOpen = false;
       this.standbyCtrlOpen = false;
+      this.standbyKeyframeOpen = false;
+      this.mediaBackpressureActive = false;
       this.pendingCandidates.length = 0;
       this.standbyPendingCandidates.length = 0;
       this.mediaAssembly.clear();
       this.ctrlAssembly.clear();
+      this.keyframeAssembly.clear();
       this.standbyMediaAssembly.clear();
       this.standbyCtrlAssembly.clear();
+      this.standbyKeyframeAssembly.clear();
       const pcs = [this.pc, this.standbyPc].filter((p): p is RTCPeerConnection => p !== null);
       this.standbyPc = null;
       for (const p of pcs) {
@@ -1358,4 +1522,40 @@ function isChunk(bytes: Uint8Array): boolean {
   return bytes.length >= V10_REASSEMBLY_HEADER_LEN
     && bytes[0] === REASSEMBLY_MAGIC_0
     && bytes[1] === REASSEMBLY_MAGIC_1;
+}
+
+function readBufferedAmount(dc: unknown): number {
+  const n = (dc as { bufferedAmount?: unknown } | null | undefined)?.bufferedAmount;
+  return typeof n === "number" && Number.isFinite(n) && n >= 0 ? n : 0;
+}
+
+function isVideoFrameType(type: number): boolean {
+  return (
+    type === FrameType.VIDEO_RGBA
+    || type === FrameType.VIDEO_TILE_DIFF
+    || type === FrameType.VIDEO_JPEG
+    || type === FrameType.VIDEO_H264
+    || type === FrameType.VIDEO_H265
+    || type === FrameType.VIDEO_AV1
+  );
+}
+
+function classifyOutboundMediaFrame(buf: Uint8Array): {
+  isDroppable: boolean;
+  prefersKeyframeChannel: boolean;
+} {
+  const header = decodeHeader(buf);
+  if (!header) {
+    return { isDroppable: false, prefersKeyframeChannel: false };
+  }
+  const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
+  const isFecRepair = header.type === FrameType.MEDIA_FEEDBACK
+    && header.width === MediaFeedbackKind.FEC_REPAIR;
+  const prefersKeyframeChannel = isKeyframe || isFecRepair;
+  const isDroppable = !isKeyframe && (
+    isFecRepair
+    || isVideoFrameType(header.type)
+    || (header.type === FrameType.E2EE_WRAPPED && (header.flags & FrameFlags.DROPPABLE) !== 0)
+  );
+  return { isDroppable, prefersKeyframeChannel };
 }

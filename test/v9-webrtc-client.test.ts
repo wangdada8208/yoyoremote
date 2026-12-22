@@ -273,16 +273,20 @@ test("creates dual DataChannels: yoyo-media unordered/unreliable, yoyo-ctrl orde
   assert.equal(turn.username, "3600:user-1:roomhash");
   assert.equal(turn.credential, "hmac-cred");
 
-  // Exactly two channels, with the exact reliability shapes.
-  assert.equal(pc.channels.length, 2);
-  const [media, ctrl] = pc.channels;
+  // Three channels, with the exact reliability shapes (media, ctrl, keyframe).
+  assert.equal(pc.channels.length, 3);
+  const [media, ctrl, keyframe] = pc.channels;
   assert.equal(media.label, "yoyo-media");
   assert.equal(media.opts.ordered, false);
   assert.equal(media.opts.maxRetransmits, 0);
   assert.equal(ctrl.label, "yoyo-ctrl");
   assert.equal(ctrl.opts.ordered, true);
+  assert.equal(keyframe.label, "yoyo-keyframe");
+  assert.equal(keyframe.opts.ordered, false);
+  assert.equal(keyframe.opts.maxRetransmits, 2);
   assert.equal(client.mediaChannel, media);
   assert.equal(client.ctrlChannel, ctrl);
+  assert.equal(client.keyframeChannel, keyframe);
 
   // Offer went out on signaling with v9 fields.
   const offer = signals.find((s) => s.type === "rtc.offer");

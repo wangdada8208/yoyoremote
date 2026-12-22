@@ -6,7 +6,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
+import vm from "node:vm";
 import type { ChildProcess, spawn } from "node:child_process";
 
 import {
@@ -810,5 +812,215 @@ describe("v21: active display pointer coordinate offset mapping", () => {
     assert.deepEqual(pens, [[1828, 40]]);
 
     adapter.close();
+  });
+});
+
+function extractControllerFunction(src: string, fnName: string): string {
+  const marker = `function ${fnName}(`;
+  const start = src.indexOf(marker);
+  assert.ok(start !== -1, `expected ${marker} in apps/controller/app.js`);
+  const end = src.indexOf("\nfunction ", start + marker.length);
+  return src.slice(start, end === -1 ? src.length : end);
+}
+
+describe("v21: controller same-room dimension update on monitor switch", () => {
+  it("updates canvas/stream dimensions on same-room room.joined without resetting sessionStart or toolbar toggles", () => {
+    const appSrc = readFileSync(new URL("../apps/controller/app.js", import.meta.url), "utf8");
+    assert.ok(appSrc.includes('case "room.joined":'), "app.js must handle room.joined");
+    assert.ok(appSrc.includes("onSessionStarted(msg.room);"), "room.joined must route to onSessionStarted(msg.room)");
+
+    const onSessionStartedSrc = extractControllerFunction(appSrc, "onSessionStarted");
+    const resetToolbarSrc = extractControllerFunction(appSrc, "resetToolbar");
+
+    const makeClassList = () => {
+      const set = new Set<string>();
+      return {
+        add(cls: string) {
+          set.add(cls);
+        },
+        remove(cls: string) {
+          set.delete(cls);
+        },
+        contains(cls: string) {
+          return set.has(cls);
+        },
+      };
+    };
+
+    const calls = {
+      showView: [] as string[],
+      syncWebGl2: [] as Array<[number, number]>,
+      setNaturalSize: [] as Array<[number, number]>,
+      initV2: [] as string[],
+      bindV10: 0,
+      enableWebGl2: 0,
+      startAutoP2p: 0,
+      bindV11: 0,
+      bindV12: 0,
+      updateStats: 0,
+    };
+
+    let fakeNow = 1_700_000_000_000;
+    const state = {
+      roomId: null as string | null,
+      memberRole: "controller" as string | null,
+      canvasW: 0,
+      canvasH: 0,
+      fpsWindow: [] as number[],
+      byteWindow: [] as number[],
+      sessionStart: 0,
+      viewOnly: false,
+      audioOn: false,
+      micOn: false,
+      privacyOn: false,
+      inputEnabled: { keyboard: true, mouse: true },
+      v8: {
+        viewport: {
+          setNaturalSize(w: number, h: number) {
+            calls.setNaturalSize.push([w, h]);
+          },
+        },
+      },
+    };
+
+    const els = {
+      sessionDeviceName: { textContent: "" },
+      sessionState: { classList: makeClassList() },
+      canvas: { width: 0, height: 0 },
+      btnKeyboard: { classList: makeClassList() },
+      btnMouse: { classList: makeClassList() },
+      btnAudio: { classList: makeClassList() },
+      btnMic: { classList: makeClassList() },
+      btnPrivacy: { classList: makeClassList() },
+      itemViewOnly: { classList: makeClassList() },
+      popoverPower: { hidden: false },
+      confirmModal: { hidden: false },
+    };
+
+    const sandbox: Record<string, unknown> = {
+      state,
+      els,
+      Date: { now: () => fakeNow },
+      console,
+      setTimeout: () => 1,
+      showView: (view: string) => calls.showView.push(view),
+      setOverlay: () => {},
+      syncV10WebGl2CanvasSize: (w: number, h: number) => calls.syncWebGl2.push([w, h]),
+      initV2SessionTools: (roomId: string) => calls.initV2.push(roomId),
+      bindV10Features: () => {
+        calls.bindV10 += 1;
+      },
+      enableV10WebGl2Renderer: () => {
+        calls.enableWebGl2 += 1;
+      },
+      isActiveController: () => state.memberRole !== "viewer",
+      startV10AutoP2p: () => {
+        calls.startAutoP2p += 1;
+      },
+      bindV11Features: () => {
+        calls.bindV11 += 1;
+      },
+      bindV12Features: () => {
+        calls.bindV12 += 1;
+      },
+      tickSession: () => {},
+      updateStatsPanel: () => {
+        calls.updateStats += 1;
+      },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `let sessionTimer = null;\nlet sessionStart = 0;\n${onSessionStartedSrc}\n${resetToolbarSrc}\nthis.__onSessionStarted = onSessionStarted;`,
+      sandbox,
+      { filename: "apps/controller/app.js#onSessionStarted" },
+    );
+    const onSessionStarted = sandbox.__onSessionStarted as (session: {
+      roomId: string;
+      deviceName?: string;
+      width?: number;
+      height?: number;
+    }) => void;
+
+    // 1. Initial room.joined starts the session at 1920x1080
+    onSessionStarted({ roomId: "room-abc", deviceName: "Studio-Mac", width: 1920, height: 1080 });
+    assert.equal(state.roomId, "room-abc");
+    assert.equal(state.canvasW, 1920);
+    assert.equal(state.canvasH, 1080);
+    assert.equal(els.canvas.width, 1920);
+    assert.equal(els.canvas.height, 1080);
+    assert.equal(state.sessionStart, fakeNow);
+    assert.equal(calls.initV2.length, 1);
+    assert.equal(calls.bindV10, 1);
+    assert.equal(calls.startAutoP2p, 1);
+    assert.equal(calls.updateStats, 1);
+    assert.deepEqual(calls.syncWebGl2, [[1920, 1080]]);
+
+    // User enables toolbar toggles and records active metrics mid-session
+    state.audioOn = true;
+    state.micOn = true;
+    state.privacyOn = true;
+    state.viewOnly = true;
+    state.inputEnabled.keyboard = false;
+    els.btnAudio.classList.add("active");
+    els.btnMic.classList.add("active");
+    els.btnPrivacy.classList.add("active");
+    els.btnKeyboard.classList.remove("active");
+    els.itemViewOnly.classList.add("on");
+    state.fpsWindow.push(1, 2, 3);
+    state.byteWindow.push(100, 200);
+
+    // 2. Monitor switch triggers room.ready -> room.joined for the SAME roomId with new dimensions
+    const initialStart = state.sessionStart;
+    fakeNow += 45_000;
+    onSessionStarted({ roomId: "room-abc", deviceName: "Studio-Mac", width: 2560, height: 1440 });
+
+    // Dimensions and stats updated
+    assert.equal(state.canvasW, 2560);
+    assert.equal(state.canvasH, 1440);
+    assert.equal(els.canvas.width, 2560);
+    assert.equal(els.canvas.height, 1440);
+    assert.deepEqual(calls.syncWebGl2, [
+      [1920, 1080],
+      [2560, 1440],
+    ]);
+    assert.deepEqual(calls.setNaturalSize, [[2560, 1440]]);
+    assert.equal(calls.updateStats, 2);
+
+    // Session start time, active toolbar toggles, and session tools NOT reset
+    assert.equal(state.sessionStart, initialStart);
+    assert.equal(state.audioOn, true);
+    assert.equal(state.micOn, true);
+    assert.equal(state.privacyOn, true);
+    assert.equal(state.viewOnly, true);
+    assert.equal(state.inputEnabled.keyboard, false);
+    assert.equal(els.btnAudio.classList.contains("active"), true);
+    assert.equal(els.btnMic.classList.contains("active"), true);
+    assert.equal(els.btnPrivacy.classList.contains("active"), true);
+    assert.equal(els.btnKeyboard.classList.contains("active"), false);
+    assert.equal(els.itemViewOnly.classList.contains("on"), true);
+    assert.equal(state.fpsWindow.length, 3);
+    assert.equal(state.byteWindow.length, 2);
+    assert.equal(calls.initV2.length, 1);
+    assert.equal(calls.bindV10, 1);
+    assert.equal(calls.startAutoP2p, 1);
+
+    // 3. Joining a DIFFERENT room still performs full initialization & toolbar reset
+    fakeNow += 15_000;
+    onSessionStarted({ roomId: "room-xyz", deviceName: "Linux-Box", width: 1280, height: 720 });
+    assert.equal(state.roomId, "room-xyz");
+    assert.equal(state.canvasW, 1280);
+    assert.equal(state.canvasH, 720);
+    assert.equal(state.sessionStart, fakeNow);
+    assert.equal(state.audioOn, false);
+    assert.equal(state.micOn, false);
+    assert.equal(state.privacyOn, false);
+    assert.equal(state.viewOnly, false);
+    assert.equal(state.inputEnabled.keyboard, true);
+    assert.equal(els.btnAudio.classList.contains("active"), false);
+    assert.equal(els.btnKeyboard.classList.contains("active"), true);
+    assert.equal(els.itemViewOnly.classList.contains("on"), false);
+    assert.equal(calls.initV2.length, 2);
+    assert.equal(calls.bindV10, 2);
+    assert.equal(calls.startAutoP2p, 2);
   });
 });

@@ -12,7 +12,7 @@
  * | 4      | 1    | Version    | Protocol version (1)                          |
  * | 5      | 1    | Type       | FrameType (see below)                         |
  * | 6      | 2    | Flags      | bit0 keyframe, bit1 low-latency,              |
- * |        |      |            | bit2 compressed, bit3 encrypted               |
+ * |        |      |            | bit2 compressed, bit3 encrypted, bit4 droppable|
  * | 8      | 4    | Seq        | Monotonic frame sequence number               |
  * | 12     | 4    | Timestamp  | Capture timestamp, ms (wraps at 2^32)         |
  * | 16     | 4    | RoomId     | Owning room id (FNV-1a 32-bit hash)           |
@@ -100,6 +100,7 @@ export const FrameFlags = {
   LOW_LATENCY: 1 << 1,
   COMPRESSED: 1 << 2,
   ENCRYPTED: 1 << 3,
+  DROPPABLE: 1 << 4,
 } as const;
 
 /** TUNNEL_DATA payload flags (distinct namespace inside the chunk header). */
@@ -144,6 +145,7 @@ export interface MediaFrameInput {
   lowLatency?: boolean;
   compressed?: boolean;
   encrypted?: boolean;
+  droppable?: boolean;
 }
 
 export interface DecodedHeader {
@@ -267,6 +269,7 @@ export function encodeMediaFrame(input: MediaFrameInput): Buffer {
   if (input.lowLatency) flags |= FrameFlags.LOW_LATENCY;
   if (input.compressed) flags |= FrameFlags.COMPRESSED;
   if (input.encrypted) flags |= FrameFlags.ENCRYPTED;
+  if (input.droppable) flags |= FrameFlags.DROPPABLE;
   buf.writeUInt16BE(flags, 6);
   buf.writeUInt32BE(input.seq >>> 0, 8);
   buf.writeUInt32BE(input.timestampMs >>> 0, 12);

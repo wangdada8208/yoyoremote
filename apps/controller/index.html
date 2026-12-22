@@ -225,6 +225,7 @@
 
     <div class="canvas-wrap" id="canvas-wrap">
       <canvas id="remote-canvas" width="1280" height="720"></canvas>
+      <textarea id="ime-proxy-input" class="ime-proxy-input" aria-label="IME 输入代理" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textarea>
       <canvas id="annotate-canvas" class="annotate-canvas" width="1280" height="720" aria-label="实时批注白板"></canvas>
       <div id="annotate-toolbar" class="annotate-bar hidden" aria-label="批注工具栏">
         <button type="button" class="annotate-swatch is-selected" data-annotate-color="#ff4d4f" title="红"></button>
@@ -576,6 +577,7 @@
       </div>
       <label class="pop-row"><input type="checkbox" id="chk-stats" /> 显示实时统计</label>
       <label class="pop-row"><input type="checkbox" id="chk-pointer-lock" /> FPS 指针锁定</label>
+      <label class="pop-row"><input type="checkbox" id="chk-translate-modifiers" checked /> 跨系统修饰键映射（macOS Cmd → Ctrl）</label>
       <label class="pop-row"><input type="checkbox" id="chk-natural-scroll" /> 自然滚轮（触控板方向）</label>
       <label class="pop-row"><input type="checkbox" id="chk-tablet-mode" /> 平板绝对触控模式</label>
       <label class="pop-row"><input type="checkbox" id="chk-smart-mouse" /> 智能鼠标（精准缩放）</label>
@@ -744,7 +746,7 @@
       </div>
     </div>
 
-    <div class="session-hint">鼠标 / 键盘输入实时同步。按 <kbd>Esc</kbd> 或点「结束远程」退出。</div>
+    <div class="session-hint">鼠标 / 键盘输入实时同步。按 <kbd>Ctrl+Shift+Alt+Esc</kbd> 或点「结束远程」退出。</div>
   </div>
 
   <div id="disconnect-banner" class="disconnect-banner" hidden></div>

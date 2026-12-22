@@ -1002,6 +1002,68 @@ static napi_value fn_inject_key(napi_env env, napi_callback_info info) {
     return js_bool(env, send_one(&in));
 }
 
+static napi_value fn_inject_unicode_text(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "injectUnicodeText: (text) required");
+    }
+    int base = 0;
+    napi_valuetype t0 = napi_undefined;
+    if (argc >= 2 && napi_typeof(env, argv[0], &t0) == napi_ok && (t0 == napi_object || t0 == napi_external)) {
+        base = 1;
+    }
+    napi_valuetype ts = napi_undefined;
+    if (napi_typeof(env, argv[base], &ts) != napi_ok || ts != napi_string) {
+        return throw_err(env, "injectUnicodeText: text must be a string");
+    }
+    size_t u16_len = 0;
+    if (napi_get_value_string_utf16(env, argv[base], NULL, 0, &u16_len) != napi_ok) {
+        return throw_err(env, "injectUnicodeText: failed to measure UTF-16 string");
+    }
+    if (u16_len == 0) {
+        return js_bool(env, true);
+    }
+    if (u16_len > 4096) {
+        return throw_err(env, "injectUnicodeText: text exceeds maximum length");
+    }
+    char16_t *u16_buf = (char16_t *)malloc((u16_len + 1) * sizeof(char16_t));
+    if (!u16_buf) {
+        return throw_err(env, "injectUnicodeText: out of memory");
+    }
+    size_t copied = 0;
+    if (napi_get_value_string_utf16(env, argv[base], u16_buf, u16_len + 1, &copied) != napi_ok) {
+        free(u16_buf);
+        return throw_err(env, "injectUnicodeText: failed to read UTF-16 string");
+    }
+    if (copied == 0) {
+        free(u16_buf);
+        return js_bool(env, true);
+    }
+    size_t total_inputs = copied * 2;
+    INPUT *inputs = (INPUT *)calloc(total_inputs, sizeof(INPUT));
+    if (!inputs) {
+        free(u16_buf);
+        return throw_err(env, "injectUnicodeText: out of memory");
+    }
+    for (size_t i = 0; i < copied; i++) {
+        WORD unit = (WORD)u16_buf[i];
+        inputs[2 * i].type = INPUT_KEYBOARD;
+        inputs[2 * i].ki.wVk = 0;
+        inputs[2 * i].ki.wScan = unit;
+        inputs[2 * i].ki.dwFlags = KEYEVENTF_UNICODE;
+
+        inputs[2 * i + 1].type = INPUT_KEYBOARD;
+        inputs[2 * i + 1].ki.wVk = 0;
+        inputs[2 * i + 1].ki.wScan = unit;
+        inputs[2 * i + 1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+    }
+    UINT sent = SendInput((UINT)total_inputs, inputs, (int)sizeof(INPUT));
+    free(inputs);
+    free(u16_buf);
+    return js_bool(env, sent == (UINT)total_inputs);
+}
+
 static napi_value fn_send_sas(napi_env env, napi_callback_info info) {
     (void)info;
     HMODULE h = LoadLibraryW(L"sas.dll");
@@ -2677,6 +2739,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_FN(exports, "injectMouseButton", fn_inject_mouse_button);
     EXPORT_FN(exports, "injectMouseWheel", fn_inject_mouse_wheel);
     EXPORT_FN(exports, "injectKey", fn_inject_key);
+    EXPORT_FN(exports, "injectUnicodeText", fn_inject_unicode_text);
     EXPORT_FN(exports, "sendSas", fn_send_sas);
     EXPORT_FN(exports, "injectPen", fn_inject_pen);
     EXPORT_FN(exports, "injectTouch", fn_inject_touch);
@@ -2727,6 +2790,7 @@ static napi_value Init(napi_env env, napi_value exports) {
     EXPORT_STUB("injectMouseButton");
     EXPORT_STUB("injectMouseWheel");
     EXPORT_STUB("injectKey");
+    EXPORT_STUB("injectUnicodeText");
     EXPORT_STUB("sendSas");
     EXPORT_STUB("injectPen");
     EXPORT_STUB("injectTouch");

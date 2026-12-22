@@ -173,6 +173,10 @@ typedef struct {
                       unsigned int *);
     int (*XFetchName)(Display *, XWindow, char **);
     int (*XFree)(void *);
+    /* Optional Unicode text injection via temporary keycode remapping. */
+    int (*XDisplayKeycodes)(Display *, int *, int *);
+    unsigned long *(*XGetKeyboardMapping)(Display *, unsigned char, int, int *);
+    int (*XChangeKeyboardMapping)(Display *, int, int, unsigned long *, int);
 } XLibs;
 
 typedef struct {
@@ -299,6 +303,9 @@ static bool load_libs(Ctx *ctx, char *errbuf, size_t errcap) {
     sym((void **)&l->XQueryTree, ctx->handle_x11, "XQueryTree");
     sym((void **)&l->XFetchName, ctx->handle_x11, "XFetchName");
     sym((void **)&l->XFree, ctx->handle_x11, "XFree");
+    sym((void **)&l->XDisplayKeycodes, ctx->handle_x11, "XDisplayKeycodes");
+    sym((void **)&l->XGetKeyboardMapping, ctx->handle_x11, "XGetKeyboardMapping");
+    sym((void **)&l->XChangeKeyboardMapping, ctx->handle_x11, "XChangeKeyboardMapping");
     if (!ok) {
         snprintf(errbuf, errcap, "dlsym failed: %s", dlerror());
         return false;
@@ -853,6 +860,165 @@ static napi_value fn_inject_keycode(napi_env env, napi_callback_info info) {
     int st = ctx->lib.XTestFakeKeyEvent(ctx->display, keycode, down ? 1 : 0, 0);
     if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
     return js_bool(env, st != 0);
+}
+
+static size_t decode_utf8_codepoint(const unsigned char *s, size_t len, uint32_t *out_cp) {
+    if (len == 0) return 0;
+    unsigned char b0 = s[0];
+    if (b0 < 0x80u) {
+        *out_cp = (uint32_t)b0;
+        return 1;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && len >= 2 && (s[1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        *out_cp = (cp >= 0x80u) ? cp : 0xFFFDu;
+        return 2;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && len >= 3 &&
+        (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 6) |
+                      (uint32_t)(s[2] & 0x3Fu);
+        *out_cp = (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) ? cp : 0xFFFDu;
+        return 3;
+    }
+    if ((b0 & 0xF8u) == 0xF0u && len >= 4 &&
+        (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(s[2] & 0x3Fu) << 6) |
+                      (uint32_t)(s[3] & 0x3Fu);
+        *out_cp = (cp >= 0x10000u && cp <= 0x10FFFFu) ? cp : 0xFFFDu;
+        return 4;
+    }
+    *out_cp = 0xFFFDu;
+    return 1;
+}
+
+static unsigned long codepoint_to_x11_keysym(uint32_t cp) {
+    if (cp == '\n' || cp == '\r') return 0xFF0DUL; /* XK_Return */
+    if (cp == '\t') return 0xFF09UL;               /* XK_Tab */
+    if ((cp >= 0x20u && cp <= 0x7Eu) || (cp >= 0xA0u && cp <= 0xFFu)) {
+        return (unsigned long)cp;
+    }
+    if (cp >= 0x100u && cp <= 0x10FFFFu) {
+        return 0x01000000UL | (unsigned long)cp;
+    }
+    return 0UL;
+}
+
+static napi_value fn_inject_unicode_text(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2] = {NULL, NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 2) {
+        return throw_err(env, "injectUnicodeText: (handle, text) required");
+    }
+    Ctx *ctx = require_open_ctx(env, argv[0]);
+    if (!ctx) return throw_err(env, "injectUnicodeText: display is closed or invalid");
+    napi_valuetype ts = napi_undefined;
+    if (napi_typeof(env, argv[1], &ts) != napi_ok || ts != napi_string) {
+        return throw_err(env, "injectUnicodeText: text must be a string");
+    }
+    size_t utf8_len = 0;
+    if (napi_get_value_string_utf8(env, argv[1], NULL, 0, &utf8_len) != napi_ok) {
+        return throw_err(env, "injectUnicodeText: failed to measure UTF-8 string");
+    }
+    if (utf8_len == 0) {
+        return js_bool(env, true);
+    }
+    if (utf8_len > 16384) {
+        return throw_err(env, "injectUnicodeText: text exceeds maximum length");
+    }
+    if (!ctx->lib.XDisplayKeycodes || !ctx->lib.XGetKeyboardMapping ||
+        !ctx->lib.XChangeKeyboardMapping || !ctx->lib.XFree) {
+        return js_bool(env, false);
+    }
+    char *utf8_buf = (char *)malloc(utf8_len + 1);
+    if (!utf8_buf) {
+        return throw_err(env, "injectUnicodeText: out of memory");
+    }
+    size_t copied = 0;
+    if (napi_get_value_string_utf8(env, argv[1], utf8_buf, utf8_len + 1, &copied) != napi_ok) {
+        free(utf8_buf);
+        return throw_err(env, "injectUnicodeText: failed to read UTF-8 string");
+    }
+
+    int min_kc = 8, max_kc = 255;
+    ctx->lib.XDisplayKeycodes(ctx->display, &min_kc, &max_kc);
+    if (min_kc < 8) min_kc = 8;
+    if (max_kc > 255) max_kc = 255;
+    int kc_count = max_kc - min_kc + 1;
+    int kspk = 0;
+    unsigned long *mapping = ctx->lib.XGetKeyboardMapping(
+        ctx->display, (unsigned char)min_kc, kc_count, &kspk);
+    if (!mapping || kspk <= 0) {
+        if (mapping) ctx->lib.XFree(mapping);
+        free(utf8_buf);
+        return js_bool(env, false);
+    }
+
+    /* Prefer an unused high keycode so existing keys are untouched; fall back
+     * to max_kc while saving and restoring its original keysyms. */
+    int temp_kc = -1;
+    for (int kc = max_kc; kc >= min_kc; kc--) {
+        int idx = (kc - min_kc) * kspk;
+        bool unused = true;
+        for (int j = 0; j < kspk; j++) {
+            if (mapping[idx + j] != 0UL) {
+                unused = false;
+                break;
+            }
+        }
+        if (unused) {
+            temp_kc = kc;
+            break;
+        }
+    }
+    if (temp_kc < 0) temp_kc = max_kc;
+
+    unsigned long *saved_syms = (unsigned long *)calloc((size_t)kspk, sizeof(unsigned long));
+    unsigned long *tmp_syms = (unsigned long *)calloc((size_t)kspk, sizeof(unsigned long));
+    if (!saved_syms || !tmp_syms) {
+        free(saved_syms);
+        free(tmp_syms);
+        ctx->lib.XFree(mapping);
+        free(utf8_buf);
+        return throw_err(env, "injectUnicodeText: out of memory");
+    }
+    int save_idx = (temp_kc - min_kc) * kspk;
+    for (int j = 0; j < kspk; j++) {
+        saved_syms[j] = mapping[save_idx + j];
+    }
+    ctx->lib.XFree(mapping);
+
+    bool ok = true;
+    size_t pos = 0;
+    while (pos < copied) {
+        uint32_t cp = 0;
+        size_t step = decode_utf8_codepoint((const unsigned char *)utf8_buf + pos, copied - pos, &cp);
+        if (step == 0) break;
+        pos += step;
+        unsigned long ks = codepoint_to_x11_keysym(cp);
+        if (ks == 0UL) continue;
+
+        for (int j = 0; j < kspk; j++) tmp_syms[j] = ks;
+        ctx->lib.XChangeKeyboardMapping(ctx->display, temp_kc, kspk, tmp_syms, 1);
+        if (ctx->lib.XSync) ctx->lib.XSync(ctx->display, 0);
+        int st1 = ctx->lib.XTestFakeKeyEvent(ctx->display, (unsigned int)temp_kc, 1, 0);
+        int st2 = ctx->lib.XTestFakeKeyEvent(ctx->display, (unsigned int)temp_kc, 0, 0);
+        if (ctx->lib.XSync) ctx->lib.XSync(ctx->display, 0);
+        if (!st1 || !st2) ok = false;
+    }
+
+    /* Always restore the temporary keycode's original keysym mapping. */
+    ctx->lib.XChangeKeyboardMapping(ctx->display, temp_kc, kspk, saved_syms, 1);
+    if (ctx->lib.XSync) ctx->lib.XSync(ctx->display, 0);
+    else if (ctx->lib.XFlush) ctx->lib.XFlush(ctx->display);
+
+    free(saved_syms);
+    free(tmp_syms);
+    free(utf8_buf);
+    return js_bool(env, ok);
 }
 
 static napi_value fn_close_display(napi_env env, napi_callback_info info) {
@@ -1682,6 +1848,7 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("injectMouseMoveRelative", fn_inject_mouse_move_relative);
     EXPORT_FN("injectMouseButton", fn_inject_mouse_button);
     EXPORT_FN("injectKeycode", fn_inject_keycode);
+    EXPORT_FN("injectUnicodeText", fn_inject_unicode_text);
     EXPORT_FN("injectPen", fn_inject_pen);
     EXPORT_FN("injectTouch", fn_inject_touch);
     EXPORT_FN("releasePointers", fn_release_pointers);

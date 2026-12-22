@@ -902,6 +902,70 @@ static napi_value fn_inject_key(napi_env env, napi_callback_info info) {
     return js_bool(env, post_event(ev));
 }
 
+#define YOYO_MAC_UNICODE_CHUNK 20
+
+static napi_value fn_inject_unicode_text(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value argv[1] = {NULL};
+    if (napi_get_cb_info(env, info, &argc, argv, NULL, NULL) != napi_ok || argc < 1) {
+        return throw_err(env, "injectUnicodeText: (text) required");
+    }
+    napi_valuetype ts = napi_undefined;
+    if (napi_typeof(env, argv[0], &ts) != napi_ok || ts != napi_string) {
+        return throw_err(env, "injectUnicodeText: text must be a string");
+    }
+    size_t u16_len = 0;
+    if (napi_get_value_string_utf16(env, argv[0], NULL, 0, &u16_len) != napi_ok) {
+        return throw_err(env, "injectUnicodeText: failed to measure UTF-16 string");
+    }
+    if (u16_len == 0) {
+        return js_bool(env, true);
+    }
+    if (u16_len > 4096) {
+        return throw_err(env, "injectUnicodeText: text exceeds maximum length");
+    }
+    char16_t *u16_buf = (char16_t *)malloc((u16_len + 1) * sizeof(char16_t));
+    if (!u16_buf) {
+        return throw_err(env, "injectUnicodeText: out of memory");
+    }
+    size_t copied = 0;
+    if (napi_get_value_string_utf16(env, argv[0], u16_buf, u16_len + 1, &copied) != napi_ok) {
+        free(u16_buf);
+        return throw_err(env, "injectUnicodeText: failed to read UTF-16 string");
+    }
+    bool all_ok = true;
+    size_t offset = 0;
+    while (offset < copied) {
+        size_t chunk_len = copied - offset;
+        if (chunk_len > YOYO_MAC_UNICODE_CHUNK) {
+            chunk_len = YOYO_MAC_UNICODE_CHUNK;
+            /* Avoid splitting a UTF-16 surrogate pair across chunk boundaries. */
+            uint16_t last = (uint16_t)u16_buf[offset + chunk_len - 1];
+            if (last >= 0xD800u && last <= 0xDBFFu && chunk_len > 1) {
+                chunk_len -= 1;
+            }
+        }
+        UniChar chunk[YOYO_MAC_UNICODE_CHUNK];
+        for (size_t i = 0; i < chunk_len; i++) {
+            chunk[i] = (UniChar)u16_buf[offset + i];
+        }
+        CGEventRef down_ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0, true);
+        if (down_ev) {
+            CGEventKeyboardSetUnicodeString(down_ev, (UniCharCount)chunk_len, chunk);
+        }
+        bool ok_down = post_event(down_ev);
+        CGEventRef up_ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0, false);
+        if (up_ev) {
+            CGEventKeyboardSetUnicodeString(up_ev, (UniCharCount)chunk_len, chunk);
+        }
+        bool ok_up = post_event(up_ev);
+        if (!ok_down || !ok_up) all_ok = false;
+        offset += chunk_len;
+    }
+    free(u16_buf);
+    return js_bool(env, all_ok);
+}
+
 static bool mac_get_prop_double(napi_env env, napi_value obj, const char *key, double *out) {
     napi_value v;
     if (napi_get_named_property(env, obj, key, &v) != napi_ok) return false;
@@ -1837,6 +1901,7 @@ static napi_value fn_init(napi_env env, napi_value exports) {
     EXPORT_FN("injectMouseButton", fn_inject_mouse_button);
     EXPORT_FN("injectMouseWheel", fn_inject_mouse_wheel);
     EXPORT_FN("injectKey", fn_inject_key);
+    EXPORT_FN("injectUnicodeText", fn_inject_unicode_text);
     EXPORT_FN("injectPen", fn_inject_pen);
     EXPORT_FN("setPrivacyCurtain", fn_set_privacy_curtain);
     EXPORT_FN("setHostMute", fn_set_host_mute);

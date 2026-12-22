@@ -141,6 +141,9 @@ export class SyntheticInput implements InputAdapter {
       }
       case "key.up":
         break;
+      case "text.input":
+        this._state.typed = (this._state.typed + event.text).slice(-64);
+        break;
       default:
         return false;
     }
@@ -239,6 +242,8 @@ export class XdotoolInput implements InputAdapter {
       }
       case "key.up":
         return true;
+      case "text.input":
+        return run(["type", "--clearmodifiers", "--", event.text]);
       default:
         return false;
     }
@@ -318,6 +323,7 @@ export interface NativeX11InputLike {
   moveRelative?(dx: number, dy: number): boolean;
   button(button: number, down: boolean): boolean;
   keycode(keycode: number, down: boolean): boolean;
+  injectUnicodeText?(text: string): boolean | void;
   injectPen?(pen: NativePenInput): boolean;
   injectTouch?(contacts: NativeTouchContactInput[]): boolean;
   releasePointers?(): boolean;
@@ -444,6 +450,13 @@ export class NativeX11InputAdapter implements InputAdapter {
         case "key.up": {
           const kc = keyCodeToX11Keycode(event.code, event.key);
           if (kc > 0) this.inner?.keycode(kc, false);
+          break;
+        }
+        case "text.input": {
+          this._state.typed = (this._state.typed + event.text).slice(-64);
+          if (!this.dryRun && this.inner && typeof this.inner.injectUnicodeText === "function") {
+            this.inner.injectUnicodeText(event.text);
+          }
           break;
         }
         default:
@@ -616,6 +629,7 @@ export interface NativeWin32InputLike {
   button(button: number, down: boolean): boolean;
   wheel(dx: number, dy: number): boolean;
   key(vk: number, scan: number, down: boolean, extended?: boolean): boolean;
+  injectUnicodeText?(text: string): boolean | void;
   sendSas?(): boolean;
   injectPen?(pen: NativePenInput): boolean;
   injectTouch?(contacts: NativeTouchContactInput[]): boolean;
@@ -732,6 +746,13 @@ export class NativeWin32InputAdapter implements InputAdapter {
         case "key.up": {
           const vk = keyCodeToVk(event.code, event.key);
           if (vk > 0) this.inner?.key(vk, 0, false, VK_EXTENDED_CODES.has(event.code));
+          break;
+        }
+        case "text.input": {
+          this._state.typed = (this._state.typed + event.text).slice(-64);
+          if (!this.dryRun && this.inner && typeof this.inner.injectUnicodeText === "function") {
+            this.inner.injectUnicodeText(event.text);
+          }
           break;
         }
         default:
@@ -898,6 +919,7 @@ export interface NativeMacOsInputLike {
   button(button: number, down: boolean): boolean;
   wheel(dx: number, dy: number): boolean;
   key(macKeycode: number, down: boolean, flags?: number): boolean;
+  injectUnicodeText?(text: string): boolean | void;
   injectPen?(pen: NativePenInput): boolean;
 }
 
@@ -1005,6 +1027,13 @@ export class NativeMacOsInputAdapter implements InputAdapter {
         case "key.up": {
           const kc = keyCodeToMacKeycode(event.code, event.key);
           if (kc >= 0) this.inner?.key(kc, false);
+          break;
+        }
+        case "text.input": {
+          this._state.typed = (this._state.typed + event.text).slice(-64);
+          if (!this.dryRun && this.inner && typeof this.inner.injectUnicodeText === "function") {
+            this.inner.injectUnicodeText(event.text);
+          }
           break;
         }
         default:

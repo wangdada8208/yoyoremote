@@ -26,6 +26,15 @@ import { RoomManager } from "./rooms.ts";
 import { Hub } from "./hub.ts";
 import { broadcastAddresses, isValidMac, sendMagicPacket } from "./wol.ts";
 import { RateLimiter, clientIp } from "./ratelimit.ts";
+import {
+  AUTH_JSON_MAX_BYTES,
+  MAX_CONCURRENT_SPEED_PROBES,
+  PayloadTooLargeError,
+  SPEED_PROBE_MAX_BYTES,
+  parseContentLength,
+  readJson,
+  sendPayloadTooLarge,
+} from "./http-body.ts";
 import { RelayPool } from "./relay-selector.ts";
 import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } from "@yoyoremote/protocol";
 import { RegistryError, FleetError, type WallLayout } from "./v8-remoteapp-fleet.ts";
@@ -86,6 +95,8 @@ const TRUSTED_PROXIES: string[] = (process.env.YOYO_TRUSTED_PROXIES ?? "")
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
+
+let activeSpeedProbes = 0;
 
 // ---------------------------------------------------------------------------
 // v13 wiring: ops (healthz/readyz/metrics, request-id, REST limiter,
@@ -712,6 +723,10 @@ const server = http.createServer((req, res) => {
 
   if (pathname.startsWith("/api/")) {
     handleApi(req, res, pathname, url.searchParams).catch((err) => {
+      if (err instanceof PayloadTooLargeError) {
+        sendPayloadTooLarge(req, res, json);
+        return;
+      }
       console.error("[api] error:", err);
       if (!res.headersSent) {
         res.writeHead(500, { "Content-Type": "application/json" });
@@ -1201,14 +1216,15 @@ async function handleApi(
   // until the host accepts in the modal (engine pending_confirm when the
   // identity policy admits code-only form, else a local pending).
   if (pathname === "/api/v1/quick-assist/connect" && req.method === "POST") {
-    const body = (await readJson(req)) ?? {};
+    if (!enforceRateLimit(req, res, "quick-assist-connect")) return;
+    // V13-07: global + per-IP guess budget in front of body parsing & code oracle.
+    if (!codeLimitCheck(req, res, codeAttemptLimiter)) return;
+    const body = (await readJson(req, AUTH_JSON_MAX_BYTES)) ?? {};
     const code = normalizeV12AssistCode(body.code ?? body.deviceCode ?? body.assistCode);
     if (!code) {
       return json(res, 400, { ok: false, error: "请输入 9 位协助验证码" });
     }
-    // V13-07: global + per-IP guess budget in front of the code oracle.
     const connectIp = clientIpOf(req);
-    if (!codeLimitCheck(req, res, codeAttemptLimiter)) return;
     codeAttemptLimiter.recordAttempt(connectIp);
     const identity = hub.guestAssist.lookupByCode(code);
     if (!identity) {
@@ -1569,7 +1585,7 @@ async function handleApi(
 
   if (pathname === "/api/register" && req.method === "POST") {
     if (!enforceRateLimit(req, res, "register")) return;
-    const body = await readJson(req);
+    const body = await readJson(req, AUTH_JSON_MAX_BYTES);
     const { username, password } = body ?? {};
     if (typeof username !== "string" || typeof password !== "string") {
       return json(res, 400, { ok: false, error: "缺少用户名或密码" });
@@ -1591,7 +1607,7 @@ async function handleApi(
 
   if (pathname === "/api/login" && req.method === "POST") {
     if (!enforceRateLimit(req, res, "login")) return;
-    const body = await readJson(req);
+    const body = await readJson(req, AUTH_JSON_MAX_BYTES);
     const { username, password } = body ?? {};
     if (typeof username !== "string" || typeof password !== "string") {
       return json(res, 400, { ok: false, error: "缺少用户名或密码" });
@@ -2071,26 +2087,49 @@ async function handleApi(
 
   // Network speed probe: accept up to 2 MiB binary/text body, measure receive time.
   if (pathname === "/api/v1/network/speed" && req.method === "POST") {
-    const started = process.hrtime.bigint();
-    const chunks: Buffer[] = [];
-    let receivedBytes = 0;
-    const MAX = 2 * 1024 * 1024;
-    for await (const c of req) {
-      const b = c as Buffer;
-      receivedBytes += b.length;
-      if (receivedBytes <= MAX) chunks.push(b);
+    if (!enforceRateLimit(req, res, "network-speed")) return;
+    if (activeSpeedProbes >= MAX_CONCURRENT_SPEED_PROBES) {
+      res.setHeader("Retry-After", "1");
+      json(res, 429, { ok: false, error: "测速请求过多，请稍后重试" });
+      return;
     }
-    const elapsedNs = Number(process.hrtime.bigint() - started);
-    const elapsedMs = elapsedNs / 1e6;
-    const countedBytes = Math.min(receivedBytes, MAX);
-    const mbps = elapsedMs > 0 ? (countedBytes * 8) / (elapsedMs / 1000) / 1e6 : 0;
-    json(res, 200, {
-      ok: true,
-      receivedBytes: countedBytes,
-      elapsedMs: Math.round(elapsedMs * 1000) / 1000,
-      mbps: Math.round(mbps * 100) / 100,
-    });
-    return;
+    activeSpeedProbes++;
+    try {
+      const MAX = SPEED_PROBE_MAX_BYTES;
+      const declared = parseContentLength(req.headers["content-length"]);
+      if (declared !== null && declared > MAX) {
+        sendPayloadTooLarge(req, res, json);
+        return;
+      }
+      const started = process.hrtime.bigint();
+      let receivedBytes = 0;
+      for await (const c of req) {
+        const b =
+          typeof c === "string"
+            ? Buffer.from(c, "utf8")
+            : Buffer.isBuffer(c)
+              ? c
+              : Buffer.from(c as Uint8Array);
+        receivedBytes += b.length;
+        if (receivedBytes > MAX) {
+          req.pause();
+          sendPayloadTooLarge(req, res, json);
+          return;
+        }
+      }
+      const elapsedNs = Number(process.hrtime.bigint() - started);
+      const elapsedMs = elapsedNs / 1e6;
+      const mbps = elapsedMs > 0 ? (receivedBytes * 8) / (elapsedMs / 1000) / 1e6 : 0;
+      json(res, 200, {
+        ok: true,
+        receivedBytes,
+        elapsedMs: Math.round(elapsedMs * 1000) / 1000,
+        mbps: Math.round(mbps * 100) / 100,
+      });
+      return;
+    } finally {
+      activeSpeedProbes = Math.max(0, activeSpeedProbes - 1);
+    }
   }
 
   // Declarative codec policy (v4: mirrors UU streamer-config.json 3-tuple rules)
@@ -2099,7 +2138,8 @@ async function handleApi(
   }
 
   if (pathname === "/api/v1/codec-policy/evaluate" && req.method === "POST") {
-    const body = (await readJson(req)) ?? {};
+    if (!enforceRateLimit(req, res, "codec-policy")) return;
+    const body = (await readJson(req, AUTH_JSON_MAX_BYTES)) ?? {};
     const profile: HardwareProfile = {
       role: body.role === "controlled" ? "controlled" : "controller",
       platform:
@@ -2715,7 +2755,7 @@ async function handleApi(
     const joinIp = clientIpOf(req);
     if (!codeLimitCheck(req, res, codeAttemptLimiter)) return;
     codeAttemptLimiter.recordAttempt(joinIp);
-    const body = (await readJson(req)) ?? {};
+    const body = (await readJson(req, AUTH_JSON_MAX_BYTES)) ?? {};
     // Zero-account: optional guest principal validation when supplied.
     if (typeof body.guestId === "string" && typeof body.guestToken === "string" && body.guestId && body.guestToken) {
       if (!hub.guestAssist.validateGuestPrincipal(body.guestId, body.guestToken)) {
@@ -3117,17 +3157,6 @@ function bearer(req: http.IncomingMessage): string | null {
   const h = req.headers.authorization;
   if (h && h.startsWith("Bearer ")) return h.slice(7);
   return null;
-}
-
-async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown> | null> {
-  const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
-  if (chunks.length === 0) return null;
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    return null;
-  }
 }
 
 server.listen(Number(PORT), HOST, () => {

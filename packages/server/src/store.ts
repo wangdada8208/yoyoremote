@@ -20,8 +20,10 @@ import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from "
 import { dirname, join } from "node:path";
 import { normalizeMac } from "./wol.ts";
 import {
+  isSecurityEngineName,
   openStore,
   resolveStoreUrl,
+  SECURITY_ENGINE_NAMES,
   type BackupResult,
   type DeviceShareGrant,
   type DeviceThumbnailRecord,
@@ -29,11 +31,14 @@ import {
   type LegacyImportResult,
   type PruneResult,
   type RetentionOptions,
+  type SecurityEngineName,
   type ShareGrantFilter,
   type V13Store,
   type WolHistoryEntry,
 } from "./v13-store.ts";
 import type { PersistedZeroTrustState } from "./v8-zero-trust.ts";
+
+export type { SecurityEngineName } from "./v13-store.ts";
 
 export interface Account {
   username: string;
@@ -249,6 +254,9 @@ export interface StoreLike {
   // v17: persistent Zero-Trust state (TOTP enrollments + CIDR policy)
   getZeroTrustState?(): PersistedZeroTrustState | null;
   saveZeroTrustState?(state: PersistedZeroTrustState): void;
+  // v18: persistent security engine snapshots (session_policy, guest_assist, remote_apps)
+  getEngineSnapshot?(engine: SecurityEngineName): unknown | null;
+  saveEngineSnapshot?(engine: SecurityEngineName, snapshot: unknown): void;
 }
 
 interface StoreShape {
@@ -259,7 +267,9 @@ interface StoreShape {
   audit: AuditEvent[];
   deviceGroups: DeviceGroup[];
   keymaps: KeymapProfile[];
+  shareGrants?: DeviceShareGrant[];
   zeroTrust?: PersistedZeroTrustState | null;
+  engineSnapshots?: Partial<Record<SecurityEngineName, unknown>>;
 }
 
 const GUEST_TTL_MS = 30 * 60 * 1000;
@@ -291,12 +301,13 @@ function sanitizeAuditQuery(q: unknown): AuditQuery {
 }
 
 export class Store {
-  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [], deviceGroups: [], keymaps: [], zeroTrust: null };
+  private data: StoreShape = { version: 1, accounts: [], devices: [], guestInvites: [], audit: [], deviceGroups: [], keymaps: [], shareGrants: [], zeroTrust: null, engineSnapshots: {} };
   /** QR login tickets live in memory only (short TTL, never persisted). */
   private qrTickets = new Map<string, QrTicket>();
   private saveTimer: NodeJS.Timeout | null = null;
   private file: string | null = null;
   private closed = false;
+  private corruptLoadError: Error | null = null;
 
   constructor(env: NodeJS.ProcessEnv = process.env) {
     const safeEnv: NodeJS.ProcessEnv = isObj(env) ? env : process.env;
@@ -306,6 +317,17 @@ export class Store {
       if (existsSync(this.file)) {
         try {
           const parsed = JSON.parse(readFileSync(this.file, "utf8"));
+          let engineSnapshots: Partial<Record<SecurityEngineName, unknown>> = {};
+          if (parsed.engineSnapshots !== undefined && parsed.engineSnapshots !== null) {
+            if (!isObj(parsed.engineSnapshots)) {
+              throw new Error("[store] corrupt engineSnapshots: expected an object");
+            }
+            for (const key of SECURITY_ENGINE_NAMES) {
+              if (Object.prototype.hasOwnProperty.call(parsed.engineSnapshots, key) && parsed.engineSnapshots[key] !== undefined) {
+                engineSnapshots[key] = parsed.engineSnapshots[key];
+              }
+            }
+          }
           this.data = {
             version: 1,
             accounts: parsed.accounts ?? [],
@@ -314,7 +336,9 @@ export class Store {
             audit: parsed.audit ?? [],
             deviceGroups: parsed.deviceGroups ?? [],
             keymaps: parsed.keymaps ?? [],
+            shareGrants: Array.isArray(parsed.shareGrants) ? parsed.shareGrants : [],
             zeroTrust: parsed.zeroTrust ?? null,
+            engineSnapshots,
           };
           // migrate legacy device records
           for (const d of this.data.devices) {
@@ -324,8 +348,9 @@ export class Store {
             d.lastWol ??= 0;
             d.preferences = migratePreferences(d.preferences);
           }
-        } catch {
-          // corrupted store -> start fresh but keep a backup
+        } catch (err) {
+          this.corruptLoadError = err instanceof Error ? err : new Error(String(err));
+          // corrupted store -> keep a backup; getEngineSnapshot fails closed
           try {
             renameSync(this.file, this.file + ".corrupt." + Date.now());
           } catch {}
@@ -758,6 +783,87 @@ export class Store {
     this.scheduleSave();
   }
 
+  // --- v18: share grants & security engine snapshots ------------------------
+
+  putShareGrant(grant: DeviceShareGrant): DeviceShareGrant {
+    if (
+      !isObj(grant) ||
+      typeof grant.shareId !== "string" ||
+      typeof grant.deviceId !== "string" ||
+      typeof grant.ownerId !== "string" ||
+      typeof grant.targetUser !== "string" ||
+      typeof grant.role !== "string" ||
+      !isFinNum(grant.createdAtMs) ||
+      (grant.expiresAtMs !== undefined && grant.expiresAtMs !== null && !isFinNum(grant.expiresAtMs)) ||
+      (grant.note !== undefined && typeof grant.note !== "string")
+    ) {
+      return grant;
+    }
+    const copy = JSON.parse(JSON.stringify(grant)) as DeviceShareGrant;
+    const list = (this.data.shareGrants ??= []);
+    const idx = list.findIndex((g) => g.shareId === copy.shareId);
+    if (idx >= 0) list[idx] = copy;
+    else list.push(copy);
+    this.scheduleSave();
+    return JSON.parse(JSON.stringify(copy)) as DeviceShareGrant;
+  }
+
+  getShareGrant(shareId: string): DeviceShareGrant | null {
+    if (typeof shareId !== "string") return null;
+    const g = (this.data.shareGrants ?? []).find((x) => x.shareId === shareId);
+    return g ? (JSON.parse(JSON.stringify(g)) as DeviceShareGrant) : null;
+  }
+
+  listShareGrants(filter: ShareGrantFilter = {}): DeviceShareGrant[] {
+    const safeFilter: ShareGrantFilter = isObj(filter)
+      ? {
+          ...(typeof filter.deviceId === "string" ? { deviceId: filter.deviceId } : {}),
+          ...(typeof filter.ownerId === "string" ? { ownerId: filter.ownerId } : {}),
+          ...(typeof filter.targetUser === "string" ? { targetUser: filter.targetUser } : {}),
+        }
+      : {};
+    const list = (this.data.shareGrants ?? []).filter(
+      (g) =>
+        (!safeFilter.deviceId || g.deviceId === safeFilter.deviceId) &&
+        (!safeFilter.ownerId || g.ownerId === safeFilter.ownerId) &&
+        (!safeFilter.targetUser || g.targetUser === safeFilter.targetUser),
+    );
+    return JSON.parse(JSON.stringify(list)) as DeviceShareGrant[];
+  }
+
+  deleteShareGrant(shareId: string): boolean {
+    if (typeof shareId !== "string") return false;
+    const list = (this.data.shareGrants ??= []);
+    const idx = list.findIndex((g) => g.shareId === shareId);
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    this.scheduleSave();
+    return true;
+  }
+
+  getEngineSnapshot(engine: SecurityEngineName): unknown | null {
+    if (!isSecurityEngineName(engine)) {
+      throw new Error(`[store] unknown security engine: ${String(engine)}`);
+    }
+    if (this.corruptLoadError) {
+      throw new Error(`[store] persisted store file is corrupt: ${this.corruptLoadError.message}`);
+    }
+    const snaps = this.data.engineSnapshots;
+    if (!snaps || !Object.prototype.hasOwnProperty.call(snaps, engine) || snaps[engine] === undefined) {
+      return null;
+    }
+    return JSON.parse(JSON.stringify(snaps[engine])) as unknown;
+  }
+
+  saveEngineSnapshot(engine: SecurityEngineName, snapshot: unknown): void {
+    if (!isSecurityEngineName(engine)) {
+      throw new Error(`[store] unknown security engine: ${String(engine)}`);
+    }
+    this.data.engineSnapshots ??= {};
+    this.data.engineSnapshots[engine] = JSON.parse(JSON.stringify(snapshot)) as unknown;
+    this.scheduleSave();
+  }
+
   // --- persistence ----------------------------------------------------------
 
   private scheduleSave() {
@@ -775,7 +881,7 @@ export class Store {
     if (!this.file) return;
     try {
       mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = this.file + ".tmp";
+      const tmp = `${this.file}.tmp-${process.pid}`;
       writeFileSync(tmp, JSON.stringify(this.data, null, 2));
       renameSync(tmp, this.file);
     } catch (err) {
@@ -943,6 +1049,8 @@ function wrapV13Store(base: V13Store, seedFirstUsername: string | null = null): 
     },
     getZeroTrustState: () => base.getZeroTrustState(),
     saveZeroTrustState: (state) => base.saveZeroTrustState(state),
+    getEngineSnapshot: (engine) => base.getEngineSnapshot(engine),
+    saveEngineSnapshot: (engine, snapshot) => base.saveEngineSnapshot(engine, snapshot),
   };
 }
 

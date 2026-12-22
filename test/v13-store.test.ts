@@ -391,7 +391,7 @@ test("migrations: empty DB reaches v2; v1 DB upgrades forward-only and idempoten
     assert.equal(getSchemaVersion(emptyDb), SCHEMA_VERSION);
     assert.equal(runMigrations(emptyDb), SCHEMA_VERSION); // idempotent re-run
     const v2Tables = emptyDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r: any) => r.name);
-    for (const t of ["accounts", "devices", "device_groups", "group_devices", "keymaps", "guest_invites", "audit_log", "wol_history", "share_grants", "thumbnails", "zero_trust_totp", "zero_trust_cidr", "schema_version"]) {
+    for (const t of ["accounts", "devices", "device_groups", "group_devices", "keymaps", "guest_invites", "audit_log", "wol_history", "share_grants", "thumbnails", "zero_trust_totp", "zero_trust_cidr", "engine_snapshots", "schema_version"]) {
       assert.ok(v2Tables.includes(t), `missing table ${t}`);
     }
     emptyDb.close();

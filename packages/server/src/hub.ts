@@ -32,15 +32,15 @@ import {
   type AgentHealthMsg,
   type AgentUpdateStatusMsg,
 } from "@yoyoremote/protocol";
-import type { Store, DeviceRecord } from "./store.ts";
+import type { StoreLike, DeviceRecord, SecurityEngineName } from "./store.ts";
 import type { Auth } from "./auth.ts";
 import { RoomRegistry, type Room } from "./rooms.ts";
-import { SessionPolicyEngine } from "./session-policy.ts";
-import { DeviceShareEngine, type SharePermissions } from "./device-share.ts";
+import { SessionPolicyEngine, type SessionPolicySnapshot } from "./session-policy.ts";
+import { DeviceShareEngine, type DeviceShareGrant, type SharePermissions } from "./device-share.ts";
 import type { RelayPool } from "./relay-selector.ts";
 import { roomIdHash } from "@yoyoremote/protocol";
 import { ZeroTrustEngine } from "./v8-zero-trust.ts";
-import { GuestAssistEngine, type GuestControlMode } from "./v8-guest-assist.ts";
+import { GuestAssistEngine, normalizeDeviceCode, type GuestAssistSnapshot, type GuestControlMode } from "./v8-guest-assist.ts";
 import {
   RemoteAppRegistry,
   FleetWallEngine,
@@ -50,6 +50,7 @@ import {
   type AccessChecker,
   type AppLaunchRecord,
   type FleetJobLeg,
+  type RemoteAppSnapshot,
 } from "./v8-remoteapp-fleet.ts";
 import {
   isV8MessageType,
@@ -536,14 +537,15 @@ export class RelayHub {
   private tunnelBytes = 0;
   private tunnelFrames = 0;
 
-  private store: Store;
+  private store: StoreLike;
   private auth: Auth;
   private rooms: RoomRegistry;
   private relayPool?: RelayPool;
+  private pendingSnapshotEngines = new Set<SecurityEngineName>();
 
   private stats = { bytes: 0, frames: 0, lastBytesPerSec: 0, lastFramesPerSec: 0, totalBytes: 0, totalFrames: 0, dropped: 0 };
 
-  constructor(server: Server, store: Store, auth: Auth, rooms: RoomRegistry, relayPool?: RelayPool, v8Opts: HubV8Options = {}) {
+  constructor(server: Server, store: StoreLike, auth: Auth, rooms: RoomRegistry, relayPool?: RelayPool, v8Opts: HubV8Options = {}) {
     this.store = store;
     this.auth = auth;
     this.rooms = rooms;
@@ -611,6 +613,11 @@ export class RelayHub {
       stats: (m) => this.v9FanoutRtc(m as Record<string, unknown>, "controller"),
     });
     this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
+
+    // v18: Hydrate all four security engines before accepting HTTP/WS traffic.
+    // Fails closed (throws) if any persisted security snapshot is unreadable or corrupt.
+    this.hydrateSecurityEngines();
+    this.attachSecurityPersistenceHooks();
 
     server.on("upgrade", (req, socket, head) => {
       const { pathname, searchParams } = new URL(req.url ?? "/", "http://localhost");
@@ -3745,6 +3752,205 @@ export class RelayHub {
     // Unknown/other v8 types: room relay as last resort (agent reply).
     const room = (typeof msg.roomId === "string" ? this.rooms.get(msg.roomId) : null) ?? this.rooms.byAgent(ws);
     if (room) this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
+  }
+
+  // ---- v18: Security engine snapshot hydration & persistence ----------------
+
+  private hydrateSecurityEngines(): void {
+    // 1. SessionPolicyEngine (policies, scrypt PIN hashes/salts, lockouts, power jobs)
+    const rawPolicy = this.store.getEngineSnapshot?.("session_policy");
+    if (rawPolicy !== undefined && rawPolicy !== null) {
+      this.policy.importSnapshot(rawPolicy as SessionPolicySnapshot);
+    }
+
+    // 2. DeviceShareEngine (hydrated from share_grants table / JSON array)
+    const rawGrants = this.store.listShareGrants?.();
+    if (rawGrants !== undefined) {
+      if (!Array.isArray(rawGrants)) {
+        throw new Error("[hub] corrupt share_grants store state: expected an array");
+      }
+      for (const grant of rawGrants) {
+        if (
+          !grant ||
+          typeof grant !== "object" ||
+          typeof grant.shareId !== "string" ||
+          !grant.shareId ||
+          typeof grant.deviceId !== "string" ||
+          !grant.deviceId ||
+          typeof grant.ownerId !== "string" ||
+          typeof grant.targetUser !== "string" ||
+          (grant.role !== "controller" && grant.role !== "viewer") ||
+          !grant.permissions ||
+          typeof grant.permissions !== "object" ||
+          typeof grant.createdAtMs !== "number" ||
+          !Number.isFinite(grant.createdAtMs)
+        ) {
+          throw new Error("[hub] corrupt share_grants record: invalid grant entry");
+        }
+      }
+      this.shares.importSnapshot(rawGrants as DeviceShareGrant[]);
+    }
+
+    // 3. GuestAssistEngine (9-digit codes, custom/temp PIN hashes, tickets, pendings, lockouts)
+    const rawAssist = this.store.getEngineSnapshot?.("guest_assist");
+    if (rawAssist !== undefined && rawAssist !== null) {
+      validateGuestAssistSnapshot(rawAssist);
+      this.guestAssist.importSnapshot(rawAssist);
+    }
+
+    // 4. RemoteAppRegistry (pins + whitelist policy; ephemeral catalogs excluded)
+    const rawRemoteApps = this.store.getEngineSnapshot?.("remote_apps");
+    if (rawRemoteApps !== undefined && rawRemoteApps !== null) {
+      validateRemoteAppSnapshot(rawRemoteApps);
+      this.remoteApps.importSnapshot(rawRemoteApps);
+    }
+  }
+
+  private attachSecurityPersistenceHooks(): void {
+    this.policy.setOnChange(() => {
+      this.persistEngineSnapshot("session_policy", () => this.policy.exportSnapshot());
+    });
+    this.guestAssist.setOnChange(() => {
+      this.persistEngineSnapshot("guest_assist", () => this.guestAssist.exportSnapshot());
+    });
+    this.remoteApps.setOnChange(() => {
+      this.persistEngineSnapshot("remote_apps", () => this.remoteApps.exportSnapshot());
+    });
+    this.shares.setOnChange((ev) => {
+      try {
+        if (ev.type === "grant") {
+          this.store.putShareGrant?.(ev.grant);
+        } else if (ev.type === "revoke") {
+          this.store.deleteShareGrant?.(ev.shareId);
+        }
+        this.store.flush?.();
+      } catch (err) {
+        console.error(
+          `[hub] failed to persist share_grants mutation (${ev.type}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    });
+  }
+
+  private persistEngineSnapshot(engine: SecurityEngineName, exportFn: () => unknown): void {
+    this.pendingSnapshotEngines.add(engine);
+    try {
+      this.store.saveEngineSnapshot?.(engine, exportFn());
+      this.store.flush?.();
+      this.pendingSnapshotEngines.delete(engine);
+    } catch (err) {
+      console.error(
+        `[hub] failed to persist ${engine} snapshot: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /** Flush any pending security engine snapshots and sync the store (called during graceful shutdown). */
+  flushSecuritySnapshots(): void {
+    const enginesToFlush = new Set<SecurityEngineName>(this.pendingSnapshotEngines);
+    for (const engine of enginesToFlush) {
+      try {
+        if (engine === "session_policy") {
+          this.store.saveEngineSnapshot?.("session_policy", this.policy.exportSnapshot());
+        } else if (engine === "guest_assist") {
+          this.store.saveEngineSnapshot?.("guest_assist", this.guestAssist.exportSnapshot());
+        } else if (engine === "remote_apps") {
+          this.store.saveEngineSnapshot?.("remote_apps", this.remoteApps.exportSnapshot());
+        }
+        this.pendingSnapshotEngines.delete(engine);
+      } catch (err) {
+        console.error(
+          `[hub] failed to flush ${engine} snapshot on shutdown: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    try {
+      this.store.flush?.();
+    } catch (err) {
+      console.error(
+        `[hub] failed to flush store on shutdown: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function validateGuestAssistSnapshot(raw: unknown): asserts raw is GuestAssistSnapshot {
+  if (!isPlainRecord(raw)) {
+    throw new Error("[hub] corrupt guest_assist snapshot: expected an object");
+  }
+  if (raw.version !== 1) {
+    throw new Error(`[hub] corrupt guest_assist snapshot: unsupported version ${String(raw.version)}`);
+  }
+  for (const field of ["identities", "principals", "tickets", "pendings", "usedInviteJtis", "attempts"] as const) {
+    if (!Array.isArray(raw[field])) {
+      throw new Error(`[hub] corrupt guest_assist snapshot: ${field} must be an array`);
+    }
+  }
+  for (const identity of raw.identities as unknown[]) {
+    if (
+      !isPlainRecord(identity) ||
+      typeof identity.deviceId !== "string" ||
+      identity.deviceId.length === 0 ||
+      typeof identity.deviceCode !== "string" ||
+      !normalizeDeviceCode(identity.deviceCode)
+    ) {
+      throw new Error("[hub] corrupt guest_assist snapshot: invalid identity entry");
+    }
+  }
+  for (const attempt of raw.attempts as unknown[]) {
+    if (
+      !isPlainRecord(attempt) ||
+      typeof attempt.deviceId !== "string" ||
+      attempt.deviceId.length === 0 ||
+      typeof attempt.failed !== "number" ||
+      !Number.isFinite(attempt.failed) ||
+      attempt.failed < 0 ||
+      typeof attempt.lockedUntilMs !== "number" ||
+      !Number.isFinite(attempt.lockedUntilMs) ||
+      attempt.lockedUntilMs < 0
+    ) {
+      throw new Error("[hub] corrupt guest_assist snapshot: invalid attempt entry");
+    }
+  }
+}
+
+function validateRemoteAppSnapshot(raw: unknown): asserts raw is RemoteAppSnapshot {
+  if (!isPlainRecord(raw)) {
+    throw new Error("[hub] corrupt remote_apps snapshot: expected an object");
+  }
+  if (!Array.isArray(raw.pins)) {
+    throw new Error("[hub] corrupt remote_apps snapshot: pins must be an array");
+  }
+  for (const pin of raw.pins as unknown[]) {
+    if (
+      !isPlainRecord(pin) ||
+      typeof pin.userId !== "string" ||
+      pin.userId.length === 0 ||
+      typeof pin.deviceId !== "string" ||
+      pin.deviceId.length === 0 ||
+      typeof pin.appId !== "string" ||
+      pin.appId.length === 0 ||
+      typeof pin.order !== "number" ||
+      !Number.isFinite(pin.order)
+    ) {
+      throw new Error("[hub] corrupt remote_apps snapshot: invalid pin entry");
+    }
+  }
+  if (!isPlainRecord(raw.policy)) {
+    throw new Error("[hub] corrupt remote_apps snapshot: policy must be an object");
+  }
+  if (typeof raw.policy.enabled !== "boolean") {
+    throw new Error("[hub] corrupt remote_apps snapshot: policy.enabled must be boolean");
+  }
+  if (!Array.isArray(raw.policy.allow) || !raw.policy.allow.every((x) => typeof x === "string")) {
+    throw new Error("[hub] corrupt remote_apps snapshot: policy.allow must be string[]");
+  }
+  if (!Array.isArray(raw.policy.deny) || !raw.policy.deny.every((x) => typeof x === "string")) {
+    throw new Error("[hub] corrupt remote_apps snapshot: policy.deny must be string[]");
   }
 }
 

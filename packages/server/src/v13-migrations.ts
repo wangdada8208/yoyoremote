@@ -26,7 +26,7 @@ export interface Migration {
   up(db: DbLike): void;
 }
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const V1_SQL = `
 CREATE TABLE IF NOT EXISTS accounts (
@@ -174,6 +174,14 @@ CREATE TABLE IF NOT EXISTS zero_trust_cidr (
 );
 `;
 
+const V4_SQL = `
+CREATE TABLE IF NOT EXISTS engine_snapshots (
+  engine       TEXT PRIMARY KEY,
+  payload_json TEXT NOT NULL,
+  updated_at   INTEGER NOT NULL DEFAULT 0
+);
+`;
+
 export const MIGRATIONS: Migration[] = [
   {
     version: 1,
@@ -194,6 +202,13 @@ export const MIGRATIONS: Migration[] = [
     name: "zero-trust-state",
     up(db) {
       db.exec(V3_SQL);
+    },
+  },
+  {
+    version: 4,
+    name: "engine-snapshots",
+    up(db) {
+      db.exec(V4_SQL);
     },
   },
 ];

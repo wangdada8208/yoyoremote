@@ -197,7 +197,14 @@ export interface RemoteAppRegistryOptions {
   onDispatch?: (record: AppLaunchRecord) => void;
   /** Sink for audit events (kind, actor, detail). Default: no-op. */
   onAudit?: (kind: string, actor: string, detail: string) => void;
+  /** Invoked whenever persistent pins or whitelist policy mutate (not on ephemeral catalog/launches or importSnapshot). */
+  onChange?: () => void;
   now?: () => number;
+}
+
+export interface RemoteAppSnapshot {
+  pins: PinnedApp[];
+  policy: { enabled: boolean; allow: string[]; deny: string[] };
 }
 
 export interface CatalogReportResult {
@@ -264,6 +271,7 @@ export class RemoteAppRegistry {
   private readonly maxLaunchRecords: number;
   private readonly onDispatch?: (record: AppLaunchRecord) => void;
   private readonly onAudit?: (kind: string, actor: string, detail: string) => void;
+  private onChange?: () => void;
   private readonly now: () => number;
 
   /** deviceId -> appId -> RemoteApp */
@@ -281,7 +289,13 @@ export class RemoteAppRegistry {
     this.maxLaunchRecords = Math.max(1, Math.floor(opts.maxLaunchRecords ?? 1000));
     this.onDispatch = opts.onDispatch;
     this.onAudit = opts.onAudit;
+    this.onChange = opts.onChange;
     this.now = opts.now ?? Date.now;
+  }
+
+  /** Register or replace persistence change callback. */
+  setOnChange(cb: (() => void) | undefined): void {
+    this.onChange = cb;
   }
 
   // ---- whitelist policy ----------------------------------------------------
@@ -293,6 +307,16 @@ export class RemoteAppRegistry {
    * and targetPath (case-insensitive, `*prefix` / `suffix*` globs).
    */
   setWhitelistPolicy(policy: {
+    enabled?: boolean;
+    allow?: string[];
+    deny?: string[];
+  }): { enabled: boolean; allow: string[]; deny: string[] } {
+    const out = this.applyWhitelistPolicy(policy);
+    this.onChange?.();
+    return out;
+  }
+
+  private applyWhitelistPolicy(policy: {
     enabled?: boolean;
     allow?: string[];
     deny?: string[];
@@ -442,11 +466,14 @@ export class RemoteAppRegistry {
 
   removeDevice(deviceId: string): void {
     this.catalog.delete(deviceId);
+    let pinsChanged = false;
     for (const [key, pins] of this.pins) {
       const next = pins.filter((p) => p.deviceId !== deviceId);
+      if (next.length !== pins.length) pinsChanged = true;
       if (next.length === 0) this.pins.delete(key);
       else this.pins.set(key, next);
     }
+    if (pinsChanged) this.onChange?.();
   }
 
   /** Drop a device's catalog (device offline) but keep pins (server truth). */
@@ -483,6 +510,7 @@ export class RemoteAppRegistry {
         pins.forEach((p, i) => (p.order = i));
         this.pins.set(key, pins);
         this.onAudit?.("app.pin.remove", userId, `device=${msg.deviceId} app=${msg.appId}`);
+        this.onChange?.();
       }
       return clone(pins);
     }
@@ -505,6 +533,7 @@ export class RemoteAppRegistry {
     });
     this.pins.set(key, pins);
     this.onAudit?.("app.pin.add", userId, `device=${msg.deviceId} app=${msg.appId} order=${maxOrder + 1}`);
+    this.onChange?.();
     return clone(pins);
   }
 
@@ -543,6 +572,7 @@ export class RemoteAppRegistry {
       }
     }
     this.pins.set(key, next);
+    this.onChange?.();
     return clone(next);
   }
 
@@ -689,10 +719,7 @@ export class RemoteAppRegistry {
 
   /** Snapshot/restore pins + policy (catalog is agent-reported cache and is
    *  intentionally not persisted here — mirrors evidence §5.1). */
-  exportSnapshot(): {
-    pins: PinnedApp[];
-    policy: { enabled: boolean; allow: string[]; deny: string[] };
-  } {
+  exportSnapshot(): RemoteAppSnapshot {
     const pins: PinnedApp[] = [];
     for (const list of this.pins.values()) pins.push(...clone(list));
     return { pins, policy: this.getWhitelistPolicy() };
@@ -713,7 +740,8 @@ export class RemoteAppRegistry {
     for (const list of this.pins.values()) {
       list.sort((a, b) => a.order - b.order).forEach((p, i) => (p.order = i));
     }
-    if (snap.policy) this.setWhitelistPolicy(snap.policy);
+    if (snap.policy) this.applyWhitelistPolicy(snap.policy);
+    else this.applyWhitelistPolicy({ enabled: false, allow: [], deny: [] });
   }
 }
 

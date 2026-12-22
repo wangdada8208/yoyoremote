@@ -287,6 +287,8 @@ export interface GuestAssistEngineOptions {
   codeGenerator?: () => string;
   /** Deterministic temporary-PIN source for tests (6 chars). */
   pinGenerator?: () => string;
+  /** Invoked whenever persistent assist state mutates (not during importSnapshot). */
+  onChange?: () => void;
 }
 
 /** JSON-serializable engine snapshot. */
@@ -428,6 +430,7 @@ export class GuestAssistEngine {
   private readonly ticketTtlMs: number;
   private readonly codeGenerator?: () => string;
   private readonly pinGenerator?: () => string;
+  private onChange?: () => void;
 
   constructor(opts: GuestAssistEngineOptions = {}) {
     this.inviteSecret = opts.inviteSecret ?? randomBytes(32).toString("hex");
@@ -435,6 +438,16 @@ export class GuestAssistEngine {
     this.ticketTtlMs = opts.ticketTtlMs ?? DEFAULT_TICKET_TTL_MS;
     this.codeGenerator = opts.codeGenerator;
     this.pinGenerator = opts.pinGenerator;
+    this.onChange = opts.onChange;
+  }
+
+  /** Register or replace persistence change callback. */
+  setOnChange(cb: (() => void) | undefined): void {
+    this.onChange = cb;
+  }
+
+  private notifyChange(): void {
+    this.onChange?.();
   }
 
   // -------------------------------------------------------------------------
@@ -464,6 +477,7 @@ export class GuestAssistEngine {
       if (opts.platform !== undefined) existing.platform = opts.platform;
       if (opts.customPin !== undefined) this.setCustomPin(opts.deviceId, opts.customPin);
       this.ensureTemporaryPin(existing, nowMs);
+      this.notifyChange();
       return { ...existing };
     }
 
@@ -502,6 +516,7 @@ export class GuestAssistEngine {
       if (identity.pinMode === "temporary") identity.pinMode = "both";
     }
     this.ensureTemporaryPin(identity, nowMs);
+    this.notifyChange();
     return { ...identity };
   }
 
@@ -544,6 +559,7 @@ export class GuestAssistEngine {
       }
     }
     void nowMs;
+    this.notifyChange();
     return { ...identity };
   }
 
@@ -551,6 +567,7 @@ export class GuestAssistEngine {
   setAssistEnabled(deviceId: string, enabled: boolean): DeviceAssistIdentity {
     const identity = this.requireIdentity(deviceId);
     identity.assistEnabled = enabled;
+    this.notifyChange();
     return { ...identity };
   }
 
@@ -573,6 +590,7 @@ export class GuestAssistEngine {
     if (identity.pinMode === "temporary") identity.pinMode = "custom";
     if (identity.pinMode === "none") identity.pinMode = "custom";
     this.attempts.delete(deviceId);
+    this.notifyChange();
   }
 
   /** Remove the custom PIN. Throws if none is set. */
@@ -582,6 +600,7 @@ export class GuestAssistEngine {
     delete identity.customPinSalt;
     if (identity.pinMode === "custom") identity.pinMode = "temporary";
     this.attempts.delete(deviceId);
+    this.notifyChange();
   }
 
   /**
@@ -594,7 +613,9 @@ export class GuestAssistEngine {
    */
   rotateTemporaryPin(deviceId: string, nowMs: number = Date.now()): string {
     const identity = this.requireIdentity(deviceId);
-    return this.mintTemporaryPin(identity, nowMs);
+    const pin = this.mintTemporaryPin(identity, nowMs);
+    this.notifyChange();
+    return pin;
   }
 
   /** Current temporary PIN plaintext for host display, or undefined. */
@@ -619,6 +640,8 @@ export class GuestAssistEngine {
       return { ok: false, code: "PIN_REQUIRED", message: MSG_PIN_REQUIRED, failedAttempts: this.attempts.get(deviceId)?.failed ?? 0 };
     }
 
+    const hadAttempt = this.attempts.has(deviceId);
+    let stateMutated = false;
     const attempt = this.attempts.get(deviceId) ?? { failed: 0, lockedUntilMs: 0 };
     if (attempt.lockedUntilMs > nowMs) {
       return { ok: false, code: "PIN_LOCKED", message: MSG_PIN_LOCKED, failedAttempts: attempt.failed, lockedUntilMs: attempt.lockedUntilMs };
@@ -626,6 +649,7 @@ export class GuestAssistEngine {
     if (attempt.lockedUntilMs !== 0 && attempt.lockedUntilMs <= nowMs) {
       attempt.failed = 0;
       attempt.lockedUntilMs = 0;
+      stateMutated = true;
     }
 
     // Temporary PIN may have aged out under hourly/12h/24h cadence.
@@ -635,6 +659,7 @@ export class GuestAssistEngine {
       identity.pinMode !== "custom"
     ) {
       this.mintTemporaryPin(identity, nowMs);
+      stateMutated = true;
     }
 
     let matched: "custom" | "temporary" | undefined;
@@ -661,7 +686,11 @@ export class GuestAssistEngine {
     }
 
     if (matched) {
-      this.attempts.delete(deviceId);
+      if (hadAttempt) {
+        this.attempts.delete(deviceId);
+        stateMutated = true;
+      }
+      if (stateMutated) this.notifyChange();
       return { ok: true, matched, message: "ok", failedAttempts: 0 };
     }
 
@@ -670,9 +699,11 @@ export class GuestAssistEngine {
       attempt.lockedUntilMs = nowMs + LOCKOUT_MS;
       attempt.failed = 0;
       this.attempts.set(deviceId, attempt);
+      this.notifyChange();
       return { ok: false, code: "PIN_LOCKED", message: MSG_PIN_LOCKED, failedAttempts: 0, lockedUntilMs: attempt.lockedUntilMs };
     }
     this.attempts.set(deviceId, attempt);
+    this.notifyChange();
     return { ok: false, code: "PIN_INCORRECT", message: MSG_PIN_INCORRECT, failedAttempts: attempt.failed };
   }
 
@@ -699,6 +730,7 @@ export class GuestAssistEngine {
     } else {
       delete identity.temporaryPinExpiresAt;
     }
+    this.notifyChange();
     return { ...identity };
   }
 
@@ -716,6 +748,7 @@ export class GuestAssistEngine {
       expiresAtMs: nowMs + this.guestPrincipalTtlMs,
     };
     this.principals.set(principal.guestId, principal);
+    this.notifyChange();
     return { ...principal, guestToken };
   }
 
@@ -725,6 +758,7 @@ export class GuestAssistEngine {
     if (!principal) return false;
     if (principal.expiresAtMs <= nowMs) {
       this.principals.delete(guestId);
+      this.notifyChange();
       return false;
     }
     const candidate = Buffer.from(sha256Hex(guestToken), "hex");
@@ -734,7 +768,9 @@ export class GuestAssistEngine {
 
   /** Revoke a guest principal explicitly (logout / hygiene). */
   revokeGuestPrincipal(guestId: string): boolean {
-    return this.principals.delete(guestId);
+    const deleted = this.principals.delete(guestId);
+    if (deleted) this.notifyChange();
+    return deleted;
   }
 
   // -------------------------------------------------------------------------
@@ -813,6 +849,7 @@ export class GuestAssistEngine {
       via: "invite",
       nowMs,
     });
+    this.notifyChange();
     return { ok: true, payload: { ...payload }, ticket: { ...ticket } };
   }
 
@@ -886,6 +923,7 @@ export class GuestAssistEngine {
         nowMs,
       });
       this.maybeRotateAfterRemote(identity.deviceId, nowMs);
+      this.notifyChange();
       return { ok: true, state: "joined", ticket: { ...ticket }, deviceId: identity.deviceId, deviceCode: identity.deviceCode, controlMode: ticket.controlMode };
     }
 
@@ -900,6 +938,7 @@ export class GuestAssistEngine {
       nowMs,
       confirmTimeoutSec: identity.confirmTimeoutSec,
     });
+    this.notifyChange();
     return { ok: true, state: "pending_confirm", pending: { ...pending }, deviceId: identity.deviceId, deviceCode: identity.deviceCode, controlMode: identity.defaultControlMode };
   }
 
@@ -928,6 +967,7 @@ export class GuestAssistEngine {
         ticket.controlMode = this.clampMode(identity, input.requestedMode, ticket.controlMode);
       }
       this.maybeRotateAfterRemote(identity.deviceId, nowMs);
+      this.notifyChange();
       return { ok: true, state: "joined", ticket: { ...ticket }, deviceId: identity.deviceId, deviceCode: identity.deviceCode, controlMode: ticket.controlMode };
     }
     // Confirmation policy: park. The pre-minted ticket is revoked; accept
@@ -943,6 +983,7 @@ export class GuestAssistEngine {
       nowMs,
       confirmTimeoutSec: identity.confirmTimeoutSec,
     });
+    this.notifyChange();
     return { ok: true, state: "pending_confirm", pending: { ...pending }, deviceId: identity.deviceId, deviceCode: identity.deviceCode, controlMode: identity.defaultControlMode };
   }
 
@@ -963,6 +1004,7 @@ export class GuestAssistEngine {
       pending.state = "timed_out";
       pending.countdownSec = 0;
       pending.decisionReason = MSG_CONFIRMATION_TIMEOUT;
+      this.notifyChange();
       return { ok: false, message: MSG_CONFIRMATION_TIMEOUT };
     }
     const identity = this.requireIdentity(pending.deviceId);
@@ -986,6 +1028,7 @@ export class GuestAssistEngine {
     });
     pending.ticket = ticket;
     this.maybeRotateAfterRemote(pending.deviceId, nowMs);
+    this.notifyChange();
     return { ok: true, ticket: { ...ticket }, pending: { ...pending, ticket: { ...ticket } } };
   }
 
@@ -999,11 +1042,13 @@ export class GuestAssistEngine {
     if (pending.expiresAtMs <= nowMs) {
       pending.state = "timed_out";
       pending.countdownSec = 0;
+      this.notifyChange();
       return { ok: false, message: MSG_CONFIRMATION_TIMEOUT };
     }
     pending.state = "rejected";
     pending.decisionReason = reason ?? MSG_CONFIRMATION_DENIED;
     pending.countdownSec = Math.max(0, Math.ceil((pending.expiresAtMs - nowMs) / 1000));
+    this.notifyChange();
     return { ok: true, message: MSG_CONFIRMATION_DENIED };
   }
 
@@ -1037,6 +1082,7 @@ export class GuestAssistEngine {
         pending.countdownSec = Math.max(0, Math.ceil((pending.expiresAtMs - nowMs) / 1000));
       }
     }
+    if (timedOut.length > 0) this.notifyChange();
     return timedOut;
   }
 
@@ -1055,6 +1101,7 @@ export class GuestAssistEngine {
     if (ticket.revoked) return { ok: false, message: "票据已撤销" };
     const previousMode = ticket.controlMode;
     ticket.controlMode = mode;
+    this.notifyChange();
     return { ok: true, message: "ok", previousMode, ticket: { ...ticket } };
   }
 
@@ -1111,6 +1158,7 @@ export class GuestAssistEngine {
     const ticket = this.tickets.get(ticketId);
     if (!ticket || ticket.revoked) return false;
     ticket.roomId = roomId;
+    this.notifyChange();
     return true;
   }
 
@@ -1149,6 +1197,9 @@ export class GuestAssistEngine {
     if (input.deviceId !== undefined) {
       this.maybeRotateAfterRemote(input.deviceId, nowMs);
     }
+    if (revokedTickets > 0 || cancelledPendings > 0 || input.deviceId !== undefined) {
+      this.notifyChange();
+    }
     return { ok: true, revokedTickets, cancelledPendings, message: reason };
   }
 
@@ -1158,6 +1209,7 @@ export class GuestAssistEngine {
     if (!ticket || ticket.revoked) return false;
     ticket.revoked = true;
     ticket.revokeReason = reason ?? "revoked";
+    this.notifyChange();
     return true;
   }
 

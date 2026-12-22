@@ -528,3 +528,219 @@ test("E: message flood trips WsRateGuard (close 1008/1013/4008) without crashing
     c.close();
   } finally { await s.stop(); }
 });
+
+// ===========================================================================
+// F. Guest WS impersonation & assist control/cancel authorization regressions
+// ===========================================================================
+test("F: guest joining with victim username cannot impersonate account or receive owner broadcasts; logged-in controller keeps account state", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "victim_owner"), 200);
+    const owner = await login(s.base, "victim_owner");
+    const { client: agent1, hello: hello1 } = await connectAgent(s.base, "victim_owner", "VictimRig1");
+    const { client: agent2, hello: hello2 } = await connectAgent(s.base, "victim_owner", "VictimRig2");
+    const dev1 = hello1.deviceId as string;
+    const dev2 = hello2.deviceId as string;
+
+    // Mint an invite on dev1 and join as an unauthenticated guest using the victim's username.
+    const inv1 = await reqJson(s.base, "/api/v1/guest/create", post({ deviceId: dev1, confirmRequired: false }, owner.token));
+    assert.equal(inv1.status, 200, `guest/create failed: ${inv1.status} ${inv1.text}`);
+    const guest = await connectWs(`${wsBase(s.base)}/ws/controller`);
+    guest.send({ v: 1, type: "guest.join", token: inv1.body.token, name: "victim_owner" });
+    const gJoined = await guest.waitFor((m) => m.type === "room.joined", 5000);
+    assert.ok(gJoined, `guest join failed: ${JSON.stringify(guest.msgs)}`);
+
+    // (1) devices.list must be rejected with unauthorized (no device list leaked)
+    const listMark = guest.msgs.length;
+    guest.send({ v: 1, type: "devices.list" });
+    const listErr = await guest.waitFor((m) => m.type === "error" && m.code === "unauthorized", 4000, listMark);
+    assert.ok(listErr, `guest devices.list not rejected: ${JSON.stringify(guest.msgs.slice(listMark))}`);
+    assert.equal(guest.msgs.slice(listMark).some((m) => m.type === "devices"), false, "guest received victim devices list");
+
+    // (2) room.join on victim's second device must be rejected with unauthorized
+    const joinMark = guest.msgs.length;
+    const agent2Mark = agent2.msgs.length;
+    guest.send({ v: 1, type: "room.join", deviceId: dev2, quality: "hd", takeover: true });
+    const joinErr = await guest.waitFor((m) => m.type === "error" && m.code === "unauthorized", 4000, joinMark);
+    assert.ok(joinErr, `guest room.join not rejected: ${JSON.stringify(guest.msgs.slice(joinMark))}`);
+    await sleep(300);
+    assert.equal(agent2.msgs.slice(agent2Mark).some((m) => m.type === "room.request"), false, "guest triggered room.request on victim's second device");
+
+    // (3) guest.create, agent.update.check, and v8 app.catalog.query must all be rejected with unauthorized
+    for (const probe of [
+      { label: "guest.create", msg: { v: 1, type: "guest.create", deviceId: dev2 } },
+      { label: "agent.update.check", msg: { v: 1, type: "agent.update.check", deviceId: dev2 } },
+      { label: "app.catalog.query", msg: { v: 1, type: "app.catalog.query", deviceId: dev2 } },
+    ]) {
+      const m0 = guest.msgs.length;
+      guest.send(probe.msg);
+      const err = await guest.waitFor((m) => m.type === "error" && m.code === "unauthorized", 4000, m0);
+      assert.ok(err, `guest ${probe.label} not rejected with unauthorized: ${JSON.stringify(guest.msgs.slice(m0))}`);
+    }
+
+    // (4) Owner-only broadcasts for dev2 must NOT be delivered to the impersonating guest
+    const bcastMark = guest.msgs.length;
+    agent2.send({ v: 1, type: "agent.update.status", deviceId: dev2, status: "idle", currentVersion: "1.0.0" });
+    await sleep(400);
+    assert.equal(
+      guest.msgs.slice(bcastMark).some((m) => m.type === "agent.update.status" && m.deviceId === dev2),
+      false,
+      "impersonating guest received owner-only agent.update.status broadcast",
+    );
+
+    // (5) Positive control: an already logged-in controller joining a guest invite keeps verified account state
+    const inv2 = await reqJson(s.base, "/api/v1/guest/create", post({ deviceId: dev1, confirmRequired: false }, owner.token));
+    assert.equal(inv2.status, 200);
+    const loggedInCtrl = await connectController(s.base, owner.token);
+    loggedInCtrl.send({ v: 1, type: "guest.join", token: inv2.body.token, name: "OwnerInGuestRoom" });
+    const ownerGuestJoined = await loggedInCtrl.waitFor((m) => m.type === "room.joined", 5000);
+    assert.ok(ownerGuestJoined, "logged-in controller failed to join guest invite");
+    const ownerListMark = loggedInCtrl.msgs.length;
+    loggedInCtrl.send({ v: 1, type: "devices.list" });
+    const ownerDevices = await loggedInCtrl.waitFor((m) => m.type === "devices", 4000, ownerListMark);
+    assert.ok(ownerDevices, `logged-in controller lost account state after guest.join: ${JSON.stringify(loggedInCtrl.msgs.slice(ownerListMark))}`);
+
+    guest.close(); loggedInCtrl.close(); agent1.close(); agent2.close();
+  } finally { await s.stop(); }
+});
+
+test("F: view-only assist guest cannot self-promote or cancel; host can grant control and active guest can send input/commands", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "assist_host"), 200);
+    assert.equal(await register(s.base, "assist_other"), 200);
+    const host = await login(s.base, "assist_host");
+    const other = await login(s.base, "assist_other");
+    const { client: agent, hello } = await connectAgent(s.base, "assist_host", "AssistRig");
+    const deviceId = hello.deviceId as string;
+
+    // Mint a view-only assist invite link
+    const inv = await reqJson(s.base, "/api/v1/assist/invite", post({ deviceId, controlMode: "view" }, host.token));
+    assert.equal(inv.status, 200, `assist/invite failed: ${inv.status} ${inv.text}`);
+
+    const guest = await connectWs(`${wsBase(s.base)}/ws/controller`);
+    guest.send({ v: 1, type: "assist.join", invite: inv.body.token, guestId: "assist-g1", guestName: "assist_host", requestedMode: "view" });
+    const pendingOrJoined = await guest.waitFor((m) => m.type === "room.joined" || m.type === "assist.join.pending", 5000);
+    assert.ok(pendingOrJoined, `assist guest join failed: ${JSON.stringify(guest.msgs)}`);
+    let joined = pendingOrJoined.type === "room.joined" ? pendingOrJoined : null;
+    if (!joined && pendingOrJoined.type === "assist.join.pending") {
+      agent.send({ v: 1, type: "assist.confirm", roomId: pendingOrJoined.roomId, requestId: pendingOrJoined.requestId, deviceId, guestId: "assist-g1", approved: true, mode: "view" });
+      joined = await guest.waitFor((m) => m.type === "room.joined", 5000);
+    }
+    assert.ok(joined, `assist guest did not attach after confirm: ${JSON.stringify(guest.msgs)}`);
+    const roomId = joined.room?.roomId ?? joined.roomId;
+    assert.ok(roomId, `roomId missing: ${JSON.stringify(joined)}`);
+
+    // (1) View-only assist guest cannot call devices.list (even with guestName === host username)
+    const devListMark = guest.msgs.length;
+    guest.send({ v: 1, type: "devices.list" });
+    const devListErr = await guest.waitFor((m) => m.type === "error" && m.code === "unauthorized", 4000, devListMark);
+    assert.ok(devListErr, `assist guest devices.list not rejected: ${JSON.stringify(guest.msgs.slice(devListMark))}`);
+
+    // (2) View-only assist guest cannot self-promote via assist.control_mode
+    const modeMark = guest.msgs.length;
+    guest.send({ v: 1, type: "assist.control_mode", roomId, guestId: "assist-g1", mode: "control" });
+    const modeErr = await guest.waitFor((m) => m.type === "error" && m.code === "permission_denied", 4000, modeMark);
+    assert.ok(modeErr, `view-only assist guest assist.control_mode not denied: ${JSON.stringify(guest.msgs.slice(modeMark))}`);
+
+    // Confirm guest is still view-only and cannot send input
+    const inputDeniedMark = guest.msgs.length;
+    const agentMark1 = agent.msgs.length;
+    guest.send({ v: 1, type: "input", roomId, seq: 1, event: { kind: "mouse.move", x: 0.5, y: 0.5 } });
+    const viewOnlyErr = await guest.waitFor((m) => m.type === "error" && m.code === "VIEW_ONLY", 4000, inputDeniedMark);
+    assert.ok(viewOnlyErr, `guest input should still be VIEW_ONLY: ${JSON.stringify(guest.msgs.slice(inputDeniedMark))}`);
+    await sleep(250);
+    assert.equal(agent.msgs.slice(agentMark1).some((m) => m.type === "input"), false, "denied guest input reached agent");
+
+    // (3) View-only assist guest cannot cancel via assist.cancel
+    const cancelMark = guest.msgs.length;
+    const agentCancelMark = agent.msgs.length;
+    guest.send({ v: 1, type: "assist.cancel", roomId });
+    const cancelErr = await guest.waitFor((m) => m.type === "error" && m.code === "permission_denied", 4000, cancelMark);
+    assert.ok(cancelErr, `assist guest assist.cancel not denied: ${JSON.stringify(guest.msgs.slice(cancelMark))}`);
+    await sleep(250);
+    assert.equal(agent.msgs.slice(agentCancelMark).some((m) => m.type === "assist.cancel"), false, "guest assist.cancel reached agent");
+
+    // (4) Unrelated logged-in user cannot switch mode or cancel via WS
+    const otherCtrl = await connectController(s.base, other.token);
+    const otherMark = otherCtrl.msgs.length;
+    otherCtrl.send({ v: 1, type: "assist.control_mode", roomId, guestId: "assist-g1", mode: "control" });
+    const otherModeErr = await otherCtrl.waitFor((m) => m.type === "error" && m.code === "permission_denied", 4000, otherMark);
+    assert.ok(otherModeErr, `unrelated user assist.control_mode not denied: ${JSON.stringify(otherCtrl.msgs.slice(otherMark))}`);
+    const otherCancelMark = otherCtrl.msgs.length;
+    otherCtrl.send({ v: 1, type: "assist.cancel", roomId });
+    const otherCancelErr = await otherCtrl.waitFor((m) => m.type === "error" && m.code === "permission_denied", 4000, otherCancelMark);
+    assert.ok(otherCancelErr, `unrelated user assist.cancel not denied: ${JSON.stringify(otherCtrl.msgs.slice(otherCancelMark))}`);
+
+    // (5) Positive control: owner grants control mode to the target guest socket -> guest can now send input & room.command
+    const hostCtrl = await connectController(s.base, host.token);
+    const grantMark = guest.msgs.length;
+    hostCtrl.send({ v: 1, type: "assist.control_mode", roomId, guestId: "assist-g1", mode: "control" });
+    const granted = await guest.waitFor((m) => m.type === "assist.control_mode" && m.mode === "control", 4000, grantMark);
+    assert.ok(granted, `host assist.control_mode grant did not reach guest: ${JSON.stringify(guest.msgs.slice(grantMark))}`);
+
+    const agentInputMark = agent.msgs.length;
+    guest.send({ v: 1, type: "input", roomId, seq: 2, event: { kind: "mouse.move", x: 0.25, y: 0.75 } });
+    const relayedInput = await agent.waitFor((m) => m.type === "input" && m.seq === 2, 4000, agentInputMark);
+    assert.ok(relayedInput, `authorized control-mode assist guest input was not relayed to agent`);
+
+    const agentCmdMark = agent.msgs.length;
+    guest.send({ v: 1, type: "room.command", roomId, command: { kind: "channel", index: 0 } });
+    const relayedCmd = await agent.waitFor((m) => m.type === "room.command.set", 4000, agentCmdMark);
+    assert.ok(relayedCmd, `authorized control-mode assist guest room.command was not relayed to agent`);
+
+    // (6) Positive control: owner cancels assist via WS
+    const hostCancelMark = guest.msgs.length;
+    hostCtrl.send({ v: 1, type: "assist.cancel", roomId });
+    const cancelled = await guest.waitFor((m) => m.type === "assist.cancel", 4000, hostCancelMark);
+    assert.ok(cancelled, `owner assist.cancel did not reach guest: ${JSON.stringify(guest.msgs.slice(hostCancelMark))}`);
+
+    guest.close(); otherCtrl.close(); hostCtrl.close(); agent.close();
+  } finally { await s.stop(); }
+});
+
+test("F: POST /api/v1/assist/cancel rejects unauthorized roomId-only, empty, and unknown-room requests; owner roomId-only succeeds", async () => {
+  const s = await startServer();
+  try {
+    assert.equal(await register(s.base, "cancel_owner"), 200);
+    assert.equal(await register(s.base, "cancel_attacker"), 200);
+    const owner = await login(s.base, "cancel_owner");
+    const attacker = await login(s.base, "cancel_attacker");
+    const { client: agent, hello } = await connectAgent(s.base, "cancel_owner", "CancelRig");
+    const deviceId = hello.deviceId as string;
+
+    const inv = await reqJson(s.base, "/api/v1/assist/invite", post({ deviceId, controlMode: "view" }, owner.token));
+    assert.equal(inv.status, 200);
+    const guest = await connectWs(`${wsBase(s.base)}/ws/controller`);
+    guest.send({ v: 1, type: "assist.join", invite: inv.body.token, guestId: "cancel-g1", guestName: "Helper" });
+    const pendingOrJoined = await guest.waitFor((m) => m.type === "room.joined" || m.type === "assist.join.pending", 5000);
+    assert.ok(pendingOrJoined, `assist join failed: ${JSON.stringify(guest.msgs)}`);
+    let joined = pendingOrJoined.type === "room.joined" ? pendingOrJoined : null;
+    if (!joined && pendingOrJoined.type === "assist.join.pending") {
+      agent.send({ v: 1, type: "assist.confirm", roomId: pendingOrJoined.roomId, requestId: pendingOrJoined.requestId, deviceId, guestId: "cancel-g1", approved: true, mode: "view" });
+      joined = await guest.waitFor((m) => m.type === "room.joined", 5000);
+    }
+    assert.ok(joined, `assist guest did not attach: ${JSON.stringify(guest.msgs)}`);
+    const roomId = joined.room?.roomId ?? joined.roomId;
+    assert.ok(roomId);
+
+    // (1) Missing both deviceId and roomId -> 400
+    const emptyRes = await reqJson(s.base, "/api/v1/assist/cancel", post({}, attacker.token));
+    assert.equal(emptyRes.status, 400, `expected 400 for empty cancel, got ${emptyRes.status}: ${emptyRes.text}`);
+
+    // (2) Unresolvable roomId -> 404
+    const missingRes = await reqJson(s.base, "/api/v1/assist/cancel", post({ roomId: "no-such-room-id" }, owner.token));
+    assert.equal(missingRes.status, 404, `expected 404 for unknown roomId, got ${missingRes.status}: ${missingRes.text}`);
+
+    // (3) Unauthorized attacker passing only roomId -> 403
+    const unauthRes = await reqJson(s.base, "/api/v1/assist/cancel", post({ roomId }, attacker.token));
+    assert.equal(unauthRes.status, 403, `expected 403 for unauthorized roomId-only cancel, got ${unauthRes.status}: ${unauthRes.text}`);
+
+    // (4) Owner passing only roomId -> 200 and revokes the live ticket
+    const ownerRes = await reqJson(s.base, "/api/v1/assist/cancel", post({ roomId }, owner.token));
+    assert.equal(ownerRes.status, 200, `expected 200 for owner roomId-only cancel, got ${ownerRes.status}: ${ownerRes.text}`);
+    assert.ok(ownerRes.body?.revokedTickets >= 1, `expected revokedTickets >= 1, got ${JSON.stringify(ownerRes.body)}`);
+
+    guest.close(); agent.close();
+  } finally { await s.stop(); }
+});

@@ -1094,6 +1094,18 @@ export class GuestAssistEngine {
       .map((t) => ({ ...t }));
   }
 
+  /** Resolve the deviceId associated with a roomId across unrevoked tickets and pending confirmations. */
+  resolveDeviceIdByRoom(roomId: string): string | undefined {
+    if (!roomId) return undefined;
+    for (const ticket of this.tickets.values()) {
+      if (ticket.roomId === roomId && !ticket.revoked) return ticket.deviceId;
+    }
+    for (const pending of this.pendings.values()) {
+      if (pending.roomId === roomId && pending.state === "pending_confirm") return pending.deviceId;
+    }
+    return undefined;
+  }
+
   /** Bind/rebind a ticket to a room (join refetch / room create). */
   bindTicketToRoom(ticketId: string, roomId: string): boolean {
     const ticket = this.tickets.get(ticketId);

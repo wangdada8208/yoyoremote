@@ -615,10 +615,26 @@ test("cancelRemoteAssist cancels pending confirmations for the device", () => {
   const join = engine.requestJoin({ deviceCode: "111222333", guestId: "g-cp", roomId: "room-cp", nowMs: NOW });
   assert.equal(join.ok, true);
   if (!join.ok) return;
+  assert.equal(engine.resolveDeviceIdByRoom("room-cp"), "dev-cp");
   const result = engine.cancelRemoteAssist({ deviceId: "dev-cp", nowMs: NOW + 100 });
   assert.equal(result.cancelledPendings, 1);
+  assert.equal(engine.resolveDeviceIdByRoom("room-cp"), undefined);
   assert.equal(engine.getPending(join.pending!.requestId)?.state, "cancelled");
   assert.equal(engine.acceptPending(join.pending!.requestId, { nowMs: NOW + 200 }).ok, false);
+});
+
+test("resolveDeviceIdByRoom resolves live tickets and ignores revoked or unknown rooms", () => {
+  const engine = makeEngine();
+  engine.registerIdentity({ deviceId: "dev-res", pinMode: "temporary", joinPolicy: "by_password", nowMs: NOW });
+  const pin = engine.getTemporaryPin("dev-res")!;
+  const join = engine.requestJoin({ deviceCode: "111222333", pin, guestId: "g-res", roomId: "room-res", nowMs: NOW });
+  assert.equal(join.ok, true);
+  if (!join.ok) return;
+  assert.equal(engine.resolveDeviceIdByRoom("room-res"), "dev-res");
+  assert.equal(engine.resolveDeviceIdByRoom("room-missing"), undefined);
+  assert.equal(engine.resolveDeviceIdByRoom(""), undefined);
+  assert.equal(engine.revokeTicket(join.ticket!.ticketId), true);
+  assert.equal(engine.resolveDeviceIdByRoom("room-res"), undefined);
 });
 
 test("revokeTicket kills a single live ticket; canGuest* reflect revocation", () => {

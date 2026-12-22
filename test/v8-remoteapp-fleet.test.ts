@@ -495,8 +495,9 @@ test("removeDevice clears catalog + pins; clearCatalog keeps pins", () => {
 
 test("wall layout dedupes, defaults focus to first device, validates layout", () => {
   const h = harness();
+  // dev-3 belongs to carol, so alice's wall filters it out.
   const state = h.wall.setWallLayout("alice", "9", ["dev-1", "dev-2", "dev-1", "dev-3"]);
-  assert.deepEqual(state.deviceIds, ["dev-1", "dev-2", "dev-3"]);
+  assert.deepEqual(state.deviceIds, ["dev-1", "dev-2"]);
   assert.equal(state.focusDeviceId, "dev-1");
   assert.equal(state.layout, "9");
   assert.deepEqual([...WALL_LAYOUTS], ["1", "4", "9", "16", "flex"]);
@@ -510,16 +511,15 @@ test("focus promotion/demotion swaps active device without losing tiles", () => 
   h.wall.setWallLayout("alice", "4", ["dev-1", "dev-2", "dev-3"]);
   const promoted = h.wall.promoteFocus("alice", "dev-2");
   assert.equal(promoted.focusDeviceId, "dev-2");
-  assert.deepEqual(promoted.deviceIds, ["dev-1", "dev-2", "dev-3"]);
+  assert.deepEqual(promoted.deviceIds, ["dev-1", "dev-2"]);
 
   const tiles = h.wall.getWallTiles("alice");
-  assert.equal(tiles.length, 3);
+  assert.equal(tiles.length, 2);
   assert.deepEqual(
     tiles.map((t) => [t.deviceId, t.focused]),
     [
       ["dev-1", false],
       ["dev-2", true],
-      ["dev-3", false],
     ],
   );
   h.wall.setRunningApps("dev-2", ["editor", "term", "editor"]);
@@ -528,11 +528,17 @@ test("focus promotion/demotion swaps active device without losing tiles", () => 
   const demoted = h.wall.demoteFocus("alice");
   assert.equal(demoted?.focusDeviceId, null);
   assert.equal(h.wall.getWallTiles("alice").every((t) => !t.focused), true);
-  // Promoting an unknown device adds it to the wall.
-  const added = h.wall.promoteFocus("alice", "dev-9");
-  assert.equal(added.deviceIds.includes("dev-9"), true);
-  assert.equal(added.focusDeviceId, "dev-9");
-  // Fresh user gets a wall on promote.
+  // Promoting an unauthorized device is rejected with FORBIDDEN (403).
+  assert.throws(
+    () => h.wall.promoteFocus("alice", "dev-9"),
+    (err: unknown) => err instanceof FleetError && err.code === "FORBIDDEN" && err.status === 403,
+  );
+  assert.throws(
+    () => h.wall.promoteFocus("newuser", "dev-1"),
+    (err: unknown) => err instanceof FleetError && err.code === "FORBIDDEN" && err.status === 403,
+  );
+  // Fresh authorized user gets a wall on promote.
+  h.shares.grantShare({ deviceId: "dev-1", ownerId: "alice", targetUser: "newuser", role: "viewer", nowMs: h.now() });
   const fresh = h.wall.promoteFocus("newuser", "dev-1");
   assert.equal(fresh.focusDeviceId, "dev-1");
 });
@@ -563,7 +569,7 @@ test("thumbnail ingest hash-dedupes and cadence gates refreshDue", () => {
 test("wall tiles for arbitrary device list (groupId view) + offline flags", () => {
   const h = harness();
   h.online.delete("dev-2");
-  const tiles = h.wall.getWallTilesForDevices(["dev-1", "dev-2", "dev-2"], "dev-2");
+  const tiles = h.wall.getWallTilesForDevices("alice", ["dev-1", "dev-2", "dev-2", "dev-3"], "dev-2");
   assert.equal(tiles.length, 2);
   assert.equal(tiles[0].online, true);
   assert.equal(tiles[1].online, false);
@@ -748,13 +754,25 @@ test("job ACL: inaccessible / viewer launchApp / offline legs fail immediately (
   assert.equal(h.jobDispatches.length, 1);
   assert.equal((h.jobDispatches[0] as { deviceId: string }).deviceId, "dev-1");
 
-  // Viewer share cannot launchApp but can run a non-input job type.
+  // Viewer share cannot launchApp or run power/wol jobs (fail-closed RBAC).
   h.shares.grantShare({ deviceId: "dev-1", ownerId: "alice", targetUser: "bob", role: "viewer", nowMs: h.now() });
   const viewerJob = h.wall.dispatchJob({ fleetId: "f-2", jobType: "launchApp", deviceIds: ["dev-1"], requestedBy: "bob" });
   assert.equal(viewerJob.legs[0].status, "failed");
   assert.match(viewerJob.legs[0].error ?? "", /VIEW_ONLY/);
   const wolJob = h.wall.dispatchJob({ fleetId: "f-2", jobType: "wol", deviceIds: ["dev-1"], requestedBy: "bob" });
-  assert.equal(wolJob.legs[0].status, "queued");
+  assert.equal(wolJob.legs[0].status, "failed");
+  assert.match(wolJob.legs[0].error ?? "", /canPowerControl/);
+  // Controller with canPowerControl: true can run wol.
+  h.shares.grantShare({
+    deviceId: "dev-1",
+    ownerId: "alice",
+    targetUser: "dave",
+    role: "controller",
+    permissions: { canPowerControl: true },
+    nowMs: h.now(),
+  });
+  const daveWol = h.wall.dispatchJob({ fleetId: "f-2", jobType: "wol", deviceIds: ["dev-1"], requestedBy: "dave" });
+  assert.equal(daveWol.legs[0].status, "queued");
 });
 
 test("job timeout: lazy enforcement on report + sweepTimeouts", () => {

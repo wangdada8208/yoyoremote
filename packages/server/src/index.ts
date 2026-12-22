@@ -1445,12 +1445,16 @@ async function handleApi(
         }
       : { listening: false, port: null, url: null, error: turnStartError, metrics: null };
     const topo = hub.getIceTopology();
+    const authorizedRooms = hub.listIceRoomStatesForUser(username);
+    if (roomId && !hub.canAccessIceRoom(roomId, username)) {
+      return json(res, 404, { ok: false, error: "房间不存在" });
+    }
     const roomsList = roomId
       ? (() => {
-          const r = hub.getIceRoom(roomId);
+          const r = hub.getIceRoomForUser(roomId, username);
           return r ? [r] : [];
         })()
-      : hub.listIceRoomStates();
+      : authorizedRooms;
     let natPolicy: { iceTransportPolicy: string; reason: string; mustRelay: boolean } | null = null;
     if (roomId) {
       const p = hub.iceRouter.policyFor(roomId);
@@ -1464,7 +1468,7 @@ async function handleApi(
       stunUrls: topo.stunUrls,
       embeddedStunUrl: embeddedStunUrl(),
       iceRooms: roomsList,
-      iceRoomCount: topo.rooms,
+      iceRoomCount: authorizedRooms.length,
       switchCounters: topo.switchCounters,
       natPolicy,
       relayNodes: relayPool.listNodes(),
@@ -2854,7 +2858,7 @@ async function handleApi(
     if (req.method === "GET") {
       const wall = hub.fleetWall.getWallLayout(username);
       const deviceIds = searchParams.get("deviceIds") ? String(searchParams.get("deviceIds")).split(",").filter(Boolean) : wall?.deviceIds ?? [];
-      const tiles = deviceIds.length > 0 ? hub.fleetWall.getWallTilesForDevices(deviceIds, wall?.focusDeviceId ?? null) : hub.fleetWall.getWallTiles(username);
+      const tiles = deviceIds.length > 0 ? hub.fleetWall.getWallTilesForDevices(username, deviceIds, wall?.focusDeviceId ?? null) : hub.fleetWall.getWallTiles(username);
       return json(res, 200, { ok: true, wall, tiles });
     }
     if (req.method === "POST") {
@@ -2882,7 +2886,7 @@ async function handleApi(
     if (req.method === "GET") {
       const jobId = searchParams.get("jobId");
       if (jobId) {
-        const got = hub.fleetWall.getJob(jobId);
+        const got = hub.fleetWall.getJobForUser(jobId, username);
         if (!got) return json(res, 404, { ok: false, error: "任务不存在" });
         return json(res, 200, { ok: true, job: got });
       }

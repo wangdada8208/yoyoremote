@@ -47,6 +47,7 @@ import {
   FleetError,
   RegistryError,
   checkerFromShareEngine,
+  type AccessChecker,
   type AppLaunchRecord,
   type FleetJobLeg,
 } from "./v8-remoteapp-fleet.ts";
@@ -460,6 +461,7 @@ export class RelayHub {
   readonly wss: WebSocketServer;
   readonly policy = new SessionPolicyEngine();
   readonly shares = new DeviceShareEngine();
+  private readonly access: AccessChecker;
   /** v8 zero-trust facade (TOTP / sessions / CIDR / audit / rekey / watermark). */
   readonly zeroTrust: ZeroTrustEngine;
   /** v8 guest quick-assist engine (9-digit code, dual PIN, confirm flow). */
@@ -549,17 +551,17 @@ export class RelayHub {
     this.v8Opts = v8Opts;
     this.zeroTrust = v8Opts.zeroTrust ?? new ZeroTrustEngine();
     this.guestAssist = v8Opts.guestAssist ?? new GuestAssistEngine();
-    const access = checkerFromShareEngine(this.shares, (id) => store.getDeviceById(id)?.ownerId ?? null);
+    this.access = checkerFromShareEngine(this.shares, (id) => store.getDeviceById(id)?.ownerId ?? null);
     this.remoteApps =
       v8Opts.remoteApps ??
       new RemoteAppRegistry({
-        access,
+        access: this.access,
         onAudit: (kind, actor, detail) => this.zeroTrust.auditEvent(kind, actor, { detail }),
       });
     this.fleetWall =
       v8Opts.fleetWall ??
       new FleetWallEngine({
-        access,
+        access: this.access,
         isOnline: (id) => this.agents.has(id),
         onAudit: (kind, actor, detail) => this.zeroTrust.auditEvent(kind, actor, { detail }),
       });
@@ -2929,6 +2931,29 @@ export class RelayHub {
   /** Snapshot of every tracked ICE room (topology endpoint). */
   listIceRoomStates() {
     return this.listIceRooms()
+      .map((id) => this.iceRouter.getRoom(id))
+      .filter((r): r is NonNullable<typeof r> => r !== undefined);
+  }
+
+  /** Check whether an authenticated user may inspect ICE topology for `roomId`. */
+  canAccessIceRoom(roomId: string, userId: string): boolean {
+    if (!roomId || !userId) return false;
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    return this.access.getPermissions(room.deviceId, userId) !== null;
+  }
+
+  /** User-scoped live ICE room state lookup (returns null when unknown or unauthorized). */
+  getIceRoomForUser(roomId: string, userId: string) {
+    if (!this.canAccessIceRoom(roomId, userId)) return null;
+    return this.iceRouter.getRoom(roomId) ?? null;
+  }
+
+  /** User-scoped snapshot of tracked ICE rooms accessible to `userId`. */
+  listIceRoomStatesForUser(userId: string) {
+    if (!userId) return [];
+    return this.listIceRooms()
+      .filter((id) => this.canAccessIceRoom(id, userId))
       .map((id) => this.iceRouter.getRoom(id))
       .filter((r): r is NonNullable<typeof r> => r !== undefined);
   }

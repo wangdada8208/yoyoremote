@@ -37,7 +37,9 @@
  */
 import { WebSocket } from "ws";
 import { createHash, createPublicKey, hkdfSync, verify as edVerify, type KeyObject } from "node:crypto";
-import { Module, createRequire } from "node:module";
+import { Module } from "node:module";
+import { NativeUinputGamepadSink } from "../../native-core/x11-hid.ts";
+import { NativeWin32ViGEmBridge } from "../../native-core/win32.ts";
 import { mkdirSync, readdirSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1186,15 +1188,22 @@ let v8TransferConfig: { maxBytesPerSec?: number; parallelStreams?: number; chunk
 // transferId (or "" for the session default) -> clamped config.
 const v8TransferConfigs = new Map<string, { conflictPolicy: ConflictPolicy; maxBytesPerSec?: number; parallelStreams?: number; chunkSize?: number }>();
 
+const NATIVE_GAMEPAD_WARNED = new Set<string>();
+
+function warnNativeGamepadOnce(subsystem: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  const key = `${subsystem}:${msg}`;
+  if (NATIVE_GAMEPAD_WARNED.has(key)) return;
+  NATIVE_GAMEPAD_WARNED.add(key);
+  log(`[v11-gamepad] ${subsystem} unavailable (${msg}); falling back to emulated gamepad`);
+}
+
 function createNativeUinputGamepadSink(): UinputDeviceSink | null {
   if (process.platform !== "linux" || !isOsExecEnabled()) return null;
   try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/x11-hid.ts") as {
-      NativeUinputGamepadSink?: { tryOpen?: (path?: string) => UinputDeviceSink | null };
-    };
-    return mod?.NativeUinputGamepadSink?.tryOpen?.() ?? null;
-  } catch {
+    return new NativeUinputGamepadSink();
+  } catch (err) {
+    warnNativeGamepadOnce("native uinput gamepad", err);
     return null;
   }
 }
@@ -1202,12 +1211,9 @@ function createNativeUinputGamepadSink(): UinputDeviceSink | null {
 function createNativeWin32ViGEmBridge(): ViGEmBridgeLike | null {
   if (process.platform !== "win32" || !isOsExecEnabled()) return null;
   try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/win32.ts") as {
-      NativeWin32ViGEmBridge?: { tryCreate?: () => ViGEmBridgeLike | null };
-    };
-    return mod?.NativeWin32ViGEmBridge?.tryCreate?.() ?? null;
-  } catch {
+    return new NativeWin32ViGEmBridge();
+  } catch (err) {
+    warnNativeGamepadOnce("native Win32 ViGEm gamepad", err);
     return null;
   }
 }

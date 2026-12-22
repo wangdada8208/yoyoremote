@@ -15,12 +15,11 @@
  * (devDependency of apps/desktop-shell) transpiles TS and inlines the
  * workspace packages + `ws` + `werift`.
  *
- * Native `.node` addons stay external: esbuild never inlines them, and
- * the lazy `createRequire("../../native-core/...ts")` bridges in the
- * agent fall back to the pure-JS implementations when the TS module is
- * not present in the bundle (by design — see capture.ts/input.ts).
- * The `runtime/native/` copies are shipped for future direct loading
- * via $YOYO_NATIVE_DIR and for the shell's own tray/addon plumbing.
+ * Native `.node` addons stay external: esbuild never inlines them, while
+ * the `packages/native-core/{x11-hid,win32,macos}.ts` bridge modules are
+ * statically imported and inlined into `runtime/agent/index.mjs`. Each
+ * bridge lazily loads its `.node` addon from `$YOYO_NATIVE_DIR` at runtime
+ * with platform guards and falls back cleanly when no addon is present.
  *
  * One behavioural fix is applied while bundling: packages/protocol's
  * codec-policy.ts does `readFileSync(new URL("./codec-policy.json",
@@ -164,6 +163,35 @@ async function loadEsbuild() {
   }
 }
 
+const UNBUNDLED_NATIVE_CORE_PATTERNS = [
+  /["'](?:\.\.?\/)+native-core\/[^"']*["']/g,
+  /\b(?:require|req|import)\s*\(\s*["'][^"']*native-core\/[^"']*\.ts["']\s*\)/g,
+  /\bfrom\s+["'][^"']*native-core\/[^"']*\.ts["']/g,
+];
+
+/**
+ * Post-bundle assertion: fail the build if a bundled runtime file still
+ * contains unbundled references to `../../native-core/` or `native-core/*.ts`.
+ * Ignores esbuild's own `// packages/native-core/*.ts` comments and
+ * `"packages/native-core/*.ts"()` module wrapper keys.
+ */
+export function assertNoUnbundledNativeCoreRefs(source, label = 'bundle') {
+  const matches = new Set();
+  for (const pattern of UNBUNDLED_NATIVE_CORE_PATTERNS) {
+    pattern.lastIndex = 0;
+    let m;
+    while ((m = pattern.exec(source)) !== null) {
+      matches.add(m[0]);
+    }
+  }
+  if (matches.size > 0) {
+    const sample = [...matches].slice(0, 8).join(', ');
+    throw new Error(
+      `[bundle-runtime] ${label} still contains unbundled native-core/*.ts reference(s): ${sample}`,
+    );
+  }
+}
+
 export async function bundleRuntime(opts = {}) {
   const outDir = opts.outDir || join(DESKTOP_DIR, 'runtime');
   const plan = buildPlan({ outDir, skipNative: opts.skipNative === true });
@@ -193,15 +221,14 @@ export async function bundleRuntime(opts = {}) {
       external: ['*.node'],
       define: { 'process.env.YOYO_BUNDLED_RUNTIME': '"1"' },
       plugins: plugin ? [plugin] : [],
-      // Keep `createRequire("../../native-core/*.ts")` bridges working as
-      // graceful no-ops: esbuild cannot bundle a CJS require of a TS file
-      // it cannot resolve statically, so leave dynamic requires external
-      // only when they are bare specifiers; relative TS requires are
-      // inlined above where resolvable.
+      // Static ES imports of `packages/native-core/{x11-hid,win32,macos}.ts`
+      // are inlined into the bundle while `*.node` binaries stay external.
       mainFields: ['module', 'main'],
       conditions: ['node'],
     });
-    const bytes = readFileSync(outfile).length;
+    const bundledSrc = readFileSync(outfile, 'utf8');
+    assertNoUnbundledNativeCoreRefs(bundledSrc, entry.outfile);
+    const bytes = Buffer.byteLength(bundledSrc, 'utf8');
     console.log(`[bundle-runtime] ${entry.role}: ${entry.entry} -> ${outfile} (${bytes} bytes)`);
   }
 

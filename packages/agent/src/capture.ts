@@ -26,7 +26,13 @@
  * default `auto` (real X11 when possible, clean fallback to synthetic).
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
+import { NativeX11Capture } from "../../native-core/x11-hid.ts";
+import {
+  NativeWin32Capture,
+  listWindows as win32ListWindows,
+  grabWindowRgba as win32GrabWindowRgba,
+} from "../../native-core/win32.ts";
+import { NativeMacOsCapture } from "../../native-core/macos.ts";
 
 export interface CaptureAdapter {
   readonly width: number;
@@ -460,23 +466,14 @@ interface NativeX11CaptureLike {
 let nativeCaptureCtor: (new (displayName?: string) => NativeX11CaptureLike) | null | undefined;
 
 /**
- * Lazily resolve the native `NativeX11Capture` class. Uses a synchronous
- * createRequire of the workspace TS module when available under Node's
- * type-stripping loader; returns null (→ graceful fallback) when the
- * addon isn't built or DISPLAY can't be opened. Never throws.
+ * Resolve the statically imported `NativeX11Capture` class. The underlying
+ * `yoyo_x11_hid.node` binary is still loaded lazily inside `NativeX11Capture`
+ * on construction, so importing this module never touches the addon on
+ * non-X11 hosts.
  */
 function loadNativeX11CaptureCtor(): (new (displayName?: string) => NativeX11CaptureLike) | null {
   if (nativeCaptureCtor !== undefined) return nativeCaptureCtor;
-  nativeCaptureCtor = null;
-  try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/x11-hid.ts") as {
-      NativeX11Capture?: new (d?: string) => NativeX11CaptureLike;
-    };
-    if (typeof mod?.NativeX11Capture === "function") nativeCaptureCtor = mod.NativeX11Capture;
-  } catch {
-    nativeCaptureCtor = null;
-  }
+  nativeCaptureCtor = typeof NativeX11Capture === "function" ? NativeX11Capture : null;
   return nativeCaptureCtor;
 }
 
@@ -714,17 +711,17 @@ interface NativeWin32CaptureModuleLike {
 
 let nativeWin32CaptureMod: NativeWin32CaptureModuleLike | null | undefined;
 
-/** Lazily resolve `NativeWin32Capture` on win32 only; null otherwise. Never throws. */
+/** Resolve `NativeWin32Capture` on win32 only; null otherwise. Never throws. */
 function loadNativeWin32CaptureModule(): NativeWin32CaptureModuleLike | null {
   if (nativeWin32CaptureMod !== undefined) return nativeWin32CaptureMod;
   nativeWin32CaptureMod = null;
   if (process.platform !== "win32") return null;
-  try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/win32.ts") as NativeWin32CaptureModuleLike;
-    if (typeof mod?.NativeWin32Capture === "function") nativeWin32CaptureMod = mod;
-  } catch {
-    nativeWin32CaptureMod = null;
+  if (typeof NativeWin32Capture === "function") {
+    nativeWin32CaptureMod = {
+      NativeWin32Capture,
+      listWindows: win32ListWindows,
+      grabWindowRgba: win32GrabWindowRgba,
+    };
   }
   return nativeWin32CaptureMod;
 }
@@ -857,17 +854,13 @@ interface NativeMacOsCaptureModuleLike {
 
 let nativeMacOsCaptureMod: NativeMacOsCaptureModuleLike | null | undefined;
 
-/** Lazily resolve `NativeMacOsCapture` on darwin only; null otherwise. Never throws. */
+/** Resolve `NativeMacOsCapture` on darwin only; null otherwise. Never throws. */
 function loadNativeMacOsCaptureModule(): NativeMacOsCaptureModuleLike | null {
   if (nativeMacOsCaptureMod !== undefined) return nativeMacOsCaptureMod;
   nativeMacOsCaptureMod = null;
   if (process.platform !== "darwin") return null;
-  try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/macos.ts") as NativeMacOsCaptureModuleLike;
-    if (typeof mod?.NativeMacOsCapture === "function") nativeMacOsCaptureMod = mod;
-  } catch {
-    nativeMacOsCaptureMod = null;
+  if (typeof NativeMacOsCapture === "function") {
+    nativeMacOsCaptureMod = { NativeMacOsCapture };
   }
   return nativeMacOsCaptureMod;
 }

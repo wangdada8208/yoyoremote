@@ -87,6 +87,8 @@ interface ControllerState {
   roomId: string | null;
   memberId: string | null;
   memberName: string;
+  /** True when this socket joined as an unauthenticated guest (invite or assist) rather than a logged-in account. */
+  isGuest?: boolean;
   /** Bearer token this socket authenticated with (WS `login` or `?token=` query), for revocation re-resolve/eviction (I4a). */
   token?: string;
 }
@@ -847,12 +849,31 @@ export class RelayHub {
     return this.controllers.has(ws) || this.assistGuestTickets.has(ws);
   }
 
+  /** True when `state` belongs to a verified logged-in account (never an unauthenticated guest socket). */
+  private isAccountController(state: ControllerState | null | undefined): state is ControllerState {
+    return Boolean(state && !state.isGuest);
+  }
+
+  /** True when `ws` is the target device's agent or a verified account with owner/share access. */
+  private isAuthorizedAssistHost(ws: RoleSocket, deviceId: string, room?: Room | null): boolean {
+    if (ws.__role === "agent") {
+      if (room && room.agent === ws) return true;
+      return Boolean(deviceId && ws.__device?.id === deviceId && this.agents.get(deviceId) === ws);
+    }
+    const state = this.controllers.get(ws);
+    if (!this.isAccountController(state)) return false;
+    const dev = this.store.getDeviceById(deviceId);
+    if (!dev) return false;
+    if (dev.ownerId === state.username) return true;
+    return this.shares.getEffectiveAccess(deviceId, state.username, dev.ownerId).allowed;
+  }
+
   /** Whether `ws` has effective control capability for `room` (guest-assist input, owner, or share with canInput). */
   private canSocketHoldControl(ws: RoleSocket, room: Room): boolean {
     const ticketId = this.assistGuestTickets.get(ws);
     if (ticketId) return this.guestAssist.canGuestInput(ticketId);
     const state = this.controllers.get(ws);
-    if (!state) return false;
+    if (!this.isAccountController(state)) return false;
     const dev = this.store.getDeviceById(room.deviceId);
     const owner = dev?.ownerId ?? room.owner;
     if (state.username === owner) return true;
@@ -1160,11 +1181,14 @@ export class RelayHub {
         break;
       }
       case "devices.list": {
-        if (state) this.sendDevices(ws, state.username);
+        if (!this.isAccountController(state)) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
+        }
+        this.sendDevices(ws, state.username);
         break;
       }
       case "room.join": {
-        if (!state) {
+        if (!this.isAccountController(state)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
         const badJoinField = badStringField(msg as unknown as Record<string, unknown>, ["deviceId", "code"]);
@@ -1277,11 +1301,11 @@ export class RelayHub {
         }
         const cmdKind = (msg.command as { kind?: unknown } | undefined)?.kind;
         if (cmdKind === "power") {
-          if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canPowerControl")) {
+          if (this.isAccountController(state) && !this.hasShareActionPermission(room.deviceId, state.username, "canPowerControl")) {
             return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许电源控制" });
           }
         } else {
-          if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
+          if (this.isAccountController(state) && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
             return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许控制命令" });
           }
         }
@@ -1297,7 +1321,7 @@ export class RelayHub {
         if (this.isViewOnlySender(ws, room)) {
           return this.sendViewOnly(ws);
         }
-        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
+        if (this.isAccountController(state) && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不允许远程输入" });
         }
         if (!room.agent || room.agent.readyState !== room.agent.OPEN) return;
@@ -1375,7 +1399,7 @@ export class RelayHub {
 
     switch (type) {
       case "guest.create": {
-        if (!state) {
+        if (!this.isAccountController(state)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
         if (this.blockViewerIfMember(ws, room)) return;
@@ -1645,7 +1669,7 @@ export class RelayHub {
       case "agent.update.apply":
       case "agent.update.check":
       case "update": {
-        if (!state) {
+        if (!this.isAccountController(state)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.UNAUTHORIZED, message: "请先登录" });
         }
         const updateDeviceId = asStr(msg.deviceId);
@@ -1673,7 +1697,7 @@ export class RelayHub {
         if (CONTROLLER_ONLY_V2.has(type) && !this.rooms.isController(room, ws)) {
           return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权执行此操作" });
         }
-        if (state) {
+        if (this.isAccountController(state)) {
           const permKey = this.requiredSharePermissionFor(type);
           if (permKey && !this.hasShareActionPermission(room.deviceId, state.username, permKey)) {
             return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "共享权限不足" });
@@ -1751,7 +1775,7 @@ export class RelayHub {
       const dev = this.store.getDeviceById(deviceId);
       if (dev) {
         for (const [cws, cstate] of this.controllers) {
-          if (cstate.username === dev.ownerId && this.isOpen(cws)) this.send(cws, st);
+          if (this.isAccountController(cstate) && cstate.username === dev.ownerId && this.isOpen(cws)) this.send(cws, st);
         }
       }
       return;
@@ -1789,7 +1813,7 @@ export class RelayHub {
       (peekRoom.agent === sender ||
         (sender.__device?.id === peekRoom.deviceId && this.agents.get(peekRoom.deviceId) === sender))
     );
-    const isOwnerSender = !!(senderState && ownerName && senderState.username === ownerName);
+    const isOwnerSender = !!(this.isAccountController(senderState) && ownerName && senderState.username === ownerName);
     const isSelfApproval = !!(sender && parkedPeek && parkedPeek.ws === sender);
     if (!sender || isSelfApproval || (!isAgentSender && !isOwnerSender)) {
       if (sender) {
@@ -1829,7 +1853,15 @@ export class RelayHub {
   private attachGuest(room: Room, ws: RoleSocket, guestName: string) {
     let state = this.controllers.get(ws);
     if (!state) {
-      state = { username: guestName, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: guestName };
+      const socketId = ws.__socketId ?? "";
+      state = {
+        username: `guest:${socketId || "anon"}`,
+        socketId,
+        roomId: null,
+        memberId: null,
+        memberName: guestName,
+        isGuest: true,
+      };
       this.controllers.set(ws, state);
     }
     const member = room.controller === null ? this.rooms.addController(room, ws, guestName) : this.rooms.addViewer(room, ws, guestName);
@@ -1881,11 +1913,11 @@ export class RelayHub {
       if (header.type === FrameType.FILE_CHUNK) {
         if (this.isViewOnlySender(ws, room)) return;
         if (!this.rooms.isController(room, ws)) return;
-        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canTransferFiles")) return;
+        if (this.isAccountController(state) && !this.hasShareActionPermission(room.deviceId, state.username, "canTransferFiles")) return;
       } else if (header.type === FrameType.TUNNEL_DATA) {
         if (this.isViewOnlySender(ws, room)) return;
         if (!this.rooms.isController(room, ws)) return;
-        if (state && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) return;
+        if (this.isAccountController(state) && !this.hasShareActionPermission(room.deviceId, state.username, "canInput")) return;
       } else if (header.type === FrameType.AUDIO_MIC_OPUS || header.type === FrameType.E2EE_WRAPPED) {
         // Mic and E2EE_WRAPPED require a non-view-only sender (handles guest-assist
         // tickets with canGuestInput, active controller check, owner, and share canInput).
@@ -2154,7 +2186,7 @@ export class RelayHub {
     }
     const out = { v: 1, type: "device.thumbnail", deviceId: device.id, dataUrl, width, height, updatedAt };
     for (const [cws, cstate] of this.controllers) {
-      if (cstate.username === device.ownerId && this.isOpen(cws)) this.send(cws, out);
+      if (this.isAccountController(cstate) && cstate.username === device.ownerId && this.isOpen(cws)) this.send(cws, out);
     }
   }
 
@@ -2313,7 +2345,7 @@ export class RelayHub {
       pairingCode: device.pairingCode,
     };
     for (const [ws, state] of this.controllers) {
-      if (state.username === device.ownerId && this.isOpen(ws)) {
+      if (this.isAccountController(state) && state.username === device.ownerId && this.isOpen(ws)) {
         this.send(ws, { v: 1, type: "device.status", device: info });
       }
     }
@@ -2698,7 +2730,7 @@ export class RelayHub {
   }
 
   private requireV9DeviceAccess(ws: RoleSocket, state: ControllerState | null, deviceId: string): boolean {
-    if (!state) {
+    if (!this.isAccountController(state)) {
       this.v9Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
       return false;
     }
@@ -2764,7 +2796,7 @@ export class RelayHub {
         const dev = this.store.getDeviceById(deviceId);
         if (dev) {
           for (const [cws, cstate] of this.controllers) {
-            if ((cstate.username === dev.ownerId || this.shares.getEffectiveAccess(deviceId, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
+            if (this.isAccountController(cstate) && (cstate.username === dev.ownerId || this.shares.getEffectiveAccess(deviceId, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
               this.send(cws, hostMsg);
             }
           }
@@ -2944,7 +2976,7 @@ export class RelayHub {
   }
 
   private requireV8DeviceAccess(ws: RoleSocket, state: ControllerState | null, deviceId: string): boolean {
-    if (!state) {
+    if (!this.isAccountController(state)) {
       this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录");
       return false;
     }
@@ -3028,7 +3060,15 @@ export class RelayHub {
   private attachAssistGuest(room: Room, ws: RoleSocket, guestName: string, controlMode: GuestControlMode) {
     let state = this.controllers.get(ws);
     if (!state) {
-      state = { username: guestName, socketId: ws.__socketId ?? "", roomId: null, memberId: null, memberName: guestName };
+      const socketId = ws.__socketId ?? "";
+      state = {
+        username: `guest:${socketId || "anon"}`,
+        socketId,
+        roomId: null,
+        memberId: null,
+        memberName: guestName,
+        isGuest: true,
+      };
       this.controllers.set(ws, state);
     }
     const member = controlMode === "control" && room.controller === null
@@ -3055,7 +3095,7 @@ export class RelayHub {
       const senderState = this.controllers.get(ws);
       const senderDevice = this.store.getDeviceById(room.deviceId);
       const ownerName = senderDevice?.ownerId ?? room.owner;
-      isOwnerSender = !!senderState && senderState.username === ownerName;
+      isOwnerSender = this.isAccountController(senderState) && senderState.username === ownerName;
     }
     if (!isAgentSender && !isOwnerSender) {
       this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权确认协助请求");
@@ -3122,18 +3162,40 @@ export class RelayHub {
     const guestId = typeof msg.guestId === "string" ? msg.guestId : "";
     const mode = msg.mode as GuestControlMode | undefined;
     if (mode !== "view" && mode !== "control" && mode !== "disabled") return;
-    const room = fromAgent ?? this.v8RoomFor(msg, this.controllers.get(ws) ?? null);
+    const room =
+      fromAgent ??
+      this.v8RoomFor(msg, this.controllers.get(ws) ?? null) ??
+      (typeof msg.deviceId === "string" && msg.deviceId ? this.rooms.getByDevice(msg.deviceId) : null);
     if (!room) return;
-    const ticketId = this.assistGuestTickets.get(ws) ?? (guestId ? this.ticketIdForGuest(room, guestId) : undefined);
+    if (!this.isAuthorizedAssistHost(ws, room.deviceId, room)) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权修改协助控制模式");
+      this.logOps("warn", "assist.control_mode denied", { roomId: room.id, role: ws.__role ?? "unknown" });
+      return;
+    }
+    const explicitTicketId = typeof msg.ticketId === "string" && msg.ticketId ? msg.ticketId : undefined;
+    const ticketId =
+      explicitTicketId ??
+      (guestId ? this.ticketIdForGuest(room, guestId) : this.guestAssist.listLiveTicketsByRoom(room.id)[0]?.ticketId);
     if (!ticketId) return this.v8Error(ws, ErrorCodes.NOT_SUPPORTED, "assist ticket not found");
+    const existingTicket = this.guestAssist.getTicket(ticketId);
+    if (!existingTicket || existingTicket.deviceId !== room.deviceId) {
+      return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权修改该协助票据");
+    }
     const res = this.guestAssist.setControlMode(ticketId, mode);
     if (!res.ok || !res.ticket) return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, res.message);
-    // Keep room roles consistent with the granted mode.
-    const member = this.rooms.memberOf(room, ws);
-    if (member) {
+    // Keep room roles consistent with the granted mode on the target guest socket.
+    let targetWs: RoleSocket | null = null;
+    for (const [sock, sockTicketId] of this.assistGuestTickets) {
+      if (sockTicketId === ticketId) {
+        targetWs = sock;
+        break;
+      }
+    }
+    const member = targetWs ? this.rooms.memberOf(room, targetWs) : null;
+    if (member && targetWs) {
       if (mode === "control") {
         if (room.controller === null) this.rooms.setControl(room, member.id);
-      } else if (room.controller === ws) {
+      } else if (room.controller === targetWs) {
         member.role = "viewer";
         room.controller = null;
         room.controllerId = null;
@@ -3159,10 +3221,25 @@ export class RelayHub {
   }
 
   private handleAssistCancel(ws: RoleSocket, msg: Record<string, unknown>, fromAgent: Room | null) {
-    const roomId = typeof msg.roomId === "string" ? msg.roomId : fromAgent?.id;
-    const deviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : roomId ? this.rooms.get(roomId)?.deviceId : undefined;
+    const roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : fromAgent?.id;
+    const explicitDeviceId = typeof msg.deviceId === "string" && msg.deviceId ? msg.deviceId : undefined;
     const cancelRoom = (roomId ? this.rooms.get(roomId) : null) ?? fromAgent;
-    if (ws.__role === "controller" && this.blockViewerIfMember(ws, cancelRoom)) return;
+    const roomDeviceId = cancelRoom?.deviceId ?? (roomId ? this.guestAssist.resolveDeviceIdByRoom(roomId) : undefined);
+    if (explicitDeviceId && roomDeviceId && explicitDeviceId !== roomDeviceId) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "房间与设备不匹配");
+      this.logOps("warn", "assist.cancel denied: device mismatch", { deviceId: explicitDeviceId, roomId: roomId ?? "-" });
+      return;
+    }
+    const deviceId = explicitDeviceId ?? roomDeviceId;
+    if (!deviceId) {
+      this.v8Error(ws, ErrorCodes.DEVICE_NOT_FOUND, "无法解析目标设备");
+      return;
+    }
+    if (!this.isAuthorizedAssistHost(ws, deviceId, cancelRoom)) {
+      this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "无权取消该设备协助");
+      this.logOps("warn", "assist.cancel denied", { deviceId, roomId: roomId ?? "-", role: ws.__role ?? "unknown" });
+      return;
+    }
     const res = this.guestAssist.cancelRemoteAssist({
       roomId,
       deviceId,
@@ -3430,7 +3507,7 @@ export class RelayHub {
 
     if (type === "fleet.broadcast.input") {
       if (!isFleetBroadcastInputMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid fleet.broadcast.input"), true;
-      if (!state) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
+      if (!this.isAccountController(state)) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
       try {
         const broadcastRoom = this.v8RoomFor(msg, state);
         if (this.blockViewerIfMember(ws, broadcastRoom)) return true;
@@ -3450,7 +3527,7 @@ export class RelayHub {
 
     if (type === "fleet.job.dispatch") {
       if (!isFleetJobDispatchMsg(msg)) return this.v8Error(ws, ErrorCodes.BAD_REQUEST, "invalid fleet.job.dispatch"), true;
-      if (!state) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
+      if (!this.isAccountController(state)) return this.v8Error(ws, ErrorCodes.UNAUTHORIZED, "请先登录"), true;
       try {
         const jobRoom = this.v8RoomFor(msg, state);
         if (this.blockViewerIfMember(ws, jobRoom)) return true;
@@ -3524,7 +3601,7 @@ export class RelayHub {
       if (V8_CONTROLLER_ONLY.has(type) && !this.rooms.isController(room, ws)) {
         return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权执行此操作"), true;
       }
-      if (state) {
+      if (this.isAccountController(state)) {
         const permKey = this.requiredSharePermissionFor(type) ?? this.v8SharePermissionFor(type);
         if (permKey && !this.hasShareActionPermission(room.deviceId, state.username, permKey)) {
           return this.v8Error(ws, ErrorCodes.PERMISSION_DENIED, "共享权限不足"), true;
@@ -3563,7 +3640,7 @@ export class RelayHub {
         const dev = this.store.getDeviceById(report.deviceId);
         if (dev) {
           for (const [cws, cstate] of this.controllers) {
-            if ((cstate.username === dev.ownerId || this.shares.getEffectiveAccess(report.deviceId, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
+            if (this.isAccountController(cstate) && (cstate.username === dev.ownerId || this.shares.getEffectiveAccess(report.deviceId, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
               this.send(cws, catalogMsg);
             }
           }
@@ -3605,7 +3682,7 @@ export class RelayHub {
         if (dev) {
           for (const [cws, cstate] of this.controllers) {
             if (room && room.members.has(cws.__socketId ?? "")) continue;
-            if ((cstate.username === dev.ownerId || this.shares.getEffectiveAccess(dev.id, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
+            if (this.isAccountController(cstate) && (cstate.username === dev.ownerId || this.shares.getEffectiveAccess(dev.id, cstate.username, dev.ownerId).allowed) && this.isOpen(cws)) {
               this.send(cws, out);
             }
           }

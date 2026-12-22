@@ -2754,13 +2754,22 @@ async function handleApi(
     const username = requireAuth(req, res);
     if (!username) return;
     const body = (await readJson(req)) ?? {};
-    const deviceId = typeof body.deviceId === "string" ? body.deviceId : undefined;
-    const roomId = typeof body.roomId === "string" ? body.roomId : undefined;
-    if (deviceId) {
-      const dev = store.getDeviceById(deviceId);
-      if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed)) {
-        return json(res, 403, { ok: false, error: "无权取消该设备协助" });
-      }
+    const rawDeviceId = typeof body.deviceId === "string" && body.deviceId.trim() ? body.deviceId.trim() : undefined;
+    const roomId = typeof body.roomId === "string" && body.roomId.trim() ? body.roomId.trim() : undefined;
+    if (!rawDeviceId && !roomId) {
+      return json(res, 400, { ok: false, error: "必须指定 deviceId 或 roomId" });
+    }
+    const roomDeviceId = roomId ? (hub.getRoom(roomId)?.deviceId ?? hub.guestAssist.resolveDeviceIdByRoom(roomId)) : undefined;
+    if (rawDeviceId && roomDeviceId && rawDeviceId !== roomDeviceId) {
+      return json(res, 403, { ok: false, error: "房间与设备不匹配" });
+    }
+    const deviceId = rawDeviceId ?? roomDeviceId;
+    if (!deviceId) {
+      return json(res, 404, { ok: false, error: "未找到对应的协助会话" });
+    }
+    const dev = store.getDeviceById(deviceId);
+    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed)) {
+      return json(res, 403, { ok: false, error: "无权取消该设备协助" });
     }
     const cancelled = hub.guestAssist.cancelRemoteAssist({ roomId, deviceId, reason: typeof body.reason === "string" ? body.reason : undefined });
     hub.zeroTrust.auditEvent("assist.cancel", username, { deviceId, detail: `revoked=${cancelled.revokedTickets}` });

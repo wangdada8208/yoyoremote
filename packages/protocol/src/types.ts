@@ -70,11 +70,38 @@ export interface KeyEvent {
   };
 }
 
-export type InputEvent = MouseMoveEvent | MouseButtonEvent | MouseWheelEvent | KeyEvent;
+/** Maximum UTF-16 code units allowed in a single `text.input` event. */
+export const MAX_TEXT_INPUT_LENGTH = 1024;
+
+export interface TextInputEvent {
+  kind: "text.input";
+  /** Committed Unicode string (1..1024 UTF-16 code units, no control chars outside \t, \n, \r). */
+  text: string;
+}
+
+export type InputEvent = MouseMoveEvent | MouseButtonEvent | MouseWheelEvent | KeyEvent | TextInputEvent;
+
+function isValidTextInput(text: unknown): text is string {
+  if (typeof text !== "string" || text.length === 0 || text.length > MAX_TEXT_INPUT_LENGTH) {
+    return false;
+  }
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20) {
+      if (code !== 0x09 && code !== 0x0a && code !== 0x0d) return false;
+    } else if (code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export function isInputEvent(v: unknown): v is InputEvent {
   if (typeof v !== "object" || v === null) return false;
   const kind = (v as { kind?: unknown }).kind;
+  if (kind === "text.input") {
+    return isValidTextInput((v as { text?: unknown }).text);
+  }
   return (
     kind === "mouse.move" ||
     kind === "mouse.down" ||

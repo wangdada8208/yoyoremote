@@ -162,6 +162,7 @@ interface Win32Addon {
   injectMouseButton(button: Win32MouseButton | number, down: boolean): boolean;
   injectMouseWheel(dx: number, dy: number): boolean;
   injectKey(vk: number, scan: number, down: boolean, extended?: boolean): boolean;
+  injectUnicodeText?(text: string): boolean;
   sendSas(): boolean;
   injectPen?(pen: Win32PenPayload): boolean;
   injectTouch?(contacts: Win32TouchContact[]): boolean;
@@ -324,6 +325,12 @@ export class NativeWin32Input {
   /** Virtual-key / scan-code press; `extended` sets KEYEVENTF_EXTENDEDKEY. */
   key(vk: number, scan: number, down: boolean, extended = false): boolean {
     return this.#addon.injectKey(vk, scan, down, extended);
+  }
+
+  /** Inject Unicode text directly via SendInput KEYEVENTF_UNICODE (no clipboard). */
+  injectUnicodeText(text: string): boolean {
+    if (typeof this.#addon.injectUnicodeText !== "function") return false;
+    return this.#addon.injectUnicodeText(text);
   }
 
   /** Ctrl+Alt+Del via dynamic sas.dll SendSAS (false when unavailable). */

@@ -170,6 +170,7 @@ interface X11HidAddon {
   injectMouseMoveRelative?(handle: unknown, dx: number, dy: number): boolean;
   injectMouseButton(handle: unknown, button: number, down: boolean): boolean;
   injectKeycode(handle: unknown, keycode: number, down: boolean): boolean;
+  injectUnicodeText?(handle: unknown, text: string): boolean;
   injectPen?(handle: unknown, pen: NativeX11PenPayload): boolean;
   injectTouch?(handle: unknown, contacts: NativeX11TouchContact[]): boolean;
   releasePointers?(handle: unknown): boolean;
@@ -348,6 +349,12 @@ export class NativeX11Input {
   /** Raw X11 keycode press/release via XTestFakeKeyEvent. */
   keycode(keycode: number, down: boolean): boolean {
     return this.#addon.injectKeycode(this.#requireHandle(), keycode, down);
+  }
+
+  /** Inject Unicode text directly via temporary X11 keysym mapping + XTestFakeKeyEvent. */
+  injectUnicodeText(text: string): boolean {
+    if (typeof this.#addon.injectUnicodeText !== "function") return false;
+    return this.#addon.injectUnicodeText(this.#requireHandle(), text);
   }
 
   /** Native stylus injection via persistent /dev/uinput virtual tablet. */

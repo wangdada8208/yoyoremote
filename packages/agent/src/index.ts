@@ -183,6 +183,7 @@ import {
   type HostDriverStatusMsg,
   type V9RtcState,
   type V9FailoverReason,
+  isInputEvent,
   isMediaHwReportMsg,
 } from "@yoyoremote/protocol";
 // ---------------------------------------------------------------------------
@@ -7342,8 +7343,14 @@ function downscale(src: Uint8Array, sw: number, sh: number, dw: number, dh: numb
 
 function handleInput(roomId: string, seq: number, eventIn: InputEvent) {
   let event = eventIn;
-  if (!session || session.id !== roomId || session.viewOnly) {
+  if (!session || session.id !== roomId || session.viewOnly || !isInputEvent(event)) {
     send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied: false });
+    return;
+  }
+  if (event.kind === "text.input") {
+    const applied = input.apply(event);
+    if (applied) inputCount++;
+    send({ v: PROTOCOL_VERSION, type: "input.ack", roomId, seq, applied });
     return;
   }
   // v8: track held keys/buttons so mode switches, room end and disconnect

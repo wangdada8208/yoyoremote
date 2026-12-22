@@ -56,6 +56,7 @@ const els = {
   btnEndSessionBottom: $("#btn-end-session-bottom"),
   canvasWrap: $("#canvas-wrap"),
   canvas: $("#remote-canvas"),
+  imeProxy: $("#ime-proxy-input"),
   overlay: $("#session-overlay"),
   btnControlCenter: $("#btn-control-center"),
   popoverControl: $("#popover-control"),
@@ -82,6 +83,7 @@ const els = {
   badgeE2ee: $("#badge-e2ee"),
   badgeMembers: $("#badge-members"),
   chkPointerLock: $("#chk-pointer-lock"),
+  chkTranslateModifiers: $("#chk-translate-modifiers"),
   itemOpenFiles: $("#item-open-files"),
   itemOpenTerminal: $("#item-open-terminal"),
   itemOpenClipboard: $("#item-open-clipboard"),
@@ -112,6 +114,18 @@ const state = {
   ptyId: null,
   clipboardAutoSync: true,
   inputEnabled: { keyboard: true, mouse: true },
+  hostPlatform: null,
+  clientPlatform:
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(String(navigator.platform || navigator.userAgent || ""))
+      ? "darwin"
+      : typeof navigator !== "undefined" && /Win/i.test(String(navigator.platform || navigator.userAgent || ""))
+        ? "win32"
+        : "linux",
+  translateModifiers: true,
+  imeComposing: false,
+  imeLastCommitted: "",
+  imeLastCommitTs: 0,
   // 会话工具栏命令状态（对齐 UU 远程会话工具条）
   viewOnly: false,
   audioOn: false,
@@ -613,6 +627,9 @@ function handleControl(msg) {
       }
       break;
     case "capabilities.report":
+      if (typeof msg.platform === "string" && msg.platform) {
+        state.hostPlatform = msg.platform;
+      }
       if (state.v3Qos && typeof state.v3Qos.setAbilities === "function") {
         try {
           state.v3Qos.setAbilities(msg.abilities || msg);
@@ -1324,6 +1341,14 @@ function resetToolbar() {
 
 function endSessionLocal(reason) {
   state.roomId = null;
+  state.hostPlatform = null;
+  state.imeComposing = false;
+  state.imeLastCommitted = "";
+  state.imeLastCommitTs = 0;
+  if (els.imeProxy) {
+    els.imeProxy.value = "";
+    try { els.imeProxy.blur(); } catch {}
+  }
   state.memberId = null;
   state.memberRole = null;
   state.members = [];
@@ -1795,6 +1820,13 @@ els.canvas.addEventListener("mousemove", (ev) => {
 
 els.canvas.addEventListener("mousedown", (ev) => {
   ev.preventDefault();
+  if (state.roomId && state.inputEnabled.keyboard && !state.viewOnly && els.imeProxy) {
+    try {
+      els.imeProxy.focus({ preventScroll: true });
+    } catch {
+      try { els.imeProxy.focus(); } catch {}
+    }
+  }
   if (!state.inputEnabled.mouse) return;
   const { x, y } = canvasToRemote(ev);
   sendInput({ kind: "mouse.down", button: ev.button, x, y });
@@ -1848,34 +1880,162 @@ for (const [evtName, phase] of [
 
 els.canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
 
+function isDisconnectChord(ev) {
+  return Boolean(ev && ev.key === "Escape" && ev.ctrlKey && ev.shiftKey && ev.altKey && !ev.metaKey);
+}
+
+function shouldTranslateMetaToCtrl(clientPlatform, hostPlatform, translateModifiers) {
+  return (
+    Boolean(translateModifiers) &&
+    clientPlatform === "darwin" &&
+    (hostPlatform === "win32" || hostPlatform === "linux")
+  );
+}
+
+function translateKeyEventForHost(ev, opts) {
+  const cfg = opts || state;
+  const mapMeta = shouldTranslateMetaToCtrl(cfg.clientPlatform, cfg.hostPlatform, cfg.translateModifiers);
+  let code = ev.code;
+  let key = ev.key;
+  const modifiers = {
+    ctrl: Boolean(ev.ctrlKey),
+    shift: Boolean(ev.shiftKey),
+    alt: Boolean(ev.altKey),
+    meta: Boolean(ev.metaKey),
+  };
+  if (mapMeta) {
+    if (code === "MetaLeft") code = "ControlLeft";
+    else if (code === "MetaRight") code = "ControlRight";
+    if (key === "Meta") key = "Control";
+    if (modifiers.meta) {
+      modifiers.ctrl = true;
+      modifiers.meta = false;
+    }
+  }
+  return { code, key, modifiers };
+}
+
+function isImeIntermediateKeyEvent(ev) {
+  return Boolean(ev && (ev.isComposing || state.imeComposing || ev.key === "Process" || ev.keyCode === 229));
+}
+
+function sendUnicodeText(text) {
+  if (typeof text !== "string" || text.length === 0) return false;
+  if (!state.roomId || !state.inputEnabled.keyboard || state.viewOnly) return false;
+  sendInput({ kind: "text.input", text });
+  return true;
+}
+
+if (els.imeProxy) {
+  els.imeProxy.addEventListener("compositionstart", () => {
+    state.imeComposing = true;
+  });
+  els.imeProxy.addEventListener("compositionupdate", () => {
+    state.imeComposing = true;
+  });
+  els.imeProxy.addEventListener("compositionend", (ev) => {
+    state.imeComposing = false;
+    const text =
+      typeof ev.data === "string" && ev.data.length > 0
+        ? ev.data
+        : typeof els.imeProxy.value === "string"
+          ? els.imeProxy.value
+          : "";
+    els.imeProxy.value = "";
+    if (text.length > 0) {
+      state.imeLastCommitted = text;
+      state.imeLastCommitTs = Date.now();
+      sendUnicodeText(text);
+    }
+  });
+  els.imeProxy.addEventListener("input", (ev) => {
+    if (ev.isComposing || state.imeComposing) return;
+    const val =
+      typeof els.imeProxy.value === "string" && els.imeProxy.value.length > 0
+        ? els.imeProxy.value
+        : typeof ev.data === "string"
+          ? ev.data
+          : "";
+    els.imeProxy.value = "";
+    if (!val) return;
+    if (val === state.imeLastCommitted && Date.now() - state.imeLastCommitTs < 100) {
+      state.imeLastCommitted = "";
+      return;
+    }
+    // Non-ASCII direct input (e.g. dead keys, accented characters, emoji, direct IME commit)
+    if (/[^\x00-\x7f]/.test(val)) {
+      sendUnicodeText(val);
+    }
+  });
+}
+
 window.addEventListener("keydown", (ev) => {
+  const isImeTarget = Boolean(els.imeProxy && ev.target === els.imeProxy);
   const tag = ev.target && ev.target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  if (ev.key === "Escape" && state.roomId) {
+  if (!isImeTarget && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return;
+  if (isDisconnectChord(ev) && state.roomId) {
+    ev.preventDefault();
     endSession();
     return;
   }
-  if (!state.roomId || !state.inputEnabled.keyboard) return;
+  if (!state.roomId || !state.inputEnabled.keyboard || state.viewOnly) return;
+  if (isImeIntermediateKeyEvent(ev)) return;
+  if (
+    isImeTarget &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    typeof ev.key === "string" &&
+    ev.key.length > 0 &&
+    /[^\x00-\x7f]/.test(ev.key)
+  ) {
+    return;
+  }
+  const translated = translateKeyEventForHost(ev);
   sendInput({
     kind: "key.down",
-    code: ev.code,
-    key: ev.key,
-    modifiers: { ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey },
+    code: translated.code,
+    key: translated.key,
+    modifiers: translated.modifiers,
   });
-  if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab"].includes(ev.code)) ev.preventDefault();
+  if (["Escape", "Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab"].includes(ev.code)) {
+    ev.preventDefault();
+  }
 });
 
 window.addEventListener("keyup", (ev) => {
+  const isImeTarget = Boolean(els.imeProxy && ev.target === els.imeProxy);
   const tag = ev.target && ev.target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  if (!state.roomId || !state.inputEnabled.keyboard) return;
+  if (!isImeTarget && (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT")) return;
+  if (!state.roomId || !state.inputEnabled.keyboard || state.viewOnly) return;
+  if (isImeIntermediateKeyEvent(ev)) return;
+  if (
+    isImeTarget &&
+    !ev.ctrlKey &&
+    !ev.metaKey &&
+    typeof ev.key === "string" &&
+    ev.key.length > 0 &&
+    /[^\x00-\x7f]/.test(ev.key)
+  ) {
+    return;
+  }
+  const translated = translateKeyEventForHost(ev);
   sendInput({
     kind: "key.up",
-    code: ev.code,
-    key: ev.key,
-    modifiers: { ctrl: ev.ctrlKey, shift: ev.shiftKey, alt: ev.altKey, meta: ev.metaKey },
+    code: translated.code,
+    key: translated.key,
+    modifiers: translated.modifiers,
   });
 });
+
+if (typeof window !== "undefined") {
+  window.__yoyoInputHelpers = {
+    isDisconnectChord,
+    shouldTranslateMetaToCtrl,
+    translateKeyEventForHost,
+    isImeIntermediateKeyEvent,
+    sendUnicodeText,
+  };
+}
 
 function send(msg) {
   // v10: prefer the yoyo-ctrl SCTP channel for input/control JSON when it
@@ -2019,6 +2179,10 @@ function onCommandAck(command, applied) {
   switch (command.kind) {
     case "view_only":
       state.viewOnly = command.on;
+      if (command.on && els.imeProxy) {
+        els.imeProxy.value = "";
+        try { els.imeProxy.blur(); } catch {}
+      }
       els.btnKeyboard.classList.toggle("active", !command.on);
       els.btnMouse.classList.toggle("active", !command.on);
       if (els.itemViewOnly) els.itemViewOnly.classList.toggle("on", command.on);
@@ -2147,6 +2311,14 @@ if (els.chkPointerLock) {
   els.chkPointerLock.addEventListener("change", () => {
     if (els.chkPointerLock.checked) els.canvas.requestPointerLock?.();
     else document.exitPointerLock?.();
+  });
+}
+
+if (els.chkTranslateModifiers) {
+  els.chkTranslateModifiers.checked = state.translateModifiers;
+  els.chkTranslateModifiers.addEventListener("change", () => {
+    state.translateModifiers = Boolean(els.chkTranslateModifiers.checked);
+    toast(state.translateModifiers ? "已开启跨系统修饰键映射 (Cmd → Ctrl)" : "已切换为原始修饰键模式");
   });
 }
 

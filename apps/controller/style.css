@@ -1093,5 +1093,24 @@ html.yoyo-native-surface-active #v10-webgl2-canvas {
   background: transparent;
 }
 
+/* ---------- Hidden focusable IME composition proxy textarea ---------- */
+.ime-proxy-input {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+  background: transparent;
+  color: transparent;
+}
+
+
 
 

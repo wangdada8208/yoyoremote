@@ -122,6 +122,9 @@ const state = {
   feedbackTimer: null,
   toastId: null,
   e2ee: null,
+  memberId: null,
+  memberRole: null,
+  members: [],
   _binarySendQueue: Promise.resolve(),
   _binarySendPending: 0,
   decoder: null,
@@ -571,6 +574,8 @@ function handleControl(msg) {
       onSessionStarted(msg.room || msg.session || msg);
       break;
     case "room.joined":
+      state.memberId = typeof msg.memberId === "string" && msg.memberId ? msg.memberId : null;
+      state.memberRole = msg.role === "viewer" || msg.role === "controller" ? msg.role : null;
       onSessionStarted(msg.room);
       break;
     case "room.ended":
@@ -639,11 +644,23 @@ function handleControl(msg) {
       if (state.e2ee && typeof state.e2ee.onAck === "function") {
         state.e2ee.onAck(msg).then((ok) => {
           if (ok) {
-            state._e2eePendingEpoch = 0;
+            state._e2eePendingEpoch = typeof state.e2ee.epoch === "number" ? state.e2ee.epoch : 0;
             if (els.badgeE2ee) els.badgeE2ee.hidden = false;
             if (state.rtc) state.rtc.setE2ee(true);
             updateE2eeSecurityUi();
             toast("零知识 E2EE 端到端加密已激活");
+          }
+        });
+      }
+      break;
+    case "e2ee.room_key":
+      if (state.e2ee && typeof state.e2ee.applyRoomKeyUpdate === "function") {
+        const targetE2ee = state.e2ee;
+        targetE2ee.applyRoomKeyUpdate(msg).then((ok) => {
+          if (ok && state.e2ee === targetE2ee) {
+            state._e2eePendingEpoch = typeof targetE2ee.epoch === "number" ? targetE2ee.epoch : 0;
+            if (els.badgeE2ee) els.badgeE2ee.hidden = false;
+            updateE2eeSecurityUi();
           }
         });
       }
@@ -768,9 +785,20 @@ function handleControl(msg) {
       }
       break;
     case "room.members":
-      if (els.badgeMembers && Array.isArray(msg.members)) {
-        els.badgeMembers.hidden = msg.members.length <= 1;
-        els.badgeMembers.textContent = `${msg.members.length} 人在房`;
+      if (Array.isArray(msg.members)) {
+        state.members = msg.members;
+        if (els.badgeMembers) {
+          els.badgeMembers.hidden = msg.members.length <= 1;
+          els.badgeMembers.textContent = `${msg.members.length} 人在房`;
+        }
+        const prevRole = state.memberRole;
+        const selfMember = state.memberId ? msg.members.find((m) => m && m.id === state.memberId) : null;
+        if (selfMember && (selfMember.role === "controller" || selfMember.role === "viewer")) {
+          state.memberRole = selfMember.role;
+        }
+        if (prevRole === "viewer" && state.memberRole === "controller" && state.roomId) {
+          startV9WebRtc();
+        }
       }
       break;
     case "annotate.stroke":
@@ -1217,6 +1245,10 @@ function renderDeviceGroups() {
 let sessionTimer = null;
 let sessionStart = 0;
 
+function isActiveController() {
+  return state.memberRole !== "viewer";
+}
+
 function onSessionStarted(session) {
   state.roomId = session.roomId;
   showView("session");
@@ -1234,10 +1266,12 @@ function onSessionStarted(session) {
   resetToolbar();
   initV2SessionTools(session.roomId);
   // v10: (re)bind feature modules for this room and auto-start the real
-  // UDP WebRTC P2P offer (ICE config fetched with the bearer token).
+  // UDP WebRTC P2P offer only for the active controller (viewers stay on WS relay).
   try { bindV10Features(); } catch (err) { console.warn("[v10] bind failed:", err); }
   try { enableV10WebGl2Renderer(); } catch (err) { console.warn("[v10] WebGL2 enable failed:", err); }
-  try { startV10AutoP2p(); } catch (err) { console.warn("[v10] auto P2P failed:", err); }
+  if (isActiveController()) {
+    try { startV10AutoP2p(); } catch (err) { console.warn("[v10] auto P2P failed:", err); }
+  }
   // v11: (re)bind flagship capsule/HUD/multi-mon/touch widgets for this room.
   try { bindV11Features(); } catch (err) { console.warn("[v11] bind failed:", err); }
   // v12: (re)bind live device wall + quick-assist modal for this session.
@@ -1266,6 +1300,9 @@ function resetToolbar() {
 
 function endSessionLocal(reason) {
   state.roomId = null;
+  state.memberId = null;
+  state.memberRole = null;
+  state.members = [];
   state._p2pStartedRoom = null;
   state._p2pStartingRoom = null;
   els.sessionState.classList.remove("live");
@@ -1574,10 +1611,12 @@ function initV2SessionTools(roomId) {
   // v8: keep studio roomIds in sync (file/mux/keymap/pro read roomId from
   // their constructor opts or a roomId field that send() re-stamps anyway).
   sendV8RoomId();
-  // v9: keep WebRTC/HUD roomIds in sync and (re)start P2P negotiation.
+  // v9: keep WebRTC/HUD roomIds in sync and (re)start P2P negotiation only for the active controller.
   bindV9Features();
   sendV9RoomId();
-  startV9WebRtc();
+  if (isActiveController()) {
+    startV9WebRtc();
+  }
   negotiateV9WebCodecs(roomId);
   // v10: bind Opus/WebGL2/mobile pieces for this room (auto P2P starts in
   // onSessionStarted via startV10AutoP2p()).
@@ -4014,7 +4053,7 @@ function p2pLiveForRoom(client, roomId) {
  */
 async function startP2pOnce(reason) {
   const room = state.roomId;
-  if (!room) return false;
+  if (!room || !isActiveController()) return false;
   let client = getP2pClient();
   if (!client) {
     if (typeof RTCPeerConnection !== "function") return false;
@@ -4149,7 +4188,7 @@ function bindV9WebRtc() {
  *  competing offers for one room join. */
 function startV9WebRtc() {
   const v9 = state.v9;
-  if (!v9 || !v9.webrtc || !state.roomId) return;
+  if (!v9 || !v9.webrtc || !state.roomId || !isActiveController()) return;
   if (v9._webrtcStartedRoom === state.roomId) return;
   if (state._p2pStartedRoom === state.roomId || state._p2pStartingRoom === state.roomId) {
     v9._webrtcStartedRoom = state.roomId;

@@ -164,7 +164,12 @@ describe("v20 inline native-core bridges: bundled runtime verification", () => {
       // 1. Missing .node addon in YOYO_NATIVE_DIR: logs diagnostic error once per subsystem and falls back cleanly
       const missingRes = await runNodeEval(
         `
-        import { createCapture, SyntheticCapture } from ${JSON.stringify(pathToFileURL(capOut).href)};
+        import {
+          createCapture,
+          NativeX11CaptureAdapter,
+          SyntheticCapture,
+          X11Capture,
+        } from ${JSON.stringify(pathToFileURL(capOut).href)};
         import { createInput, SyntheticInput } from ${JSON.stringify(pathToFileURL(inpOut).href)};
         const logs = [];
         const orig = console.log;
@@ -176,8 +181,8 @@ describe("v20 inline native-core bridges: bundled runtime verification", () => {
         console.log = orig;
         c1.close(); c2.close(); i1.close(); i2.close();
         process.stdout.write(JSON.stringify({
-          c1Synthetic: c1 instanceof SyntheticCapture,
-          c2Synthetic: c2 instanceof SyntheticCapture,
+          c1Fallback: !(c1 instanceof NativeX11CaptureAdapter) && (c1 instanceof SyntheticCapture || c1 instanceof X11Capture),
+          c2Fallback: !(c2 instanceof NativeX11CaptureAdapter) && (c2 instanceof SyntheticCapture || c2 instanceof X11Capture),
           i1Synthetic: i1 instanceof SyntheticInput,
           i2Synthetic: i2 instanceof SyntheticInput,
           logs,
@@ -192,14 +197,14 @@ describe("v20 inline native-core bridges: bundled runtime verification", () => {
       );
       assert.equal(missingRes.code, 0, `missing-addon subprocess failed: ${missingRes.stderr}`);
       const missingData = JSON.parse(missingRes.stdout) as {
-        c1Synthetic: boolean;
-        c2Synthetic: boolean;
+        c1Fallback: boolean;
+        c2Fallback: boolean;
         i1Synthetic: boolean;
         i2Synthetic: boolean;
         logs: string[];
       };
-      assert.equal(missingData.c1Synthetic, true, "capture falls back to SyntheticCapture");
-      assert.equal(missingData.c2Synthetic, true, "second capture falls back to SyntheticCapture");
+      assert.equal(missingData.c1Fallback, true, "capture falls back to X11Capture (ffmpeg) or SyntheticCapture");
+      assert.equal(missingData.c2Fallback, true, "second capture falls back to X11Capture (ffmpeg) or SyntheticCapture");
       assert.equal(missingData.i1Synthetic, true, "input falls back to SyntheticInput");
       assert.equal(missingData.i2Synthetic, true, "second input falls back to SyntheticInput");
 

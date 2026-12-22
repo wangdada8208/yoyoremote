@@ -187,7 +187,9 @@ const CODE_TO_KEYSYM: Record<string, string> = {
 };
 
 import { spawnSync } from "node:child_process";
-import { createRequire } from "node:module";
+import { NativeX11Input } from "../../native-core/x11-hid.ts";
+import { NativeWin32Input } from "../../native-core/win32.ts";
+import { NativeMacOsInput } from "../../native-core/macos.ts";
 
 export class XdotoolInput implements InputAdapter {
   private viewOnly = false;
@@ -317,16 +319,7 @@ let nativeInputCtor: (new (displayName?: string) => NativeX11InputLike) | null |
 
 function loadNativeX11InputCtor(): (new (displayName?: string) => NativeX11InputLike) | null {
   if (nativeInputCtor !== undefined) return nativeInputCtor;
-  nativeInputCtor = null;
-  try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/x11-hid.ts") as {
-      NativeX11Input?: new (d?: string) => NativeX11InputLike;
-    };
-    if (typeof mod?.NativeX11Input === "function") nativeInputCtor = mod.NativeX11Input;
-  } catch {
-    nativeInputCtor = null;
-  }
+  nativeInputCtor = typeof NativeX11Input === "function" ? NativeX11Input : null;
   return nativeInputCtor;
 }
 
@@ -612,15 +605,7 @@ function loadNativeWin32InputCtor(): (new () => NativeWin32InputLike) | null {
   if (nativeWin32InputCtor !== undefined) return nativeWin32InputCtor;
   nativeWin32InputCtor = null;
   if (process.platform !== "win32") return null;
-  try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/win32.ts") as {
-      NativeWin32Input?: new () => NativeWin32InputLike;
-    };
-    if (typeof mod?.NativeWin32Input === "function") nativeWin32InputCtor = mod.NativeWin32Input;
-  } catch {
-    nativeWin32InputCtor = null;
-  }
+  if (typeof NativeWin32Input === "function") nativeWin32InputCtor = NativeWin32Input;
   return nativeWin32InputCtor;
 }
 
@@ -883,15 +868,7 @@ function loadNativeMacOsInputCtor(): (new () => NativeMacOsInputLike) | null {
   if (nativeMacOsInputCtor !== undefined) return nativeMacOsInputCtor;
   nativeMacOsInputCtor = null;
   if (process.platform !== "darwin") return null;
-  try {
-    const req = createRequire(import.meta.url);
-    const mod = req("../../native-core/macos.ts") as {
-      NativeMacOsInput?: new () => NativeMacOsInputLike;
-    };
-    if (typeof mod?.NativeMacOsInput === "function") nativeMacOsInputCtor = mod.NativeMacOsInput;
-  } catch {
-    nativeMacOsInputCtor = null;
-  }
+  if (typeof NativeMacOsInput === "function") nativeMacOsInputCtor = NativeMacOsInput;
   return nativeMacOsInputCtor;
 }
 
@@ -1071,10 +1048,11 @@ export interface CreateInputOptions {
 const INPUT_FALLBACK_WARNED = new Set<string>();
 
 function warnInputFallback(err: unknown, label = "native X11"): void {
-  const key = err instanceof Error ? err.message : String(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  const key = `${label}:${msg}`;
   if (INPUT_FALLBACK_WARNED.has(key)) return;
   INPUT_FALLBACK_WARNED.add(key);
-  console.log(`[input] ${label} input unavailable (${key}); falling back`);
+  console.log(`[input] ${label} input unavailable (${msg}); falling back`);
 }
 
 function isDryLogMode(): boolean {

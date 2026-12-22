@@ -5573,13 +5573,54 @@ function handleMessage(msg: Record<string, unknown>) {
     case "display.select": {
       if (!session) break;
       const idx = Number(msg.index ?? 0);
-      if (selectDisplay(idx)) {
-        const st = input.state();
-        st.displayIndex = idx;
-        capture.setState?.(st);
-        encoder.forceKeyframe();
+      const displays = listDisplays();
+      const target = Number.isInteger(idx) && idx >= 0 && idx < displays.length ? displays[idx] : null;
+      let switched = false;
+      if (target) {
+        const prevW = capture.width;
+        const prevH = capture.height;
+        const capOk = typeof capture.selectDisplay === "function" ? capture.selectDisplay(target) : true;
+        if (capOk && selectDisplay(idx, displays)) {
+          switched = true;
+          const st = input.state();
+          st.displayIndex = idx;
+          capture.setState?.(st);
+          input.setDisplayOrigin?.(target.x, target.y);
+          const dimsChanged = capture.width !== prevW || capture.height !== prevH;
+          encoder.forceKeyframe();
+          if (session.codec === "h264") {
+            h264.forceKeyframe();
+          }
+          if (v10LiveEncoder) {
+            if (dimsChanged) {
+              v10LiveEncoderKey = "";
+              void v10StopLiveEncoder();
+            } else {
+              void v10LiveEncoder.forceKeyframe("display.select").catch(() => {});
+            }
+          }
+          if (dimsChanged) {
+            const eff = effectivePreset(session.quality);
+            const scale = session.customScale ?? eff.scale;
+            const fps = session.customFps ?? eff.fps;
+            send({
+              v: PROTOCOL_VERSION,
+              type: "room.ready",
+              roomId: session.id,
+              width: Math.max(16, Math.round(capture.width * scale)),
+              height: Math.max(16, Math.round(capture.height * scale)),
+              fps,
+            });
+          }
+        }
       }
-      send({ v: PROTOCOL_VERSION, type: "display.info", roomId: session.id, displays: listDisplays(), current: activeIndexGet() });
+      send({
+        v: PROTOCOL_VERSION,
+        type: "display.info",
+        roomId: session.id,
+        displays: switched ? displays : listDisplays(),
+        current: activeIndexGet(),
+      });
       break;
     }
 
@@ -6767,7 +6808,12 @@ function startSession(roomId: string, quality: Quality, viewOnly = false) {
     height: Math.round(capture.height * eff.scale),
     fps: eff.fps,
   });
-  send({ v: PROTOCOL_VERSION, type: "display.info", roomId, displays: listDisplays(), current: activeIndexGet() });
+  const initialDisplays = listDisplays();
+  const initialActive = initialDisplays[activeIndexGet()] ?? initialDisplays[0];
+  if (initialActive) {
+    input.setDisplayOrigin?.(initialActive.x, initialActive.y);
+  }
+  send({ v: PROTOCOL_VERSION, type: "display.info", roomId, displays: initialDisplays, current: activeIndexGet() });
   const policyDecision = evaluateCodecPolicy({
     role: "controlled",
     platform: (hostCapabilities.platform === "windows" || hostCapabilities.platform === "macos" ? hostCapabilities.platform : "linux"),

@@ -250,6 +250,7 @@ export interface DisplayInfoEntry {
   y: number;
   primary: boolean;
   name?: string;
+  nativeId?: number;
 }
 export interface DisplayInfo {
   type: "display.info";

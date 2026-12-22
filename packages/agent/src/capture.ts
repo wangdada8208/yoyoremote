@@ -33,6 +33,7 @@ import {
   grabWindowRgba as win32GrabWindowRgba,
 } from "../../native-core/win32.ts";
 import { NativeMacOsCapture } from "../../native-core/macos.ts";
+import type { DisplayInfo } from "./displays.ts";
 
 export interface CaptureAdapter {
   readonly width: number;
@@ -41,6 +42,8 @@ export interface CaptureAdapter {
   grab(): Uint8Array;
   /** Optional: external state the renderer should reflect (cursor, keys). */
   setState?(s: RemoteState): void;
+  /** Optional: switch capture in-place to the specified display. Returns true on success. */
+  selectDisplay?(display: DisplayInfo): boolean;
   /** v12: enumerate live top-level windows (native backends only). */
   listWindows?(): CaptureWindowInfo[];
   /** v12: capture one window by native id (native backends only). */
@@ -457,6 +460,7 @@ interface NativeX11CaptureLike {
   readonly height: number;
   readonly usingShm: boolean;
   grabFrameRgba(): NativeGrabFrame;
+  grabRegionRgba?(x: number, y: number, width: number, height: number): NativeGrabFrame;
   listWindows?(): NativeX11WindowInfoLike[];
   grabWindowRgba?(windowId: number): NativeX11WindowFrameLike;
   getCursorShape?(): NativeX11CursorShapeLike | null;
@@ -488,29 +492,66 @@ export function isNativeX11CaptureAvailable(): boolean {
  * that and falls back. `grab()` returns tight RGBA8888.
  */
 export class NativeX11CaptureAdapter implements CaptureAdapter {
-  readonly width: number;
-  readonly height: number;
   readonly usingShm: boolean;
   private inner: NativeX11CaptureLike;
+  private region: { x: number; y: number; width: number; height: number } | null = null;
   private closed = false;
   private state: RemoteState | null = null;
 
-  constructor(displayName?: string) {
-    const Ctor = loadNativeX11CaptureCtor();
-    if (!Ctor) throw new Error("NativeX11Capture addon unavailable (yoyo_x11_hid.node not built)");
-    this.inner = new Ctor(displayName ?? process.env.DISPLAY ?? ":0");
-    this.width = this.inner.width;
-    this.height = this.inner.height;
+  constructor(displayNameOrOpts?: string | { displayName?: string; inner?: NativeX11CaptureLike }) {
+    if (displayNameOrOpts && typeof displayNameOrOpts === "object" && displayNameOrOpts.inner) {
+      this.inner = displayNameOrOpts.inner;
+    } else {
+      const displayName = typeof displayNameOrOpts === "string" ? displayNameOrOpts : displayNameOrOpts?.displayName;
+      const Ctor = loadNativeX11CaptureCtor();
+      if (!Ctor) throw new Error("NativeX11Capture addon unavailable (yoyo_x11_hid.node not built)");
+      this.inner = new Ctor(displayName ?? process.env.DISPLAY ?? ":0");
+    }
     this.usingShm = this.inner.usingShm;
+  }
+
+  get width(): number {
+    return this.region ? this.region.width : this.inner.width;
+  }
+
+  get height(): number {
+    return this.region ? this.region.height : this.inner.height;
   }
 
   setState(s: RemoteState): void {
     this.state = s;
   }
 
+  selectDisplay(display: DisplayInfo): boolean {
+    if (this.closed) return false;
+    if (
+      !display ||
+      !Number.isFinite(display.x) ||
+      !Number.isFinite(display.y) ||
+      !Number.isFinite(display.width) ||
+      !Number.isFinite(display.height)
+    ) {
+      return false;
+    }
+    const gx = Math.max(0, Math.round(display.x));
+    const gy = Math.max(0, Math.round(display.y));
+    const gw = Math.min(Math.round(display.width), this.inner.width - gx);
+    const gh = Math.min(Math.round(display.height), this.inner.height - gy);
+    if (gw <= 0 || gh <= 0) return false;
+    const isFullRoot = gx === 0 && gy === 0 && gw === this.inner.width && gh === this.inner.height;
+    if (!isFullRoot && typeof this.inner.grabRegionRgba !== "function") {
+      return false;
+    }
+    this.region = { x: gx, y: gy, width: gw, height: gh };
+    return true;
+  }
+
   grab(): Uint8Array {
     if (this.closed) throw new Error("NativeX11CaptureAdapter: closed");
-    const frame = this.inner.grabFrameRgba();
+    const frame =
+      this.region && typeof this.inner.grabRegionRgba === "function"
+        ? this.inner.grabRegionRgba(this.region.x, this.region.y, this.region.width, this.region.height)
+        : this.inner.grabFrameRgba();
     // Native addon already returns tight RGBA; copy so callers may retain
     // the buffer across grabs (encoder keeps `prev` snapshots).
     return new Uint8Array(frame.data);
@@ -734,28 +775,56 @@ function loadNativeWin32CaptureModule(): NativeWin32CaptureModuleLike | null {
  * that and falls back gracefully. `grab()` returns tight RGBA8888.
  */
 export class NativeWin32CaptureAdapter implements CaptureAdapter {
-  readonly width: number;
-  readonly height: number;
-  readonly usingDxgi: boolean;
-  readonly usingGdi: boolean;
   private inner: NativeWin32CaptureLike;
   private mod: NativeWin32CaptureModuleLike;
   private closed = false;
   private state: RemoteState | null = null;
 
-  constructor(monitorIndex = 0) {
-    const mod = loadNativeWin32CaptureModule();
+  constructor(monitorIndexOrOpts: number | { monitorIndex?: number; mod?: NativeWin32CaptureModuleLike } = 0) {
+    const opts = typeof monitorIndexOrOpts === "object" && monitorIndexOrOpts !== null ? monitorIndexOrOpts : { monitorIndex: monitorIndexOrOpts };
+    const mod = opts.mod ?? loadNativeWin32CaptureModule();
     if (!mod?.NativeWin32Capture) throw new Error("NativeWin32Capture addon unavailable (yoyo_win32.node not built)");
     this.mod = mod;
-    this.inner = new mod.NativeWin32Capture(monitorIndex);
-    this.width = this.inner.width;
-    this.height = this.inner.height;
-    this.usingDxgi = this.inner.usingDxgi;
-    this.usingGdi = this.inner.usingGdi;
+    this.inner = new mod.NativeWin32Capture(opts.monitorIndex ?? 0);
+  }
+
+  get width(): number {
+    return this.inner.width;
+  }
+
+  get height(): number {
+    return this.inner.height;
+  }
+
+  get usingDxgi(): boolean {
+    return this.inner.usingDxgi;
+  }
+
+  get usingGdi(): boolean {
+    return this.inner.usingGdi;
   }
 
   setState(s: RemoteState): void {
     this.state = s;
+  }
+
+  selectDisplay(display: DisplayInfo): boolean {
+    if (this.closed || !this.mod.NativeWin32Capture) return false;
+    const targetMonitorIndex = typeof display.nativeId === "number" ? display.nativeId : display.index;
+    let next: NativeWin32CaptureLike;
+    try {
+      next = new this.mod.NativeWin32Capture(targetMonitorIndex);
+    } catch {
+      return false;
+    }
+    const prev = this.inner;
+    this.inner = next;
+    try {
+      prev.close();
+    } catch {
+      /* previous capture already gone */
+    }
+    return true;
   }
 
   grab(): Uint8Array {
@@ -873,24 +942,52 @@ function loadNativeMacOsCaptureModule(): NativeMacOsCaptureModuleLike | null {
  * that and falls back gracefully. `grab()` returns tight RGBA8888.
  */
 export class NativeMacOsCaptureAdapter implements CaptureAdapter {
-  readonly displayId: number;
-  readonly width: number;
-  readonly height: number;
   private inner: NativeMacOsCaptureLike;
+  private mod: NativeMacOsCaptureModuleLike;
   private closed = false;
   private state: RemoteState | null = null;
 
-  constructor(displayId = 0) {
-    const mod = loadNativeMacOsCaptureModule();
+  constructor(displayIdOrOpts: number | { displayId?: number; mod?: NativeMacOsCaptureModuleLike } = 0) {
+    const opts = typeof displayIdOrOpts === "object" && displayIdOrOpts !== null ? displayIdOrOpts : { displayId: displayIdOrOpts };
+    const mod = opts.mod ?? loadNativeMacOsCaptureModule();
     if (!mod?.NativeMacOsCapture) throw new Error("NativeMacOsCapture addon unavailable (yoyo_macos.node not built)");
-    this.inner = new mod.NativeMacOsCapture(displayId);
-    this.displayId = this.inner.displayId;
-    this.width = this.inner.width;
-    this.height = this.inner.height;
+    this.mod = mod;
+    this.inner = new mod.NativeMacOsCapture(opts.displayId ?? 0);
+  }
+
+  get displayId(): number {
+    return this.inner.displayId;
+  }
+
+  get width(): number {
+    return this.inner.width;
+  }
+
+  get height(): number {
+    return this.inner.height;
   }
 
   setState(s: RemoteState): void {
     this.state = s;
+  }
+
+  selectDisplay(display: DisplayInfo): boolean {
+    if (this.closed || !this.mod.NativeMacOsCapture) return false;
+    const targetDisplayId = typeof display.nativeId === "number" ? display.nativeId : display.index;
+    let next: NativeMacOsCaptureLike;
+    try {
+      next = new this.mod.NativeMacOsCapture(targetDisplayId);
+    } catch {
+      return false;
+    }
+    const prev = this.inner;
+    this.inner = next;
+    try {
+      prev.close();
+    } catch {
+      /* previous capture already gone */
+    }
+    return true;
   }
 
   grab(): Uint8Array {

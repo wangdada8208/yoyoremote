@@ -3,3 +3,21 @@ include ':capacitor-cordova-android-plugins'
 project(':capacitor-cordova-android-plugins').projectDir = new File('./capacitor-cordova-android-plugins/')
 
 apply from: 'capacitor.settings.gradle'
+
+// Prefer Google's official Maven Central mirror before repo.maven.apache.org
+// across all projects (including node_modules/@capacitor/android) to avoid
+// HTTP 429 rate-limit failures on CI runners while keeping mavenCentral() as fallback.
+gradle.allprojects { proj ->
+    def ensureMavenCentralMirror = { repos ->
+        if (repos.findByName('GoogleMavenCentralMirror') == null) {
+            def mirror = repos.maven {
+                name = 'GoogleMavenCentralMirror'
+                url = uri('https://maven-central.storage-download.googleapis.com/maven2/')
+            }
+            repos.remove(mirror)
+            repos.addFirst(mirror)
+        }
+    }
+    ensureMavenCentralMirror(proj.buildscript.repositories)
+    ensureMavenCentralMirror(proj.repositories)
+}

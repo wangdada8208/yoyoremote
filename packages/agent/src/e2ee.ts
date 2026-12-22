@@ -33,6 +33,7 @@ import {
 } from "@yoyoremote/protocol";
 
 const KDF_INFO = Buffer.from("yoyoremote-e2ee-v1", "utf8");
+const KEK_INFO = Buffer.from("yoyoremote-e2ee-kek-v1", "utf8");
 const SAS_INFO = Buffer.from("yoyoremote-sas-v1", "utf8");
 const DEFAULT_REKEY_INFO = "yoyoremote-e2ee-rekey";
 
@@ -46,12 +47,56 @@ export interface E2eeSasFingerprint {
   hex: string;
 }
 
-export class E2eeSession {
+export interface WrappedRoomKeyPayload {
+  iv: string;
+  tag: string;
+  ciphertext: string;
+  epoch: number;
+}
+
+export interface E2eeFrameMeta {
+  seq: number;
+  timestampMs: number;
+  width: number;
+  height: number;
+  keyframe?: boolean;
+  lowLatency?: boolean;
+  droppable?: boolean;
+}
+
+export interface E2eeFrameCipher {
+  wrapYrmFrame(innerFrame: Buffer, meta: E2eeFrameMeta): Buffer;
+  unwrapPayload(payload: Uint8Array): Buffer | null;
+}
+
+export interface RoomKeyUpdateDelivery {
+  memberId: string;
+  sessionId: string;
+  roomKeyEpoch: number;
+  wrappedRoomKey: WrappedRoomKeyPayload;
+}
+
+export interface RoomHelloResult {
+  memberId: string;
+  sessionId: string;
+  pubKey: string;
+  roomKeyEpoch: number;
+  wrappedRoomKey: WrappedRoomKeyPayload;
+  sas: E2eeSasFingerprint;
+  memberSession: E2eeSession;
+}
+
+function roomKeyAad(roomId: string, epoch: number): Buffer {
+  return Buffer.from(`yoyoremote-room-key:v1:${roomId}:${epoch}`, "utf8");
+}
+
+export class E2eeSession implements E2eeFrameCipher {
   readonly roomId: string;
   readonly sessionId: string;
   readonly publicKeyBase64: string;
   readonly peerPublicKeyBase64: string;
   private readonly sharedSecret: Buffer;
+  private readonly kek: Buffer;
   private readonly localPubDer: Buffer;
   private readonly peerPubDer: Buffer;
   private key: Buffer;
@@ -65,6 +110,7 @@ export class E2eeSession {
     peerPubDer: Buffer,
     sharedSecret: Buffer,
     key: Buffer,
+    kek: Buffer,
   ) {
     this.roomId = roomId;
     this.sessionId = sessionId;
@@ -73,6 +119,7 @@ export class E2eeSession {
     this.publicKeyBase64 = localPubDer.toString("base64");
     this.peerPublicKeyBase64 = peerPubDer.toString("base64");
     this.sharedSecret = sharedSecret;
+    this.kek = kek;
     this.key = key;
   }
 
@@ -80,7 +127,7 @@ export class E2eeSession {
     return this._epoch;
   }
 
-  /** Respond to controller's `e2ee.hello`: generate ephemeral P-256 keypair and derive AES-256 key. */
+  /** Respond to controller's `e2ee.hello`: generate ephemeral P-256 keypair and derive AES-256 key + KEK. */
   static fromHello(roomId: string, sessionId: string, peerPubKeyBase64: string): E2eeSession {
     const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
     const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
@@ -88,7 +135,42 @@ export class E2eeSession {
     const peerPub = parsePeerPublicKeyDer(peerPubDer);
     const sharedSecret = diffieHellman({ privateKey, publicKey: peerPub });
     const aesKey = createHash("sha256").update(Buffer.concat([sharedSecret, KDF_INFO])).digest();
-    return new E2eeSession(roomId, sessionId, spkiDer, peerPubDer, sharedSecret, aesKey);
+    const kek = createHash("sha256").update(Buffer.concat([sharedSecret, KEK_INFO])).digest();
+    return new E2eeSession(roomId, sessionId, spkiDer, peerPubDer, sharedSecret, aesKey, kek);
+  }
+
+  /** Wrap a 32-byte shared room media key under this peer's pairwise KEK (AES-256-GCM). */
+  wrapRoomKey(roomKey: Buffer, roomEpoch: number): WrappedRoomKeyPayload {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.kek, iv);
+    cipher.setAAD(roomKeyAad(this.roomId, roomEpoch));
+    const ciphertext = Buffer.concat([cipher.update(roomKey), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return {
+      iv: iv.toString("base64"),
+      tag: tag.toString("base64"),
+      ciphertext: ciphertext.toString("base64"),
+      epoch: roomEpoch,
+    };
+  }
+
+  /** Unwrap a wrapped room media key using this peer's pairwise KEK (AES-256-GCM). */
+  unwrapRoomKey(wrapped: WrappedRoomKeyPayload): Buffer | null {
+    if (!wrapped || typeof wrapped.iv !== "string" || typeof wrapped.tag !== "string" || typeof wrapped.ciphertext !== "string") {
+      return null;
+    }
+    try {
+      const iv = Buffer.from(wrapped.iv, "base64");
+      const tag = Buffer.from(wrapped.tag, "base64");
+      const ciphertext = Buffer.from(wrapped.ciphertext, "base64");
+      const decipher = createDecipheriv("aes-256-gcm", this.kek, iv);
+      decipher.setAAD(roomKeyAad(this.roomId, wrapped.epoch));
+      decipher.setAuthTag(tag);
+      const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return plain.length === 32 ? plain : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -190,6 +272,167 @@ export class E2eeSession {
   }
 }
 
+/**
+ * Shared AES-256-GCM room media key manager for multi-viewer E2EE rooms.
+ *
+ * Each room member performs an independent P-256 ECDH handshake with the agent
+ * to derive a pairwise KEK (`SHA-256(ECDH_secret || "yoyoremote-e2ee-kek-v1")`).
+ * The agent generates one 32-byte AES-256-GCM room media key per epoch, wraps it
+ * under each member's KEK, and encrypts outbound media once so the hub can fan
+ * out a single ciphertext stream to all members without ever seeing plaintext keys
+ * or frames. On member departure, the room media key rotates to a fresh CSPRNG key
+ * while retaining `prevRoomKey` for 1-epoch grace decryption of in-flight frames.
+ */
+export class RoomE2eeManager implements E2eeFrameCipher {
+  readonly roomId: string;
+  private roomKey: Buffer;
+  private prevRoomKey: Buffer | null = null;
+  private _epoch = 0;
+  private readonly members = new Map<string, E2eeSession>();
+
+  constructor(roomId: string, initialKey?: Buffer) {
+    this.roomId = roomId;
+    this.roomKey = initialKey && initialKey.length === 32 ? Buffer.from(initialKey) : randomBytes(32);
+  }
+
+  get epoch(): number {
+    return this._epoch;
+  }
+
+  get memberCount(): number {
+    return this.members.size;
+  }
+
+  hasMember(memberId: string): boolean {
+    return this.members.has(memberId);
+  }
+
+  getMemberSession(memberId: string): E2eeSession | undefined {
+    return this.members.get(memberId);
+  }
+
+  /** Complete a member's `e2ee.hello`, store its pairwise KEK session, and wrap the active room media key. */
+  handleHello(memberId: string, sessionId: string, peerPubKeyBase64: string): RoomHelloResult {
+    const memberSession = E2eeSession.fromHello(this.roomId, sessionId, peerPubKeyBase64);
+    this.members.set(memberId, memberSession);
+    const wrappedRoomKey = memberSession.wrapRoomKey(this.roomKey, this._epoch);
+    const sas = memberSession.computeSasFingerprint();
+    return {
+      memberId,
+      sessionId,
+      pubKey: memberSession.publicKeyBase64,
+      roomKeyEpoch: this._epoch,
+      wrappedRoomKey,
+      sas,
+      memberSession,
+    };
+  }
+
+  /** Remove a departed member's pairwise KEK session. */
+  removeMember(memberId: string): boolean {
+    return this.members.delete(memberId);
+  }
+
+  /**
+   * Forward-secret room media key rotation (e.g. on member departure).
+   * Generates a fresh CSPRNG 32-byte room key, increments epoch, retains the
+   * prior key for 1-epoch grace decryption, and returns unicast wrapped updates
+   * for every remaining member.
+   */
+  rotateRoomKey(): RoomKeyUpdateDelivery[] {
+    const nextKey = randomBytes(32);
+    this.prevRoomKey = this.roomKey;
+    this.roomKey = nextKey;
+    this._epoch += 1;
+    return this.wrapActiveKeyForAllMembers();
+  }
+
+  /**
+   * Deterministic HKDF-SHA256 ratchet for controller-initiated `e2ee.rekey`.
+   * Retains `prevRoomKey` for 1-epoch grace decryption and returns wrapped key
+   * updates so all room members advance to the new epoch.
+   */
+  rekey(epoch: number, saltHex: string, hkdfInfo?: string): E2eeRekeyResult & { updates: RoomKeyUpdateDelivery[] } {
+    if (!Number.isInteger(epoch) || epoch <= this._epoch) {
+      throw new Error(`stale epoch ${epoch} (current ${this._epoch})`);
+    }
+    const salt = decodeSalt(saltHex);
+    const label = typeof hkdfInfo === "string" && hkdfInfo.length > 0 ? hkdfInfo : DEFAULT_REKEY_INFO;
+    const info = Buffer.from(`${label}:epoch=${epoch}`, "utf8");
+    const confirmInfo = Buffer.from(`${label}:epoch=${epoch}:confirm`, "utf8");
+    const nextKey = Buffer.from(hkdfSync("sha256", this.roomKey, salt, info, 32));
+    const confirmTag = Buffer.from(hkdfSync("sha256", this.roomKey, salt, confirmInfo, 16));
+    this.prevRoomKey = this.roomKey;
+    this.roomKey = nextKey;
+    this._epoch = epoch;
+    return {
+      epoch: this._epoch,
+      confirmTagHex: confirmTag.toString("hex"),
+      updates: this.wrapActiveKeyForAllMembers(),
+    };
+  }
+
+  private wrapActiveKeyForAllMembers(): RoomKeyUpdateDelivery[] {
+    const updates: RoomKeyUpdateDelivery[] = [];
+    for (const [memberId, memberSession] of this.members) {
+      updates.push({
+        memberId,
+        sessionId: memberSession.sessionId,
+        roomKeyEpoch: this._epoch,
+        wrappedRoomKey: memberSession.wrapRoomKey(this.roomKey, this._epoch),
+      });
+    }
+    return updates;
+  }
+
+  /** Encrypt an inner YRM1 frame once under the active shared room media key. */
+  wrapYrmFrame(innerFrame: Buffer, meta: E2eeFrameMeta): Buffer {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.roomKey, iv);
+    const ciphertext = Buffer.concat([cipher.update(innerFrame), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    const payload = encodeE2eeWrappedPayload({ iv, tag, ciphertext });
+    const isKeyframe = Boolean(meta.keyframe);
+    let droppable: boolean;
+    if (typeof meta.droppable === "boolean") {
+      droppable = meta.droppable && !isKeyframe;
+    } else {
+      const innerHdr = decodeHeader(innerFrame);
+      droppable = Boolean(
+        innerHdr &&
+        !isKeyframe &&
+        (innerHdr.flags & FrameFlags.KEYFRAME) === 0 &&
+        isDroppableVideoFrameType(innerHdr.type),
+      );
+    }
+    return encodeMediaFrame({
+      type: FrameType.E2EE_WRAPPED,
+      payload,
+      seq: meta.seq,
+      timestampMs: meta.timestampMs,
+      roomId: this.roomId,
+      width: meta.width,
+      height: meta.height,
+      keyframe: isKeyframe,
+      lowLatency: meta.lowLatency,
+      encrypted: true,
+      droppable,
+    });
+  }
+
+  /** Decrypt an E2EE_WRAPPED payload using the active room media key (with 1-epoch prevRoomKey grace fallback). */
+  unwrapPayload(payload: Uint8Array): Buffer | null {
+    const parsed = decodeE2eeWrappedPayload(payload);
+    if (!parsed) return null;
+    const plain = decryptWithKey(this.roomKey, parsed.iv, parsed.tag, parsed.ciphertext);
+    if (plain !== null) return plain;
+    if (this.prevRoomKey !== null) {
+      return decryptWithKey(this.prevRoomKey, parsed.iv, parsed.tag, parsed.ciphertext);
+    }
+    return null;
+  }
+}
+
 function decryptWithKey(key: Buffer, iv: Uint8Array, tag: Uint8Array, ciphertext: Uint8Array): Buffer | null {
   try {
     const decipher = createDecipheriv("aes-256-gcm", key, iv);
@@ -225,9 +468,10 @@ function isDroppableVideoFrameType(type: number): boolean {
 
 /**
  * Central outbound transport wrapper: wraps any non-E2EE_WRAPPED YRM1 frame
- * when an active E2eeSession exists, preserving the cleartext 32-byte routing header.
+ * when an active E2eeFrameCipher (E2eeSession or RoomE2eeManager) exists,
+ * preserving the cleartext 32-byte routing header.
  */
-export function wrapOutboundYrmFrame(buf: Buffer, e2ee: E2eeSession | null): Buffer {
+export function wrapOutboundYrmFrame(buf: Buffer, e2ee: E2eeFrameCipher | null): Buffer {
   if (!e2ee) return buf;
   const header = decodeHeader(buf);
   if (!header || header.type === FrameType.E2EE_WRAPPED) return buf;
@@ -245,10 +489,10 @@ export function wrapOutboundYrmFrame(buf: Buffer, e2ee: E2eeSession | null): Buf
 
 /**
  * Central inbound transport unwrapper: decrypts E2EE_WRAPPED frames using the
- * active E2eeSession, decodes the inner YRM1 frame, and rejects nested E2EE_WRAPPED.
+ * active E2eeFrameCipher, decodes the inner YRM1 frame, and rejects nested E2EE_WRAPPED.
  * Non-E2EE frames pass through decoded for backward compatibility.
  */
-export function unwrapInboundYrmFrame(buf: Buffer, e2ee: E2eeSession | null): DecodedMediaFrame | null {
+export function unwrapInboundYrmFrame(buf: Buffer, e2ee: E2eeFrameCipher | null): DecodedMediaFrame | null {
   const frame = decodeMediaFrame(buf);
   if (!frame) return null;
   if (frame.type !== FrameType.E2EE_WRAPPED) return frame;

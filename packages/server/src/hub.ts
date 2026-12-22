@@ -1073,11 +1073,18 @@ export class RelayHub {
       case "room.ready": {
         const room = this.rooms.get(msg.roomId);
         if (!room || room.agent !== ws) break;
-        this.sendToMembers(room, {
-          v: 1,
-          type: "room.joined",
-          room: this.rooms.meta(room, msg.width, msg.height),
-        });
+        const meta = this.rooms.meta(room, msg.width, msg.height);
+        for (const m of room.members.values()) {
+          if (this.isOpen(m.ws)) {
+            this.send(m.ws as RoleSocket, {
+              v: 1,
+              type: "room.joined",
+              room: meta,
+              memberId: m.id,
+              role: m.role,
+            });
+          }
+        }
         this.broadcastMembers(room);
         console.log(`[hub] room ${room.id.slice(0, 8)} ready: ${msg.width}x${msg.height} @${msg.fps}fps`);
         break;
@@ -1254,7 +1261,7 @@ export class RelayHub {
           this.registerRelayViewer(existingRoom, member);
           state.roomId = existingRoom.id;
           state.memberId = member.id;
-          this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(existingRoom, 0, 0) });
+          this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(existingRoom, 0, 0), memberId: member.id, role: member.role });
           this.broadcastMembers(existingRoom);
           return;
         }
@@ -1698,6 +1705,20 @@ export class RelayHub {
         return;
       }
 
+      case "e2ee.hello": {
+        if (!room || !room.agent || !this.isOpen(room.agent)) return;
+        const member = this.rooms.memberOf(room, ws);
+        if (!member) {
+          return this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "非房间成员" });
+        }
+        // Exempt verified room members (including read-only viewers) from
+        // blockViewerIfMember so they can negotiate a pairwise KEK with the
+        // agent and receive the wrapped room media key. Stamp memberId so
+        // e2ee.ack and room key rotation updates route unicast back.
+        this.send(room.agent, { ...msg, v: 1, roomId: room.id, memberId: member.id });
+        return;
+      }
+
       default: {
         if (type === "gamepad.rumble" && this.relayGamepadRumbleController(ws, msg)) {
           return;
@@ -1795,6 +1816,13 @@ export class RelayHub {
     if ((type === "tunnel.close" || type === "tunnel.error") && tunnelId) {
       this.activeTunnels.delete(`${room.id}:${tunnelId}`);
     }
+    if ((type === "e2ee.ack" || type === "e2ee.room_key") && typeof msg.memberId === "string" && msg.memberId) {
+      const target = this.rooms.findMember(room, msg.memberId);
+      if (target && this.isOpen(target.ws)) {
+        this.send(target.ws as RoleSocket, { ...msg, v: 1, roomId: room.id });
+      }
+      return;
+    }
     this.sendToMembers(room, { ...msg, v: 1, roomId: room.id });
   }
 
@@ -1878,7 +1906,7 @@ export class RelayHub {
     state.roomId = room.id;
     state.memberId = member.id;
     state.memberName = guestName;
-    this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(room, 0, 0) });
+    this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(room, 0, 0), memberId: member.id, role: member.role });
     this.broadcastMembers(room);
   }
 
@@ -2338,13 +2366,19 @@ export class RelayHub {
   }
 
   private broadcastMembers(room: Room) {
-    this.sendToMembers(room, {
+    const members = this.rooms.membersList(room);
+    const payload = {
       v: 1,
       type: "room.members",
       roomId: room.id,
-      members: this.rooms.membersList(room),
+      members,
+      count: members.length,
       controllerId: room.controllerId,
-    });
+    };
+    this.sendToMembers(room, payload);
+    if (room.agent && this.isOpen(room.agent)) {
+      this.send(room.agent as RoleSocket, payload);
+    }
   }
 
   private broadcastDeviceStatus(device: DeviceRecord) {
@@ -2575,6 +2609,10 @@ export class RelayHub {
       return true;
     }
     if (!this.rooms.memberOf(room, ws)) return false;
+    if (!this.rooms.isController(room, ws)) {
+      this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权建立 P2P 连接" });
+      return false;
+    }
     if (room.agent && room.agent !== ws && this.isOpen(room.agent)) {
       this.send(room.agent as RoleSocket, stamped);
     }
@@ -2606,6 +2644,10 @@ export class RelayHub {
       return true;
     }
     if (!this.rooms.memberOf(room, ws)) return false;
+    if (!this.rooms.isController(room, ws)) {
+      this.send(ws, { v: 1, type: "error", code: ErrorCodes.PERMISSION_DENIED, message: "当前为观看模式，无权建立 P2P 连接" });
+      return false;
+    }
     if (room.agent && room.agent !== ws && this.isOpen(room.agent)) {
       this.send(room.agent as RoleSocket, stamped);
     }
@@ -2698,6 +2740,9 @@ export class RelayHub {
       if (!room) return this.v9Error(ws, ErrorCodes.ROOM_NOT_FOUND, "房间不存在");
       if (!this.rooms.memberOf(room, ws)) {
         return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "非房间成员");
+      }
+      if (!this.rooms.isController(room, ws)) {
+        return this.v9Error(ws, ErrorCodes.PERMISSION_DENIED, "当前为观看模式，无权建立 P2P 连接");
       }
       this.v9RegisterPeer(room, ws, msg);
       this.v9RelayRtc(ws, { ...msg, v: 1, roomId: room.id }, type);
@@ -3113,7 +3158,7 @@ export class RelayHub {
     state.roomId = room.id;
     state.memberId = member.id;
     state.memberName = guestName;
-    this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(room, 0, 0) });
+    this.send(ws, { v: 1, type: "room.joined", room: this.rooms.meta(room, 0, 0), memberId: member.id, role: member.role });
     this.broadcastMembers(room);
   }
 

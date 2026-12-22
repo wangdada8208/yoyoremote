@@ -177,19 +177,38 @@ export interface RtcStateMsg {
   transport: "p2p" | "relay";
 }
 
-/** Zero-knowledge E2EE key exchange (ECDH P-256). */
+/** Zero-knowledge E2EE key exchange (ECDH P-256) and wrapped room media keys. */
+export interface WrappedRoomKeyPayload {
+  iv: string;
+  tag: string;
+  ciphertext: string;
+  epoch: number;
+}
 export interface E2eeHello {
   type: "e2ee.hello";
   roomId: string;
   /** base64-encoded SPKI public key */
   pubKey: string;
   sessionId: string;
+  /** stamped by hub for unicast ack/key routing */
+  memberId?: string;
 }
 export interface E2eeAck {
   type: "e2ee.ack";
   roomId: string;
   pubKey: string;
   sessionId: string;
+  memberId?: string;
+  roomKeyEpoch?: number;
+  wrappedRoomKey?: WrappedRoomKeyPayload;
+}
+export interface E2eeRoomKey {
+  type: "e2ee.room_key";
+  roomId: string;
+  memberId?: string;
+  sessionId?: string;
+  roomKeyEpoch: number;
+  wrappedRoomKey: WrappedRoomKeyPayload;
 }
 
 /** Guest remote assistance & multi-viewer. */
@@ -217,6 +236,7 @@ export interface RoomMembers {
   type: "room.members";
   roomId: string;
   members: RoomMember[];
+  count?: number;
   controllerId: string | null;
 }
 
@@ -574,7 +594,7 @@ export type V2Message =
 /** All v2+v3 `type` string literals (additive-only; v stays 1). */
 export const V2_MESSAGE_TYPES = [
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
-  "e2ee.hello", "e2ee.ack",
+  "e2ee.hello", "e2ee.ack", "e2ee.room_key",
   "guest.create", "guest.created", "guest.join", "room.confirm.request", "room.confirm.reply",
   "room.control_mode", "room.members",
   "display.list", "display.info", "display.select",
@@ -602,7 +622,7 @@ const V2_TYPE_SET = new Set<string>(V2_MESSAGE_TYPES);
 /** Per-direction relay whitelists. */
 const AGENT_TO_SERVER = new Set<string>([
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
-  "e2ee.ack",
+  "e2ee.ack", "e2ee.room_key",
   "guest.created", "room.confirm.reply",
   "display.info",
   "clipboard.sync", "clipboard.image",
@@ -619,7 +639,7 @@ const AGENT_TO_SERVER = new Set<string>([
 const SERVER_TO_AGENT = new Set<string>([
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
   "e2ee.hello", "e2ee.ack",
-  "guest.create", "room.confirm.request", "room.confirm.reply",
+  "guest.create", "room.confirm.request", "room.confirm.reply", "room.members",
   "display.list", "display.select",
   "clipboard.sync", "clipboard.image",
   "file.list.req", "file.offer", "file.accept", "file.complete", "file.cancel", "file.error", "file.pause", "file.resume",
@@ -634,7 +654,7 @@ const SERVER_TO_AGENT = new Set<string>([
 ]);
 const SERVER_TO_CONTROLLER = new Set<string>([
   "rtc.offer", "rtc.answer", "rtc.ice", "rtc.state",
-  "e2ee.ack",
+  "e2ee.ack", "e2ee.room_key",
   "guest.created", "room.confirm.request", "room.confirm.reply", "room.control_mode", "room.members",
   "display.info",
   "clipboard.sync", "clipboard.image",

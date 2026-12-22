@@ -77,7 +77,7 @@ import {
 } from "./v11-clip-transfer-handlers.ts";
 import { FileTransferManager, CHUNK_SIZE } from "./files.ts";
 import { PtyMuxManager } from "./pty-mux.ts";
-import { E2eeSession, wrapOutboundYrmFrame, unwrapInboundYrmFrame } from "./e2ee.ts";
+import { RoomE2eeManager, wrapOutboundYrmFrame, unwrapInboundYrmFrame } from "./e2ee.ts";
 import { H264Encoder } from "./h264.ts";
 import { AudioStreamer } from "./audio.ts";
 import {
@@ -1112,7 +1112,9 @@ const ptyMux = new PtyMuxManager({
 });
 /** transferIdHash -> transferId (for inbound binary FILE_CHUNK routing) */
 const transferHashMap = new Map<number, string>();
-let e2ee: E2eeSession | null = null;
+let e2ee: RoomE2eeManager | null = null;
+let roomMembers = new Map<string, { id: string; name?: string; role: "controller" | "viewer" }>();
+let roomMemberCount = 1;
 let recorder: SessionRecorder | null = null;
 let clipSeq = 0;
 
@@ -4830,6 +4832,20 @@ function handleV8AppAction(msg: AppActionMsg): void {
   }
 }
 
+function sendRoomKeyUpdates(roomId: string, updates: ReturnType<RoomE2eeManager["rotateRoomKey"]>): void {
+  for (const u of updates) {
+    send({
+      v: PROTOCOL_VERSION,
+      type: "e2ee.room_key",
+      roomId,
+      memberId: u.memberId,
+      sessionId: u.sessionId,
+      roomKeyEpoch: u.roomKeyEpoch,
+      wrappedRoomKey: u.wrappedRoomKey,
+    });
+  }
+}
+
 function handleV8E2eeRekey(msg: E2eeRekeyMsg): void {
   const roomId = msg.roomId;
   if (!roomId) return;
@@ -4847,6 +4863,7 @@ function handleV8E2eeRekey(msg: E2eeRekeyMsg): void {
       const res = e2ee.rekey(epoch, saltHex, msg.hkdfInfo);
       room.rekeyEpoch = res.epoch;
       confirmTagHex = res.confirmTagHex;
+      sendRoomKeyUpdates(roomId, res.updates);
     } else {
       // Fallback when E2EE has not been negotiated yet: acknowledge epochs
       // monotonically using a liveness tag bound to roomId/salt/info.
@@ -5250,8 +5267,9 @@ function sendBinary(buf: Buffer): Buffer {
   // The reentrancy guard covers RealWebRtcPeer.sendMedia's internal
   // wsFallbackSend, which re-enters sendBinary: the inner call must be
   // WS-only so a mid-send channel failure delivers one WS copy, not a loop.
+  const allowP2pOffload = roomMemberCount <= 1;
   const peer = v10Peer;
-  if (!v10SendBinaryInPeer && peer && session && v10PeerRoomId === session.id && v10PeerMediaOpen(peer)) {
+  if (allowP2pOffload && !v10SendBinaryInPeer && peer && session && v10PeerRoomId === session.id && v10PeerMediaOpen(peer)) {
     v10SendBinaryInPeer = true;
     try {
       if (peer.sendMedia(wireBuf) === true) return wireBuf;
@@ -5822,18 +5840,74 @@ function handleMessage(msg: Record<string, unknown>) {
       break;
     }
 
-    // --- v2: Zero-knowledge E2EE handshake ---
+    // --- v2: Room membership updates (multi-viewer fanout & E2EE key rotation) ---
+    case "room.members": {
+      if (!session) break;
+      if (typeof msg.roomId === "string" && msg.roomId && msg.roomId !== session.id) break;
+      const incoming = Array.isArray(msg.members)
+        ? (msg.members as Array<{ id?: unknown; name?: unknown; role?: unknown }>)
+            .filter((m) => m && typeof m.id === "string" && m.id.length > 0)
+            .map((m) => ({
+              id: m.id as string,
+              name: typeof m.name === "string" ? m.name : undefined,
+              role: (m.role === "controller" ? "controller" : "viewer") as "controller" | "viewer",
+            }))
+        : [];
+      const prevIds = new Set(roomMembers.keys());
+      const nextIds = new Set(incoming.map((m) => m.id));
+      const departedIds: string[] = [];
+      for (const id of prevIds) {
+        if (!nextIds.has(id)) departedIds.push(id);
+      }
+      const prevCount = roomMemberCount;
+      const nextCount = typeof msg.count === "number" && Number.isFinite(msg.count) ? Math.max(0, Math.floor(msg.count)) : incoming.length;
+      roomMembers = new Map(incoming.map((m) => [m.id, m]));
+      roomMemberCount = nextCount;
+      if (departedIds.length > 0 && e2ee) {
+        for (const id of departedIds) e2ee.removeMember(id);
+        if (e2ee.memberCount > 0) {
+          const updates = e2ee.rotateRoomKey();
+          v8RoomState(session.id).rekeyEpoch = e2ee.epoch;
+          sendRoomKeyUpdates(session.id, updates);
+          requestActiveEncoderKeyframe("room.members.rotate");
+          console.log(
+            `[agent] rotated room E2EE key to epoch ${e2ee.epoch} after ${departedIds.length} departure(s) (${updates.length} member(s) updated)`,
+          );
+        }
+      }
+      if (nextCount > prevCount || (prevCount <= 1 && nextCount >= 2)) {
+        requestActiveEncoderKeyframe("room.members.join");
+      }
+      break;
+    }
+
+    // --- v2: Zero-knowledge E2EE handshake (shared room media key wrapped per-member KEK) ---
     case "e2ee.hello": {
       if (!session) break;
       const sessionId = String(msg.sessionId ?? session.id);
       const pubKey = String(msg.pubKey ?? "");
+      const memberId = typeof msg.memberId === "string" && msg.memberId ? msg.memberId : "";
+      const peerKeyId = memberId || sessionId;
       try {
-        e2ee = E2eeSession.fromHello(session.id, sessionId, pubKey);
-        v8RoomState(session.id).rekeyEpoch = 0;
-        const sas = e2ee.computeSasFingerprint();
-        send({ v: PROTOCOL_VERSION, type: "e2ee.ack", roomId: session.id, pubKey: e2ee.publicKeyBase64, sessionId });
+        if (!e2ee || e2ee.roomId !== session.id) {
+          e2ee = new RoomE2eeManager(session.id);
+        }
+        const res = e2ee.handleHello(peerKeyId, sessionId, pubKey);
+        v8RoomState(session.id).rekeyEpoch = res.roomKeyEpoch;
+        send({
+          v: PROTOCOL_VERSION,
+          type: "e2ee.ack",
+          roomId: session.id,
+          ...(memberId ? { memberId } : {}),
+          pubKey: res.pubKey,
+          sessionId,
+          roomKeyEpoch: res.roomKeyEpoch,
+          wrappedRoomKey: res.wrappedRoomKey,
+        });
         requestActiveEncoderKeyframe("e2ee.hello");
-        console.log(`[agent] E2EE active for room ${session.id.slice(0, 8)} (SAS ${sas.code} / ${sas.hex})`);
+        console.log(
+          `[agent] E2EE active for room ${session.id.slice(0, 8)} member=${peerKeyId.slice(0, 12)} epoch=${res.roomKeyEpoch} (SAS ${res.sas.code} / ${res.sas.hex})`,
+        );
       } catch (err) {
         console.error("[agent] e2ee.hello failed:", err);
       }
@@ -6645,6 +6719,8 @@ function startSession(roomId: string, quality: Quality, viewOnly = false) {
   }
   encoder.reset(0, 0);
   e2ee = null;
+  roomMembers.clear();
+  roomMemberCount = 1;
   clipboard.resetEcho();
   // v8: fresh room-scoped engine state + plugin connect hook (isolated).
   v8RoomState(roomId);
@@ -6870,6 +6946,8 @@ function stopSession(reason: string) {
   privacyConfig.enabled = false;
   lastPrivacyCurtain = null;
   e2ee = null;
+  roomMembers.clear();
+  roomMemberCount = 1;
   h264.stop();
   audioStreamer.stop();
   // v10: stop persistent live encoder + real Opus engine + real WebRTC

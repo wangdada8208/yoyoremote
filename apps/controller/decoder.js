@@ -610,6 +610,9 @@
     this.keyPair = null;
     this.aesKey = null;
     this.prevKey = null;
+    this.kek = null;
+    this.roomKeyBytes = null;
+    this.roomId = "";
     this.sharedSecret = null;
     this.localPubDer = null;
     this.peerPubDer = null;
@@ -618,6 +621,36 @@
     this.ready = false;
     this.publicKeyBase64 = null;
     this.sessionId = "e2ee-" + Date.now().toString(36);
+  }
+
+  function unwrapRoomKeyWithKek(kek, roomId, wrapped) {
+    if (
+      !kek ||
+      !subtle ||
+      !wrapped ||
+      typeof wrapped.iv !== "string" ||
+      typeof wrapped.tag !== "string" ||
+      typeof wrapped.ciphertext !== "string"
+    ) {
+      return Promise.resolve(null);
+    }
+    var epoch = typeof wrapped.epoch === "number" && Number.isInteger(wrapped.epoch) ? wrapped.epoch : 0;
+    var iv = b64dec(wrapped.iv);
+    var tag = b64dec(wrapped.tag);
+    var ct = b64dec(wrapped.ciphertext);
+    var ctWithTag = new Uint8Array(ct.length + tag.length);
+    ctWithTag.set(ct, 0);
+    ctWithTag.set(tag, ct.length);
+    var aad = new TextEncoder().encode("yoyoremote-room-key:v1:" + (roomId || "") + ":" + epoch);
+    return subtle
+      .decrypt({ name: "AES-GCM", iv: iv, additionalData: aad, tagLength: tag.length * 8 }, kek, ctWithTag)
+      .then(function (plainBuf) {
+        var raw = new Uint8Array(plainBuf);
+        return raw.byteLength === 32 ? raw : null;
+      })
+      .catch(function () {
+        return null;
+      });
   }
 
   E2eeSession.prototype.init = function () {
@@ -645,6 +678,8 @@
     var spkiBytes = b64dec(ack.pubKey);
     self.peerPubDer = spkiBytes;
     self.peerPublicKeyBase64 = ack.pubKey;
+    if (typeof ack.roomId === "string" && ack.roomId) self.roomId = ack.roomId;
+    var encoder = new TextEncoder();
     return subtle
       .importKey("spki", spkiBytes, { name: "ECDH", namedCurve: "P-256" }, false, [])
       .then(function (peerPub) {
@@ -653,21 +688,100 @@
       .then(function (bits) {
         var secret = new Uint8Array(bits);
         self.sharedSecret = secret;
-        var info = new TextEncoder().encode("yoyoremote-e2ee-v1");
-        var combined = new Uint8Array(secret.length + info.length);
-        combined.set(secret, 0);
-        combined.set(info, secret.length);
-        return subtle.digest("SHA-256", combined);
+        var kdfInfo = encoder.encode("yoyoremote-e2ee-v1");
+        var combinedKdf = new Uint8Array(secret.length + kdfInfo.length);
+        combinedKdf.set(secret, 0);
+        combinedKdf.set(kdfInfo, secret.length);
+
+        var kekInfo = encoder.encode("yoyoremote-e2ee-kek-v1");
+        var combinedKek = new Uint8Array(secret.length + kekInfo.length);
+        combinedKek.set(secret, 0);
+        combinedKek.set(kekInfo, secret.length);
+
+        return Promise.all([
+          subtle.digest("SHA-256", combinedKdf),
+          subtle.digest("SHA-256", combinedKek),
+        ]);
       })
-      .then(function (keyBytes) {
-        return subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, ["decrypt", "encrypt"]);
+      .then(function (digests) {
+        var pairwiseKeyBytes = digests[0];
+        var kekBytes = digests[1];
+        return subtle
+          .importKey("raw", kekBytes, { name: "AES-GCM" }, false, ["decrypt", "encrypt"])
+          .then(function (kekKey) {
+            self.kek = kekKey;
+            if (ack.wrappedRoomKey) {
+              var roomEpoch =
+                typeof ack.wrappedRoomKey.epoch === "number" && Number.isInteger(ack.wrappedRoomKey.epoch)
+                  ? ack.wrappedRoomKey.epoch
+                  : typeof ack.roomKeyEpoch === "number" && Number.isInteger(ack.roomKeyEpoch)
+                    ? ack.roomKeyEpoch
+                    : 0;
+              return unwrapRoomKeyWithKek(kekKey, self.roomId, ack.wrappedRoomKey).then(function (rawRoomKey) {
+                if (!rawRoomKey) return false;
+                return subtle
+                  .importKey("raw", rawRoomKey, { name: "AES-GCM" }, false, ["decrypt", "encrypt"])
+                  .then(function (aesKey) {
+                    self.aesKey = aesKey;
+                    self.roomKeyBytes = rawRoomKey;
+                    self.prevKey = null;
+                    self.epoch = roomEpoch;
+                    self.ready = true;
+                    return true;
+                  });
+              });
+            }
+            // Legacy pairwise single-viewer backward compatibility.
+            return subtle
+              .importKey("raw", pairwiseKeyBytes, { name: "AES-GCM" }, false, ["decrypt", "encrypt"])
+              .then(function (aesKey) {
+                self.aesKey = aesKey;
+                self.roomKeyBytes = null;
+                self.prevKey = null;
+                self.epoch = 0;
+                self.ready = true;
+                return true;
+              });
+          });
       })
-      .then(function (aesKey) {
-        self.aesKey = aesKey;
-        self.prevKey = null;
-        self.epoch = 0;
-        self.ready = true;
-        return true;
+      .catch(function () {
+        return false;
+      });
+  };
+
+  /**
+   * Apply a unicast `e2ee.room_key` rotation update wrapped under this member's KEK.
+   * Retains `prevKey` for 1-epoch grace decryption of in-flight frames.
+   */
+  E2eeSession.prototype.applyRoomKeyUpdate = function (msg) {
+    if (!this.ready || !this.kek || !subtle || !msg || !msg.wrappedRoomKey) {
+      return Promise.resolve(false);
+    }
+    var wrapped = msg.wrappedRoomKey;
+    var epoch =
+      typeof wrapped.epoch === "number" && Number.isInteger(wrapped.epoch)
+        ? wrapped.epoch
+        : typeof msg.roomKeyEpoch === "number" && Number.isInteger(msg.roomKeyEpoch)
+          ? msg.roomKeyEpoch
+          : -1;
+    if (epoch <= this.epoch) {
+      return Promise.resolve(false);
+    }
+    var self = this;
+    var roomId = typeof msg.roomId === "string" && msg.roomId ? msg.roomId : self.roomId;
+    return unwrapRoomKeyWithKek(self.kek, roomId, wrapped)
+      .then(function (rawRoomKey) {
+        if (!rawRoomKey) return false;
+        return subtle
+          .importKey("raw", rawRoomKey, { name: "AES-GCM" }, false, ["decrypt", "encrypt"])
+          .then(function (nextKey) {
+            if (epoch <= self.epoch) return false;
+            self.prevKey = self.aesKey;
+            self.aesKey = nextKey;
+            self.roomKeyBytes = rawRoomKey;
+            self.epoch = epoch;
+            return true;
+          });
       })
       .catch(function () {
         return false;
@@ -691,16 +805,16 @@
     var encoder = new TextEncoder();
     var info = encoder.encode(label + ":epoch=" + epoch);
     var confirmInfo = encoder.encode(label + ":epoch=" + epoch + ":confirm");
+    var ikm = self.roomKeyBytes || self.sharedSecret;
+    var isRoomMode = !!self.roomKeyBytes;
     return subtle
-      .importKey("raw", self.sharedSecret, "HKDF", false, ["deriveKey", "deriveBits"])
+      .importKey("raw", ikm, "HKDF", false, ["deriveKey", "deriveBits"])
       .then(function (baseKey) {
         return Promise.all([
-          subtle.deriveKey(
+          subtle.deriveBits(
             { name: "HKDF", hash: "SHA-256", salt: salt, info: info },
             baseKey,
-            { name: "AES-GCM", length: 256 },
-            false,
-            ["decrypt", "encrypt"]
+            256
           ),
           subtle.deriveBits(
             { name: "HKDF", hash: "SHA-256", salt: salt, info: confirmInfo },
@@ -710,15 +824,20 @@
         ]);
       })
       .then(function (results) {
-        var nextKey = results[0];
+        var nextKeyBytes = new Uint8Array(results[0]);
         var confirmBits = results[1];
-        self.prevKey = self.aesKey;
-        self.aesKey = nextKey;
-        self.epoch = epoch;
-        return {
-          epoch: self.epoch,
-          confirmTagHex: bytesToHex(new Uint8Array(confirmBits)),
-        };
+        return subtle
+          .importKey("raw", nextKeyBytes, { name: "AES-GCM" }, false, ["decrypt", "encrypt"])
+          .then(function (nextKey) {
+            self.prevKey = self.aesKey;
+            self.aesKey = nextKey;
+            if (isRoomMode) self.roomKeyBytes = nextKeyBytes;
+            self.epoch = epoch;
+            return {
+              epoch: self.epoch,
+              confirmTagHex: bytesToHex(new Uint8Array(confirmBits)),
+            };
+          });
       });
   };
 

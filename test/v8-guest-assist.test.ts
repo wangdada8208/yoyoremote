@@ -394,7 +394,7 @@ test("by_confirmation policy: parks in pending_confirm, host accept mints ticket
   assert.equal(join.pending!.countdownSec, 30);
   assert.equal(join.pending!.expiresAtMs, NOW + 30_000);
 
-  const accepted = engine.acceptPending(join.pending!.requestId, { mode: "view", nowMs: NOW + 5000 });
+  const accepted = engine.acceptPending(join.pending!.requestId, { expectedDeviceId: "dev-conf", mode: "view", nowMs: NOW + 5000 });
   assert.equal(accepted.ok, true);
   if (!accepted.ok) return;
   // Host downgraded control -> view.
@@ -404,7 +404,7 @@ test("by_confirmation policy: parks in pending_confirm, host accept mints ticket
   assert.equal(engine.canGuestView(accepted.ticket.ticketId, NOW + 5000), true);
   assert.equal(engine.canGuestInput(accepted.ticket.ticketId, NOW + 5000), false);
   // Double-accept is refused.
-  assert.equal(engine.acceptPending(join.pending!.requestId, { nowMs: NOW + 6000 }).ok, false);
+  assert.equal(engine.acceptPending(join.pending!.requestId, { expectedDeviceId: "dev-conf", nowMs: NOW + 6000 }).ok, false);
 });
 
 test("by_both policy: PIN verified first, then host confirmation required", () => {
@@ -425,7 +425,7 @@ test("by_both policy: PIN verified first, then host confirmation required", () =
   assert.equal(join.ok, true);
   if (!join.ok) return;
   assert.equal(join.state, "pending_confirm");
-  const accepted = engine.acceptPending(join.pending!.requestId, { nowMs: NOW + 1000 });
+  const accepted = engine.acceptPending(join.pending!.requestId, { expectedDeviceId: "dev-both2", nowMs: NOW + 1000 });
   assert.equal(accepted.ok, true);
   if (accepted.ok) assert.equal(accepted.ticket.via, "pin+confirmation");
 });
@@ -436,10 +436,10 @@ test("host reject discards the pending request (no ticket minted)", () => {
   const join = engine.requestJoin({ deviceCode: "111222333", guestId: "guest-r", nowMs: NOW });
   assert.equal(join.ok, true);
   if (!join.ok) return;
-  const rejected = engine.rejectPending(join.pending!.requestId, undefined, NOW + 1000);
+  const rejected = engine.rejectPending(join.pending!.requestId, { expectedDeviceId: "dev-rej", nowMs: NOW + 1000 });
   assert.equal(rejected.ok, true);
   assert.equal(engine.getPending(join.pending!.requestId)?.state, "rejected");
-  assert.equal(engine.acceptPending(join.pending!.requestId, { nowMs: NOW + 2000 }).ok, false);
+  assert.equal(engine.acceptPending(join.pending!.requestId, { expectedDeviceId: "dev-rej", nowMs: NOW + 2000 }).ok, false);
   assert.equal(engine.listLiveTicketsByDevice("dev-rej", NOW + 2000).length, 0);
 });
 
@@ -460,8 +460,8 @@ test("pending confirmation expires on countdown: sweep marks timed_out, late acc
   assert.equal(engine.getPending(requestId)?.state, "timed_out");
   assert.equal(engine.listPendingByDevice("dev-exp", NOW + 11_000).length, 0);
   // Late host decisions fail.
-  assert.equal(engine.acceptPending(requestId, { nowMs: NOW + 12_000 }).ok, false);
-  assert.equal(engine.rejectPending(requestId, undefined, NOW + 12_000).ok, false);
+  assert.equal(engine.acceptPending(requestId, { expectedDeviceId: "dev-exp", nowMs: NOW + 12_000 }).ok, false);
+  assert.equal(engine.rejectPending(requestId, { expectedDeviceId: "dev-exp", nowMs: NOW + 12_000 }).ok, false);
 });
 
 test("accept after expiry (no sweep yet) still times out instead of admitting", () => {
@@ -470,7 +470,7 @@ test("accept after expiry (no sweep yet) still times out instead of admitting", 
   const join = engine.requestJoin({ deviceCode: "111222333", guestId: "guest-e2", nowMs: NOW });
   assert.equal(join.ok, true);
   if (!join.ok) return;
-  const late = engine.acceptPending(join.pending!.requestId, { nowMs: NOW + 6000 });
+  const late = engine.acceptPending(join.pending!.requestId, { expectedDeviceId: "dev-exp2", nowMs: NOW + 6000 });
   assert.equal(late.ok, false);
   assert.equal(engine.getPending(join.pending!.requestId)?.state, "timed_out");
 });
@@ -491,7 +491,7 @@ test("requestJoinByInvite: by_password invite joins immediately; confirmation po
   assert.equal(parked.state, "pending_confirm");
   // Pre-minted invite ticket was superseded (revoked) — only accept mints live.
   assert.equal(engine.listLiveTicketsByDevice("dev-jconf", NOW + 200).length, 0);
-  const accepted = engine.acceptPending(parked.pending!.requestId, { nowMs: NOW + 300 });
+  const accepted = engine.acceptPending(parked.pending!.requestId, { expectedDeviceId: "dev-jconf", nowMs: NOW + 300 });
   assert.equal(accepted.ok, true);
   assert.equal(engine.listLiveTicketsByDevice("dev-jconf", NOW + 400).length, 1);
 });
@@ -620,7 +620,7 @@ test("cancelRemoteAssist cancels pending confirmations for the device", () => {
   assert.equal(result.cancelledPendings, 1);
   assert.equal(engine.resolveDeviceIdByRoom("room-cp"), undefined);
   assert.equal(engine.getPending(join.pending!.requestId)?.state, "cancelled");
-  assert.equal(engine.acceptPending(join.pending!.requestId, { nowMs: NOW + 200 }).ok, false);
+  assert.equal(engine.acceptPending(join.pending!.requestId, { expectedDeviceId: "dev-cp", nowMs: NOW + 200 }).ok, false);
 });
 
 test("resolveDeviceIdByRoom resolves live tickets and ignores revoked or unknown rooms", () => {

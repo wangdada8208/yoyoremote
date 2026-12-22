@@ -30,6 +30,13 @@ import { RelayPool } from "./relay-selector.ts";
 import { loadDefaultCodecPolicy, evaluateCodecPolicy, type HardwareProfile } from "@yoyoremote/protocol";
 import { RegistryError, FleetError, type WallLayout } from "./v8-remoteapp-fleet.ts";
 import type { GuestControlMode } from "./v8-guest-assist.ts";
+import {
+  authorizeAssistHost,
+  buildAssistAuthDeniedAudit,
+  buildAssistConfirmMismatchAudit,
+  type AssistHostAuthDecision,
+  type AssistHostOperation,
+} from "./assist-host-auth.ts";
 import { ZeroTrustEngine } from "./v8-zero-trust.ts";
 import { EmbeddedStunServer } from "./v9-ice-turn.ts";
 import { EmbeddedTurnServer } from "./v10-turn-server.ts";
@@ -615,6 +622,43 @@ function v12HostUsernameForDevice(deviceId: string): string {
 
 function v12IsHostDevice(deviceId: string, username: string): boolean {
   return v12HostUsernameForDevice(deviceId) === username;
+}
+
+function authorizeRestAssistHost(
+  req: http.IncomingMessage,
+  username: string,
+  operation: AssistHostOperation,
+  deviceId: string,
+): AssistHostAuthDecision {
+  const dev = deviceId ? store.getDeviceById(deviceId) : undefined;
+  const decision = authorizeAssistHost({
+    operation,
+    deviceId,
+    deviceOwnerId: dev?.ownerId,
+    actor: { kind: "account", username },
+    shares: hub.shares,
+  });
+  if (!decision.allowed) {
+    const audit = buildAssistAuthDeniedAudit({
+      transport: "rest",
+      operation,
+      actor: username,
+      deviceId: deviceId || undefined,
+      ip: clientIpOf(req),
+      decision,
+    });
+    hub.zeroTrust.auditEvent(audit.kind, audit.actor, {
+      deviceId: audit.deviceId,
+      ip: audit.ip,
+      result: audit.result,
+      detail: audit.detail,
+    });
+    store.audit(audit.kind, audit.actor, {
+      deviceId: audit.deviceId,
+      detail: audit.detailText,
+    });
+  }
+  return decision;
 }
 
 function enforceRateLimit(req: http.IncomingMessage, res: http.ServerResponse, bucket: string): boolean {
@@ -1325,7 +1369,10 @@ async function handleApi(
     let codeRotated = false;
     for (const s of matched) {
       if (s.requestId) {
-        const rejected = hub.guestAssist.rejectPending(s.requestId, typeof body.reason === "string" ? body.reason : "emergency_revoke");
+        const rejected = hub.guestAssist.rejectPending(s.requestId, {
+          expectedDeviceId: s.deviceId,
+          reason: typeof body.reason === "string" ? body.reason : "emergency_revoke",
+        });
         if (rejected.ok) cancelledPendings += 1;
       }
       if (s.ticketId && hub.guestAssist.revokeTicket(s.ticketId, "emergency_revoke")) revokedTickets += 1;
@@ -1334,8 +1381,14 @@ async function handleApi(
     }
     if (ticketIdIn && hub.guestAssist.revokeTicket(ticketIdIn, "emergency_revoke")) revokedTickets += 1;
     if (requestIdIn) {
-      const rejected = hub.guestAssist.rejectPending(requestIdIn, typeof body.reason === "string" ? body.reason : "emergency_revoke");
-      if (rejected.ok) cancelledPendings += 1;
+      const pendingForRevoke = hub.guestAssist.getPending(requestIdIn);
+      if (pendingForRevoke) {
+        const rejected = hub.guestAssist.rejectPending(requestIdIn, {
+          expectedDeviceId: pendingForRevoke.deviceId,
+          reason: typeof body.reason === "string" ? body.reason : "emergency_revoke",
+        });
+        if (rejected.ok) cancelledPendings += 1;
+      }
     }
     for (const deviceId of deviceIds) {
       const cancelled = hub.guestAssist.cancelRemoteAssist({
@@ -2522,7 +2575,7 @@ async function handleApi(
   // ------------------------- v8 Guest Assist REST -------------------------
   const assistInfoMatch = /^\/api\/v1\/assist\/info\/([^/]+)$/.exec(pathname);
   if (assistInfoMatch && req.method === "GET") {
-    // V13-02: authenticated + owner/share only, never auto-register on a
+    // V13-02: authenticated + owner only, never auto-register on a
     // read, and never return the temporary PIN here (the host display
     // path is the authenticated WS assist.info). Uniform 404 otherwise.
     if (!codeLimitCheck(req, res, assistInfoLimiter)) return;
@@ -2530,11 +2583,11 @@ async function handleApi(
     const username = requireAuth(req, res);
     if (!username) return;
     const deviceId = decodeURIComponent(assistInfoMatch[1]);
-    const dev = store.getDeviceById(deviceId);
-    if (!dev) return json(res, 404, { ok: false, error: "设备不存在" });
-    if (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed) {
+    const decision = authorizeRestAssistHost(req, username, "assist.info", deviceId);
+    if (!decision.allowed) {
       return json(res, 404, { ok: false, error: "设备不存在" });
     }
+    const dev = store.getDeviceById(deviceId)!;
     const identity = hub.guestAssist.getIdentity(deviceId);
     if (!identity) {
       return json(res, 404, { ok: false, error: "设备不存在" });
@@ -2571,8 +2624,13 @@ async function handleApi(
     if (!username) return;
     const body = (await readJson(req)) ?? {};
     const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
-    const dev = store.getDeviceById(deviceId);
-    if (!dev || dev.ownerId !== username) return json(res, 404, { ok: false, error: "设备不存在" });
+    const decision = authorizeRestAssistHost(req, username, "assist.refresh", deviceId);
+    if (!decision.allowed) {
+      return decision.reason === "DEVICE_NOT_FOUND"
+        ? json(res, 404, { ok: false, error: "设备不存在" })
+        : json(res, 403, { ok: false, error: "无权管理该设备的协助凭据" });
+    }
+    const dev = store.getDeviceById(deviceId)!;
     if (!hub.guestAssist.getIdentity(deviceId)) {
       hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
     }
@@ -2594,8 +2652,13 @@ async function handleApi(
     if (!username) return;
     const body = (await readJson(req)) ?? {};
     const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
-    const dev = store.getDeviceById(deviceId);
-    if (!dev || dev.ownerId !== username) return json(res, 404, { ok: false, error: "设备不存在" });
+    const decision = authorizeRestAssistHost(req, username, "assist.pin", deviceId);
+    if (!decision.allowed) {
+      return decision.reason === "DEVICE_NOT_FOUND"
+        ? json(res, 404, { ok: false, error: "设备不存在" })
+        : json(res, 403, { ok: false, error: "无权管理该设备的协助凭据" });
+    }
+    const dev = store.getDeviceById(deviceId)!;
     if (!hub.guestAssist.getIdentity(deviceId)) {
       hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
     }
@@ -2625,8 +2688,13 @@ async function handleApi(
     if (!username) return;
     const body = (await readJson(req)) ?? {};
     const deviceId = typeof body.deviceId === "string" ? body.deviceId : "";
-    const dev = store.getDeviceById(deviceId);
-    if (!dev || dev.ownerId !== username) return json(res, 404, { ok: false, error: "设备不存在" });
+    const decision = authorizeRestAssistHost(req, username, "assist.invite", deviceId);
+    if (!decision.allowed) {
+      return decision.reason === "DEVICE_NOT_FOUND"
+        ? json(res, 404, { ok: false, error: "设备不存在" })
+        : json(res, 403, { ok: false, error: "无权管理该设备的协助凭据" });
+    }
+    const dev = store.getDeviceById(deviceId)!;
     if (!hub.guestAssist.getIdentity(deviceId)) {
       hub.guestAssist.registerIdentity({ deviceId, hostName: dev.name, platform: dev.os });
     }
@@ -2710,7 +2778,7 @@ async function handleApi(
     const approved = body.approved === true;
     const mode = (body.mode === "view" || body.mode === "control" || body.mode === "disabled" ? body.mode : undefined) as GuestControlMode | undefined;
     let resolvedId = requestId;
-    const targetDeviceId = typeof body.deviceId === "string" ? body.deviceId : "";
+    const targetDeviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
     if (!resolvedId && guestId && targetDeviceId) {
       const found = hub.guestAssist.listPendingByDevice(targetDeviceId).find((p) => p.guestId === guestId);
       if (found) resolvedId = found.requestId;
@@ -2718,18 +2786,45 @@ async function handleApi(
     if (!resolvedId) return json(res, 404, { ok: false, error: "请求不存在" });
     const pending = hub.guestAssist.getPending(resolvedId);
     if (!pending) return json(res, 404, { ok: false, error: "请求不存在" });
-    const dev = store.getDeviceById(pending.deviceId);
-    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(pending.deviceId, username, dev.ownerId).allowed)) {
+    if (targetDeviceId && pending.deviceId !== targetDeviceId) {
+      const audit = buildAssistConfirmMismatchAudit({
+        transport: "rest",
+        actor: username,
+        requestId: resolvedId,
+        expectedDeviceId: targetDeviceId,
+        pendingDeviceId: pending.deviceId,
+        ip: clientIpOf(req),
+      });
+      hub.zeroTrust.auditEvent(audit.kind, audit.actor, {
+        deviceId: audit.deviceId,
+        ip: audit.ip,
+        result: audit.result,
+        detail: audit.detail,
+      });
+      store.audit(audit.kind, audit.actor, { deviceId: audit.deviceId, detail: audit.detailText });
+      return json(res, 403, { ok: false, error: "协助请求与目标设备不匹配" });
+    }
+    const decision = authorizeRestAssistHost(req, username, "assist.confirm", pending.deviceId);
+    if (!decision.allowed) {
       return json(res, 403, { ok: false, error: "无权确认该协助请求" });
     }
     if (!approved) {
-      const rejected = hub.guestAssist.rejectPending(resolvedId, typeof body.reason === "string" ? body.reason : undefined);
+      const rejected = hub.guestAssist.rejectPending(resolvedId, {
+        expectedDeviceId: pending.deviceId,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+      });
+      if (!rejected.ok && rejected.code === "DEVICE_MISMATCH") {
+        return json(res, 403, { ok: false, error: rejected.message });
+      }
       hub.zeroTrust.auditEvent("assist.confirm", username, { deviceId: pending.deviceId, result: "rejected" });
       store.audit("assist.confirm", username, { deviceId: pending.deviceId, detail: `request=${resolvedId} approved=false` });
       return json(res, 200, { ok: true, approved: false, message: rejected.message, pending: hub.guestAssist.getPending(resolvedId) });
     }
-    const accepted = hub.guestAssist.acceptPending(resolvedId, mode ? { mode } : {});
-    if (!accepted.ok) return json(res, 409, { ok: false, error: accepted.message });
+    const accepted = hub.guestAssist.acceptPending(resolvedId, {
+      expectedDeviceId: pending.deviceId,
+      ...(mode ? { mode } : {}),
+    });
+    if (!accepted.ok) return json(res, accepted.code === "DEVICE_MISMATCH" ? 403 : 409, { ok: false, error: accepted.message });
     hub.zeroTrust.auditEvent("assist.confirm", username, { deviceId: pending.deviceId, result: "approved" });
     store.audit("assist.confirm", username, { deviceId: pending.deviceId, detail: `request=${resolvedId} approved=true mode=${accepted.ticket.controlMode}` });
     return json(res, 200, { ok: true, approved: true, ticket: accepted.ticket, pending: accepted.pending });
@@ -2744,8 +2839,8 @@ async function handleApi(
     if (mode !== "view" && mode !== "control" && mode !== "disabled") return json(res, 400, { ok: false, error: "mode 无效" });
     const ticket = ticketId ? hub.guestAssist.getTicket(ticketId) : undefined;
     if (!ticket) return json(res, 404, { ok: false, error: "票据不存在" });
-    const dev = store.getDeviceById(ticket.deviceId);
-    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(ticket.deviceId, username, dev.ownerId).allowed)) {
+    const decision = authorizeRestAssistHost(req, username, "assist.control_mode", ticket.deviceId);
+    if (!decision.allowed) {
       return json(res, 403, { ok: false, error: "无权修改控制模式" });
     }
     const resMode = hub.guestAssist.setControlMode(ticketId, mode);
@@ -2772,8 +2867,8 @@ async function handleApi(
     if (!deviceId) {
       return json(res, 404, { ok: false, error: "未找到对应的协助会话" });
     }
-    const dev = store.getDeviceById(deviceId);
-    if (!dev || (dev.ownerId !== username && !hub.shares.getEffectiveAccess(deviceId, username, dev.ownerId).allowed)) {
+    const decision = authorizeRestAssistHost(req, username, "assist.cancel", deviceId);
+    if (!decision.allowed) {
       return json(res, 403, { ok: false, error: "无权取消该设备协助" });
     }
     const cancelled = hub.guestAssist.cancelRemoteAssist({ roomId, deviceId, reason: typeof body.reason === "string" ? body.reason : undefined });

@@ -145,6 +145,24 @@ describe("win_capture_hid.c capture paths", () => {
     assert.match(cSource, /dxgi_last_frame/);
     assert.match(cSource, /if\s*\(ctx->dxgi_last_frame\)\s*\{\s*free\(ctx->dxgi_last_frame\);/);
   });
+
+  it("dxgi_grab uses a 0 ms non-blocking poll and caches the D3D11_USAGE_STAGING texture across frames", () => {
+    const dxgiGrabFn = cSource.slice(
+      cSource.indexOf("static DxgiGrabStatus dxgi_grab("),
+      cSource.indexOf("static napi_value fn_open_capture("),
+    );
+    assert.match(dxgiGrabFn, /AcquireNextFrame\(ctx->duplication,\s*0,\s*&fi,\s*&res\)/);
+    assert.doesNotMatch(dxgiGrabFn, /AcquireNextFrame\(ctx->duplication,\s*16,/);
+    assert.doesNotMatch(dxgiGrabFn, /AcquireNextFrame\(ctx->duplication,\s*100,/);
+    assert.match(cSource, /ID3D11Texture2D\s*\*dxgi_staging;/);
+    assert.match(cSource, /UINT\s+dxgi_staging_width;/);
+    assert.match(cSource, /UINT\s+dxgi_staging_height;/);
+    assert.match(cSource, /DXGI_FORMAT\s+dxgi_staging_format;/);
+    assert.match(cSource, /dxgi_release_staging\(ctx\);/);
+    assert.match(dxgiGrabFn, /ctx->dxgi_staging_width\s*!=\s*td\.Width/);
+    assert.match(dxgiGrabFn, /ctx->dxgi_staging_height\s*!=\s*td\.Height/);
+    assert.match(dxgiGrabFn, /ctx->dxgi_staging_format\s*!=\s*staging_fmt/);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -260,6 +278,42 @@ describe("win_capture_hid.c privacy", () => {
       assert.ok(cSource.includes(token), `WASAPI loopback uses ${token}`);
     }
     assert.match(cSource, /napi_add_env_cleanup_hook\(env,\s*pointer_env_cleanup/);
+  });
+
+  it("manages AudioLoopbackCtx lifetime with atomic ref_count across N-API handle and worker thread", () => {
+    assert.match(cSource, /volatile\s+LONG\s+ref_count;/);
+    assert.match(cSource, /InterlockedIncrement\(&ctx->ref_count\)/);
+    assert.match(cSource, /InterlockedDecrement\(&ctx->ref_count\)\s*==\s*0/);
+    assert.match(cSource, /audio_loopback_addref/);
+    assert.match(cSource, /audio_loopback_release/);
+    assert.match(cSource, /audio_loopback_destroy_resources/);
+
+    const cleanupStart = cSource.indexOf("static void audio_loopback_cleanup(");
+    assert.ok(cleanupStart > 0);
+    const cleanupFn = cSource.slice(
+      cleanupStart,
+      cSource.indexOf("static void destroy_all_audio_loopbacks(", cleanupStart),
+    );
+    assert.match(cleanupFn, /wr == WAIT_OBJECT_0/);
+    assert.doesNotMatch(cleanupFn, /DeleteCriticalSection/);
+    assert.doesNotMatch(cleanupFn, /free\(ctx->ring_buf\)/);
+
+    const finalizerStart = cSource.indexOf("static void audio_loopback_finalizer(");
+    assert.ok(finalizerStart > 0);
+    const finalizerFn = cSource.slice(
+      finalizerStart,
+      cSource.indexOf("static AudioLoopbackCtx *unwrap_audio_ctx(", finalizerStart),
+    );
+    assert.match(finalizerFn, /audio_loopback_release\(ctx\);/);
+    assert.doesNotMatch(finalizerFn, /\bfree\(ctx\);/);
+
+    const threadStart = cSource.indexOf("static DWORD WINAPI wasapi_loopback_thread_proc(");
+    assert.ok(threadStart > 0);
+    const threadFn = cSource.slice(
+      threadStart,
+      cSource.indexOf("static void audio_loopback_cleanup(", threadStart),
+    );
+    assert.match(threadFn, /audio_loopback_release\(ctx\);/);
   });
 });
 

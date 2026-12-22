@@ -174,6 +174,10 @@ typedef struct {
     IDXGIOutputDuplication *duplication;
     IDXGIOutput *dxgi_output;
     IDXGIAdapter1 *dxgi_adapter;
+    ID3D11Texture2D *dxgi_staging;
+    UINT dxgi_staging_width;
+    UINT dxgi_staging_height;
+    DXGI_FORMAT dxgi_staging_format;
     unsigned char *dxgi_last_frame;
     size_t dxgi_last_frame_len;
     bool dxgi_has_last_frame;
@@ -185,8 +189,20 @@ typedef struct {
     int dib_pitch;
 } CaptureCtx;
 
+static void dxgi_release_staging(CaptureCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->dxgi_staging) {
+        ctx->dxgi_staging->lpVtbl->Release(ctx->dxgi_staging);
+        ctx->dxgi_staging = NULL;
+    }
+    ctx->dxgi_staging_width = 0;
+    ctx->dxgi_staging_height = 0;
+    ctx->dxgi_staging_format = DXGI_FORMAT_UNKNOWN;
+}
+
 static void capture_cleanup(CaptureCtx *ctx) {
     if (!ctx) return;
+    dxgi_release_staging(ctx);
     if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
     if (ctx->dxgi_output) { ctx->dxgi_output->lpVtbl->Release(ctx->dxgi_output); ctx->dxgi_output = NULL; }
     if (ctx->d3d_context) { ctx->d3d_context->lpVtbl->Release(ctx->d3d_context); ctx->d3d_context = NULL; }
@@ -599,18 +615,14 @@ static DxgiGrabStatus dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out, size_t
     if (!ctx->duplication) return DXGI_GRAB_FAILED;
     DXGI_OUTDUPL_FRAME_INFO fi;
     IDXGIResource *res = NULL;
-    /* Short timeout: never block the Node thread for long. */
-    HRESULT hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 16, &fi, &res);
-    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-        /* No new frame yet: try once more with a slightly longer wait before
-         * returning DXGI_GRAB_TIMEOUT so static desktops keep DXGI active. */
-        hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 100, &fi, &res);
-        if (hr == DXGI_ERROR_WAIT_TIMEOUT) return DXGI_GRAB_TIMEOUT;
-    }
+    /* Non-blocking 0 ms poll so static desktops never stall the Node.js main thread. */
+    HRESULT hr = ctx->duplication->lpVtbl->AcquireNextFrame(ctx->duplication, 0, &fi, &res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return DXGI_GRAB_TIMEOUT;
     if (FAILED(hr) || !res) {
         if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_ACCESS_DENIED) {
             /* Session-0 / RDP / headless: duplication lost. Caller falls
              * back to GDI seamlessly. */
+            dxgi_release_staging(ctx);
             if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
             ctx->using_dxgi = false;
         }
@@ -624,32 +636,44 @@ static DxgiGrabStatus dxgi_grab(CaptureCtx *ctx, unsigned char *rgba_out, size_t
     }
     D3D11_TEXTURE2D_DESC td; memset(&td, 0, sizeof(td));
     tex->lpVtbl->GetDesc(tex, &td);
-    D3D11_TEXTURE2D_DESC sd;
-    memset(&sd, 0, sizeof(sd));
-    sd.Width = td.Width; sd.Height = td.Height;
-    sd.MipLevels = 1; sd.ArraySize = 1;
-    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    sd.SampleDesc.Count = 1;
-    sd.Usage = D3D11_USAGE_STAGING;
-    sd.BindFlags = 0;
-    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    sd.MiscFlags = 0;
-    ID3D11Texture2D *staging = NULL;
-    HRESULT shr = ctx->d3d_device->lpVtbl->CreateTexture2D(ctx->d3d_device, &sd, NULL, &staging);
+    DXGI_FORMAT staging_fmt = td.Format != DXGI_FORMAT_UNKNOWN ? td.Format : DXGI_FORMAT_B8G8R8A8_UNORM;
+    if (!ctx->dxgi_staging ||
+        ctx->dxgi_staging_width != td.Width ||
+        ctx->dxgi_staging_height != td.Height ||
+        ctx->dxgi_staging_format != staging_fmt) {
+        dxgi_release_staging(ctx);
+        D3D11_TEXTURE2D_DESC sd;
+        memset(&sd, 0, sizeof(sd));
+        sd.Width = td.Width; sd.Height = td.Height;
+        sd.MipLevels = 1; sd.ArraySize = 1;
+        sd.Format = staging_fmt;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags = 0;
+        HRESULT shr = ctx->d3d_device->lpVtbl->CreateTexture2D(ctx->d3d_device, &sd, NULL, &ctx->dxgi_staging);
+        if (SUCCEEDED(shr) && ctx->dxgi_staging) {
+            ctx->dxgi_staging_width = td.Width;
+            ctx->dxgi_staging_height = td.Height;
+            ctx->dxgi_staging_format = staging_fmt;
+        } else {
+            dxgi_release_staging(ctx);
+        }
+    }
     bool ok = false;
-    if (SUCCEEDED(shr) && staging) {
-        ctx->d3d_context->lpVtbl->CopyResource(ctx->d3d_context, (ID3D11Resource *)staging, (ID3D11Resource *)tex);
+    if (ctx->dxgi_staging) {
+        ctx->d3d_context->lpVtbl->CopyResource(ctx->d3d_context, (ID3D11Resource *)ctx->dxgi_staging, (ID3D11Resource *)tex);
         D3D11_MAPPED_SUBRESOURCE ms; memset(&ms, 0, sizeof(ms));
-        if (SUCCEEDED(ctx->d3d_context->lpVtbl->Map(ctx->d3d_context, (ID3D11Resource *)staging, 0, D3D11_MAP_READ, 0, &ms))) {
+        if (SUCCEEDED(ctx->d3d_context->lpVtbl->Map(ctx->d3d_context, (ID3D11Resource *)ctx->dxgi_staging, 0, D3D11_MAP_READ, 0, &ms))) {
             int w = ctx->width > 0 ? ctx->width : (int)td.Width;
             int h = ctx->height > 0 ? ctx->height : (int)td.Height;
             if ((int)td.Width == w && (int)td.Height == h) {
                 bgra_to_rgba((const unsigned char *)ms.pData, (int)ms.RowPitch, w, h, rgba_out);
                 ok = true;
             }
-            ctx->d3d_context->lpVtbl->Unmap(ctx->d3d_context, (ID3D11Resource *)staging, 0);
+            ctx->d3d_context->lpVtbl->Unmap(ctx->d3d_context, (ID3D11Resource *)ctx->dxgi_staging, 0);
         }
-        staging->lpVtbl->Release(staging);
     }
     tex->lpVtbl->Release(tex);
     res->lpVtbl->Release(res);
@@ -714,6 +738,7 @@ static napi_value fn_open_capture(napi_env env, napi_callback_info info) {
     bool dx = dxgi_prepare(ctx);
     if (!dx) {
         /* Tear down any half-built DXGI state, keep ctx for GDI. */
+        dxgi_release_staging(ctx);
         if (ctx->duplication) { ctx->duplication->lpVtbl->Release(ctx->duplication); ctx->duplication = NULL; }
         if (ctx->dxgi_output) { ctx->dxgi_output->lpVtbl->Release(ctx->dxgi_output); ctx->dxgi_output = NULL; }
         if (ctx->d3d_context) { ctx->d3d_context->lpVtbl->Release(ctx->d3d_context); ctx->d3d_context = NULL; }
@@ -1459,6 +1484,7 @@ typedef struct AudioLoopbackCtx {
     bool init_ok;
     char init_err[256];
     volatile LONG closed;
+    volatile LONG ref_count;
     uint32_t sample_rate;
     uint32_t channels;
     /* Linear resampler phase accumulator (capture thread only). */
@@ -1705,6 +1731,46 @@ static void convert_and_push_wasapi_packet(
     ctx->resample_pos = pos - (double)num_frames;
 }
 
+static void audio_loopback_addref(AudioLoopbackCtx *ctx) {
+    if (ctx) InterlockedIncrement(&ctx->ref_count);
+}
+
+static void audio_loopback_destroy_resources(AudioLoopbackCtx *ctx) {
+    if (!ctx) return;
+    if (ctx->thread) {
+        CloseHandle(ctx->thread);
+        ctx->thread = NULL;
+    }
+    if (ctx->stop_event) {
+        CloseHandle(ctx->stop_event);
+        ctx->stop_event = NULL;
+    }
+    if (ctx->ready_event) {
+        CloseHandle(ctx->ready_event);
+        ctx->ready_event = NULL;
+    }
+    if (ctx->ring_lock_init) {
+        EnterCriticalSection(&ctx->ring_lock);
+        free(ctx->ring_buf);
+        ctx->ring_buf = NULL;
+        ctx->ring_count = 0;
+        LeaveCriticalSection(&ctx->ring_lock);
+        DeleteCriticalSection(&ctx->ring_lock);
+        ctx->ring_lock_init = false;
+    } else if (ctx->ring_buf) {
+        free(ctx->ring_buf);
+        ctx->ring_buf = NULL;
+    }
+    free(ctx);
+}
+
+static void audio_loopback_release(AudioLoopbackCtx *ctx) {
+    if (!ctx) return;
+    if (InterlockedDecrement(&ctx->ref_count) == 0) {
+        audio_loopback_destroy_resources(ctx);
+    }
+}
+
 static DWORD WINAPI wasapi_loopback_thread_proc(LPVOID param) {
     AudioLoopbackCtx *ctx = (AudioLoopbackCtx *)param;
     HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1797,6 +1863,7 @@ cleanup:
     if (enumerator) enumerator->lpVtbl->Release(enumerator);
     if (mix_fmt) CoTaskMemFree(mix_fmt);
     if (we_com) CoUninitialize();
+    audio_loopback_release(ctx);
     return 0;
 }
 
@@ -1808,29 +1875,11 @@ static void audio_loopback_cleanup(AudioLoopbackCtx *ctx) {
         SetEvent(ctx->stop_event);
     }
     if (ctx->thread) {
-        WaitForSingleObject(ctx->thread, 3000);
-        CloseHandle(ctx->thread);
-        ctx->thread = NULL;
-    }
-    if (ctx->stop_event) {
-        CloseHandle(ctx->stop_event);
-        ctx->stop_event = NULL;
-    }
-    if (ctx->ready_event) {
-        CloseHandle(ctx->ready_event);
-        ctx->ready_event = NULL;
-    }
-    if (ctx->ring_lock_init) {
-        EnterCriticalSection(&ctx->ring_lock);
-        free(ctx->ring_buf);
-        ctx->ring_buf = NULL;
-        ctx->ring_count = 0;
-        LeaveCriticalSection(&ctx->ring_lock);
-        DeleteCriticalSection(&ctx->ring_lock);
-        ctx->ring_lock_init = false;
-    } else if (ctx->ring_buf) {
-        free(ctx->ring_buf);
-        ctx->ring_buf = NULL;
+        DWORD wr = WaitForSingleObject(ctx->thread, 3000);
+        if (wr == WAIT_OBJECT_0) {
+            CloseHandle(ctx->thread);
+            ctx->thread = NULL;
+        }
     }
 }
 
@@ -1840,10 +1889,14 @@ static void destroy_all_audio_loopbacks(void) {
     int count = 0;
     EnterCriticalSection(&g_audio_registry_lock);
     count = g_audio_handle_count;
-    for (int i = 0; i < count; i++) snapshot[i] = g_audio_handles[i];
+    for (int i = 0; i < count; i++) {
+        snapshot[i] = g_audio_handles[i];
+        audio_loopback_addref(snapshot[i]);
+    }
     LeaveCriticalSection(&g_audio_registry_lock);
     for (int i = 0; i < count; i++) {
         audio_loopback_cleanup(snapshot[i]);
+        audio_loopback_release(snapshot[i]);
     }
 }
 
@@ -1851,7 +1904,7 @@ static void audio_loopback_finalizer(napi_env env, void *data, void *hint) {
     (void)env; (void)hint;
     AudioLoopbackCtx *ctx = (AudioLoopbackCtx *)data;
     audio_loopback_cleanup(ctx);
-    free(ctx);
+    audio_loopback_release(ctx);
 }
 
 static AudioLoopbackCtx *unwrap_audio_ctx(napi_env env, napi_value arg) {
@@ -1877,6 +1930,7 @@ static napi_value fn_open_audio_loopback(napi_env env, napi_callback_info info) 
     (void)info;
     AudioLoopbackCtx *ctx = (AudioLoopbackCtx *)calloc(1, sizeof(AudioLoopbackCtx));
     if (!ctx) return throw_err(env, "openAudioLoopback: out of memory");
+    ctx->ref_count = 1;
     ctx->sample_rate = YOYO_AUDIO_SAMPLE_RATE;
     ctx->channels = YOYO_AUDIO_CHANNELS;
     ctx->ring_cap = YOYO_AUDIO_RING_CAPACITY;
@@ -1891,22 +1945,28 @@ static napi_value fn_open_audio_loopback(napi_env env, napi_callback_info info) 
     ctx->ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!ctx->stop_event || !ctx->ready_event) {
         audio_loopback_cleanup(ctx);
-        free(ctx);
+        audio_loopback_release(ctx);
         return throw_err(env, "openAudioLoopback: CreateEventW failed");
     }
+    audio_loopback_addref(ctx); /* reference owned by wasapi_loopback_thread_proc */
     ctx->thread = CreateThread(NULL, 0, wasapi_loopback_thread_proc, ctx, 0, NULL);
     if (!ctx->thread) {
+        audio_loopback_release(ctx); /* release unused worker reference */
         audio_loopback_cleanup(ctx);
-        free(ctx);
+        audio_loopback_release(ctx);
         return throw_err(env, "openAudioLoopback: CreateThread failed");
     }
     DWORD w = WaitForSingleObject(ctx->ready_event, 5000);
     if (w != WAIT_OBJECT_0 || !ctx->init_ok) {
         char errbuf[300];
-        snprintf(errbuf, sizeof(errbuf), "openAudioLoopback: %s",
-                 ctx->init_err[0] ? ctx->init_err : "WASAPI loopback init timed out");
+        if (w != WAIT_OBJECT_0) {
+            snprintf(errbuf, sizeof(errbuf), "openAudioLoopback: WASAPI loopback init timed out");
+        } else {
+            snprintf(errbuf, sizeof(errbuf), "openAudioLoopback: %s",
+                     ctx->init_err[0] ? ctx->init_err : "WASAPI loopback init failed");
+        }
         audio_loopback_cleanup(ctx);
-        free(ctx);
+        audio_loopback_release(ctx);
         return throw_err(env, errbuf);
     }
     audio_registry_add(ctx);
@@ -1914,7 +1974,7 @@ static napi_value fn_open_audio_loopback(napi_env env, napi_callback_info info) 
     napi_value ext;
     if (napi_create_external(env, ctx, audio_loopback_finalizer, NULL, &ext) != napi_ok) {
         audio_loopback_cleanup(ctx);
-        free(ctx);
+        audio_loopback_release(ctx);
         return throw_err(env, "openAudioLoopback: napi_create_external failed");
     }
     napi_value obj;

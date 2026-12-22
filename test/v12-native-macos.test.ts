@@ -223,6 +223,70 @@ describe("v12 native macOS ObjC source structure", () => {
     }
   });
 
+  it("uses ScreenCaptureKit SCScreenshotManager on macOS 14+ for display and window capture with CoreGraphics fallback only on older macOS", () => {
+    for (const sym of [
+      "SCScreenshotManager",
+      "captureImageWithFilter:",
+      "initWithDesktopIndependentWindow:",
+      "sck_grab_display_image",
+      "sck_grab_window_image",
+      "NSClassFromString(@\"SCScreenshotManager\")",
+      "@available(macOS 14.0, *)",
+    ]) {
+      assert.ok(src.includes(sym), `missing ${sym}`);
+    }
+    const grabFrameFn = src.slice(
+      src.indexOf("fn_grab_frame_rgba("),
+      src.indexOf("fn_close_capture("),
+    );
+    assert.match(grabFrameFn, /if\s*\(@available\(macOS 14\.0,\s*\*\)\)\s*\{[\s\S]*?sck_grab_display_image/);
+    assert.match(grabFrameFn, /else[\s\S]*?dyn_cg_display_create_image/);
+
+    const grabWinFn = src.slice(
+      src.indexOf("fn_grab_window_rgba("),
+      src.indexOf("current_mouse_location("),
+    );
+    assert.match(grabWinFn, /if\s*\(@available\(macOS 14\.0,\s*\*\)\)\s*\{[\s\S]*?sck_grab_window_image/);
+    assert.match(grabWinFn, /else[\s\S]*?dyn_cg_window_list_create_image/);
+  });
+
+  it("hardens MRC async completion lifetimes, atomic closed state, and audio sample/bounds checks", () => {
+    assert.match(src, /#include <stdatomic\.h>/);
+    assert.match(src, /atomic_bool\s+closed;/);
+    assert.match(src, /typedef struct YoyoSckAsyncResult/);
+    assert.match(src, /atomic_int\s+ref_count;/);
+    assert.match(src, /yoyo_sck_result_create/);
+    assert.match(src, /yoyo_sck_result_release/);
+
+    // mac_audio_cleanup and fn_open_audio_capture must not release raw semaphores after timed waits.
+    const cleanupFn = src.slice(
+      src.indexOf("mac_audio_cleanup("),
+      src.indexOf("mac_audio_env_cleanup("),
+    );
+    assert.match(cleanupFn, /atomic_exchange\(&ctx->closed,\s*true\)/);
+    assert.match(cleanupFn, /yoyo_sck_result_create/);
+    assert.match(cleanupFn, /yoyo_sck_result_release/);
+    assert.doesNotMatch(cleanupFn, /dispatch_release\(sem\)/);
+
+    const openAudioFn = src.slice(
+      src.indexOf("fn_open_audio_capture("),
+      src.indexOf("fn_read_audio_frame("),
+    );
+    assert.match(openAudioFn, /yoyo_sck_result_create/);
+    assert.match(openAudioFn, /yoyo_sck_result_release/);
+    assert.doesNotMatch(openAudioFn, /dispatch_release\(contentSem\)/);
+    assert.doesNotMatch(openAudioFn, /dispatch_release\(startSem\)/);
+
+    // didOutputSampleBuffer validates sample rate and mDataByteSize bounds.
+    const audioCb = src.slice(
+      src.indexOf("didOutputSampleBuffer:"),
+      src.indexOf("didStopWithError:"),
+    );
+    assert.match(audioCb, /asbd->mSampleRate/);
+    assert.match(audioCb, /mDataByteSize/);
+    assert.match(audioCb, /atomic_load\(&ctx->closed\)/);
+  });
+
   it("exports the full required N-API surface", () => {
     for (const name of [
       "probeCapabilities",

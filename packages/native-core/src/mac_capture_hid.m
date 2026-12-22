@@ -54,6 +54,7 @@
 #include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -94,6 +95,228 @@ static CGImageRef dyn_cg_window_list_create_image(
         (fn_cg_window_list_create_image_t)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
     return fn ? fn(rect, listOpt, wid, imgOpt) : NULL;
 }
+
+/* Refcounted async completion state shared between a waiting thread and a
+ * ScreenCaptureKit completion block under MRC (-fno-objc-arc). Both sides own
+ * one reference (initial ref_count == 2) so a wait timeout never frees the
+ * semaphore or shared result pointers before a late XPC callback completes. */
+typedef struct YoyoSckAsyncResult {
+    atomic_int ref_count;
+    pthread_mutex_t lock;
+    dispatch_semaphore_t sem;
+    bool completed;
+    void *obj;   /* retained ObjC object or CGImageRef */
+    void *err;   /* retained NSError * */
+    bool obj_is_cgimage;
+} YoyoSckAsyncResult;
+
+static YoyoSckAsyncResult *yoyo_sck_result_create(bool obj_is_cgimage) {
+    YoyoSckAsyncResult *r = (YoyoSckAsyncResult *)calloc(1, sizeof(YoyoSckAsyncResult));
+    if (!r) return NULL;
+    atomic_init(&r->ref_count, 2);
+    pthread_mutex_init(&r->lock, NULL);
+    r->sem = dispatch_semaphore_create(0);
+    if (!r->sem) {
+        pthread_mutex_destroy(&r->lock);
+        free(r);
+        return NULL;
+    }
+    r->obj_is_cgimage = obj_is_cgimage;
+    return r;
+}
+
+static void yoyo_sck_result_release(YoyoSckAsyncResult *r) {
+    if (!r) return;
+    if (atomic_fetch_sub(&r->ref_count, 1) == 1) {
+        @autoreleasepool {
+            if (r->obj) {
+                if (r->obj_is_cgimage) {
+                    CGImageRelease((CGImageRef)r->obj);
+                } else {
+                    [(id)r->obj release];
+                }
+                r->obj = NULL;
+            }
+            if (r->err) {
+                [(id)r->err release];
+                r->err = NULL;
+            }
+        }
+        if (r->sem) {
+            dispatch_release(r->sem);
+            r->sem = NULL;
+        }
+        pthread_mutex_destroy(&r->lock);
+        free(r);
+    }
+}
+
+#if YOYO_HAS_SCK_HEADERS
+API_AVAILABLE(macos(14.0))
+static SCShareableContent *yoyo_sck_fetch_shareable_content(NSError **out_err) {
+    if (out_err) *out_err = nil;
+    if (NSClassFromString(@"SCShareableContent") == nil) return nil;
+    YoyoSckAsyncResult *res = yoyo_sck_result_create(false);
+    if (!res) return nil;
+    [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
+        pthread_mutex_lock(&res->lock);
+        if (content) res->obj = (void *)[content retain];
+        if (err) res->err = (void *)[err retain];
+        res->completed = true;
+        pthread_mutex_unlock(&res->lock);
+        dispatch_semaphore_signal(res->sem);
+        yoyo_sck_result_release(res);
+    }];
+    long waited = dispatch_semaphore_wait(res->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+    SCShareableContent *shareable = nil;
+    NSError *contentErr = nil;
+    pthread_mutex_lock(&res->lock);
+    if (waited == 0 && res->completed) {
+        shareable = (SCShareableContent *)res->obj;
+        res->obj = NULL;
+        contentErr = (NSError *)res->err;
+        res->err = NULL;
+    }
+    pthread_mutex_unlock(&res->lock);
+    yoyo_sck_result_release(res);
+    if (out_err) {
+        *out_err = contentErr;
+    } else if (contentErr) {
+        [contentErr release];
+    }
+    return shareable;
+}
+
+API_AVAILABLE(macos(14.0))
+static CGImageRef yoyo_sck_capture_filter_image(SCContentFilter *filter, SCStreamConfiguration *cfg) {
+    if (!filter || !cfg || NSClassFromString(@"SCScreenshotManager") == nil) return NULL;
+    YoyoSckAsyncResult *res = yoyo_sck_result_create(true);
+    if (!res) return NULL;
+    [SCScreenshotManager captureImageWithFilter:filter
+                                  configuration:cfg
+                              completionHandler:^(CGImageRef image, NSError *err) {
+        pthread_mutex_lock(&res->lock);
+        if (image) res->obj = (void *)CGImageRetain(image);
+        if (err) res->err = (void *)[err retain];
+        res->completed = true;
+        pthread_mutex_unlock(&res->lock);
+        dispatch_semaphore_signal(res->sem);
+        yoyo_sck_result_release(res);
+    }];
+    long waited = dispatch_semaphore_wait(res->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+    CGImageRef out_img = NULL;
+    pthread_mutex_lock(&res->lock);
+    if (waited == 0 && res->completed) {
+        out_img = (CGImageRef)res->obj;
+        res->obj = NULL;
+    }
+    pthread_mutex_unlock(&res->lock);
+    yoyo_sck_result_release(res);
+    return out_img;
+}
+
+API_AVAILABLE(macos(14.0))
+static CGImageRef sck_grab_display_image(CGDirectDisplayID displayId) {
+    if (NSClassFromString(@"SCScreenshotManager") == nil ||
+        NSClassFromString(@"SCShareableContent") == nil ||
+        NSClassFromString(@"SCContentFilter") == nil ||
+        NSClassFromString(@"SCStreamConfiguration") == nil) {
+        return NULL;
+    }
+    @autoreleasepool {
+        SCShareableContent *shareable = yoyo_sck_fetch_shareable_content(NULL);
+        if (!shareable) return NULL;
+        SCDisplay *target = nil;
+        for (SCDisplay *d in shareable.displays) {
+            if (d.displayID == displayId) {
+                target = d;
+                break;
+            }
+        }
+        if (!target && shareable.displays.count > 0 && displayId == CGMainDisplayID()) {
+            target = shareable.displays[0];
+        }
+        if (!target) {
+            [shareable release];
+            return NULL;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+        [shareable release];
+        if (!filter) return NULL;
+
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        size_t pw = CGDisplayPixelsWide(displayId);
+        size_t ph = CGDisplayPixelsHigh(displayId);
+        if (pw == 0 || ph == 0) {
+            float scale = filter.pointPixelScale > 0.0f ? filter.pointPixelScale : 1.0f;
+            CGRect cr = filter.contentRect;
+            pw = (size_t)llround(cr.size.width * (double)scale);
+            ph = (size_t)llround(cr.size.height * (double)scale);
+        }
+        if (pw > 0 && ph > 0) {
+            cfg.width = pw;
+            cfg.height = ph;
+        }
+        cfg.showsCursor = YES;
+        cfg.scalesToFit = NO;
+        cfg.capturesAudio = NO;
+
+        CGImageRef img = yoyo_sck_capture_filter_image(filter, cfg);
+        [cfg release];
+        [filter release];
+        return img;
+    }
+}
+
+API_AVAILABLE(macos(14.0))
+static CGImageRef sck_grab_window_image(CGWindowID windowId) {
+    if (NSClassFromString(@"SCScreenshotManager") == nil ||
+        NSClassFromString(@"SCShareableContent") == nil ||
+        NSClassFromString(@"SCContentFilter") == nil ||
+        NSClassFromString(@"SCStreamConfiguration") == nil) {
+        return NULL;
+    }
+    @autoreleasepool {
+        SCShareableContent *shareable = yoyo_sck_fetch_shareable_content(NULL);
+        if (!shareable) return NULL;
+        SCWindow *target = nil;
+        for (SCWindow *w in shareable.windows) {
+            if (w.windowID == windowId) {
+                target = w;
+                break;
+            }
+        }
+        if (!target) {
+            [shareable release];
+            return NULL;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+        CGRect winFrame = target.frame;
+        [shareable release];
+        if (!filter) return NULL;
+
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        float scale = filter.pointPixelScale > 0.0f ? filter.pointPixelScale : 1.0f;
+        CGRect cr = filter.contentRect;
+        double logicalW = cr.size.width > 0 ? cr.size.width : winFrame.size.width;
+        double logicalH = cr.size.height > 0 ? cr.size.height : winFrame.size.height;
+        size_t pw = (size_t)llround(logicalW * (double)scale);
+        size_t ph = (size_t)llround(logicalH * (double)scale);
+        if (pw > 0 && ph > 0) {
+            cfg.width = pw;
+            cfg.height = ph;
+        }
+        cfg.showsCursor = NO;
+        cfg.scalesToFit = NO;
+        cfg.capturesAudio = NO;
+
+        CGImageRef img = yoyo_sck_capture_filter_image(filter, cfg);
+        [cfg release];
+        [filter release];
+        return img;
+    }
+}
+#endif /* YOYO_HAS_SCK_HEADERS */
 
 #define ADDON_VERSION "yoyo_macos/1 napi8 coregraphics-coreaudio-appkit"
 
@@ -408,14 +631,24 @@ static napi_value fn_grab_frame_rgba(napi_env env, napi_callback_info info) {
     CaptureCtx *ctx = unwrap_open_capture(env, argv[0]);
     if (!ctx) return throw_err(env, "grabFrameRgba: capture is closed or invalid");
 
-    CGImageRef img = dyn_cg_display_create_image(ctx->displayId);
+    CGImageRef img = NULL;
     const char *api = "CGDisplayCreateImage";
-    if (!img) {
-        /* Fallback: whole-screen window-list image for this display. */
-        CGRect rect = CGDisplayBounds(ctx->displayId);
-        img = dyn_cg_window_list_create_image(rect, kCGWindowListOptionOnScreenOnly,
-                                              kCGNullWindowID, kCGWindowImageDefault);
-        api = "CGWindowListCreateImage";
+#if YOYO_HAS_SCK_HEADERS
+    if (@available(macOS 14.0, *)) {
+        img = sck_grab_display_image(ctx->displayId);
+        api = "SCScreenshotManager";
+    } else
+#endif
+    {
+        img = dyn_cg_display_create_image(ctx->displayId);
+        api = "CGDisplayCreateImage";
+        if (!img) {
+            /* Fallback: whole-screen window-list image for this display. */
+            CGRect rect = CGDisplayBounds(ctx->displayId);
+            img = dyn_cg_window_list_create_image(rect, kCGWindowListOptionOnScreenOnly,
+                                                  kCGNullWindowID, kCGWindowImageDefault);
+            api = "CGWindowListCreateImage";
+        }
     }
     if (!img) {
         return throw_err(env, "grabFrameRgba: capture failed (grant Screen Recording permission?)");
@@ -515,12 +748,23 @@ static napi_value fn_grab_window_rgba(napi_env env, napi_callback_info info) {
         return throw_err(env, "grabWindowRgba: windowId must be a number");
     }
     CGWindowID window_id = (CGWindowID)(uint32_t)dv;
-    CGImageRef img = dyn_cg_window_list_create_image(CGRectNull, kCGWindowListOptionIncludingWindow,
-                                                     window_id, kCGWindowImageDefault);
+    CGImageRef img = NULL;
+    const char *api = "CGWindowListCreateImage(window)";
+#if YOYO_HAS_SCK_HEADERS
+    if (@available(macOS 14.0, *)) {
+        img = sck_grab_window_image(window_id);
+        api = "SCScreenshotManager(window)";
+    } else
+#endif
+    {
+        img = dyn_cg_window_list_create_image(CGRectNull, kCGWindowListOptionIncludingWindow,
+                                              window_id, kCGWindowImageDefault);
+        api = "CGWindowListCreateImage(window)";
+    }
     if (!img) {
         return throw_err(env, "grabWindowRgba: no image for window (permission or bad window id?)");
     }
-    return image_to_frame(env, img, "CGWindowListCreateImage(window)");
+    return image_to_frame(env, img, api);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1003,7 +1247,7 @@ typedef struct MacAudioCtx {
     size_t ring_read;
     size_t ring_write;
     size_t ring_count;
-    bool closed;
+    atomic_bool closed;
     void *stream_obj;   /* SCStream * (retained under MRC) */
     void *delegate_obj; /* YoyoSckAudioOutput * (retained under MRC) */
     dispatch_queue_t audio_queue;
@@ -1047,7 +1291,7 @@ static int16_t mac_float_to_s16(float v) {
 static void mac_audio_ring_push(MacAudioCtx *ctx, const unsigned char *data, size_t len) {
     if (!ctx || !data || len == 0) return;
     pthread_mutex_lock(&ctx->ring_lock);
-    if (!ctx->ring_buf || ctx->closed) {
+    if (!ctx->ring_buf || atomic_load(&ctx->closed)) {
         pthread_mutex_unlock(&ctx->ring_lock);
         return;
     }
@@ -1079,7 +1323,7 @@ static bool mac_audio_ring_pop_frame(MacAudioCtx *ctx, unsigned char *out, size_
     if (!ctx || !out || frame_bytes == 0) return false;
     bool ok = false;
     pthread_mutex_lock(&ctx->ring_lock);
-    if (ctx->ring_buf && !ctx->closed && ctx->ring_count >= frame_bytes) {
+    if (ctx->ring_buf && !atomic_load(&ctx->closed) && ctx->ring_count >= frame_bytes) {
         size_t first = ctx->ring_cap - ctx->ring_read;
         if (first > frame_bytes) first = frame_bytes;
         memcpy(out, ctx->ring_buf + ctx->ring_read, first);
@@ -1097,7 +1341,7 @@ static bool mac_audio_ring_pop_frame(MacAudioCtx *ctx, unsigned char *out, size_
 #if YOYO_HAS_SCK_HEADERS
 API_AVAILABLE(macos(13.0))
 @interface YoyoSckAudioOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
-    MacAudioCtx *_ctx;
+    atomic_uintptr_t _ctx_ptr;
 }
 - (instancetype)initWithContext:(MacAudioCtx *)ctx;
 - (void)detachContext;
@@ -1108,21 +1352,21 @@ API_AVAILABLE(macos(13.0))
 - (instancetype)initWithContext:(MacAudioCtx *)ctx {
     self = [super init];
     if (self) {
-        _ctx = ctx;
+        atomic_init(&_ctx_ptr, (uintptr_t)ctx);
     }
     return self;
 }
 
 - (void)detachContext {
-    _ctx = NULL;
+    atomic_store(&_ctx_ptr, (uintptr_t)0);
 }
 
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
                    ofType:(SCStreamOutputType)type {
     (void)stream;
-    MacAudioCtx *ctx = _ctx;
-    if (!ctx || ctx->closed) return;
+    MacAudioCtx *ctx = (MacAudioCtx *)atomic_load(&_ctx_ptr);
+    if (!ctx || atomic_load(&ctx->closed)) return;
     if (type != SCStreamOutputTypeAudio) return;
     if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) return;
 
@@ -1130,6 +1374,10 @@ API_AVAILABLE(macos(13.0))
     if (!fmtDesc) return;
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc);
     if (!asbd || asbd->mChannelsPerFrame == 0) return;
+    if (asbd->mSampleRate <= 0.0 ||
+        fabs(asbd->mSampleRate - (double)YOYO_MAC_AUDIO_SAMPLE_RATE) > 1.0) {
+        return;
+    }
 
     CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
     if (numFrames <= 0) return;
@@ -1156,20 +1404,58 @@ API_AVAILABLE(macos(13.0))
     UInt32 ch = asbd->mChannelsPerFrame;
     UInt32 bps = asbd->mBitsPerChannel;
 
+    /* Clamp numFrames against mDataByteSize so short buffers never read out of bounds. */
+    size_t availL = 0;
+    size_t availR = 0;
+    if (isFloat && bps == 32) {
+        if (isNonInterleaved) {
+            if (abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+                availL = (size_t)abl->mBuffers[0].mDataByteSize / sizeof(float);
+            }
+            if (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData) {
+                availR = (size_t)abl->mBuffers[1].mDataByteSize / sizeof(float);
+            }
+            if ((size_t)numFrames > availL) numFrames = (CMItemCount)availL;
+        } else if (abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+            size_t frameBytes = (size_t)ch * sizeof(float);
+            availL = frameBytes > 0 ? ((size_t)abl->mBuffers[0].mDataByteSize / frameBytes) : 0;
+            if ((size_t)numFrames > availL) numFrames = (CMItemCount)availL;
+        } else {
+            numFrames = 0;
+        }
+    } else if (!isFloat && bps == 16) {
+        if (isNonInterleaved) {
+            if (abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+                availL = (size_t)abl->mBuffers[0].mDataByteSize / sizeof(int16_t);
+            }
+            if (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData) {
+                availR = (size_t)abl->mBuffers[1].mDataByteSize / sizeof(int16_t);
+            }
+            if ((size_t)numFrames > availL) numFrames = (CMItemCount)availL;
+        } else if (abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
+            size_t frameBytes = (size_t)ch * sizeof(int16_t);
+            availL = frameBytes > 0 ? ((size_t)abl->mBuffers[0].mDataByteSize / frameBytes) : 0;
+            if ((size_t)numFrames > availL) numFrames = (CMItemCount)availL;
+        } else {
+            numFrames = 0;
+        }
+    }
+
     int16_t scratch[512 * 2];
     CMItemCount offset = 0;
     while (offset < numFrames) {
         CMItemCount chunk = numFrames - offset;
         if (chunk > 512) chunk = 512;
         if (isFloat && bps == 32) {
-            if (isNonInterleaved && abl->mNumberBuffers >= 1) {
+            if (isNonInterleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
                 const float *left = (const float *)abl->mBuffers[0].mData;
                 const float *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
                                          ? (const float *)abl->mBuffers[1].mData
-                                         : left;
+                                         : NULL;
                 for (CMItemCount i = 0; i < chunk; i++) {
-                    float l = left ? left[offset + i] : 0.0f;
-                    float r = right ? right[offset + i] : l;
+                    size_t idx = (size_t)(offset + i);
+                    float l = (idx < availL) ? left[idx] : 0.0f;
+                    float r = (right && idx < availR) ? right[idx] : l;
                     scratch[i * 2] = mac_float_to_s16(l);
                     scratch[i * 2 + 1] = mac_float_to_s16(r);
                 }
@@ -1186,14 +1472,15 @@ API_AVAILABLE(macos(13.0))
                 memset(scratch, 0, (size_t)chunk * 4u);
             }
         } else if (!isFloat && bps == 16) {
-            if (isNonInterleaved && abl->mNumberBuffers >= 1) {
+            if (isNonInterleaved && abl->mNumberBuffers >= 1 && abl->mBuffers[0].mData) {
                 const int16_t *left = (const int16_t *)abl->mBuffers[0].mData;
                 const int16_t *right = (abl->mNumberBuffers >= 2 && abl->mBuffers[1].mData)
                                            ? (const int16_t *)abl->mBuffers[1].mData
-                                           : left;
+                                           : NULL;
                 for (CMItemCount i = 0; i < chunk; i++) {
-                    int16_t l = left ? left[offset + i] : 0;
-                    int16_t r = right ? right[offset + i] : l;
+                    size_t idx = (size_t)(offset + i);
+                    int16_t l = (idx < availL) ? left[idx] : 0;
+                    int16_t r = (right && idx < availR) ? right[idx] : l;
                     scratch[i * 2] = l;
                     scratch[i * 2 + 1] = r;
                 }
@@ -1229,8 +1516,7 @@ API_AVAILABLE(macos(13.0))
 #endif /* YOYO_HAS_SCK_HEADERS */
 
 static void mac_audio_cleanup(MacAudioCtx *ctx) {
-    if (!ctx || ctx->closed) return;
-    ctx->closed = true;
+    if (!ctx || atomic_exchange(&ctx->closed, true)) return;
     mac_audio_reg_remove(ctx);
 
 #if YOYO_HAS_SCK_HEADERS
@@ -1243,13 +1529,19 @@ static void mac_audio_cleanup(MacAudioCtx *ctx) {
             [delegate detachContext];
         }
         if (stream) {
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            [stream stopCaptureWithCompletionHandler:^(NSError *err) {
-                (void)err;
-                dispatch_semaphore_signal(sem);
-            }];
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
-            dispatch_release(sem);
+            YoyoSckAsyncResult *stopRes = yoyo_sck_result_create(false);
+            if (stopRes) {
+                [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                    (void)err;
+                    pthread_mutex_lock(&stopRes->lock);
+                    stopRes->completed = true;
+                    pthread_mutex_unlock(&stopRes->lock);
+                    dispatch_semaphore_signal(stopRes->sem);
+                    yoyo_sck_result_release(stopRes);
+                }];
+                dispatch_semaphore_wait(stopRes->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+                yoyo_sck_result_release(stopRes);
+            }
             if (delegate) {
                 [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
             }
@@ -1321,19 +1613,36 @@ static napi_value fn_open_audio_capture(napi_env env, napi_callback_info info) {
             return throw_err(env, "openAudioCapture: ScreenCaptureKit framework unavailable at runtime");
         }
         @autoreleasepool {
-            __block SCShareableContent *shareable = nil;
-            __block NSError *contentErr = nil;
-            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            YoyoSckAsyncResult *contentRes = yoyo_sck_result_create(false);
+            if (!contentRes) {
+                return throw_err(env, "openAudioCapture: out of memory");
+            }
             [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *err) {
-                if (content) shareable = [content retain];
-                if (err) contentErr = [err retain];
-                dispatch_semaphore_signal(contentSem);
+                pthread_mutex_lock(&contentRes->lock);
+                if (content) contentRes->obj = (void *)[content retain];
+                if (err) contentRes->err = (void *)[err retain];
+                contentRes->completed = true;
+                pthread_mutex_unlock(&contentRes->lock);
+                dispatch_semaphore_signal(contentRes->sem);
+                yoyo_sck_result_release(contentRes);
             }];
-            long waited = dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
-            dispatch_release(contentSem);
+            long waited = dispatch_semaphore_wait(contentRes->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+            SCShareableContent *shareable = nil;
+            NSError *contentErr = nil;
+            pthread_mutex_lock(&contentRes->lock);
+            if (waited == 0 && contentRes->completed) {
+                shareable = (SCShareableContent *)contentRes->obj;
+                contentRes->obj = NULL;
+                contentErr = (NSError *)contentRes->err;
+                contentRes->err = NULL;
+            }
+            pthread_mutex_unlock(&contentRes->lock);
+            yoyo_sck_result_release(contentRes);
             if (waited != 0 || !shareable || shareable.displays.count == 0) {
                 char msg[256];
-                const char *desc = contentErr ? [[contentErr localizedDescription] UTF8String] : "no shareable display";
+                const char *desc = waited != 0
+                                       ? "SCShareableContent timed out"
+                                       : (contentErr ? [[contentErr localizedDescription] UTF8String] : "no shareable display");
                 snprintf(msg, sizeof(msg), "openAudioCapture: SCShareableContent failed (%s)", desc ? desc : "unknown");
                 if (shareable) [shareable release];
                 if (contentErr) [contentErr release];
@@ -1363,6 +1672,7 @@ static napi_value fn_open_audio_capture(napi_env env, napi_callback_info info) {
                 [filter release];
                 return throw_err(env, "openAudioCapture: out of memory");
             }
+            atomic_init(&ctx->closed, false);
             ctx->ring_cap = YOYO_MAC_AUDIO_RING_CAPACITY;
             ctx->ring_buf = (unsigned char *)calloc(1, ctx->ring_cap);
             if (!ctx->ring_buf) {
@@ -1404,17 +1714,38 @@ static napi_value fn_open_audio_capture(napi_env env, napi_callback_info info) {
                 return throw_err(env, msg);
             }
 
-            __block NSError *startErr = nil;
-            dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+            YoyoSckAsyncResult *startRes = yoyo_sck_result_create(false);
+            if (!startRes) {
+                [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
+                [stream release];
+                [delegate detachContext];
+                [delegate release];
+                mac_audio_cleanup(ctx);
+                free(ctx);
+                return throw_err(env, "openAudioCapture: out of memory");
+            }
             [stream startCaptureWithCompletionHandler:^(NSError *err) {
-                if (err) startErr = [err retain];
-                dispatch_semaphore_signal(startSem);
+                pthread_mutex_lock(&startRes->lock);
+                if (err) startRes->err = (void *)[err retain];
+                startRes->completed = true;
+                pthread_mutex_unlock(&startRes->lock);
+                dispatch_semaphore_signal(startRes->sem);
+                yoyo_sck_result_release(startRes);
             }];
-            long sw = dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
-            dispatch_release(startSem);
+            long sw = dispatch_semaphore_wait(startRes->sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)));
+            NSError *startErr = nil;
+            pthread_mutex_lock(&startRes->lock);
+            if (sw == 0 && startRes->completed) {
+                startErr = (NSError *)startRes->err;
+                startRes->err = NULL;
+            }
+            pthread_mutex_unlock(&startRes->lock);
+            yoyo_sck_result_release(startRes);
             if (sw != 0 || startErr != nil) {
                 char msg[256];
-                const char *desc = startErr ? [[startErr localizedDescription] UTF8String] : "startCapture timed out";
+                const char *desc = sw != 0
+                                       ? "startCapture timed out"
+                                       : (startErr ? [[startErr localizedDescription] UTF8String] : "startCapture failed");
                 snprintf(msg, sizeof(msg), "openAudioCapture: %s", desc ? desc : "startCapture failed");
                 if (startErr) [startErr release];
                 [stream removeStreamOutput:delegate type:SCStreamOutputTypeAudio error:nil];
@@ -1455,7 +1786,7 @@ static napi_value fn_read_audio_frame(napi_env env, napi_callback_info info) {
         return throw_err(env, "readAudioFrame: handle required");
     }
     MacAudioCtx *ctx = unwrap_mac_audio(env, argv[0]);
-    if (!ctx || ctx->closed) {
+    if (!ctx || atomic_load(&ctx->closed)) {
         return throw_err(env, "readAudioFrame: audio capture is closed or invalid");
     }
     unsigned char frame[YOYO_MAC_AUDIO_FRAME_BYTES];

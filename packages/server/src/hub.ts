@@ -1955,7 +1955,10 @@ export class RelayHub {
 
     const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
     const isTunnel = header.type === FrameType.TUNNEL_DATA;
-    const neverDrop = isKeyframe || isTunnel || header.type === FrameType.FILE_CHUNK || header.type === FrameType.AUDIO_OPUS || header.type === FrameType.E2EE_WRAPPED || header.type === FrameType.CURSOR_SHAPE || header.type === FrameType.MEDIA_FEEDBACK;
+    const isNonDroppableE2ee =
+      header.type === FrameType.E2EE_WRAPPED &&
+      (header.flags & FrameFlags.DROPPABLE) === 0;
+    const neverDrop = isKeyframe || isTunnel || header.type === FrameType.FILE_CHUNK || header.type === FrameType.AUDIO_OPUS || isNonDroppableE2ee || header.type === FrameType.CURSOR_SHAPE || header.type === FrameType.MEDIA_FEEDBACK;
     let delivered = 0;
 
     // Legacy-compatible fanout (never-drop types + engine-invalid fallback).

@@ -132,12 +132,36 @@ export class E2eeSession {
   }
 
   /** Encrypt an inner YRM1 frame into an E2EE_WRAPPED YRM1 frame (cleartext routing header). */
-  wrapYrmFrame(innerFrame: Buffer, meta: { seq: number; timestampMs: number; width: number; height: number; keyframe?: boolean; lowLatency?: boolean }): Buffer {
+  wrapYrmFrame(
+    innerFrame: Buffer,
+    meta: {
+      seq: number;
+      timestampMs: number;
+      width: number;
+      height: number;
+      keyframe?: boolean;
+      lowLatency?: boolean;
+      droppable?: boolean;
+    },
+  ): Buffer {
     const iv = randomBytes(12);
     const cipher = createCipheriv("aes-256-gcm", this.key, iv);
     const ciphertext = Buffer.concat([cipher.update(innerFrame), cipher.final()]);
     const tag = cipher.getAuthTag();
     const payload = encodeE2eeWrappedPayload({ iv, tag, ciphertext });
+    const isKeyframe = Boolean(meta.keyframe);
+    let droppable: boolean;
+    if (typeof meta.droppable === "boolean") {
+      droppable = meta.droppable && !isKeyframe;
+    } else {
+      const innerHdr = decodeHeader(innerFrame);
+      droppable = Boolean(
+        innerHdr &&
+        !isKeyframe &&
+        (innerHdr.flags & FrameFlags.KEYFRAME) === 0 &&
+        isDroppableVideoFrameType(innerHdr.type),
+      );
+    }
     return encodeMediaFrame({
       type: FrameType.E2EE_WRAPPED,
       payload,
@@ -146,9 +170,10 @@ export class E2eeSession {
       roomId: this.roomId,
       width: meta.width,
       height: meta.height,
-      keyframe: meta.keyframe,
+      keyframe: isKeyframe,
       lowLatency: meta.lowLatency,
       encrypted: true,
+      droppable,
     });
   }
 
@@ -187,6 +212,17 @@ function parsePeerPublicKeyDer(der: Buffer): KeyObject {
   return createPublicKey({ key: der, format: "der", type: "spki" });
 }
 
+function isDroppableVideoFrameType(type: number): boolean {
+  return (
+    type === FrameType.VIDEO_RGBA ||
+    type === FrameType.VIDEO_TILE_DIFF ||
+    type === FrameType.VIDEO_JPEG ||
+    type === FrameType.VIDEO_H264 ||
+    type === FrameType.VIDEO_H265 ||
+    type === FrameType.VIDEO_AV1
+  );
+}
+
 /**
  * Central outbound transport wrapper: wraps any non-E2EE_WRAPPED YRM1 frame
  * when an active E2eeSession exists, preserving the cleartext 32-byte routing header.
@@ -195,13 +231,15 @@ export function wrapOutboundYrmFrame(buf: Buffer, e2ee: E2eeSession | null): Buf
   if (!e2ee) return buf;
   const header = decodeHeader(buf);
   if (!header || header.type === FrameType.E2EE_WRAPPED) return buf;
+  const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
   return e2ee.wrapYrmFrame(buf, {
     seq: header.seq,
     timestampMs: header.timestampMs,
     width: header.width,
     height: header.height,
-    keyframe: (header.flags & FrameFlags.KEYFRAME) !== 0,
+    keyframe: isKeyframe,
     lowLatency: (header.flags & FrameFlags.LOW_LATENCY) !== 0,
+    droppable: !isKeyframe && isDroppableVideoFrameType(header.type),
   });
 }
 

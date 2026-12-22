@@ -61,7 +61,19 @@
     LOW_LATENCY: 1 << 1,
     COMPRESSED: 1 << 2,
     ENCRYPTED: 1 << 3,
+    DROPPABLE: 1 << 4,
   };
+
+  function isDroppableVideoFrameType(type) {
+    return (
+      type === FrameType.VIDEO_RGBA ||
+      type === FrameType.VIDEO_TILE_DIFF ||
+      type === FrameType.VIDEO_JPEG ||
+      type === FrameType.VIDEO_H264 ||
+      type === FrameType.VIDEO_H265 ||
+      type === FrameType.VIDEO_AV1
+    );
+  }
 
   /** TUNNEL_DATA payload flags. */
   var TunnelFlags = {
@@ -781,17 +793,26 @@
       typeof m.roomIdHash === "number" ? m.roomIdHash : (innerHdr ? innerHdr.roomIdHash : 0);
     var width = typeof m.width === "number" ? m.width : (innerHdr ? innerHdr.width : 0);
     var height = typeof m.height === "number" ? m.height : (innerHdr ? innerHdr.height : 0);
-    var flags = FrameFlags.ENCRYPTED;
+    var isKeyframe = false;
     if (typeof m.keyframe === "boolean") {
-      if (m.keyframe) flags |= FrameFlags.KEYFRAME;
+      isKeyframe = m.keyframe;
     } else if (innerHdr && (innerHdr.flags & FrameFlags.KEYFRAME) !== 0) {
-      flags |= FrameFlags.KEYFRAME;
+      isKeyframe = true;
     }
+    var flags = FrameFlags.ENCRYPTED;
+    if (isKeyframe) flags |= FrameFlags.KEYFRAME;
     if (typeof m.lowLatency === "boolean") {
       if (m.lowLatency) flags |= FrameFlags.LOW_LATENCY;
     } else if (innerHdr && (innerHdr.flags & FrameFlags.LOW_LATENCY) !== 0) {
       flags |= FrameFlags.LOW_LATENCY;
     }
+    var isDroppable = false;
+    if (typeof m.droppable === "boolean") {
+      isDroppable = m.droppable && !isKeyframe;
+    } else if (innerHdr && !isKeyframe && isDroppableVideoFrameType(innerHdr.type)) {
+      isDroppable = true;
+    }
+    if (isDroppable) flags |= FrameFlags.DROPPABLE;
 
     var iv = new Uint8Array(12);
     cryptoObj.getRandomValues(iv);

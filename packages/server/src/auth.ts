@@ -10,15 +10,22 @@
  *
  * Admin role (V13-03): a user is an admin when listed in the
  * `YOYO_ADMIN_USERS` comma-separated env var, or — when that list is
- * unset/empty — when they are the FIRST registered account in the
- * store (`store.firstAccountUsername()`). Gate global policy
- * endpoints (CIDR/watermark/audit-export) on `isAdmin`.
+ * unset/empty and `YOYO_DISABLE_FIRST_USER_ADMIN` is not truthy — when
+ * they are the FIRST registered account in the store
+ * (`store.firstAccountUsername()`). Gate global policy endpoints
+ * (CIDR/watermark/audit-export) on `isAdmin`.
  */
 import { createHash, timingSafeEqual } from "node:crypto";
 import { TokenRegistry } from "./v13-security.ts";
 import type { StoreLike } from "./store.ts";
 
 const TOKEN_TTL_MS = 7 * 24 * 3600 * 1000;
+
+function isTruthyEnv(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
 
 export class Auth {
   /** Hashed token registry (SHA-256 at rest, 7d TTL). Never exposed raw tokens. */
@@ -78,8 +85,9 @@ export class Auth {
 
   /**
    * True when `username` is an admin: listed in `YOYO_ADMIN_USERS`
-   * (comma-separated, trimmed), or — when that env list is unset —
-   * the first registered account in the store.
+   * (comma-separated, trimmed), or — when that env list is unset/empty
+   * and `YOYO_DISABLE_FIRST_USER_ADMIN` is not truthy — the first
+   * registered account in the store.
    */
   isAdmin(username: string | null | undefined): boolean {
     if (!username) return false;
@@ -88,6 +96,7 @@ export class Auth {
       .map((u) => u.trim())
       .filter(Boolean);
     if (configured.length > 0) return configured.includes(username);
+    if (isTruthyEnv(process.env.YOYO_DISABLE_FIRST_USER_ADMIN)) return false;
     return this.store.firstAccountUsername() === username;
   }
 

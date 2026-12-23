@@ -24,7 +24,7 @@ import {
 import { Auth } from "./auth.ts";
 import { RoomManager } from "./rooms.ts";
 import { Hub } from "./hub.ts";
-import { broadcastAddresses, isValidMac, sendMagicPacket } from "./wol.ts";
+import { broadcastAddresses, isValidMac, normalizeMac, sendMagicPacket } from "./wol.ts";
 import { RateLimiter, clientIp } from "./ratelimit.ts";
 import {
   AUTH_JSON_MAX_BYTES,
@@ -177,50 +177,9 @@ function enforceCidrHttp(
   return false;
 }
 
-const ADMIN_USERS_ENV: string[] = (process.env.YOYO_ADMIN_USERS ?? "")
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
-
-function detectFirstRegisteredUser(): string {
-  try {
-    const anyStore = store as unknown as Record<string, unknown>;
-    if (typeof anyStore["firstAccountUsername"] === "function") {
-      const first = (anyStore["firstAccountUsername"] as () => unknown).call(store);
-      if (typeof first === "string" && first) return first;
-    }
-    for (const method of ["listAccounts", "getAccounts", "listUsers"]) {
-      const fn = anyStore[method];
-      if (typeof fn === "function") {
-        const rows = (fn as () => unknown).call(store);
-        if (Array.isArray(rows) && rows.length > 0) {
-          const first = rows[0] as { username?: unknown };
-          if (typeof first?.username === "string" && first.username) return first.username;
-        }
-      }
-    }
-  } catch { /* fall through to the JSON store snapshot */ }
-  try {
-    const dir = process.env.YOYO_DATA_DIR;
-    if (dir && dir !== "memory") {
-      const parsed = JSON.parse(readFileSync(join(dir, "store.json"), "utf8")) as { accounts?: Array<{ username?: unknown }> };
-      const first = parsed.accounts?.[0]?.username;
-      if (typeof first === "string" && first) return first;
-    }
-  } catch { /* in-memory / sqlite store: first register this process wins */ }
-  return "";
-}
-
-let firstRegisteredUser = detectFirstRegisteredUser();
-
 function isAdminUser(username: string): boolean {
   if (!username) return false;
-  try {
-    const authAny = auth as unknown as { isAdmin?: (u: string) => boolean };
-    if (typeof authAny.isAdmin === "function" && authAny.isAdmin(username)) return true;
-  } catch { /* fall through to env/first-user rules */ }
-  if (ADMIN_USERS_ENV.includes(username)) return true;
-  return firstRegisteredUser !== "" && firstRegisteredUser === username;
+  return auth.isAdmin(username);
 }
 
 function authRevokeToken(token: string): boolean {
@@ -401,6 +360,70 @@ function planWolTarget(body: Record<string, unknown>, admin: boolean): WolPlan {
   }
   const derived = broadcastAddresses();
   return { port, targets: derived.length > 0 ? derived : ["255.255.255.255"] };
+}
+
+interface WolExecutionSuccess {
+  mac: string;
+  port: number;
+  host: string;
+}
+
+/**
+ * Shared Wake-on-LAN execution path for both `/api/v1/device/:id/wol` and
+ * `/api/v1/devices/:id/wol`. Enforces strict device ownership, binds the
+ * target MAC to `device.mac` for non-admins when recorded, applies rate
+ * limits and `planWolTarget()` restrictions, and unconditionally records
+ * `lastWol`, store audit, and Zero-Trust audit events on accepted requests.
+ */
+async function executeDeviceWol(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  deviceId: string,
+): Promise<WolExecutionSuccess | null> {
+  const username = requireAuth(req, res);
+  if (!username) return null;
+  const device = store.getDeviceById(deviceId);
+  if (!device || device.ownerId !== username) {
+    json(res, 404, { ok: false, error: "设备不存在" });
+    return null;
+  }
+  const body = (await readJson(req)) ?? {};
+  const admin = isAdminUser(username);
+  const storedMac = typeof device.mac === "string" ? device.mac.trim() : "";
+  const bodyMac = typeof body.mac === "string" ? body.mac.trim() : "";
+  const mac = bodyMac || storedMac;
+  if (!mac || !isValidMac(mac)) {
+    json(res, 400, { ok: false, error: "缺少有效 MAC 地址" });
+    return null;
+  }
+  if (storedMac && isValidMac(storedMac) && bodyMac && !admin && normalizeMac(bodyMac) !== normalizeMac(storedMac)) {
+    json(res, 403, { ok: false, error: "MAC 地址与设备记录不匹配" });
+    return null;
+  }
+  // V13-16: port allowlist {7,9} + private/limited-broadcast targets only.
+  if (!enforceRateLimit(req, res, `wol:${username}`)) return null;
+  const wolPlan = planWolTarget(body, admin);
+  if ("error" in wolPlan) {
+    json(res, wolPlan.status, { ok: false, error: wolPlan.error });
+    return null;
+  }
+  for (const target of wolPlan.targets) {
+    try {
+      await sendMagicPacket(mac, wolPlan.port, target);
+    } catch {
+      // Best-effort / queued: local UDP errors must not fail the request.
+    }
+  }
+  const host = wolPlan.targets[0] ?? "255.255.255.255";
+  store.recordWol(device.id);
+  store.audit("device.wol", username, { deviceId: device.id, detail: mac });
+  hub.zeroTrust.auditEvent("device.wol", username, {
+    deviceId: device.id,
+    ip: clientIpOf(req),
+    result: "ok",
+    detail: `mac=${normalizeMac(mac)} port=${wolPlan.port} host=${host}`,
+  });
+  return { mac, port: wolPlan.port, host };
 }
 
 // --- V13-04: signed remote-update verification (Ed25519, YOYO_UPDATE_PUBKEY) ---
@@ -1600,7 +1623,6 @@ async function handleApi(
       return json(res, 400, { ok: false, error: r.error });
     }
     loginLockout().recordSuccess(regName, regIp);
-    if (!firstRegisteredUser) firstRegisteredUser = r.account.username;
     store.audit("account.register", r.account.username);
     return json(res, 200, { ok: true, username: r.account.username });
   }
@@ -1762,66 +1784,17 @@ async function handleApi(
   // /api/v1/device/:id/wol (POST)
   const wolMatch = pathname.match(/^\/api\/v1\/device\/([^/]+)\/wol$/);
   if (wolMatch && req.method === "POST") {
-    const username = requireAuth(req, res);
-    if (!username) return;
-    const device = store.getDeviceById(wolMatch[1]);
-    if (!device || device.ownerId !== username) {
-      return json(res, 404, { ok: false, error: "设备不存在" });
-    }
-    const body = (await readJson(req)) ?? {};
-    const mac = typeof body.mac === "string" && body.mac ? body.mac : device.mac;
-    if (!mac || !isValidMac(mac)) {
-      return json(res, 400, { ok: false, error: "缺少有效 MAC 地址" });
-    }
-    // V13-16: port allowlist {7,9} + private/limited-broadcast targets only.
-    if (!enforceRateLimit(req, res, `wol:${username}`)) return;
-    const wolPlan = planWolTarget(body, isAdminUser(username));
-    if ("error" in wolPlan) {
-      return json(res, wolPlan.status, { ok: false, error: wolPlan.error });
-    }
-    for (const target of wolPlan.targets) {
-      try { await sendMagicPacket(mac, wolPlan.port, target); } catch { /* best-effort per target */ }
-    }
-    store.recordWol(device.id);
-    store.audit("device.wol", username, { deviceId: device.id, detail: mac });
-    return json(res, 200, { ok: true, mac, port: wolPlan.port, host: wolPlan.targets[0] ?? "255.255.255.255" });
+    const result = await executeDeviceWol(req, res, wolMatch[1]);
+    if (!result) return;
+    return json(res, 200, { ok: true, mac: result.mac, port: result.port, host: result.host });
   }
 
   // /api/v1/devices/:id/wol (POST) — v11 Wake-on-LAN (authenticated).
-  // Validates the MAC, then triggers a real magic packet (queued semantics:
-  // a local UDP failure never fails the request). Falls back to the device's
-  // stored MAC when the body carries none.
   const wolV11Match = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/wol$/);
   if (wolV11Match && req.method === "POST") {
-    const username = requireAuth(req, res);
-    if (!username) return;
-    const device = store.getDeviceById(wolV11Match[1]);
-    if (device && device.ownerId !== username) {
-      return json(res, 404, { ok: false, error: "设备不存在" });
-    }
-    const body = (await readJson(req)) ?? {};
-    const mac = typeof body.mac === "string" && body.mac ? body.mac : device?.mac ?? "";
-    if (!mac || !isValidMac(mac)) {
-      return json(res, 400, { ok: false, error: "缺少有效 MAC 地址" });
-    }
-    // V13-16: port allowlist {7,9} + private/limited-broadcast targets only.
-    if (!enforceRateLimit(req, res, `wol:${username}`)) return;
-    const wolPlan = planWolTarget(body, isAdminUser(username));
-    if ("error" in wolPlan) {
-      return json(res, wolPlan.status, { ok: false, error: wolPlan.error });
-    }
-    for (const target of wolPlan.targets) {
-      try {
-        await sendMagicPacket(mac, wolPlan.port, target);
-      } catch {
-        // Queued: local UDP errors must not fail the request.
-      }
-    }
-    if (device) {
-      store.recordWol(device.id);
-      store.audit("device.wol", username, { deviceId: device.id, detail: mac });
-    }
-    return json(res, 200, { ok: true, queued: true, mac });
+    const result = await executeDeviceWol(req, res, wolV11Match[1]);
+    if (!result) return;
+    return json(res, 200, { ok: true, queued: true, mac: result.mac });
   }
 
   // /api/devices/:id/policy (GET / PATCH) — v6 UU SessionPolicyEngine

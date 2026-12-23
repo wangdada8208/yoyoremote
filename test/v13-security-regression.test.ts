@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer as netServer } from "node:net";
+import dgram from "node:dgram";
 import WebSocket from "ws";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -89,6 +90,16 @@ async function reqJson(base: string, path: string, init: RequestInit = {}): Prom
 }
 const post = (obj: unknown, token?: string): RequestInit => ({
   method: "POST",
+  headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  body: JSON.stringify(obj),
+});
+const put = (obj: unknown, token?: string): RequestInit => ({
+  method: "PUT",
+  headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+  body: JSON.stringify(obj),
+});
+const patch = (obj: unknown, token?: string): RequestInit => ({
+  method: "PATCH",
   headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
   body: JSON.stringify(obj),
 });
@@ -743,4 +754,204 @@ test("F: POST /api/v1/assist/cancel rejects unauthorized roomId-only, empty, and
 
     guest.close(); agent.close();
   } finally { await s.stop(); }
+});
+
+// ===========================================================================
+// G. Admin RBAC unification (YOYO_ADMIN_USERS + YOYO_DISABLE_FIRST_USER_ADMIN)
+//    and strict WoL ownership, MAC binding, zero-UDP rejection, and audit logs
+// ===========================================================================
+async function bindUdpSink(): Promise<{ port: number; packets: Buffer[]; close: () => Promise<void> }> {
+  const sock = dgram.createSocket("udp4");
+  const packets: Buffer[] = [];
+  sock.on("message", (msg) => packets.push(Buffer.from(msg)));
+  await new Promise<void>((resolve, reject) => {
+    sock.once("error", reject);
+    sock.bind(0, "127.0.0.1", () => resolve());
+  });
+  const port = sock.address().port;
+  return {
+    port,
+    packets,
+    close: () => new Promise<void>((resolve) => sock.close(() => resolve())),
+  };
+}
+
+test("G: YOYO_ADMIN_USERS overrides first-registered-user fallback across all admin endpoints and WoL options", async () => {
+  const udp = await bindUdpSink();
+  const s = await startServer({ YOYO_ADMIN_USERS: "ops_admin" });
+  try {
+    assert.equal(await register(s.base, "first_user"), 200);
+    assert.equal(await register(s.base, "ops_admin"), 200);
+    const first = await login(s.base, "first_user");
+    const admin = await login(s.base, "ops_admin");
+
+    const firstAgent = await connectAgent(s.base, "first_user", "FirstUserRig");
+    const adminAgent = await connectAgent(s.base, "ops_admin", "OpsAdminRig");
+    const firstDev = firstAgent.hello.deviceId as string;
+    const adminDev = adminAgent.hello.deviceId as string;
+
+    // Create a live room on adminDev so POST /api/v1/security/watermark can succeed for ops_admin.
+    const adminCtrl = await connectController(s.base, admin.token);
+    adminCtrl.send({ v: 1, type: "room.join", deviceId: adminDev, quality: "hd" });
+    const joined = await adminCtrl.waitFor((m) => m.type === "room.joined", 6000);
+    assert.ok(joined, "ops_admin room.join failed");
+    const roomId = joined.room?.roomId ?? joined.roomId;
+    assert.ok(roomId);
+
+    // first_user must be denied (403) on all admin endpoints despite registering first.
+    assert.equal((await reqJson(s.base, "/api/v1/security/audit/export", get(first.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", get(first.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", post({ allowlist: ["127.0.0.1/32"] }, first.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", put({ allowlist: ["127.0.0.1/32"] }, first.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/watermark", post({ roomId, enabled: true }, first.token))).status, 403);
+
+    // first_user must also be treated as non-admin for WoL port/broadcast restrictions.
+    const MAC = "AA:BB:CC:DD:EE:FF";
+    for (const route of [`/api/v1/device/${firstDev}/wol`, `/api/v1/devices/${firstDev}/wol`]) {
+      const badPort = await reqJson(s.base, route, post({ mac: MAC, broadcast: "127.0.0.1", port: udp.port }, first.token));
+      assert.equal(badPort.status, 403, `first_user non-standard WoL port on ${route} -> ${badPort.status}`);
+      const badHost = await reqJson(s.base, route, post({ mac: MAC, broadcast: "8.8.8.8", port: 9 }, first.token));
+      assert.equal(badHost.status, 403, `first_user public broadcast on ${route} -> ${badHost.status}`);
+    }
+    await sleep(150);
+    assert.equal(udp.packets.length, 0, "rejected first_user WoL emitted UDP packet");
+
+    // ops_admin (listed in YOYO_ADMIN_USERS) succeeds on all admin endpoints and non-standard WoL port.
+    assert.equal((await reqJson(s.base, "/api/v1/security/audit/export", get(admin.token))).status, 200);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", get(admin.token))).status, 200);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", post({ allowlist: ["127.0.0.1/32"], denylist: [], trustedProxies: [] }, admin.token))).status, 200);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", put({ allowlist: [], denylist: [], trustedProxies: [] }, admin.token))).status, 200);
+    assert.equal((await reqJson(s.base, "/api/v1/security/watermark", post({ roomId, enabled: true, opacity: 0.2 }, admin.token))).status, 200);
+
+    const adminWol = await reqJson(s.base, `/api/v1/device/${adminDev}/wol`, post({ mac: MAC, broadcast: "127.0.0.1", port: udp.port }, admin.token));
+    assert.equal(adminWol.status, 200, `ops_admin WoL -> ${adminWol.status} ${adminWol.text}`);
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && udp.packets.length === 0) await sleep(20);
+    assert.equal(udp.packets.length, 1, "ops_admin WoL did not deliver magic packet");
+    assert.equal(udp.packets[0].length, 102, "expected 102-byte WoL magic packet");
+
+    adminCtrl.close(); firstAgent.client.close(); adminAgent.client.close();
+  } finally {
+    await s.stop();
+    await udp.close();
+  }
+});
+
+test("G: YOYO_DISABLE_FIRST_USER_ADMIN=1 disables first-user admin bootstrap when YOYO_ADMIN_USERS is empty", async () => {
+  const s = await startServer({ YOYO_ADMIN_USERS: "", YOYO_DISABLE_FIRST_USER_ADMIN: "1" });
+  try {
+    assert.equal(await register(s.base, "solo_first"), 200);
+    const solo = await login(s.base, "solo_first");
+
+    assert.equal((await reqJson(s.base, "/api/v1/security/audit/export", get(solo.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", get(solo.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/cidr", post({ allowlist: ["127.0.0.1/32"] }, solo.token))).status, 403);
+    assert.equal((await reqJson(s.base, "/api/v1/security/watermark", post({ roomId: "r1", enabled: true }, solo.token))).status, 403);
+  } finally { await s.stop(); }
+});
+
+test("G: both WoL routes enforce device ownership (404 + zero UDP), MAC binding (403 + zero UDP), and unconditional audit + lastWol", async () => {
+  const udp = await bindUdpSink();
+  const s = await startServer();
+  try {
+    // wol_admin is first registered user (admin); wol_member is non-admin.
+    assert.equal(await register(s.base, "wol_admin"), 200);
+    assert.equal(await register(s.base, "wol_member"), 200);
+    const admin = await login(s.base, "wol_admin");
+    const member = await login(s.base, "wol_member");
+
+    const adminAgent = await connectAgent(s.base, "wol_admin", "AdminWolRig");
+    const memberAgent1 = await connectAgent(s.base, "wol_member", "MemberBoundRig");
+    const memberAgent2 = await connectAgent(s.base, "wol_member", "MemberUnboundRig");
+    const adminDev = adminAgent.hello.deviceId as string;
+    const memberBoundDev = memberAgent1.hello.deviceId as string;
+    const memberUnboundDev = memberAgent2.hello.deviceId as string;
+
+    const STORED_MAC = "AA:BB:CC:DD:EE:FF";
+    const OTHER_MAC = "11:22:33:44:55:66";
+
+    // Bind a stored MAC on memberBoundDev.
+    const patchRes = await reqJson(s.base, `/api/v1/device/${memberBoundDev}/detail`, patch({ mac: STORED_MAC }, member.token));
+    assert.equal(patchRes.status, 200, `PATCH device detail failed: ${patchRes.status} ${patchRes.text}`);
+
+    // (1) Unknown device ID -> HTTP 404 + zero UDP packets on BOTH routes (even for admin targeting loopback udp.port).
+    for (const route of ["/api/v1/device/nonexistent-device-id/wol", "/api/v1/devices/nonexistent-device-id/wol"]) {
+      const rAdmin = await reqJson(s.base, route, post({ mac: STORED_MAC, broadcast: "127.0.0.1", port: udp.port }, admin.token));
+      assert.equal(rAdmin.status, 404, `admin unknown device on ${route} -> ${rAdmin.status}`);
+      const rMember = await reqJson(s.base, route, post({ mac: STORED_MAC, broadcast: "127.0.0.1", port: 9 }, member.token));
+      assert.equal(rMember.status, 404, `member unknown device on ${route} -> ${rMember.status}`);
+    }
+
+    // (2) Cross-user device ID -> HTTP 404 + zero UDP packets on BOTH routes.
+    for (const route of [`/api/v1/device/${memberBoundDev}/wol`, `/api/v1/devices/${memberBoundDev}/wol`]) {
+      const rCrossAdmin = await reqJson(s.base, route, post({ mac: STORED_MAC, broadcast: "127.0.0.1", port: udp.port }, admin.token));
+      assert.equal(rCrossAdmin.status, 404, `cross-user admin on ${route} -> ${rCrossAdmin.status}`);
+    }
+    for (const route of [`/api/v1/device/${adminDev}/wol`, `/api/v1/devices/${adminDev}/wol`]) {
+      const rCrossMember = await reqJson(s.base, route, post({ mac: STORED_MAC, broadcast: "127.0.0.1", port: 9 }, member.token));
+      assert.equal(rCrossMember.status, 404, `cross-user member on ${route} -> ${rCrossMember.status}`);
+    }
+
+    // (3) Non-admin MAC override mismatch when device.mac is set -> HTTP 403 + zero UDP packets + no lastWol/audit.
+    for (const route of [`/api/v1/device/${memberBoundDev}/wol`, `/api/v1/devices/${memberBoundDev}/wol`]) {
+      const rMismatch = await reqJson(s.base, route, post({ mac: OTHER_MAC, broadcast: "127.0.0.1", port: 9 }, member.token));
+      assert.equal(rMismatch.status, 403, `non-admin MAC mismatch on ${route} -> ${rMismatch.status} ${rMismatch.text}`);
+    }
+    await sleep(150);
+    assert.equal(udp.packets.length, 0, "rejected WoL requests emitted unexpected UDP packets");
+
+    const detailBefore = await reqJson(s.base, `/api/v1/device/${memberBoundDev}/detail`, get(member.token));
+    assert.equal(detailBefore.status, 200);
+    assert.ok(!detailBefore.body?.device?.lastWol, `expected no lastWol before accepted WoL, got ${detailBefore.body?.device?.lastWol}`);
+
+    // (4) Non-admin matching MAC (normalized) succeeds on /api/v1/device/:id/wol and updates lastWol + audit.
+    const okV1 = await reqJson(s.base, `/api/v1/device/${memberBoundDev}/wol`, post({ mac: "aa-bb-cc-dd-ee-ff", broadcast: "127.0.0.1", port: 9 }, member.token));
+    assert.equal(okV1.status, 200, `v1 device WoL -> ${okV1.status} ${okV1.text}`);
+    assert.equal(okV1.body.ok, true);
+    assert.equal(okV1.body.port, 9);
+    assert.equal(okV1.body.host, "127.0.0.1");
+
+    const detailAfterV1 = await reqJson(s.base, `/api/v1/device/${memberBoundDev}/detail`, get(member.token));
+    const lastWol1 = detailAfterV1.body?.device?.lastWol as number;
+    assert.ok(typeof lastWol1 === "number" && lastWol1 > 0, `lastWol not recorded after /api/v1/device/:id/wol: ${JSON.stringify(detailAfterV1.body)}`);
+
+    // (5) Non-admin omitted MAC (uses stored device.mac) succeeds on /api/v1/devices/:id/wol with preserved response shape + audit + lastWol.
+    await sleep(20);
+    const okV11 = await reqJson(s.base, `/api/v1/devices/${memberBoundDev}/wol`, post({ broadcast: "127.0.0.1", port: 9 }, member.token));
+    assert.equal(okV11.status, 200, `v11 devices WoL -> ${okV11.status} ${okV11.text}`);
+    assert.equal(okV11.body.ok, true);
+    assert.equal(okV11.body.queued, true);
+    assert.equal(okV11.body.mac, STORED_MAC);
+
+    const detailAfterV11 = await reqJson(s.base, `/api/v1/device/${memberBoundDev}/detail`, get(member.token));
+    const lastWol2 = detailAfterV11.body?.device?.lastWol as number;
+    assert.ok(typeof lastWol2 === "number" && lastWol2 >= lastWol1, `lastWol not updated after /api/v1/devices/:id/wol: ${lastWol2} vs ${lastWol1}`);
+
+    // (6) Non-admin with empty device.mac is allowed to provide body.mac.
+    const okUnbound = await reqJson(s.base, `/api/v1/devices/${memberUnboundDev}/wol`, post({ mac: OTHER_MAC, broadcast: "127.0.0.1", port: 9 }, member.token));
+    assert.equal(okUnbound.status, 200, `unbound device WoL -> ${okUnbound.status} ${okUnbound.text}`);
+
+    // (7) Positive control: admin WoL on owned device delivers real UDP packet and writes audit logs.
+    const adminWol = await reqJson(s.base, `/api/v1/devices/${adminDev}/wol`, post({ mac: STORED_MAC, broadcast: "127.0.0.1", port: udp.port }, admin.token));
+    assert.equal(adminWol.status, 200, `admin /api/v1/devices/:id/wol -> ${adminWol.status} ${adminWol.text}`);
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && udp.packets.length === 0) await sleep(20);
+    assert.equal(udp.packets.length, 1, "accepted admin WoL did not emit UDP magic packet");
+
+    // (8) Verify store audit logs and Zero-Trust audit export recorded device.wol for both routes.
+    const memberAudit = await reqJson(s.base, `/api/v1/audit/logs?kind=device.wol&deviceId=${encodeURIComponent(memberBoundDev)}`, get(member.token));
+    assert.equal(memberAudit.status, 200, `audit/logs -> ${memberAudit.status} ${memberAudit.text}`);
+    const storeWolEvents = Array.isArray(memberAudit.body?.items) ? memberAudit.body.items : [];
+    assert.ok(storeWolEvents.length >= 2, `expected >= 2 store device.wol audit entries for memberBoundDev, got ${JSON.stringify(memberAudit.body)}`);
+
+    const ztExport = await reqJson(s.base, `/api/v1/security/audit/export?kind=device.wol&deviceId=${encodeURIComponent(memberBoundDev)}`, get(admin.token));
+    assert.equal(ztExport.status, 200, `security/audit/export -> ${ztExport.status} ${ztExport.text}`);
+    const ztEvents = Array.isArray(ztExport.body?.audit?.entries) ? ztExport.body.audit.entries : [];
+    assert.ok(ztEvents.length >= 2, `expected >= 2 zero-trust device.wol audit entries for memberBoundDev, got ${JSON.stringify(ztExport.body)}`);
+
+    adminAgent.client.close(); memberAgent1.client.close(); memberAgent2.client.close();
+  } finally {
+    await s.stop();
+    await udp.close();
+  }
 });

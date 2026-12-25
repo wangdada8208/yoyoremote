@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -32,11 +32,18 @@ import {
 import {
   YoyoHealthdSupervisor,
   HealthdClient,
+  buildHealthdAudioRecoverySnapshot,
   readHealthdStateFile,
   writeHealthdStateFile,
   createEmptyRecoveryState,
   createGracefulShutdownCoordinator,
 } from "../packages/agent/src/healthd.ts";
+import { AudioRoutingManager } from "../packages/agent/src/v11-audio-dsp-routing.ts";
+import {
+  LinuxPactlAudioRoutingBackend,
+  Win32AudioRoutingBackend,
+  MacOsAudioRoutingBackend,
+} from "../packages/agent/src/v11-audio-routing-backends.ts";
 import { HealthdRpcAuth } from "../packages/agent/src/v8-host-daemon.ts";
 
 function makeTmpDir(): string {
@@ -949,5 +956,331 @@ describe("Async SIGINT/SIGTERM shutdown awaiting", () => {
     assert.ok(out.includes("PRIVACY_OFF"), `expected PRIVACY_OFF in output, got: ${out}`);
     assert.ok(out.includes("RESTORED"), `expected RESTORED in output, got: ${out}`);
     assert.ok(out.indexOf("PRIVACY_OFF") < out.indexOf("RESTORED"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. AudioRoutingManager -> HealthdClient -> YoyoHealthdSupervisor recovery
+// ---------------------------------------------------------------------------
+
+describe("AudioRoutingManager -> HealthdClient -> YoyoHealthdSupervisor crash recovery", () => {
+  it("stays backward-compatible with v1 healthd state files that omit audioRecovery", () => {
+    const dir = makeTmpDir();
+    const stateFile = join(dir, "legacy-v1-state.json");
+    try {
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 1,
+          updatedAtMs: 1234567,
+          agentPid: 54321,
+          roomId: "room-legacy",
+          platform: "linux",
+          privacyActive: false,
+          privacyMode: "off",
+          hostMuted: true,
+          preConnectSnapshot: null,
+        }),
+        "utf8",
+      );
+      const parsed = readHealthdStateFile(stateFile);
+      assert.ok(parsed);
+      assert.equal(parsed.hostMuted, true);
+      assert.equal(parsed.audioRecovery, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Linux: persists nullSinkModuleIndex + original sinks and runs pactl teardown in order on crash, then stays idempotent", async () => {
+    const dir = makeTmpDir();
+    const stateFile = join(dir, "linux-audio-recovery.json");
+
+    const backend = new LinuxPactlAudioRoutingBackend({
+      dryRun: false,
+      runner: (spec) => {
+        if (spec.args[0] === "get-default-sink") {
+          return { ok: true, stdout: "alsa_output.pci-0000_00_1f.3.analog-stereo\n", exitCode: 0 };
+        }
+        if (spec.args[0] === "get-default-source") {
+          return { ok: true, stdout: "alsa_input.pci-0000_00_1f.3.analog-stereo\n", exitCode: 0 };
+        }
+        if (spec.args[0] === "list" && spec.args[2] === "sinks") {
+          return {
+            ok: true,
+            stdout: "1\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n",
+            exitCode: 0,
+          };
+        }
+        if (spec.args[0] === "list" && spec.args[2] === "sources") {
+          return {
+            ok: true,
+            stdout: "2\talsa_input.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n",
+            exitCode: 0,
+          };
+        }
+        if (spec.args[0] === "load-module") {
+          return { ok: true, stdout: "42\n", exitCode: 0 };
+        }
+        return { ok: true, stdout: "", exitCode: 0 };
+      },
+    });
+
+    const audioRouting = new AudioRoutingManager({ backend });
+    audioRouting.enableHostMute("privacy_mute.set");
+
+    const rawSnap = audioRouting.getRecoverySnapshot();
+    assert.ok(rawSnap);
+    assert.equal(rawSnap.nullSinkName, "yoyoremote-privacy");
+    assert.equal(rawSnap.nullSinkModuleIndex, 42);
+    assert.equal(rawSnap.hostMuteSnapshot?.physicalRenderId, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+
+    const recoveryCommands: CommandSpec[] = [];
+    let agentAlive = true;
+
+    const healthd = new YoyoHealthdSupervisor({
+      host: "127.0.0.1",
+      port: 0,
+      stateFile,
+      pollIntervalMs: 5000,
+      dryRun: false,
+      isAlive: () => agentAlive,
+      commandRunner: (spec) => {
+        recoveryCommands.push(spec);
+        return { ok: true, stdout: "", exitCode: 0 };
+      },
+      osController: new PlatformOsController({
+        platform: "linux",
+        dryRun: false,
+        runner: (spec) => {
+          recoveryCommands.push(spec);
+          return { ok: true, stdout: "", exitCode: 0 };
+        },
+      }),
+    });
+
+    try {
+      const { baseUrl } = await healthd.start();
+      const client = new HealthdClient({ baseUrl, secret: healthd.secret, stateFile });
+
+      const rep = await client.persistAndReport({
+        agentPid: 77777,
+        roomId: "room-linux-audio",
+        platform: "linux",
+        source: "lifecycle",
+        hostMuted: audioRouting.isHostMuted(),
+        audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+      });
+      assert.equal(rep.ok, true);
+
+      const persisted = readHealthdStateFile(stateFile);
+      assert.ok(persisted);
+      assert.equal(persisted.hostMuted, true);
+      assert.equal(persisted.audioRecovery?.originalDefaultRenderSink, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+      assert.equal(persisted.audioRecovery?.originalDefaultCaptureSource, "alsa_input.pci-0000_00_1f.3.analog-stereo");
+      assert.equal(persisted.audioRecovery?.physicalRenderId, "alsa_output.pci-0000_00_1f.3.analog-stereo");
+      assert.equal(persisted.audioRecovery?.nullSinkName, "yoyoremote-privacy");
+      assert.equal(persisted.audioRecovery?.nullSinkModuleIndex, 42);
+
+      // Simulate agent crash (SIGKILL)
+      agentAlive = false;
+      const rec = await healthd.pollOnce();
+      assert.ok(rec);
+      assert.equal(rec.recovered, true);
+      assert.equal(rec.audioUnmuted, true);
+
+      assert.deepEqual(
+        recoveryCommands.map((c) => `${c.cmd} ${c.args.join(" ")}`),
+        [
+          "pactl set-default-sink alsa_output.pci-0000_00_1f.3.analog-stereo",
+          "pactl set-default-source alsa_input.pci-0000_00_1f.3.analog-stereo",
+          "pactl set-sink-mute alsa_output.pci-0000_00_1f.3.analog-stereo 0",
+          "pactl unload-module 42",
+        ],
+      );
+
+      // State cleared on disk and in supervisor
+      const afterDisk = readHealthdStateFile(stateFile);
+      assert.equal(afterDisk?.hostMuted, false);
+      assert.equal(afterDisk?.audioRecovery, null);
+      assert.equal(healthd.getStatus().state.hostMuted, false);
+      assert.equal(healthd.getStatus().state.audioRecovery, null);
+
+      // Idempotent re-run executes zero duplicate commands
+      const second = await healthd.triggerRecovery("duplicate");
+      assert.equal(second.recovered, false);
+      assert.equal(recoveryCommands.length, 4);
+    } finally {
+      await healthd.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Linux: handles best-effort independent recovery steps and @DEFAULT_SINK@ fallback", async () => {
+    const dir = makeTmpDir();
+    const stateFile = join(dir, "linux-best-effort.json");
+    const executed: string[] = [];
+
+    writeHealthdStateFile(
+      stateFile,
+      createEmptyRecoveryState({
+        agentPid: 88888,
+        platform: "linux",
+        hostMuted: false, // Even if hostMuted flag were false, non-null audioRecovery triggers recovery
+        audioRecovery: {
+          originalDefaultRenderSink: "alsa_output.hdmi-stereo",
+          originalDefaultCaptureSource: null,
+          physicalRenderId: null, // Forces fallback to @DEFAULT_SINK@
+          speakerVolume: 0.75,
+          nullSinkName: "yoyoremote-privacy",
+          nullSinkModuleIndex: 99,
+        },
+      }),
+    );
+
+    const healthd = new YoyoHealthdSupervisor({
+      stateFile,
+      dryRun: false,
+      isAlive: () => false,
+      commandRunner: (spec) => {
+        const line = `${spec.cmd} ${spec.args.join(" ")}`;
+        executed.push(line);
+        // Simulate module already gone when unloading
+        if (spec.args[0] === "unload-module") {
+          return { ok: false, stderr: "Failure: No such entity", exitCode: 1 };
+        }
+        return { ok: true, stdout: "", exitCode: 0 };
+      },
+      osController: new PlatformOsController({ platform: "linux", dryRun: false }),
+    });
+
+    try {
+      const rec = await healthd.pollOnce();
+      assert.ok(rec);
+      assert.equal(rec.recovered, true);
+      assert.equal(rec.audioUnmuted, true);
+      assert.deepEqual(executed, [
+        "pactl set-default-sink alsa_output.hdmi-stereo",
+        "pactl set-sink-mute @DEFAULT_SINK@ 0",
+        "pactl unload-module 99",
+      ]);
+      assert.equal(readHealthdStateFile(stateFile)?.audioRecovery, null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Windows and macOS: recovers v11 AudioRoutingManager host mute via HealthdClient heartbeats without manual hostMuted injection", async () => {
+    for (const platform of ["windows", "macos"] as const) {
+      const dir = makeTmpDir();
+      const stateFile = join(dir, `${platform}-audio-recovery.json`);
+      const actions: string[] = [];
+
+      const audioBackend =
+        platform === "windows"
+          ? new Win32AudioRoutingBackend({
+              dryRun: false,
+              win32Loader: () => ({
+                NativeWin32Privacy: class {
+                  setHostMute(muted: boolean): boolean {
+                    actions.push(`audioBackend:win32:${muted}`);
+                    return true;
+                  }
+                },
+              }),
+            })
+          : new MacOsAudioRoutingBackend({
+              dryRun: false,
+              macosLoader: () => ({
+                probeMacOsCapabilities: () => ({
+                  audioDefaultOutputDeviceId: 7,
+                  audioDefaultOutputDeviceName: "MacBook Speakers",
+                }),
+                setMacOsHostMute: (muted: boolean) => {
+                  actions.push(`audioBackend:macos:${muted}`);
+                  return { ok: true, deviceId: 7, muted, previousMuted: !muted };
+                },
+              }),
+            });
+
+      const audioRouting = new AudioRoutingManager({ backend: audioBackend });
+      audioRouting.enableHostMute("privacy_mute.set");
+
+      let agentAlive = true;
+      const healthd = new YoyoHealthdSupervisor({
+        host: "127.0.0.1",
+        port: 0,
+        stateFile,
+        pollIntervalMs: 5000,
+        dryRun: false,
+        isAlive: () => agentAlive,
+        privacyBackend: {
+          setHostMute: async (muted: boolean) => {
+            actions.push(`privacyBackend:${platform}:${muted}`);
+            return true;
+          },
+        },
+        osController: new PlatformOsController({
+          platform,
+          dryRun: false,
+          runner: (spec) => {
+            actions.push(`osController:${platform}:${spec.cmd}`);
+            return { ok: true, stdout: "", exitCode: 0 };
+          },
+        }),
+      });
+
+      let wiredClient: HealthdClient | null = null;
+      try {
+        const { baseUrl } = await healthd.start();
+        wiredClient = new HealthdClient({
+          baseUrl,
+          secret: healthd.secret,
+          stateFile,
+        });
+
+        let heartbeatDelivered = false;
+        wiredClient.startHeartbeat({
+          intervalMs: 60,
+          getPayload: () => ({
+            agentPid: 66666,
+            roomId: `room-${platform}`,
+            platform,
+            hostMuted:
+              audioRouting.isHostMuted() ||
+              audioRouting.getHostMuteSnapshot() !== null ||
+              audioRouting.getRecoverySnapshot() !== null,
+            audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+          }),
+          onResponse: (res) => {
+            if (res.ok) heartbeatDelivered = true;
+          },
+        });
+
+        const deadline = Date.now() + 3_000;
+        while (!heartbeatDelivered && Date.now() < deadline) {
+          await sleep(25);
+        }
+        wiredClient.stopHeartbeat();
+        assert.equal(heartbeatDelivered, true, `${platform} heartbeat must reach healthd`);
+        assert.equal(healthd.getStatus().state.hostMuted, true);
+        assert.ok(healthd.getStatus().state.audioRecovery);
+
+        // Simulate agent crash and poll
+        agentAlive = false;
+        const rec = await healthd.pollOnce();
+        assert.ok(rec, `${platform} crash must trigger recovery`);
+        assert.equal(rec.recovered, true);
+        assert.equal(rec.audioUnmuted, true);
+        assert.ok(actions.includes(`privacyBackend:${platform}:false`));
+        assert.ok(actions.some((a) => a.startsWith(`osController:${platform}:`)));
+        assert.equal(healthd.getStatus().state.hostMuted, false);
+        assert.equal(healthd.getStatus().state.audioRecovery, null);
+      } finally {
+        wiredClient?.stopHeartbeat();
+        await healthd.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
   });
 });

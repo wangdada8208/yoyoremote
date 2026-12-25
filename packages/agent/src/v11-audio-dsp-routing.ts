@@ -1347,6 +1347,17 @@ export class NetEqJitterController {
  * signal failure — the manager retries device switches (3 attempts) and
  * never lets a backend throw escape `handleDisconnect()`.
  */
+export interface AudioBackendRecoveryMetadata {
+  nullSinkName: string | null;
+  nullSinkModuleIndex: number | null;
+}
+
+export interface AudioRecoverySnapshot {
+  hostMuteSnapshot: HostMuteSnapshot | null;
+  nullSinkName: string | null;
+  nullSinkModuleIndex: number | null;
+}
+
 export interface AudioRoutingBackend {
   listDevices?: () => AudioDeviceInfo[];
   getDefaultDeviceId?: (flow: AudioFlow, role: AudioEndpointRole) => string | null;
@@ -1359,6 +1370,8 @@ export interface AudioRoutingBackend {
    * `enabled` is true, so physical speakers stay silent.
    */
   setCaptureSubstitution?: (enabled: boolean, virtualRenderId: string, virtualCaptureId: string) => boolean;
+  /** Optional read-only recovery metadata (e.g. Linux null-sink name & module index). */
+  getRecoverySnapshot?: () => AudioBackendRecoveryMetadata;
 }
 
 export type HostMuteState = "off" | "engaging" | "muted" | "restoring" | "error";
@@ -1760,6 +1773,27 @@ export class AudioRoutingManager {
 
   getHostMuteSnapshot(): HostMuteSnapshot | null {
     return this.snapshot ? { ...this.snapshot, renderDefaults: { ...this.snapshot.renderDefaults }, captureDefaults: { ...this.snapshot.captureDefaults } } : null;
+  }
+
+  /**
+   * Read-only recovery snapshot combining the active `HostMuteSnapshot` with
+   * any backend-specific recovery metadata (such as Linux `nullSinkName` and
+   * `nullSinkModuleIndex`). Returns `null` when no host-mute snapshot or
+   * loaded null-sink module is active.
+   */
+  getRecoverySnapshot(): AudioRecoverySnapshot | null {
+    const hostMuteSnapshot = this.getHostMuteSnapshot();
+    const backendMeta = this.backend?.getRecoverySnapshot?.();
+    const nullSinkName = backendMeta?.nullSinkName ?? null;
+    const nullSinkModuleIndex = backendMeta?.nullSinkModuleIndex ?? null;
+    if (!hostMuteSnapshot && nullSinkModuleIndex === null) {
+      return null;
+    }
+    return {
+      hostMuteSnapshot,
+      nullSinkName,
+      nullSinkModuleIndex,
+    };
   }
 
   /**

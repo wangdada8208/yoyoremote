@@ -43,12 +43,74 @@ import {
   createArgvCommandRunner,
   detectPlatform,
   isOsExecEnabled,
+  type CommandRunResult,
+  type CommandRunner,
   type PlatformKind,
 } from "./platform-os.ts";
+import type { AudioRecoverySnapshot } from "./v11-audio-dsp-routing.ts";
 
 // ---------------------------------------------------------------------------
 // Persisted recovery state schema & atomic file helpers
 // ---------------------------------------------------------------------------
+
+export interface HealthdAudioRecoverySnapshot {
+  originalDefaultRenderSink: string | null;
+  originalDefaultCaptureSource: string | null;
+  physicalRenderId: string | null;
+  speakerVolume: number | null;
+  nullSinkName: string | null;
+  nullSinkModuleIndex: number | null;
+}
+
+export function normalizeAudioRecoverySnapshot(
+  raw: unknown,
+): HealthdAudioRecoverySnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const strOrNull = (v: unknown): string | null =>
+    typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
+  const speakerVolume =
+    typeof obj.speakerVolume === "number" && Number.isFinite(obj.speakerVolume)
+      ? obj.speakerVolume
+      : null;
+  const nullSinkModuleIndex =
+    typeof obj.nullSinkModuleIndex === "number" &&
+    Number.isInteger(obj.nullSinkModuleIndex) &&
+    obj.nullSinkModuleIndex >= 0
+      ? obj.nullSinkModuleIndex
+      : null;
+  return {
+    originalDefaultRenderSink: strOrNull(obj.originalDefaultRenderSink),
+    originalDefaultCaptureSource: strOrNull(obj.originalDefaultCaptureSource),
+    physicalRenderId: strOrNull(obj.physicalRenderId),
+    speakerVolume,
+    nullSinkName: strOrNull(obj.nullSinkName),
+    nullSinkModuleIndex,
+  };
+}
+
+export function buildHealthdAudioRecoverySnapshot(
+  audioRouting: { getRecoverySnapshot(): AudioRecoverySnapshot | null } | null | undefined,
+): HealthdAudioRecoverySnapshot | null {
+  const snap = audioRouting?.getRecoverySnapshot() ?? null;
+  if (!snap) return null;
+  const hms = snap.hostMuteSnapshot;
+  const originalDefaultRenderSink =
+    hms?.renderDefaults.console ?? hms?.renderDefaults.multimedia ?? null;
+  const originalDefaultCaptureSource =
+    hms?.captureDefaults.communications ??
+    hms?.captureDefaults.console ??
+    hms?.captureDefaults.multimedia ??
+    null;
+  return normalizeAudioRecoverySnapshot({
+    originalDefaultRenderSink,
+    originalDefaultCaptureSource,
+    physicalRenderId: hms?.physicalRenderId ?? null,
+    speakerVolume: hms ? hms.speakerVolume : null,
+    nullSinkName: snap.nullSinkName,
+    nullSinkModuleIndex: snap.nullSinkModuleIndex,
+  });
+}
 
 export interface HealthdRecoveryState {
   version: 1;
@@ -60,6 +122,7 @@ export interface HealthdRecoveryState {
   privacyMode: PrivacyType;
   hostMuted: boolean;
   preConnectSnapshot: TopologySnapshot | null;
+  audioRecovery: HealthdAudioRecoverySnapshot | null;
 }
 
 export function createEmptyRecoveryState(
@@ -75,6 +138,7 @@ export function createEmptyRecoveryState(
     privacyMode: "off",
     hostMuted: false,
     preConnectSnapshot: null,
+    audioRecovery: null,
     ...overrides,
   };
 }
@@ -122,6 +186,7 @@ export function readHealthdStateFile(filePath: string): HealthdRecoveryState | n
         parsed.privacyMode === "normal" || parsed.privacyMode === "enhanced" ? parsed.privacyMode : "off",
       hostMuted: Boolean(parsed.hostMuted),
       preConnectSnapshot: parsed.preConnectSnapshot ?? null,
+      audioRecovery: normalizeAudioRecoverySnapshot(parsed.audioRecovery),
     });
   } catch {
     return null;
@@ -167,6 +232,7 @@ export interface HealthdReportPayload {
   privacyMode?: PrivacyType;
   hostMuted?: boolean;
   preConnectSnapshot?: TopologySnapshot | null;
+  audioRecovery?: HealthdAudioRecoverySnapshot | null;
 }
 
 export interface HealthdConfigPayload {
@@ -316,6 +382,9 @@ export class HealthdClient {
       ...(update.preConnectSnapshot !== undefined
         ? { preConnectSnapshot: update.preConnectSnapshot }
         : {}),
+      ...(update.audioRecovery !== undefined
+        ? { audioRecovery: normalizeAudioRecoverySnapshot(update.audioRecovery) }
+        : {}),
     };
 
     if (this.stateFile) {
@@ -339,6 +408,7 @@ export class HealthdClient {
       privacyMode: this.currentState.privacyMode,
       hostMuted: this.currentState.hostMuted,
       preConnectSnapshot: this.currentState.preConnectSnapshot,
+      audioRecovery: this.currentState.audioRecovery,
     });
   }
 
@@ -437,6 +507,10 @@ export interface YoyoHealthdOptions {
   displayBackend?: OsDisplayBackend;
   /** Injectable OS controller for audio unmute recovery. */
   osController?: PlatformOsController;
+  /** Injectable argv-only command runner for Linux `pactl` audio recovery. */
+  commandRunner?: CommandRunner;
+  /** Override `pactl` binary path on Linux (default `"pactl"`). */
+  pactlPath?: string;
   /** Injectable process liveness checker (for tests). */
   isAlive?: (pid: number) => boolean;
   /** Injectable clock (for tests). */
@@ -481,6 +555,8 @@ export class YoyoHealthdSupervisor {
   private readonly privacyBackend: PrivacyBackend;
   private readonly displayBackend: OsDisplayBackend;
   private readonly osController: PlatformOsController;
+  private readonly commandRunner: CommandRunner;
+  private readonly pactlPath: string;
   private readonly isAliveFn: (pid: number) => boolean;
   private readonly nowFn: () => number;
   private readonly onRecoveryFn?: (result: HealthdRecoveryResult) => void;
@@ -527,11 +603,13 @@ export class YoyoHealthdSupervisor {
         dryRun: this.dryRun,
         displayBackend: this.displayBackend,
       });
+    this.commandRunner = opts.commandRunner ?? createArgvCommandRunner({ timeoutMs: 5000 });
+    this.pactlPath = opts.pactlPath ?? "pactl";
     this.osController =
       opts.osController ??
       new PlatformOsController({
         dryRun: this.dryRun,
-        runner: createArgvCommandRunner(),
+        runner: this.commandRunner,
       });
 
     this.monitoredPid = opts.agentPid ?? null;
@@ -707,7 +785,22 @@ export class YoyoHealthdSupervisor {
   }
 
   private hasActiveState(st: HealthdRecoveryState): boolean {
-    return Boolean(st.privacyActive || st.hostMuted || st.preConnectSnapshot);
+    return Boolean(st.privacyActive || st.hostMuted || st.preConnectSnapshot || st.audioRecovery);
+  }
+
+  private runPactlRecovery(args: string[], description: string): CommandRunResult {
+    if (this.dryRun) {
+      return {
+        ok: true,
+        stdout: `dry-run: ${this.pactlPath} ${args.join(" ")}`,
+        exitCode: 0,
+      };
+    }
+    return this.commandRunner({
+      cmd: this.pactlPath,
+      args: [...args],
+      description,
+    });
   }
 
   /**
@@ -733,13 +826,15 @@ export class YoyoHealthdSupervisor {
         privacyActive: this.state.privacyActive || disk.privacyActive,
         hostMuted: this.state.hostMuted || disk.hostMuted,
         preConnectSnapshot: disk.preConnectSnapshot ?? this.state.preConnectSnapshot,
+        audioRecovery: disk.audioRecovery ?? this.state.audioRecovery,
       };
     }
 
     const snap = this.state.preConnectSnapshot;
+    const audioRecovery = this.state.audioRecovery;
     const shouldRemoveCurtain = this.state.privacyActive;
     const shouldRestoreDisplay = Boolean(snap);
-    const shouldUnmute = this.state.hostMuted;
+    const shouldUnmute = Boolean(this.state.hostMuted || audioRecovery);
 
     if (!shouldRemoveCurtain && !shouldRestoreDisplay && !shouldUnmute) {
       const noop: HealthdRecoveryResult = {
@@ -825,21 +920,101 @@ export class YoyoHealthdSupervisor {
       }
     }
 
-    // 3. Unmute host audio.
+    // 3. Unmute host audio (and tear down Linux virtual sink routing if recorded).
     if (shouldUnmute) {
-      let nativeOk = false;
-      try {
-        if (this.privacyBackend.setHostMute) {
-          nativeOk = Boolean(await this.privacyBackend.setHostMute(false));
+      const isLinux =
+        this.state.platform === "linux" && this.osController.platform === "linux";
+      if (isLinux && audioRecovery) {
+        let linuxOk = false;
+        const nullSinkName = audioRecovery.nullSinkName;
+        const origSink = audioRecovery.originalDefaultRenderSink;
+        if (
+          origSink &&
+          origSink !== "@DEFAULT_SINK@" &&
+          origSink !== "linux-default-sink" &&
+          origSink !== "yoyoremote-virtual-speakers" &&
+          origSink !== nullSinkName
+        ) {
+          try {
+            const res = this.runPactlRecovery(
+              ["set-default-sink", origSink],
+              `restore original default sink ${origSink}`,
+            );
+            if (res.ok) linuxOk = true;
+          } catch {
+            /* best effort */
+          }
         }
-      } catch {
-        /* best effort */
-      }
-      try {
-        const res = await this.osController.setHostMuted(false);
-        audioUnmuted = nativeOk || res.ok;
-      } catch {
-        audioUnmuted = nativeOk;
+
+        const origSource = audioRecovery.originalDefaultCaptureSource;
+        const nullSinkMonitor = nullSinkName ? `${nullSinkName}.monitor` : null;
+        if (
+          origSource &&
+          origSource !== "@DEFAULT_SOURCE@" &&
+          origSource !== "yoyoremote-virtual-microphone" &&
+          origSource !== nullSinkMonitor
+        ) {
+          try {
+            const res = this.runPactlRecovery(
+              ["set-default-source", origSource],
+              `restore original default source ${origSource}`,
+            );
+            if (res.ok) linuxOk = true;
+          } catch {
+            /* best effort */
+          }
+        }
+
+        const rawPhysical = audioRecovery.physicalRenderId;
+        const physicalSink =
+          rawPhysical &&
+          rawPhysical !== "linux-default-sink" &&
+          rawPhysical !== "yoyoremote-virtual-speakers" &&
+          rawPhysical !== nullSinkName
+            ? rawPhysical
+            : "@DEFAULT_SINK@";
+        try {
+          const res = this.runPactlRecovery(
+            ["set-sink-mute", physicalSink, "0"],
+            `unmute physical render sink ${physicalSink}`,
+          );
+          if (res.ok) linuxOk = true;
+        } catch {
+          /* best effort */
+        }
+
+        if (
+          audioRecovery.nullSinkModuleIndex !== null &&
+          Number.isInteger(audioRecovery.nullSinkModuleIndex) &&
+          audioRecovery.nullSinkModuleIndex >= 0
+        ) {
+          try {
+            const res = this.runPactlRecovery(
+              ["unload-module", String(audioRecovery.nullSinkModuleIndex)],
+              `unload privacy null-sink module ${audioRecovery.nullSinkModuleIndex}`,
+            );
+            if (res.ok) linuxOk = true;
+          } catch {
+            /* best effort */
+          }
+        }
+
+        audioUnmuted = linuxOk;
+      } else {
+        let nativeOk = false;
+        try {
+          if (this.privacyBackend.setHostMute) {
+            nativeOk = Boolean(await this.privacyBackend.setHostMute(false));
+          }
+        } catch {
+          /* best effort */
+        }
+        try {
+          const res = await this.osController.setHostMuted(false);
+          audioUnmuted = nativeOk || res.ok;
+        } catch {
+          audioUnmuted = nativeOk;
+        }
       }
     }
 
@@ -851,6 +1026,7 @@ export class YoyoHealthdSupervisor {
       privacyMode: "off",
       hostMuted: false,
       preConnectSnapshot: null,
+      audioRecovery: null,
     };
     try {
       writeHealthdStateFile(this.stateFile, this.state);
@@ -949,6 +1125,9 @@ export class YoyoHealthdSupervisor {
         ...(payload.hostMuted !== undefined ? { hostMuted: Boolean(payload.hostMuted) } : {}),
         ...(payload.preConnectSnapshot !== undefined
           ? { preConnectSnapshot: payload.preConnectSnapshot }
+          : {}),
+        ...(payload.audioRecovery !== undefined
+          ? { audioRecovery: normalizeAudioRecoverySnapshot(payload.audioRecovery) }
           : {}),
       };
       try {

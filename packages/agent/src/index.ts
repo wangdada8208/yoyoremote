@@ -97,8 +97,10 @@ import { PlatformOsController, createArgvCommandRunner, isOsExecEnabled } from "
 import { RemoteAppRunner } from "./remoteapp-runner.ts";
 import {
   HealthdClient,
+  buildHealthdAudioRecoverySnapshot,
   createGracefulShutdownCoordinator,
   defaultHealthdStateFile,
+  type HealthdAudioRecoverySnapshot,
   type HealthdReportPayload,
 } from "./healthd.ts";
 import { AgentHealthTelemetry, Sha256RemoteUpdater } from "./updater.ts";
@@ -1488,6 +1490,77 @@ const healthdClient = new HealthdClient({
     (isOsExecEnabled() || healthdUrl ? defaultHealthdStateFile() : undefined),
 });
 
+function v11CurrentAudioRecovery(
+  eng: V11SessionEngines | null = v11,
+): HealthdAudioRecoverySnapshot | null {
+  return buildHealthdAudioRecoverySnapshot(eng?.audioRouting);
+}
+
+function currentHostMuted(
+  eng: V11SessionEngines | null = v11,
+  privacyActiveOverride?: boolean,
+): boolean {
+  const v11PrivacyActive = eng?.privacy.getState().active ?? false;
+  const privacyActive =
+    privacyActiveOverride ??
+    Boolean(session?.privacyScreen || privacyConfig.enabled || v11PrivacyActive);
+  const v11AudioMuted = Boolean(
+    eng?.audioRouting &&
+      (eng.audioRouting.isHostMuted() ||
+        eng.audioRouting.getHostMuteSnapshot() !== null ||
+        eng.audioRouting.getRecoverySnapshot() !== null),
+  );
+  return Boolean(
+    osController.hostMutedBySession ||
+      (privacyActive && privacyConfig.muteHostAudio) ||
+      v11AudioMuted,
+  );
+}
+
+function v11ApplyHostMuteWithHealthd(
+  eng: V11SessionEngines,
+  mute: boolean,
+  reason: string,
+): void {
+  if (mute) {
+    // Persist intent synchronously before mutating OS audio so a crash mid-enable
+    // still triggers crash recovery.
+    void healthdClient.persistAndReport(
+      buildHealthdReportPayload("lifecycle", {
+        roomId: eng.roomId,
+        hostMuted: true,
+        audioRecovery: v11CurrentAudioRecovery(eng),
+      }),
+    );
+    try {
+      eng.audioRouting.enableHostMute(reason);
+    } finally {
+      // Persist resulting backend snapshot (including Linux nullSinkModuleIndex)
+      // immediately after enable completes or partially fails.
+      void healthdClient.persistAndReport(
+        buildHealthdReportPayload("lifecycle", {
+          roomId: eng.roomId,
+          hostMuted: currentHostMuted(eng),
+          audioRecovery: v11CurrentAudioRecovery(eng),
+        }),
+      );
+    }
+    return;
+  }
+
+  try {
+    eng.audioRouting.disableHostMute(reason);
+  } finally {
+    void healthdClient.persistAndReport(
+      buildHealthdReportPayload("lifecycle", {
+        roomId: eng.roomId,
+        hostMuted: currentHostMuted(eng),
+        audioRecovery: v11CurrentAudioRecovery(eng),
+      }),
+    );
+  }
+}
+
 function v11RoomIdOf(msg: Record<string, unknown>): string {
   return roomIdOf(msg, session?.id ?? v11?.roomId ?? "default");
 }
@@ -1550,8 +1623,9 @@ function v11EnsureSessionEngines(roomId: string): V11SessionEngines | null {
       source: "lifecycle",
       privacyActive: false,
       privacyMode: "off",
-      hostMuted: osController.hostMutedBySession,
+      hostMuted: currentHostMuted(null, false),
       preConnectSnapshot: topology.getSnapshot(),
+      audioRecovery: null,
     });
     const macro = new MacroComboEngine({
       onEvent: (ev) => v11ApplyMacroEvent(ev),
@@ -1886,6 +1960,7 @@ function v11TeardownSessionEngines(reason: string): Promise<void> {
         privacyMode: "off",
         hostMuted: false,
         preConnectSnapshot: null,
+        audioRecovery: null,
       });
     } catch {
       /* healthd state clear is best-effort */
@@ -3412,8 +3487,9 @@ function v11HandlePrivacyCurtainSet(msg: Record<string, unknown>): void {
           source: "lifecycle",
           privacyActive: true,
           privacyMode: mode,
-          hostMuted: osController.hostMutedBySession,
+          hostMuted: currentHostMuted(eng, true),
           preConnectSnapshot: eng.topology.getSnapshot() ?? eng.topology.savePreConnectSnapshot(),
+          audioRecovery: v11CurrentAudioRecovery(eng),
         });
       }
       // v13: 'enhanced' needs a present virtual-display driver; without
@@ -3444,7 +3520,8 @@ function v11HandlePrivacyCurtainSet(msg: Record<string, unknown>): void {
           source: "lifecycle",
           privacyActive: false,
           privacyMode: "off",
-          hostMuted: osController.hostMutedBySession,
+          hostMuted: currentHostMuted(eng, false),
+          audioRecovery: v11CurrentAudioRecovery(eng),
         });
       }
     } catch (err) {
@@ -3652,8 +3729,7 @@ function v11HandleAudioPrivacyMute(msg: Record<string, unknown>): void {
   if (!eng) return;
   const mute = msg.muteHostSpeakers === true;
   try {
-    if (mute) eng.audioRouting.enableHostMute("privacy_mute.set");
-    else eng.audioRouting.disableHostMute("privacy_mute.set");
+    v11ApplyHostMuteWithHealthd(eng, mute, "privacy_mute.set");
     log(`[v11-audio] privacy mute -> ${mute} (state=${eng.audioRouting.getHostMuteState()})`);
   } catch (err) {
     log(`[v11-audio] privacy mute ${mute} failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -3701,8 +3777,7 @@ function v11HandleAudioRouteSet(msg: Record<string, unknown>): void {
   }
   if (typeof msg.muteHostSpeakers === "boolean") {
     try {
-      if (msg.muteHostSpeakers) eng.audioRouting.enableHostMute("audio.route.set");
-      else eng.audioRouting.disableHostMute("audio.route.set");
+      v11ApplyHostMuteWithHealthd(eng, msg.muteHostSpeakers, "audio.route.set");
     } catch (err) {
       log(`[v11-audio] route mute failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -6251,8 +6326,9 @@ function handleMessage(msg: Record<string, unknown>) {
           source: "lifecycle",
           privacyActive: true,
           privacyMode: "normal",
-          hostMuted: privacyConfig.muteHostAudio || osController.hostMutedBySession,
+          hostMuted: currentHostMuted(v11, true),
           preConnectSnapshot: v11?.topology.getSnapshot() ?? null,
+          audioRecovery: v11CurrentAudioRecovery(v11),
         });
         if (privacyConfig.muteHostAudio) void osController.setHostMuted(true);
       } else {
@@ -6263,7 +6339,8 @@ function handleMessage(msg: Record<string, unknown>) {
           source: "lifecycle",
           privacyActive: false,
           privacyMode: "off",
-          hostMuted: false,
+          hostMuted: currentHostMuted(v11, false),
+          audioRecovery: v11CurrentAudioRecovery(v11),
         });
       }
       encoder.forceKeyframe();
@@ -7019,6 +7096,7 @@ function stopSession(reason: string) {
       privacyMode: "off",
       hostMuted: false,
       preConnectSnapshot: null,
+      audioRecovery: null,
     });
   }
   // v8: drop room-scoped engine state (cursor cache, FEC grouping, mux
@@ -7458,7 +7536,8 @@ function handleRoomCommand(roomId: string, command: RoomCommand) {
           roomId: session.id,
           privacyActive: command.on,
           privacyMode: command.on ? "normal" : "off",
-          hostMuted: command.on ? Boolean(osController.hostMutedBySession) : false,
+          hostMuted: currentHostMuted(v11, command.on),
+          audioRecovery: v11CurrentAudioRecovery(v11),
         }),
       );
       console.log(`[agent] privacy screen ${command.on ? "on" : "off"} (curtain=${lastPrivacyCurtain ? lastPrivacyCurtain.byteLength : 0}B)`);
@@ -7524,10 +7603,9 @@ function buildHealthdReportPayload(
     ...(session ? { frameSeq: session.seq } : {}),
     privacyActive,
     privacyMode,
-    hostMuted: Boolean(
-      osController.hostMutedBySession || (privacyActive && privacyConfig.muteHostAudio),
-    ),
+    hostMuted: currentHostMuted(v11, privacyActive),
     preConnectSnapshot: v11?.topology.getSnapshot() ?? null,
+    audioRecovery: v11CurrentAudioRecovery(v11),
     ...extra,
   };
 }

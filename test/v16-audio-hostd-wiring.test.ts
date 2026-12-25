@@ -27,7 +27,14 @@ import { fileURLToPath } from "node:url";
 
 import { NativeAudioBridge } from "../packages/agent/src/v9-native-io-bridge.ts";
 import { isOsExecEnabled, type CommandSpec } from "../packages/agent/src/platform-os.ts";
-import { HealthdClient, resolveHealthdBaseUrl } from "../packages/agent/src/healthd.ts";
+import {
+  HealthdClient,
+  buildHealthdAudioRecoverySnapshot,
+  readHealthdStateFile,
+  resolveHealthdBaseUrl,
+} from "../packages/agent/src/healthd.ts";
+import { AudioRoutingManager } from "../packages/agent/src/v11-audio-dsp-routing.ts";
+import { LinuxPactlAudioRoutingBackend } from "../packages/agent/src/v11-audio-routing-backends.ts";
 import { startHostd, type HostdStatus } from "../packages/agent/src/hostd.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -390,5 +397,184 @@ describe("v16 Agent -> yoyo-hostd signed /healthd/report integration", () => {
       }
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. AudioRoutingManager host mute + heartbeat + privacy curtain preservation
+// ---------------------------------------------------------------------------
+
+describe("v16 AudioRoutingManager + HealthdClient heartbeat & privacy curtain preservation", () => {
+  it("preserves active v11 hostMuted and audioRecovery across periodic heartbeats and privacy curtain transitions", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "yoyo-v16-audio-preserve-"));
+    const stateFile = join(tmp, "healthd-state.json");
+    const hostd = await startHostd({
+      host: "127.0.0.1",
+      port: 0,
+      stateFile,
+      autoStart: false,
+    });
+
+    const backend = new LinuxPactlAudioRoutingBackend({
+      dryRun: false,
+      runner: (spec) => {
+        if (spec.args[0] === "get-default-sink") {
+          return { ok: true, stdout: "alsa_output.usb-headset.analog-stereo\n", exitCode: 0 };
+        }
+        if (spec.args[0] === "get-default-source") {
+          return { ok: true, stdout: "alsa_input.usb-headset.mono-fallback\n", exitCode: 0 };
+        }
+        if (spec.args[0] === "list" && spec.args[2] === "sinks") {
+          return {
+            ok: true,
+            stdout: "3\talsa_output.usb-headset.analog-stereo\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n",
+            exitCode: 0,
+          };
+        }
+        if (spec.args[0] === "list" && spec.args[2] === "sources") {
+          return {
+            ok: true,
+            stdout: "4\talsa_input.usb-headset.mono-fallback\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n",
+            exitCode: 0,
+          };
+        }
+        if (spec.args[0] === "load-module") {
+          return { ok: true, stdout: "73\n", exitCode: 0 };
+        }
+        return { ok: true, stdout: "", exitCode: 0 };
+      },
+    });
+    const audioRouting = new AudioRoutingManager({ backend });
+    const client = new HealthdClient({
+      env: {
+        YOYO_HOSTD_URL: hostd.baseUrl,
+        YOYO_HEALTHD_SECRET: hostd.secret,
+      },
+      stateFile,
+    });
+
+    let privacyActive = false;
+    const deriveHostMuted = () =>
+      audioRouting.isHostMuted() ||
+      audioRouting.getHostMuteSnapshot() !== null ||
+      audioRouting.getRecoverySnapshot() !== null;
+
+    try {
+      // Enable host mute via AudioRoutingManager (mirrors v11ApplyHostMuteWithHealthd)
+      audioRouting.enableHostMute("privacy_mute.set");
+      const enableRes = await client.persistAndReport({
+        roomId: "room-v16-audio",
+        platform: "linux",
+        source: "lifecycle",
+        privacyActive,
+        privacyMode: "off",
+        hostMuted: deriveHostMuted(),
+        audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+      });
+      assert.equal(enableRes.ok, true);
+
+      // Start periodic heartbeats and verify hostMuted + audioRecovery stay intact
+      client.startHeartbeat({
+        intervalMs: 50,
+        getPayload: () => ({
+          roomId: "room-v16-audio",
+          platform: "linux",
+          privacyActive,
+          privacyMode: privacyActive ? "normal" : "off",
+          hostMuted: deriveHostMuted(),
+          audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+        }),
+      });
+
+      const hbStatus = await waitFor(() => {
+        const st = hostd.getStatus();
+        return st.lastReport &&
+          st.lastReport.payload.source === "main_loop" &&
+          typeof st.lastReport.payload.tick === "number" &&
+          st.lastReport.payload.tick >= 2
+          ? st
+          : null;
+      }, 3_000);
+
+      assert.equal(hbStatus.lastReport?.payload.hostMuted, true);
+      assert.equal(
+        (hbStatus.lastReport?.payload.audioRecovery as { nullSinkModuleIndex?: number } | null)
+          ?.nullSinkModuleIndex,
+        73,
+      );
+
+      client.stopHeartbeat();
+
+      // Toggle privacy curtain on then off: must not clobber hostMuted or audioRecovery
+      privacyActive = true;
+      await client.persistAndReport({
+        roomId: "room-v16-audio",
+        platform: "linux",
+        source: "lifecycle",
+        privacyActive: true,
+        privacyMode: "normal",
+        hostMuted: deriveHostMuted(),
+        audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+      });
+      privacyActive = false;
+      await client.persistAndReport({
+        roomId: "room-v16-audio",
+        platform: "linux",
+        source: "lifecycle",
+        privacyActive: false,
+        privacyMode: "off",
+        hostMuted: deriveHostMuted(),
+        audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+      });
+
+      const afterCurtainDisk = readHealthdStateFile(stateFile);
+      assert.equal(afterCurtainDisk?.privacyActive, false);
+      assert.equal(afterCurtainDisk?.hostMuted, true);
+      assert.equal(afterCurtainDisk?.audioRecovery?.nullSinkModuleIndex, 73);
+      assert.equal(
+        afterCurtainDisk?.audioRecovery?.originalDefaultRenderSink,
+        "alsa_output.usb-headset.analog-stereo",
+      );
+
+      // Disable host mute -> clears hostMuted and audioRecovery
+      audioRouting.disableHostMute("privacy_mute.set");
+      await client.persistAndReport({
+        roomId: "room-v16-audio",
+        platform: "linux",
+        source: "lifecycle",
+        privacyActive: false,
+        privacyMode: "off",
+        hostMuted: deriveHostMuted(),
+        audioRecovery: buildHealthdAudioRecoverySnapshot(audioRouting),
+      });
+
+      const afterDisableDisk = readHealthdStateFile(stateFile);
+      assert.equal(afterDisableDisk?.hostMuted, false);
+      assert.equal(afterDisableDisk?.audioRecovery, null);
+    } finally {
+      client.stopHeartbeat();
+      await hostd.stop();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("packages/agent/src/index.ts wires audio mute/route handlers, curtain transitions, and heartbeats to healthd audioRecovery", () => {
+    const src = readFileSync(AGENT_INDEX_PATH, "utf8");
+    assert.ok(
+      src.includes("buildHealthdAudioRecoverySnapshot"),
+      "agent index.ts must import and use buildHealthdAudioRecoverySnapshot",
+    );
+    assert.ok(
+      src.includes("v11ApplyHostMuteWithHealthd(eng, mute, \"privacy_mute.set\")"),
+      "v11HandleAudioPrivacyMute must persist via v11ApplyHostMuteWithHealthd",
+    );
+    assert.ok(
+      src.includes("v11ApplyHostMuteWithHealthd(eng, msg.muteHostSpeakers, \"audio.route.set\")"),
+      "v11HandleAudioRouteSet must persist via v11ApplyHostMuteWithHealthd",
+    );
+    assert.ok(
+      src.includes("audioRecovery: v11CurrentAudioRecovery(v11)"),
+      "buildHealthdReportPayload must include audioRecovery",
+    );
   });
 });

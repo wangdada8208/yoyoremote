@@ -31,6 +31,7 @@ import {
 import {
   clamp,
   defaultVirtualAudioDevices,
+  type AudioBackendRecoveryMetadata,
   type AudioDeviceInfo,
   type AudioEndpointRole,
   type AudioFlow,
@@ -415,6 +416,13 @@ export class LinuxPactlAudioRoutingBackend implements PlatformAudioRoutingBacken
 
   getNullSinkModuleIndex(): number | null {
     return this.nullSinkModuleIndex;
+  }
+
+  getRecoverySnapshot(): AudioBackendRecoveryMetadata {
+    return {
+      nullSinkName: this.nullSinkName,
+      nullSinkModuleIndex: this.nullSinkModuleIndex,
+    };
   }
 
   private execPactl(args: string[], description: string): CommandRunResult {

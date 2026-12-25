@@ -567,3 +567,155 @@ describe("v16 desktop shell: tray menu controls & live hostd supervisor health",
     assert.match(rejected.error, /loopback/i);
   });
 });
+
+describe("v16 desktop shell: packaged-mode bundled desktop helpers", () => {
+  it("loads bundled autostart.mjs and tcc-permissions.mjs from isolated resourcesPath without packages/desktop/src", async () => {
+    const tmpResources = mkdtempSync(join(tmpdir(), "yoyo-v16-pkg-res-"));
+    const isolatedAppPath = mkdtempSync(join(tmpdir(), "yoyo-v16-pkg-app-"));
+    const tmpHome = mkdtempSync(join(tmpdir(), "yoyo-v16-pkg-home-"));
+    const commands: AnyObj[] = [];
+    try {
+      const { bundleRuntime } = await import("../scripts/bundle-runtime.mjs");
+      const runtimeOut = join(tmpResources, "runtime");
+      await bundleRuntime({ outDir: runtimeOut, skipNative: true });
+
+      const autostartBundle = join(runtimeOut, "desktop", "autostart.mjs");
+      const permissionsBundle = join(runtimeOut, "desktop", "tcc-permissions.mjs");
+      assert.ok(existsSync(autostartBundle), "desktop/autostart.mjs bundled");
+      assert.ok(existsSync(permissionsBundle), "desktop/tcc-permissions.mjs bundled");
+
+      // Confirm zero unbundled .ts imports in either desktop helper bundle.
+      const tsImportRe = /\b(?:from|import|require)\s*\(?\s*["'][^"']*\.ts["']/;
+      assert.equal(tsImportRe.test(readFileSync(autostartBundle, "utf8")), false, "autostart.mjs has zero .ts imports");
+      assert.equal(tsImportRe.test(readFileSync(permissionsBundle, "utf8")), false, "tcc-permissions.mjs has zero .ts imports");
+
+      // Sanity-check that isolatedAppPath has no parent packages/desktop/src tree.
+      assert.equal(
+        existsSync(join(isolatedAppPath, "..", "..", "packages", "desktop", "src", "autostart.ts")),
+        false,
+      );
+
+      // Linux packaged mode: both getPermissions() and getAutostart()/setAutostart() work.
+      const linuxElectron = makeMockElectron();
+      linuxElectron.app.isPackaged = true;
+      const linuxShell = new mainMod.DesktopShell({
+        electron: linuxElectron,
+        isPackaged: true,
+        resourcesPath: tmpResources,
+        appPath: isolatedAppPath,
+        platform: "linux",
+        env: { YOYO_DISABLE_EMBEDDED_AUTOSTART: "1", XDG_SESSION_TYPE: "wayland" },
+        controllerUrl: "file:///controller/index.html",
+        logger: quietLogger,
+        autostartOptions: {
+          homeDir: tmpHome,
+          execPath: "/opt/YoYoRemote/yoyoremote",
+          executor: (spec: AnyObj) => {
+            commands.push(spec);
+            return { ok: true, stdout: "" };
+          },
+        },
+        permissionsOptions: {
+          deviceId: "pkg-linux-1",
+          probes: {
+            uinputExists: true,
+            uinputWritable: false,
+            pipewireSocket: true,
+            pulseSocket: false,
+          },
+        },
+      });
+      await linuxShell.init({ createWindow: false });
+
+      const linuxPerms = await linuxShell.getPermissions();
+      assert.equal(linuxPerms.error, undefined);
+      assert.equal(linuxPerms.platform, "linux");
+      assert.equal(linuxPerms.sessionKind, "wayland");
+      assert.equal(linuxPerms.uinput, "denied");
+      assert.equal(linuxPerms.audioReady, true);
+      assert.ok(Array.isArray(linuxPerms.checks) && linuxPerms.checks.length >= 4);
+      assert.ok(linuxPerms.remediation.some((r: string) => r.includes("uinput") || r.includes("usermod")));
+      assert.equal(linuxPerms.report?.type, "host.permissions.report");
+
+      const auto0 = await linuxShell.getAutostart();
+      assert.equal(auto0.supported, true);
+      assert.equal(auto0.enabled, false);
+      assert.equal(auto0.platform, "linux");
+      assert.equal(auto0.mechanism, "xdg-autostart+systemd-user");
+
+      const auto1 = await linuxShell.setAutostart(true);
+      assert.equal(auto1.ok, true);
+      assert.equal(auto1.enabled, true);
+      assert.equal(auto1.mechanism, "xdg-autostart+systemd-user");
+      assert.ok(existsSync(join(tmpHome, ".config", "autostart", "yoyoremote.desktop")));
+      assert.ok(commands.some((c) => c.cmd === "systemctl" && c.args.includes("enable")));
+
+      await linuxShell.shutdown();
+
+      // macOS packaged mode: getPermissions() loads bundled tcc-permissions.mjs.
+      const macElectron = makeMockElectron();
+      macElectron.app.isPackaged = true;
+      const macShell = new mainMod.DesktopShell({
+        electron: macElectron,
+        isPackaged: true,
+        resourcesPath: tmpResources,
+        appPath: isolatedAppPath,
+        platform: "darwin",
+        env: { YOYO_DISABLE_EMBEDDED_AUTOSTART: "1" },
+        controllerUrl: "file:///controller/index.html",
+        logger: quietLogger,
+        permissionsOptions: {
+          deviceId: "pkg-mac-1",
+          probes: {
+            screenRecording: "denied",
+            accessibility: "granted",
+            microphone: "granted",
+          },
+        },
+      });
+      await macShell.init({ createWindow: false });
+
+      const macPerms = await macShell.getPermissions();
+      assert.equal(macPerms.error, undefined);
+      assert.equal(macPerms.platform, "macos");
+      assert.equal(macPerms.screenRecording, "denied");
+      assert.equal(macPerms.accessibility, "granted");
+      assert.ok(macPerms.remediation.some((r: string) => r.includes("x-apple.systempreferences")));
+
+      await macShell.shutdown();
+    } finally {
+      rmSync(tmpResources, { recursive: true, force: true });
+      rmSync(isolatedAppPath, { recursive: true, force: true });
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  it("does not fall back to repository .ts sources when isPackaged is true and bundles are missing", async () => {
+    const emptyResources = mkdtempSync(join(tmpdir(), "yoyo-v16-pkg-empty-"));
+    try {
+      const electronMock = makeMockElectron();
+      electronMock.app.isPackaged = true;
+      const shell = new mainMod.DesktopShell({
+        electron: electronMock,
+        isPackaged: true,
+        resourcesPath: emptyResources,
+        appPath: DESKTOP_DIR, // even when repo checkout is adjacent, packaged mode must not load .ts
+        platform: "linux",
+        env: { YOYO_DISABLE_EMBEDDED_AUTOSTART: "1" },
+        controllerUrl: "file:///controller/index.html",
+        logger: quietLogger,
+      });
+      await shell.init({ createWindow: false });
+
+      const perms = await shell.getPermissions();
+      assert.equal(perms.error, "permission preflight inspector unavailable");
+      const auto = await shell.getAutostart();
+      assert.equal(auto.supported, false);
+      assert.equal(auto.mechanism, "unsupported");
+
+      await shell.shutdown();
+    } finally {
+      rmSync(emptyResources, { recursive: true, force: true });
+    }
+  });
+});

@@ -742,6 +742,21 @@ function resolveBundledRuntimeEntries(opts = {}) {
 }
 
 /**
+ * Resolve the bundled desktop helper modules produced by
+ * scripts/bundle-runtime.mjs:
+ * `<resourcesPath>/runtime/desktop/{autostart,tcc-permissions}.mjs` when packaged.
+ * Returns nulls when no resourcesPath is supplied (dev: repo TS entries).
+ */
+function resolveBundledDesktopModules(opts = {}) {
+  const resourcesPath = opts.resourcesPath;
+  if (!resourcesPath) return Object.freeze({ autostartEntry: null, permissionsEntry: null });
+  return Object.freeze({
+    autostartEntry: path.join(resourcesPath, 'runtime', 'desktop', 'autostart.mjs'),
+    permissionsEntry: path.join(resourcesPath, 'runtime', 'desktop', 'tcc-permissions.mjs'),
+  });
+}
+
+/**
  * Environment for embedded agent/server children. In packaged mode the
  * children get explicit web-root/native-dir/update hints; in dev mode
  * the env is passed through untouched (repo TS entries self-locate).
@@ -1856,20 +1871,46 @@ class DesktopShell {
     );
   }
 
+  async _loadDesktopModuleCandidates(bundledPath, devRelFile) {
+    const candidates = [];
+    if (bundledPath && fs.existsSync(bundledPath)) {
+      candidates.push(bundledPath);
+    }
+    if (!this.isPackaged) {
+      const devPath = path.resolve(this.appPath, '..', '..', 'packages', 'desktop', 'src', devRelFile);
+      if (fs.existsSync(devPath)) {
+        candidates.push(devPath);
+      }
+    }
+    for (const modPath of candidates) {
+      try {
+        const mod = await import(pathToFileURL(modPath).href);
+        if (mod) return mod;
+      } catch {
+        // try next candidate when unpackaged
+      }
+    }
+    return null;
+  }
+
   async _loadDesktopAutostartModule() {
     if (!this._desktopAutostartModPromise) {
-      const modPath = path.resolve(this.appPath, '..', '..', 'packages', 'desktop', 'src', 'autostart.ts');
-      if (!fs.existsSync(modPath)) return null;
-      this._desktopAutostartModPromise = import(pathToFileURL(modPath).href).catch(() => null);
+      const bundled = resolveBundledDesktopModules({ resourcesPath: this.resourcesPath });
+      this._desktopAutostartModPromise = this._loadDesktopModuleCandidates(
+        bundled.autostartEntry,
+        'autostart.ts',
+      );
     }
     return this._desktopAutostartModPromise;
   }
 
   async _loadDesktopPermissionsModule() {
     if (!this._desktopPermissionsModPromise) {
-      const modPath = path.resolve(this.appPath, '..', '..', 'packages', 'desktop', 'src', 'tcc-permissions.ts');
-      if (!fs.existsSync(modPath)) return null;
-      this._desktopPermissionsModPromise = import(pathToFileURL(modPath).href).catch(() => null);
+      const bundled = resolveBundledDesktopModules({ resourcesPath: this.resourcesPath });
+      this._desktopPermissionsModPromise = this._loadDesktopModuleCandidates(
+        bundled.permissionsEntry,
+        'tcc-permissions.ts',
+      );
     }
     return this._desktopPermissionsModPromise;
   }
@@ -2456,11 +2497,53 @@ async function pollHealth(url, opts = {}) {
 }
 
 /**
+ * Verify that the bundled desktop helper modules exist under
+ * `<resourcesPath>/runtime/desktop/` and export their expected entry points.
+ * Used by packaged `--smoke` runs to fail early before release artifacts upload.
+ */
+async function verifyBundledDesktopModules(opts = {}) {
+  const bundled = resolveBundledDesktopModules({ resourcesPath: opts.resourcesPath });
+  if (!bundled.autostartEntry || !bundled.permissionsEntry) {
+    throw new Error('resourcesPath is required to verify bundled desktop modules');
+  }
+  if (!fs.existsSync(bundled.autostartEntry)) {
+    throw new Error(`missing bundled desktop autostart module: ${bundled.autostartEntry}`);
+  }
+  if (!fs.existsSync(bundled.permissionsEntry)) {
+    throw new Error(`missing bundled desktop permissions module: ${bundled.permissionsEntry}`);
+  }
+  const autostartMod = await import(pathToFileURL(bundled.autostartEntry).href);
+  if (!autostartMod || typeof autostartMod.createAutoStartManager !== 'function') {
+    throw new Error(`bundled desktop autostart module missing createAutoStartManager export: ${bundled.autostartEntry}`);
+  }
+  const permissionsMod = await import(pathToFileURL(bundled.permissionsEntry).href);
+  if (
+    !permissionsMod
+    || typeof permissionsMod.inspectOsPermissionsDetailed !== 'function'
+    || typeof permissionsMod.inspectOsPermissions !== 'function'
+  ) {
+    throw new Error(`bundled desktop permissions module missing expected exports: ${bundled.permissionsEntry}`);
+  }
+  return Object.freeze({
+    autostart: true,
+    permissions: true,
+    autostartEntry: bundled.autostartEntry,
+    permissionsEntry: bundled.permissionsEntry,
+  });
+}
+
+/**
  * Run the smoke sequence against an AgentProcessManager (injectable for
  * tests). Starts server+agent, polls /api/health, always reaps children.
- * @returns {Promise<{ok:true, health:object}>} throws on failure (after reap)
+ * When `resourcesPath` is provided (packaged builds), also verifies that
+ * the bundled desktop helper modules load cleanly.
+ * @returns {Promise<{ok:true, health:object, desktopModules?:object}>} throws on failure (after reap)
  */
 async function runSmoke(opts = {}) {
+  let desktopModules = null;
+  if (opts.resourcesPath && opts.skipDesktopModulesCheck !== true) {
+    desktopModules = await verifyBundledDesktopModules({ resourcesPath: opts.resourcesPath });
+  }
   const manager = opts.agentManager || new AgentProcessManager({
     env: opts.env || process.env,
     resourcesPath: opts.resourcesPath || null,
@@ -2481,7 +2564,7 @@ async function runSmoke(opts = {}) {
       intervalMs: opts.intervalMs,
       fetchImpl: opts.fetchImpl,
     });
-    return Object.freeze({ ok: true, health });
+    return Object.freeze({ ok: true, health, ...(desktopModules ? { desktopModules } : {}) });
   } finally {
     await manager.stopAll();
   }
@@ -2501,7 +2584,7 @@ if (typeof module !== 'undefined' && require.main === module && electron && elec
       electronNode: true,
       port: Number(process.env.PORT || DEFAULT_SERVER_PORT),
     }).then((result) => {
-      console.log(`[yoyo-smoke] OK ${JSON.stringify(result.health.body || {})}`);
+      console.log(`[yoyo-smoke] OK ${JSON.stringify(result.health.body || {})}${result.desktopModules ? ' desktopModules=ok' : ''}`);
       process.exit(0);
     }).catch((err) => {
       console.error(`[yoyo-smoke] FAIL ${err && err.message ? err.message : err}`);
@@ -2557,6 +2640,8 @@ module.exports = {
   buildUpdateFeedConfig,
   sanitizeUpdateStatus,
   resolveBundledRuntimeEntries,
+  resolveBundledDesktopModules,
+  verifyBundledDesktopModules,
   buildChildEnv,
   SMOKE_FLAG,
   DEFAULT_SERVER_PORT,

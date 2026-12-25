@@ -22,7 +22,7 @@
     "build:native:macos": "node packages/native-core/build-macos.mjs",
     "build:mobile:dry-run": "bash apps/mobile-android/build-apk.sh --dry-run",
     "typecheck": "tsc --noEmit",
-    "bundle:runtime:check": "node scripts/bundle-runtime.mjs --out /tmp/yoyo-runtime-check --skip-native && node --check /tmp/yoyo-runtime-check/agent/index.mjs && node --check /tmp/yoyo-runtime-check/server/index.mjs"
+    "bundle:runtime:check": "node scripts/bundle-runtime.mjs --out /tmp/yoyo-runtime-check --skip-native && node --check /tmp/yoyo-runtime-check/agent/index.mjs && node --check /tmp/yoyo-runtime-check/server/index.mjs && node --check /tmp/yoyo-runtime-check/desktop/autostart.mjs && node --check /tmp/yoyo-runtime-check/desktop/tcc-permissions.mjs && node --input-type=module -e \"import { pathToFileURL } from 'node:url'; const a = await import(pathToFileURL('/tmp/yoyo-runtime-check/desktop/autostart.mjs').href); const p = await import(pathToFileURL('/tmp/yoyo-runtime-check/desktop/tcc-permissions.mjs').href); if (typeof a.createAutoStartManager !== 'function' || typeof p.inspectOsPermissionsDetailed !== 'function' || typeof p.inspectOsPermissions !== 'function') throw new Error('missing desktop helper exports');\""
   },
   "dependencies": {
     "werift": "^0.29.3",

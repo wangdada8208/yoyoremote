@@ -4,10 +4,12 @@
  * Electron shell.
  *
  * Output (under apps/desktop-shell/runtime/):
- *   agent/index.mjs   single-file ESM bundle of packages/agent/src/index.ts
- *   server/index.mjs  single-file ESM bundle of packages/server/src/index.ts
- *   native/*.node     copies of packages/native-core/build/*.node (+ any
- *                     Electron-ABI addons staged in native-addons/)
+ *   agent/index.mjs              single-file ESM bundle of packages/agent/src/index.ts
+ *   server/index.mjs             single-file ESM bundle of packages/server/src/index.ts
+ *   desktop/autostart.mjs        single-file ESM bundle of packages/desktop/src/autostart.ts
+ *   desktop/tcc-permissions.mjs  single-file ESM bundle of packages/desktop/src/tcc-permissions.ts
+ *   native/*.node                copies of packages/native-core/build/*.node (+ any
+ *                                Electron-ABI addons staged in native-addons/)
  *
  * The packaged app spawns `<resources>/runtime/agent/index.mjs` under
  * ELECTRON_RUN_AS_NODE (see AgentProcessManager in main.cjs), so the
@@ -55,6 +57,16 @@ export const ENTRIES = Object.freeze([
     role: 'server',
     entry: join(REPO_ROOT, 'packages', 'server', 'src', 'index.ts'),
     outfile: join('server', 'index.mjs'),
+  }),
+  Object.freeze({
+    role: 'autostart',
+    entry: join(REPO_ROOT, 'packages', 'desktop', 'src', 'autostart.ts'),
+    outfile: join('desktop', 'autostart.mjs'),
+  }),
+  Object.freeze({
+    role: 'tcc-permissions',
+    entry: join(REPO_ROOT, 'packages', 'desktop', 'src', 'tcc-permissions.ts'),
+    outfile: join('desktop', 'tcc-permissions.mjs'),
   }),
 ]);
 

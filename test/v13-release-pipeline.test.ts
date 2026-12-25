@@ -101,18 +101,40 @@ describe("v13 gen-icons: generated brand icons", () => {
 /* ------------------------------------------------------------------ */
 
 describe("v13 bundle-runtime: packaging plan", () => {
-  it("--dry-run describes agent+server ESM bundles and native copies", () => {
+  it("--dry-run describes agent, server, and desktop helper ESM bundles and native copies", () => {
     const plan = runNodeJson(join(ROOT, "scripts", "bundle-runtime.mjs"), ["--dry-run"]);
     assert.equal(plan.script, "bundle-runtime");
     assert.equal(plan.dryRun, true);
-    assert.equal(plan.entries.length, 2);
+    assert.equal(plan.entries.length, 4);
     const byRole = Object.fromEntries(plan.entries.map((e: AnyObj) => [e.role, e]));
-    for (const role of ["agent", "server"]) {
-      const e = byRole[role];
-      assert.ok(e, `plan has ${role} entry`);
-      assert.equal(e.entryExists, true, `${role} entry exists`);
-      assert.ok(e.entry.endsWith(join("packages", role, "src", "index.ts")), e.entry);
-      assert.ok(e.outfile.endsWith(join("runtime", role, "index.mjs")), e.outfile);
+    const expectedEntries = [
+      {
+        role: "agent",
+        entrySuffix: join("packages", "agent", "src", "index.ts"),
+        outfileSuffix: join("runtime", "agent", "index.mjs"),
+      },
+      {
+        role: "server",
+        entrySuffix: join("packages", "server", "src", "index.ts"),
+        outfileSuffix: join("runtime", "server", "index.mjs"),
+      },
+      {
+        role: "autostart",
+        entrySuffix: join("packages", "desktop", "src", "autostart.ts"),
+        outfileSuffix: join("runtime", "desktop", "autostart.mjs"),
+      },
+      {
+        role: "tcc-permissions",
+        entrySuffix: join("packages", "desktop", "src", "tcc-permissions.ts"),
+        outfileSuffix: join("runtime", "desktop", "tcc-permissions.mjs"),
+      },
+    ];
+    for (const spec of expectedEntries) {
+      const e = byRole[spec.role];
+      assert.ok(e, `plan has ${spec.role} entry`);
+      assert.equal(e.entryExists, true, `${spec.role} entry exists`);
+      assert.ok(e.entry.endsWith(spec.entrySuffix), e.entry);
+      assert.ok(e.outfile.endsWith(spec.outfileSuffix), e.outfile);
       assert.equal(e.format, "esm");
       assert.equal(e.platform, "node");
       assert.deepEqual(e.external, ["*.node"], "*.node addons stay external");
@@ -250,11 +272,17 @@ describe("v13 main.cjs: smoke mode and update feed", () => {
     assert.ok(src.includes("process.exit(0)"), "smoke exits 0 on success");
   });
 
-  it("resolves bundled runtime entries only when packaged (dev unchanged)", () => {
+  it("resolves bundled runtime and desktop helper entries only when packaged (dev unchanged)", () => {
     const bundled = mod.resolveBundledRuntimeEntries({ resourcesPath: "/opt/YoYoRemote/resources" });
     assert.ok(bundled.agentEntry.endsWith(join("runtime", "agent", "index.mjs")), bundled.agentEntry);
     assert.ok(bundled.serverEntry.endsWith(join("runtime", "server", "index.mjs")), bundled.serverEntry);
     assert.deepEqual({ ...mod.resolveBundledRuntimeEntries({}) }, { agentEntry: null, serverEntry: null });
+
+    const desktopBundled = mod.resolveBundledDesktopModules({ resourcesPath: "/opt/YoYoRemote/resources" });
+    assert.ok(desktopBundled.autostartEntry.endsWith(join("runtime", "desktop", "autostart.mjs")), desktopBundled.autostartEntry);
+    assert.ok(desktopBundled.permissionsEntry.endsWith(join("runtime", "desktop", "tcc-permissions.mjs")), desktopBundled.permissionsEntry);
+    assert.deepEqual({ ...mod.resolveBundledDesktopModules({}) }, { autostartEntry: null, permissionsEntry: null });
+
     // Dev (no resourcesPath): AgentProcessManager still points at repo TS entries.
     const mgr = new mod.AgentProcessManager({ env: {}, logger: { log() {}, error() {}, warn() {} } });
     assert.ok(mgr.agentEntry.endsWith(join("packages", "agent", "src", "index.ts")), mgr.agentEntry);
@@ -262,6 +290,38 @@ describe("v13 main.cjs: smoke mode and update feed", () => {
     const childEnv = mod.buildChildEnv({ env: {}, resourcesPath: "/opt/YoYoRemote/resources" });
     assert.ok(childEnv.YOYO_WEB_ROOT.endsWith(join("resources", "controller")), childEnv.YOYO_WEB_ROOT);
     assert.ok(childEnv.YOYO_NATIVE_DIR.endsWith(join("runtime", "native")), childEnv.YOYO_NATIVE_DIR);
+  });
+
+  it("runSmoke verifies bundled desktop helper modules when resourcesPath is provided", async () => {
+    const emptyResources = mkdtempSync(join(tmpdir(), "yoyo-smoke-missing-"));
+    const fakeManager = { _env: {}, startAll() {}, async stopAll() {} };
+    const okFetch = async () => ({ status: 200, json: async () => ({ ok: true, service: "yoyoremote" }) });
+    try {
+      await assert.rejects(
+        () => mod.runSmoke({ resourcesPath: emptyResources, agentManager: fakeManager, fetchImpl: okFetch }),
+        /missing bundled desktop/,
+      );
+    } finally {
+      rmSync(emptyResources, { recursive: true, force: true });
+    }
+
+    const tmpResources = mkdtempSync(join(tmpdir(), "yoyo-smoke-ok-"));
+    try {
+      const { bundleRuntime } = await import("../scripts/bundle-runtime.mjs");
+      await bundleRuntime({ outDir: join(tmpResources, "runtime"), skipNative: true });
+      const res = await mod.runSmoke({
+        resourcesPath: tmpResources,
+        agentManager: fakeManager,
+        fetchImpl: okFetch,
+        deadlineMs: 2000,
+        intervalMs: 10,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.desktopModules?.autostart, true);
+      assert.equal(res.desktopModules?.permissions, true);
+    } finally {
+      rmSync(tmpResources, { recursive: true, force: true });
+    }
   });
 
   it("update feed config is honest when YOYO_UPDATE_URL is unset", () => {

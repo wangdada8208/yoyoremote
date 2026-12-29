@@ -718,12 +718,18 @@ export function encodeFileChunkPayload(input: FileChunkPayload): Buffer {
   return buf;
 }
 
-/** Decode FILE_CHUNK payload; null when truncated. */
+export const MAX_FILE_CHUNK_OFFSET = 0xffffffffffff;
+
+/** Decode FILE_CHUNK payload; null when truncated or offset exceeds u48 safe range. */
 export function decodeFileChunkPayload(buf: Uint8Array): FileChunkPayload | null {
   if (buf.length < FILE_CHUNK_HEADER_LEN) return null;
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const offHi = view.getUint32(0, false);
   const offLo = view.getUint32(4, false);
+  const offset = offHi * 0x100000000 + offLo;
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > MAX_FILE_CHUNK_OFFSET) {
+    return null;
+  }
   const flags = view.getUint16(8, false);
   const hasSha = (flags & FILE_CHUNK_FLAG_SHA256) !== 0;
   let off = FILE_CHUNK_HEADER_LEN;
@@ -733,7 +739,6 @@ export function decodeFileChunkPayload(buf: Uint8Array): FileChunkPayload | null
     sha256 = buf.subarray(off, off + 32);
     off += 32;
   }
-  const offset = offHi * 0x100000000 + offLo;
   return { offset, flags, sha256, data: buf.subarray(off) };
 }
 

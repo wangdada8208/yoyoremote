@@ -75,7 +75,7 @@ import {
   handleV11ParallelResume,
   type V11ClipTransferContext,
 } from "./v11-clip-transfer-handlers.ts";
-import { FileTransferManager, CHUNK_SIZE } from "./files.ts";
+import { FileTransferManager, CHUNK_SIZE, pumpFileDownload } from "./files.ts";
 import { PtyMuxManager } from "./pty-mux.ts";
 import { RoomE2eeManager, wrapOutboundYrmFrame, unwrapInboundYrmFrame } from "./e2ee.ts";
 import { H264Encoder } from "./h264.ts";
@@ -1115,6 +1115,9 @@ const ptyMux = new PtyMuxManager({
 });
 /** transferIdHash -> transferId (for inbound binary FILE_CHUNK routing) */
 const transferHashMap = new Map<number, string>();
+/** transferId -> generation counter for active async download pumps */
+const activeDownloadPumps = new Map<string, number>();
+let downloadPumpSeq = 0;
 let e2ee: RoomE2eeManager | null = null;
 let roomMembers = new Map<string, { id: string; name?: string; role: "controller" | "viewer" }>();
 let roomMemberCount = 1;
@@ -5405,6 +5408,9 @@ function connect() {
     // (privacy exit, topology restore, audio unmute, timer stop).
     v11TeardownSessionEngines("disconnected");
     stopSession("disconnected");
+    activeDownloadPumps.clear();
+    files.cancelAll();
+    transferHashMap.clear();
     if (shuttingDown) return;
     if (code === 4001) {
       console.error("[agent] authentication failed, exiting");
@@ -5489,17 +5495,34 @@ function handleBinary(buf: Buffer) {
   if (!transferId) return;
   const res = files.writeChunk(transferId, parsed.chunk.offset, Buffer.from(parsed.chunk.data));
   if (!res.ok) {
+    if (res.error !== "transfer paused") {
+      files.cancel(transferId);
+      transferHashMap.delete(parsed.transferIdHash);
+    }
     send({ v: PROTOCOL_VERSION, type: "file.error", roomId: session.id, transferId, code: "INTERNAL", message: res.error ?? "write failed" });
     return;
   }
   if ((parsed.chunk.flags & FILE_CHUNK_FLAG_LAST) !== 0) {
-    const done = files.complete(transferId);
-    transferHashMap.delete(parsed.transferIdHash);
+    void completeUploadTransfer(session.id, transferId, parsed.transferIdHash);
+  }
+}
+
+async function completeUploadTransfer(roomId: string, transferId: string, tidHash: number): Promise<void> {
+  transferHashMap.delete(tidHash);
+  try {
+    const done = await files.complete(transferId);
+    if (!session || session.id !== roomId) return;
     if (done.ok) {
-      send({ v: PROTOCOL_VERSION, type: "file.complete", roomId: session.id, transferId, sha256: done.sha256 });
+      send({ v: PROTOCOL_VERSION, type: "file.complete", roomId, transferId, sha256: done.sha256 });
     } else {
-      send({ v: PROTOCOL_VERSION, type: "file.error", roomId: session.id, transferId, code: "INTERNAL", message: done.error ?? "verify failed" });
+      send({ v: PROTOCOL_VERSION, type: "file.error", roomId, transferId, code: "INTERNAL", message: done.error ?? "verify failed" });
     }
+  } catch (err: unknown) {
+    files.cancel(transferId);
+    if (!session || session.id !== roomId) return;
+    send({ v: PROTOCOL_VERSION, type: "file.error", roomId, transferId, code: "INTERNAL", message: err instanceof Error ? err.message : String(err) });
+  } finally {
+    transferHashMap.delete(tidHash);
   }
 }
 
@@ -5807,7 +5830,7 @@ function handleMessage(msg: Record<string, unknown>) {
         transferHashMap.set(transferIdHash(transferId), transferId);
         send({ v: PROTOCOL_VERSION, type: "file.accept", roomId, transferId, offset: 0 });
         if (direction === "download") {
-          streamFileDownload(roomId, transferId, 0);
+          void streamFileDownload(roomId, transferId, 0);
         }
       } catch (err: unknown) {
         const e = err as { code?: string; message?: string };
@@ -5819,23 +5842,18 @@ function handleMessage(msg: Record<string, unknown>) {
       if (!session) break;
       const transferId = String(msg.transferId ?? "");
       const offset = typeof msg.offset === "number" ? msg.offset : 0;
-      streamFileDownload(session.id, transferId, offset);
+      void streamFileDownload(session.id, transferId, offset);
       break;
     }
     case "file.complete": {
       if (!session) break;
       const transferId = String(msg.transferId ?? "");
-      const done = files.complete(transferId);
-      transferHashMap.delete(transferIdHash(transferId));
-      if (done.ok) {
-        send({ v: PROTOCOL_VERSION, type: "file.complete", roomId: session.id, transferId, sha256: done.sha256 });
-      } else {
-        send({ v: PROTOCOL_VERSION, type: "file.error", roomId: session.id, transferId, code: "INTERNAL", message: done.error ?? "verify failed" });
-      }
+      void completeUploadTransfer(session.id, transferId, transferIdHash(transferId));
       break;
     }
     case "file.cancel": {
       const transferId = String(msg.transferId ?? "");
+      activeDownloadPumps.delete(transferId);
       files.cancel(transferId);
       transferHashMap.delete(transferIdHash(transferId));
       break;
@@ -5843,6 +5861,7 @@ function handleMessage(msg: Record<string, unknown>) {
     case "file.pause": {
       if (!session) break;
       const transferId = String(msg.transferId ?? "");
+      activeDownloadPumps.delete(transferId);
       files.pause(transferId);
       const st = files.getTransferStatus(transferId);
       if (st) send({ v: PROTOCOL_VERSION, type: "file.status", roomId: session.id, ...st });
@@ -5855,7 +5874,7 @@ function handleMessage(msg: Record<string, unknown>) {
       const st = files.getTransferStatus(transferId);
       if (st) send({ v: PROTOCOL_VERSION, type: "file.status", roomId: session.id, ...st });
       if (res.ok && st && st.direction === "download") {
-        streamFileDownload(session.id, transferId, res.offset);
+        void streamFileDownload(session.id, transferId, res.offset);
       }
       break;
     }
@@ -6783,38 +6802,36 @@ function handleMessage(msg: Record<string, unknown>) {
   }
 }
 
-function streamFileDownload(roomId: string, transferId: string, startOffset: number) {
-  const tidHash = transferIdHash(transferId);
-  let offset = startOffset;
-  let seq = 0;
-  const hasher = createHash("sha256");
-  while (true) {
-    const res = files.readChunk(transferId, offset, CHUNK_SIZE);
-    if (!res) {
-      send({ v: PROTOCOL_VERSION, type: "file.error", roomId, transferId, code: "INTERNAL", message: "read error" });
-      return;
-    }
-    hasher.update(res.data);
-    const flags = res.done ? FILE_CHUNK_FLAG_LAST | FILE_CHUNK_FLAG_SHA256 : 0;
-    const sha256 = res.done ? hasher.digest() : undefined;
-    const payload = encodeFileChunkPayload({ offset, flags, sha256, data: res.data });
-    const frame = encodeMediaFrame({
-      type: FrameType.FILE_CHUNK,
-      payload,
-      seq: seq++,
-      timestampMs: Date.now() % 0x100000000,
+async function streamFileDownload(roomId: string, transferId: string, startOffset: number): Promise<void> {
+  const gen = ++downloadPumpSeq;
+  activeDownloadPumps.set(transferId, gen);
+  try {
+    await pumpFileDownload({
+      files,
       roomId,
-      width: tidHash,
-      height: CHUNK_SIZE,
+      transferId,
+      startOffset,
+      chunkSize: CHUNK_SIZE,
+      getBufferedAmount: () => ws?.bufferedAmount ?? 0,
+      isActive: () =>
+        activeDownloadPumps.get(transferId) === gen &&
+        !!session &&
+        session.id === roomId &&
+        !!ws &&
+        ws.readyState === WebSocket.OPEN,
+      sendFrame: (frame) => {
+        sendBinary(frame);
+      },
+      sendControl: (msg) => {
+        send(msg);
+      },
+      onFinished: (_tid, tidHash) => {
+        transferHashMap.delete(tidHash);
+      },
     });
-    sendBinary(frame);
-    offset += res.data.length;
-    if (res.done) {
-      const hex = sha256 ? Buffer.from(sha256).toString("hex") : undefined;
-      files.cancel(transferId);
-      transferHashMap.delete(tidHash);
-      send({ v: PROTOCOL_VERSION, type: "file.complete", roomId, transferId, sha256: hex });
-      return;
+  } finally {
+    if (activeDownloadPumps.get(transferId) === gen) {
+      activeDownloadPumps.delete(transferId);
     }
   }
 }
@@ -7131,6 +7148,9 @@ function stopSession(reason: string) {
     /* transport teardown is best-effort */
   }
   qos.reset();
+  activeDownloadPumps.clear();
+  files.cancelAll();
+  transferHashMap.clear();
   for (const t of tunnelsById.values()) t.closeAll();
   tunnelsById.clear();
   tunnelsByHash.clear();

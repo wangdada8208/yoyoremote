@@ -68,10 +68,10 @@ function rmTree(target: string): void {
   }
 }
 
-function withTempDir<T>(fn: (root: string) => T): T {
+async function withTempDir<T>(fn: (root: string) => T | Promise<T>): Promise<T> {
   const root = mkdtempSync(join(tmpdir(), "v5-file-pause-"));
   try {
-    return fn(root);
+    return await fn(root);
   } finally {
     rmTree(root);
   }
@@ -81,8 +81,8 @@ function withTempDir<T>(fn: (root: string) => T): T {
 // 1. Upload: pause mid-transfer, resume at the exact offset, verify SHA-256
 // ---------------------------------------------------------------------------
 
-test("upload: pause after chunk 1 rejects writes, resume returns exact offset, SHA-256 matches", () => {
-  withTempDir((root) => {
+test("upload: pause after chunk 1 rejects writes, resume returns exact offset, SHA-256 matches", async () => {
+  await withTempDir(async (root) => {
     const mgr = new FileTransferManager(root);
     const relPath = "uploads/paused-upload.bin";
     const full = payloadBytes(CHUNK_SIZE * 2 + 1234);
@@ -123,7 +123,7 @@ test("upload: pause after chunk 1 rejects writes, resume returns exact offset, S
     assert.equal(mgr.writeChunk("up-1", resumed.offset, rest).ok, true);
     assert.equal(mgr.getTransferStatus("up-1")?.offset, totalSize);
 
-    const done = mgr.complete("up-1");
+    const done = await mgr.complete("up-1");
     assert.equal(done.ok, true, done.error);
     assert.equal(done.sha256, sha256(full));
 
@@ -133,8 +133,8 @@ test("upload: pause after chunk 1 rejects writes, resume returns exact offset, S
   });
 });
 
-test("upload: pausing and resuming across three chunks keeps the byte stream intact", () => {
-  withTempDir((root) => {
+test("upload: pausing and resuming across three chunks keeps the byte stream intact", async () => {
+  await withTempDir(async (root) => {
     const mgr = new FileTransferManager(root);
     const full = payloadBytes(CHUNK_SIZE * 3 + 17);
     mgr.offer({ transferId: "up-2", path: "uploads/multi.bin", size: full.length, sha256: sha256(full), direction: "upload" });
@@ -155,7 +155,7 @@ test("upload: pausing and resuming across three chunks keeps the byte stream int
     const tail = full.subarray(offset);
     assert.equal(mgr.writeChunk("up-2", offset, tail).ok, true);
 
-    const done = mgr.complete("up-2");
+    const done = await mgr.complete("up-2");
     assert.equal(done.ok, true, done.error);
     assert.equal(sha256(readFileSync(join(root, "uploads/multi.bin"))), sha256(full));
   });
@@ -165,7 +165,7 @@ test("upload: pausing and resuming across three chunks keeps the byte stream int
 // 2. Download: pause returns null from readChunk, resume at exact offset
 // ---------------------------------------------------------------------------
 
-test("download: pause makes readChunk return null, resume returns exact offset and finishes", () => {
+test("download: pause makes readChunk return null, resume returns exact offset and finishes", () =>
   withTempDir((root) => {
     const mgr = new FileTransferManager(root);
     const relPath = "downloads/paused-download.bin";
@@ -205,10 +205,9 @@ test("download: pause makes readChunk return null, resume returns exact offset a
     }
     assert.equal(offset, full.length);
     assert.equal(sha256(Buffer.concat(chunks)), sha256(full), "downloaded bytes must match the source file");
-  });
-});
+  }));
 
-test("download: status/listTransfers track read progress and pause state", () => {
+test("download: status/listTransfers track read progress and pause state", () =>
   withTempDir((root) => {
     const mgr = new FileTransferManager(root);
     const size = CHUNK_SIZE * 2;
@@ -233,15 +232,14 @@ test("download: status/listTransfers track read progress and pause state", () =>
     assert.equal(paused?.percent, 50);
     mgr.resume("dl-2");
     assert.equal(mgr.getTransferStatus("dl-2")?.paused, false);
-  });
-});
+  }));
 
 // ---------------------------------------------------------------------------
 // 3. Status reporting
 // ---------------------------------------------------------------------------
 
-test("getTransferStatus / listTransfers report every active transfer accurately", () => {
-  withTempDir((root) => {
+test("getTransferStatus / listTransfers report every active transfer accurately", async () => {
+  await withTempDir(async (root) => {
     const mgr = new FileTransferManager(root);
     const sizeA = CHUNK_SIZE + 10;
     const sizeB = CHUNK_SIZE * 2;
@@ -276,14 +274,14 @@ test("getTransferStatus / listTransfers report every active transfer accurately"
     assert.equal(c.offset, 0);
 
     mgr.writeChunk("a", CHUNK_SIZE, Buffer.alloc(10));
-    mgr.complete("a");
+    await mgr.complete("a");
     assert.equal(mgr.getTransferStatus("a"), null, "completed transfers are dropped");
     assert.equal(mgr.listTransfers().length, 2, "b and c remain");
   });
 });
 
-test("pause/resume reject unknown transfer ids without throwing", () => {
-  withTempDir((root) => {
+test("pause/resume reject unknown transfer ids without throwing", async () => {
+  await withTempDir((root) => {
     const mgr = new FileTransferManager(root);
     assert.equal(mgr.pause("nope").ok, false);
     assert.equal(mgr.resume("nope").ok, false);
@@ -291,8 +289,8 @@ test("pause/resume reject unknown transfer ids without throwing", () => {
   });
 });
 
-test("a paused transfer blocks writes but resumes cleanly at the committed offset", () => {
-  withTempDir((root) => {
+test("a paused transfer blocks writes but resumes cleanly at the committed offset", async () => {
+  await withTempDir(async (root) => {
     const mgr = new FileTransferManager(root);
     const body = Buffer.concat([Buffer.from("HEAD"), Buffer.alloc(CHUNK_SIZE)]);
     mgr.offer({ transferId: "up-3", path: "uploads/paused3.bin", size: body.length, sha256: sha256(body), direction: "upload" });
@@ -304,7 +302,7 @@ test("a paused transfer blocks writes but resumes cleanly at the committed offse
     const r = mgr.resume("up-3");
     assert.equal(r.offset, 4);
     assert.equal(mgr.writeChunk("up-3", r.offset, body.subarray(4)).ok, true);
-    assert.equal(mgr.complete("up-3").ok, true);
+    assert.equal((await mgr.complete("up-3")).ok, true);
     assert.equal(sha256(readFileSync(join(root, "uploads/paused3.bin"))), sha256(body));
   });
 });
@@ -313,7 +311,7 @@ test("a paused transfer blocks writes but resumes cleanly at the committed offse
 // 4. Symlink hardening
 // ---------------------------------------------------------------------------
 
-test("resolveSafe rejects a symlinked path pointing at /etc", () => {
+test("resolveSafe rejects a symlinked path pointing at /etc", () =>
   withTempDir((root) => {
     const mgr = new FileTransferManager(root);
     mkdirSync(join(root, "sub"), { recursive: true });
@@ -322,8 +320,7 @@ test("resolveSafe rejects a symlinked path pointing at /etc", () => {
     // Resolving the symlink itself (or anything under it) must be refused
     assert.throws(() => mgr.resolveSafe("sub/evil"), (err: any) => err.code === "PERMISSION_DENIED");
     assert.throws(() => mgr.resolveSafe("sub/evil/passwd"), (err: any) => err.code === "PERMISSION_DENIED");
-  });
-});
+  }));
 
 test("listDir rejects a symlinked subdirectory pointing outside the sandbox", async () => {
   const root = mkdtempSync(join(tmpdir(), "v5-file-pause-"));
@@ -344,7 +341,7 @@ test("listDir rejects a symlinked subdirectory pointing outside the sandbox", as
   }
 });
 
-test("offer/write path through a symlinked parent directory is rejected", () => {
+test("offer/write path through a symlinked parent directory is rejected", () =>
   withTempDir((root) => {
     const outside = mkdtempSync(join(tmpdir(), "v5-outside2-"));
     try {
@@ -358,10 +355,9 @@ test("offer/write path through a symlinked parent directory is rejected", () => 
     } finally {
       rmTree(outside);
     }
-  });
-});
+  }));
 
-test("legitimate in-sandbox symlinks and plain paths still resolve", () => {
+test("legitimate in-sandbox symlinks and plain paths still resolve", () =>
   withTempDir((root) => {
     const mgr = new FileTransferManager(root);
     mkdirSync(join(root, "real"), { recursive: true });
@@ -374,5 +370,4 @@ test("legitimate in-sandbox symlinks and plain paths still resolve", () => {
     assert.ok(mgr.resolveSafe("dirlink").startsWith(root));
     assert.ok(readlinkSync(join(root, "link.txt")).endsWith("a.txt"));
     assert.ok(existsSync(mgr.resolveSafe("dirlink/a.txt")));
-  });
-});
+  }));

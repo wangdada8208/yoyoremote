@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { Readable } from "node:stream";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -87,8 +87,9 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Serve
             if (child.exitCode === null) {
               try {
                 child.kill("SIGKILL");
-              } catch { /* ignore */ }
+              } catch {}
             }
+            try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
           },
         };
       }
@@ -97,7 +98,8 @@ async function startServer(extraEnv: Record<string, string> = {}): Promise<Serve
   }
   try {
     child.kill("SIGKILL");
-  } catch { /* ignore */ }
+  } catch {}
+  try { rmSync(dataDir, { recursive: true, force: true }); } catch {}
   throw new Error(`server not healthy\n${logBuf.slice(-2500)}`);
 }
 

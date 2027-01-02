@@ -12,8 +12,9 @@
  */
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, renameSync, rmSync } from "node:fs";
+import { existsSync, renameSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -48,6 +49,7 @@ function nodeIncludeDir(): string {
 function compileAddon(): void {
   const src = join(root, "packages/native-core/src/x11_hid.c");
   const out = buildX11HidAddon();
+  if (existsSync(out) && statSync(out).mtimeMs >= statSync(src).mtimeMs) return;
   const inc = nodeIncludeDir();
   const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
   try {
@@ -58,10 +60,65 @@ function compileAddon(): void {
     );
     renameSync(tmp, out);
   } catch (err) {
-    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    try { rmSync(tmp, { force: true }); } catch {}
     throw err;
   }
   assert.ok(existsSync(out), `compiled addon missing at ${out}`);
+}
+
+async function startXvfb(width: number, height: number): Promise<{ proc: ChildProcess; display: string }> {
+  let stderr = "";
+  const proc = spawn(
+    "Xvfb",
+    ["-noreset", "-displayfd", "3", "-screen", "0", `${width}x${height}x24`, "-nolisten", "tcp"],
+    { stdio: ["ignore", "ignore", "pipe", "pipe"] },
+  );
+  proc.stderr?.on("data", (d) => { stderr += String(d); });
+  const fdStream = proc.stdio[3] as NodeJS.ReadableStream | null;
+  if (!fdStream) {
+    proc.kill("SIGKILL");
+    throw new Error("Xvfb -displayfd pipe unavailable");
+  }
+  const num = await new Promise<string>((resolve, reject) => {
+    let buf = "";
+    const timer = setTimeout(() => reject(new Error(`Xvfb startup timeout: ${stderr}`)), 10_000);
+    const cleanup = () => clearTimeout(timer);
+    proc.once("exit", (code, sig) => {
+      cleanup();
+      reject(new Error(`Xvfb exited early (code=${code}, sig=${sig}): ${stderr}`));
+    });
+    proc.once("error", (err) => {
+      cleanup();
+      reject(err);
+    });
+    fdStream.on("data", (chunk) => {
+      buf += String(chunk);
+      const nl = buf.indexOf("\n");
+      if (nl >= 0) {
+        cleanup();
+        resolve(buf.slice(0, nl).trim());
+      }
+    });
+  });
+  const display = `:${num}`;
+  await waitForXvfb(display);
+  return { proc, display };
+}
+
+async function stopXvfb(proc: ChildProcess | undefined): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  try { proc.kill("SIGTERM"); } catch {}
+  await Promise.race([
+    once(proc, "exit").catch(() => {}),
+    new Promise((r) => setTimeout(r, 1500)),
+  ]);
+  if (proc.exitCode === null && proc.signalCode === null) {
+    try { proc.kill("SIGKILL"); } catch {}
+    await Promise.race([
+      once(proc, "exit").catch(() => {}),
+      new Promise((r) => setTimeout(r, 500)),
+    ]);
+  }
 }
 
 async function waitForXvfb(display: string, timeoutMs = 10000): Promise<void> {
@@ -99,19 +156,17 @@ async function waitForXvfb(display: string, timeoutMs = 10000): Promise<void> {
 
 describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
   let xvfb: ChildProcess;
+  let activeDisplay = DISPLAY;
 
   before(async () => {
     compileAddon();
-    xvfb = spawn("Xvfb", [DISPLAY, "-screen", "0", "1280x720x24", "-nolisten", "tcp"], {
-      stdio: "ignore",
-    });
-    await waitForXvfb(DISPLAY);
+    const started = await startXvfb(WIDTH, HEIGHT);
+    xvfb = started.proc;
+    activeDisplay = started.display;
   });
 
   after(async () => {
-    if (xvfb && !xvfb.killed) xvfb.kill("SIGTERM");
-    await new Promise((r) => setTimeout(r, 200));
-    if (xvfb && !xvfb.killed) xvfb.kill("SIGKILL");
+    await stopXvfb(xvfb);
   });
 
   it("loads the compiled addon and probes real uinput constants", () => {
@@ -136,7 +191,7 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
   });
 
   it("captures REAL 1280x720 RGBA frames from Xvfb (timed)", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       assert.equal(cap.width, WIDTH);
       assert.equal(cap.height, HEIGHT);
@@ -164,7 +219,7 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
   });
 
   it("measures capture throughput over repeated real grabs", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       const N = 20;
       const t0 = performance.now();
@@ -189,8 +244,8 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
   });
 
   it("moves the REAL pointer with XTest and reads it back with XQueryPointer", async () => {
-    const cap = new NativeX11Capture(DISPLAY);
-    const input = new NativeX11Input(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
+    const input = new NativeX11Input(activeDisplay);
     // Cross-connection visibility: a motion queued on one X connection is
     // occasionally processed by the server after a query arriving on
     // another connection (observed on Xvfb). Polling until the position
@@ -262,8 +317,8 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
   });
 
   it("reads valid 64-bit XFixes cursor serial (stable across moves) and RGBA pixels", async () => {
-    const cap = new NativeX11Capture(DISPLAY);
-    const input = new NativeX11Input(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
+    const input = new NativeX11Input(activeDisplay);
     const libXfixesExists = [
       "/usr/lib/x86_64-linux-gnu/libXfixes.so.3",
       "/usr/lib/aarch64-linux-gnu/libXfixes.so.3",
@@ -312,7 +367,7 @@ describe("v10 native X11/XShm/XTest + uinput (real Xvfb)", () => {
   });
 
   it("rejects use after close instead of crashing", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     cap.close();
     assert.throws(() => cap.grabFrameRgba(), /closed/);
     assert.throws(() => cap.queryPointer(), /closed/);

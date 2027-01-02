@@ -12,7 +12,7 @@
 // wrapper in index.ts then serves the byte-identical JS fallback.
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -40,6 +40,7 @@ if (!existsSync(simdCore) || !existsSync(addon)) {
 mkdirSync(outDir, { recursive: true });
 
 const cc = process.env.CC || "gcc";
+const tmpOut = `${outFile}.${process.pid}.${Date.now()}.tmp`;
 const args = [
   "-O3",
   "-fPIC",
@@ -52,7 +53,7 @@ const args = [
   simdCore,
   addon,
   "-o",
-  outFile,
+  tmpOut,
 ];
 if (process.platform === "win32") {
   const nodeLib = process.env.NODE_LIB
@@ -68,11 +69,14 @@ if (process.platform === "win32") {
 console.log(`[@yoyoremote/native-core] ${cc} ${args.join(" ")}`);
 const res = spawnSync(cc, args, { stdio: "inherit" });
 if (res.error) {
+  try { rmSync(tmpOut, { force: true }); } catch {}
   warn(`failed to spawn ${cc} (${res.error.message}); skipping native build (JS fallback will be used).`);
   process.exit(0);
 }
 if (res.status !== 0) {
+  try { rmSync(tmpOut, { force: true }); } catch {}
   warn(`compiler exited with status ${res.status}; skipping native build (JS fallback will be used).`);
   process.exit(0);
 }
+renameSync(tmpOut, outFile);
 console.log(`[@yoyoremote/native-core] built ${outFile}`);

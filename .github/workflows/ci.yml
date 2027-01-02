@@ -14,6 +14,66 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect native changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed files
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! files="$(git diff --name-only HEAD^1 HEAD 2>/dev/null)"; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if echo "$files" | grep -Eq '^(packages/native-core/|\.github/workflows/ci\.yml|package(-lock)?\.json)'; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  static-checks:
+    name: Static checks (typecheck, bundle, syntax)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install npm dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck (TypeScript)
+        run: npm run typecheck
+
+      - name: Verify runtime bundle (esbuild, no Electron)
+        run: npm run bundle:runtime:check
+
+      - name: Syntax-check controller scripts
+        run: |
+          for f in apps/controller/*.js; do
+            node --check "$f"
+          done
+
   test:
     name: Test (Node 22)
     runs-on: ubuntu-latest
@@ -29,19 +89,13 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
-      - name: Install system dependencies (ffmpeg, xvfb, x11-utils, libxtst6, libxfixes3, libopus0)
+      - name: Install system dependencies (ffmpeg, xvfb, xauth, x11-utils, libxtst6, libxfixes3, libopus0)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg xvfb x11-utils libxtst6 libxfixes3 libopus0
+          timeout 180 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update
+          timeout 180 sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends ffmpeg xvfb xauth x11-utils libxtst6 libxfixes3 libopus0
 
       - name: Install npm dependencies
         run: npm ci --ignore-scripts
-
-      - name: Typecheck (TypeScript)
-        run: npm run typecheck
-
-      - name: Verify runtime bundle (esbuild, no Electron)
-        run: npm run bundle:runtime:check
 
       - name: Build native addons
         run: |
@@ -50,17 +104,13 @@ jobs:
           test -f packages/native-core/build/yoyo_x11_hid.node
           test -f packages/native-core/build/yoyo_opus.node
 
-      - name: Syntax-check controller scripts
-        run: |
-          for f in apps/controller/*.js; do
-            node --check "$f"
-          done
-
       - name: Run test suite
         run: xvfb-run -a -n 199 node --test "test/**/*.test.ts"
 
   native-compile:
     name: Native Compile (${{ matrix.label }})
+    needs: [changes]
+    if: needs.changes.outputs.native == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -86,12 +136,26 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Resolve exact Node version (Windows)
+        if: matrix.platform == 'win32'
+        id: node-ver
+        shell: bash
+        run: echo "version=$(node -p process.versions.node)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Node-API headers (Windows)
+        if: matrix.platform == 'win32'
+        id: node-gyp-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/node-gyp/Cache
+          key: node-gyp-win32-${{ steps.node-ver.outputs.version }}
+
       - name: Set up MSVC developer environment (Windows)
         if: matrix.platform == 'win32'
         uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install Node-API headers via node-gyp (Windows)
-        if: matrix.platform == 'win32'
+        if: matrix.platform == 'win32' && steps.node-gyp-cache.outputs.cache-hit != 'true'
         shell: bash
         run: npx --yes node-gyp@11 install
 

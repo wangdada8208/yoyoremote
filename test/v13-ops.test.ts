@@ -442,3 +442,33 @@ test("docs: ops guides exist and cross-link; MONITORING carries alerts + dashboa
   assert.match(dep, /3478/);
   assert.match(dep, /ufw allow/);
 });
+
+test("regression: TokenBucket.sweep prunes idle keys and MetricsRegistry.snapshot keeps histogram labels", async () => {
+  let now = 1000;
+  const bucket = new TokenBucket({ capacity: 5, refillPerSec: 10, idleTtlMs: 100, clock: () => now });
+  bucket.take("idle-key", 2);
+  assert.equal(bucket.size, 1);
+  now += 200;
+  assert.equal(bucket.sweep(), 1);
+  assert.equal(bucket.size, 0);
+
+  const reg = new MetricsRegistry();
+  const h1 = reg.histogram("req_latency", { route: "/a" }, [0.1, 1]);
+  const h2 = reg.histogram("req_latency", { route: "/b" }, [0.1, 1]);
+  h1.observe(0.05);
+  h1.observe(0.2);
+  h2.observe(0.5);
+  const snap = reg.snapshot();
+  assert.equal(snap["req_latency_count{route=/a}"], 2);
+  assert.equal(snap["req_latency_count{route=/b}"], 1);
+
+  const { RoomRegistry } = await import("../packages/server/src/rooms.ts");
+  const rooms = new RoomRegistry();
+  const room = rooms.create("dev-1", "Dev 1", "alice");
+  const pending = (rooms as unknown as { pendingConfirm: Map<string, { roomId: string }> }).pendingConfirm;
+  pending.set("req-1", { roomId: room.id });
+  pending.set("req-2", { roomId: "other-room" });
+  rooms.end(room.id, "done");
+  assert.equal(pending.has("req-1"), false);
+  assert.equal(pending.has("req-2"), true);
+});

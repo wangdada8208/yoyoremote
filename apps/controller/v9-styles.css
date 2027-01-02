@@ -585,11 +585,8 @@
   .v9-hud-section,
   .v9-host-card,
   .v9-hw-list--encoders,
-.v9-hw-list--decoders {
-  /* Encoder/decoder probe lists share the base .v9-hw-list layout. */
-}
-
-.v9-hw-card {
+  .v9-hw-list--decoders,
+  .v9-hw-card {
     border-color: rgba(255, 255, 255, 0.35);
   }
 }

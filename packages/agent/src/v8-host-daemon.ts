@@ -275,6 +275,7 @@ export class HostSupervisorEngine {
         env: spec.env ? { ...process.env, ...spec.env } : process.env,
         stdio: "ignore",
       });
+      child.on("error", () => {});
       return {
         pid: child.pid,
         kill: (signal?: string) => {

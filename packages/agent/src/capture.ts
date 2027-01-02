@@ -687,20 +687,28 @@ export class X11Capture implements CaptureAdapter {
         this.proc = null;
       });
       (this.proc.stdout as NodeJS.ReadableStream).on("data", (chunk: Buffer) => {
-        this.leftover = Buffer.concat([this.leftover, chunk]);
+        if (chunk.length === 0) return;
+        const combined = this.leftover.length === 0 ? chunk : Buffer.concat([this.leftover, chunk]);
+        const fullFrames = Math.floor(combined.length / this.frameSize);
+        if (fullFrames > 0) {
+          const lastStart = (fullFrames - 1) * this.frameSize;
+          this.lastFrame = new Uint8Array(combined.subarray(lastStart, lastStart + this.frameSize));
+          const remStart = fullFrames * this.frameSize;
+          this.leftover = remStart < combined.length ? Buffer.from(combined.subarray(remStart)) : Buffer.alloc(0);
+        } else {
+          this.leftover = this.leftover.length === 0 ? Buffer.from(chunk) : combined;
+        }
       });
-    }
-    while (this.leftover.length >= this.frameSize) {
-      this.lastFrame = new Uint8Array(this.leftover.subarray(0, this.frameSize));
-      this.leftover = this.leftover.subarray(this.frameSize);
     }
     if (!this.lastFrame) throw new Error(`X11 capture warmup (display=${this.display})`);
     return this.lastFrame;
   }
 
   close(): void {
+    this.proc?.stdout?.removeAllListeners("data");
     this.proc?.kill("SIGKILL");
     this.proc = null;
+    this.leftover = Buffer.alloc(0);
   }
 }
 
@@ -1046,7 +1054,7 @@ export class NativeMacOsCaptureAdapter implements CaptureAdapter {
 
 export function haveFfmpeg(): boolean {
   try {
-    const r = spawnSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    const r = spawnSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 5000 });
     return r.status === 0;
   } catch {
     return false;

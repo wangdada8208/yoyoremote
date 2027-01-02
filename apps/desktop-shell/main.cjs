@@ -1494,7 +1494,7 @@ class DesktopShell {
         handleFailure('unresponsive', 'renderer-unresponsive');
       });
     }
-    if (typeof win.on === 'function') {
+    if (typeof win.on === 'function' && !(contents && typeof contents.on === 'function')) {
       win.on('unresponsive', () => {
         handleFailure('unresponsive', 'window-unresponsive');
       });

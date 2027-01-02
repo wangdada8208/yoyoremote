@@ -26,7 +26,6 @@ const SHELL_ASSETS = [
   "/style.css",
   "/v6-uu.css",
   "/decoder.js",
-  "/rtc.js",
   "/tools.js",
   "/v3-pro.js",
   "/v4-pro.js",

@@ -675,7 +675,8 @@
     var target = this._eventTarget;
     if (!target || !this._boundPadEvent || typeof target.removeEventListener !== "function") return;
     try { target.removeEventListener("gamepadconnected", this._boundPadEvent); } catch (e) { /* mock target */ }
-    try { target.removeEventListener("gamepaddisconnected", this._boundPadEvent); } catch (e) { /* mock target */ }
+    try { target.removeEventListener("gamepaddisconnected", this._boundPadEvent); } catch (e) {}
+    this._boundPadEvent = null;
   };
 
   GamepadBridgeV10.prototype.setDeadzone = function (dz) {

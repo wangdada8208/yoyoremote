@@ -467,6 +467,7 @@
     }
     if (msg.roomId !== undefined) full.roomId = msg.roomId;
     this.sentSignals.push(full);
+    if (this.sentSignals.length > 500) this.sentSignals.splice(0, this.sentSignals.length - 500);
     var sent = false;
     if (this._sendSignalOpt) {
       try { sent = this._sendSignalOpt(full) !== false; } catch (e) { sent = false; }

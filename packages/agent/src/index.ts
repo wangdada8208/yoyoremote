@@ -118,6 +118,7 @@ import {
   V7_QUALITY_PRESETS,
   type V7QualityTier,
   type AgentUpdateApplyMsg,
+  FrameFlags,
   FrameType,
   MediaFeedbackKind,
   FILE_CHUNK_FLAG_LAST,
@@ -128,6 +129,7 @@ import {
   decodeFileChunkFrame,
   decodeTunnelFrame,
   encodeFileChunkPayload,
+  roomIdHash,
   transferIdHash,
   tunnelIdHash,
   evaluateCodecPolicy,
@@ -4645,16 +4647,13 @@ function handleV8FecConfig(msg: MediaFecConfigMsg): void {
 
 function storeFrameForRtxFec(seq: number, payload: Buffer, isKeyframe: boolean): void {
   try {
-    rtxRing.store(seq, Buffer.from(payload), { isKeyframe });
+    rtxRing.store(seq, payload, { isKeyframe });
   } catch {
-    /* ring bookkeeping must never break capture */
   }
   const roomId = v8Room?.roomId ?? session?.id;
   if (!roomId) return;
   try {
-    // Unified FEC pipeline: v9FecCodec shares `xorFec` as its underlying engine
-    // (single governor, single parity stream — no duplicate FEC_REPAIR frames).
-    const repairs = v9FecCodec.encodePackets([{ seq: seq >>> 0, data: Buffer.from(payload) }]);
+    const repairs = v9FecCodec.encodePackets([{ seq: seq >>> 0, data: payload }]);
     if (repairs.length > 0) {
       const stride = v9FecCodec.interleaveDepth > 1 ? v9FecCodec.interleaveDepth : 0;
       const nowMs = Date.now();
@@ -7208,11 +7207,7 @@ function captureAndSend() {
     v9LastStages.captureMs = Math.max(0, performance.now() - grabT0);
     // v11: remember real capture timing for the FiveStage QoS sample.
     if (v11) v11.lastStages.captureMs = v9LastStages.captureMs;
-    try {
-      v9NativeCapture.ingest(full, { captureMs: v9LastStages.captureMs, timestampMs: Date.now(), seq: session.seq });
-    } catch {
-      /* ring bookkeeping must never break capture */
-    }
+
   } catch (err) {
     // A failed grab (e.g. X11 warmup miss on a headless host) must not kill
     // the agent process — skip this tick instead. Pre-v8 this throw escaped
@@ -7295,29 +7290,13 @@ function captureAndSend() {
           }
           // Re-stamp the encoder's AU onto the session sequence so RTX/FEC
           // see one monotonic stream across tile↔live switches.
-          let buf = f.frame;
-          const frameTs = Date.now() % 0x100000000;
-          let frameW = w;
-          let frameH = h;
-          try {
-            const dec = decodeMediaFrame(f.frame);
-            if (dec) {
-              frameW = dec.width;
-              frameH = dec.height;
-              buf = encodeMediaFrame({
-                type: dec.type,
-                payload: dec.payload,
-                seq: s,
-                timestampMs: frameTs,
-                roomId: liveSession.id,
-                width: dec.width,
-                height: dec.height,
-                keyframe: f.keyframe,
-                lowLatency: true,
-              });
-            }
-          } catch {
-            /* keep encoder-stamped frame */
+          const buf = f.frame;
+          if (buf.length >= 20) {
+            const flags = (f.keyframe ? FrameFlags.KEYFRAME : 0) | FrameFlags.LOW_LATENCY;
+            buf.writeUInt16BE(flags, 6);
+            buf.writeUInt32BE(s >>> 0, 8);
+            buf.writeUInt32BE((Date.now() % 0x100000000) >>> 0, 12);
+            buf.writeUInt32BE(roomIdHash(liveSession.id), 16);
           }
           const wireBuf = sendBinary(buf);
           liveSession.framesSent++;

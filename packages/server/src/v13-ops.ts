@@ -319,7 +319,12 @@ export class MetricsRegistry {
     const out: Record<string, number> = {};
     for (const f of this.families.values()) {
       if (f.type === "histogram") {
-        for (const h of f.histograms.values()) { out[`${f.name}_sum${labelsKey(h.labels) ? `{${labelsKey(h.labels)}}` : ""}`] = h.sum; out[`${f.name}_count`] = h.count; }
+        for (const h of f.histograms.values()) {
+          const lkey = labelsKey(h.labels);
+          const suffix = lkey ? `{${lkey}}` : "";
+          out[`${f.name}_sum${suffix}`] = h.sum;
+          out[`${f.name}_count${suffix}`] = h.count;
+        }
       } else {
         for (const s of f.series.values()) out[f.name + (labelsKey(s.labels) ? `{${labelsKey(s.labels)}}` : "")] = s.value;
       }
@@ -669,8 +674,9 @@ export class TokenBucket {
   sweep(now = this.clock()): number {
     let pruned = 0;
     for (const [k, b] of this.buckets) {
+      const idleMs = now - b.updatedAt;
       this.refill(b, now);
-      if (now - b.updatedAt > this.idleTtlMs && b.tokens >= this.capacity) { this.buckets.delete(k); pruned++; }
+      if (idleMs > this.idleTtlMs && b.tokens >= this.capacity) { this.buckets.delete(k); pruned++; }
     }
     return pruned;
   }

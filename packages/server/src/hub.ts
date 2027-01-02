@@ -88,7 +88,15 @@ import {
 import { TurnCredentialBroker, IceTopologyRouter } from "./v9-ice-turn.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { LoginLockout, WsRateGuard } from "./v13-security.ts";
-import { createRelayEngine, validateYrm1Frame, type RelayEngine } from "./v14-relay-engine.ts";
+import { createRelayEngine, parseYrm1Header, type RelayEngine } from "./v14-relay-engine.ts";
+
+const CONTROLLER_BINARY_ALLOWED_TYPES: ReadonlySet<number> = new Set([
+  FrameType.FILE_CHUNK,
+  FrameType.TUNNEL_DATA,
+  FrameType.E2EE_WRAPPED,
+  FrameType.MEDIA_FEEDBACK,
+  FrameType.AUDIO_MIC_OPUS,
+]);
 
 interface ControllerState {
   username: string;
@@ -1991,33 +1999,15 @@ export class RelayHub {
   // --- binary media relay -------------------------------------------------
 
   private onBinaryFrame(ws: RoleSocket, buf: Buffer) {
-    const header = decodeHeader(buf);
+    const header = parseYrm1Header(buf);
     if (!header) return;
-    // v14 graft: fast zero-copy YRM1 validation (magic + bounds + room hash)
-    // before any routing work; decodeHeader above already parsed the fields.
-    if (!validateYrm1Frame(buf, header.roomId)) return;
 
-    // v8 binary types routed by direction (FrameType 9..13).
-    const isV8AgentToController =
-      header.type === FrameType.VIDEO_H265 ||
-      header.type === FrameType.VIDEO_AV1 ||
-      header.type === FrameType.CURSOR_SHAPE ||
-      header.type === FrameType.MEDIA_FEEDBACK;
-    const isV8ControllerToAgent =
-      header.type === FrameType.MEDIA_FEEDBACK || header.type === FrameType.AUDIO_MIC_OPUS;
-
-    // Controller -> Agent binary frames: FILE_CHUNK uploads, v3 TUNNEL_DATA,
-    // v8 MEDIA_FEEDBACK (NACK/PLI/FIR/FEC) + AUDIO_MIC_OPUS, and bidirectional E2EE_WRAPPED.
     if (ws.__role === "controller") {
-      const allowedTypes = new Set<number>([FrameType.FILE_CHUNK, FrameType.TUNNEL_DATA, FrameType.E2EE_WRAPPED]);
-      if (isV8ControllerToAgent) allowedTypes.add(header.type);
-      if (!allowedTypes.has(header.type)) return;
-      // V13-10: unauthenticated controller sockets must not relay binary either.
+      if (!CONTROLLER_BINARY_ALLOWED_TYPES.has(header.type)) return;
       if (!this.isControllerAuthenticated(ws)) return;
       const state = this.controllers.get(ws);
-      // I4a (binary twin): a revoked-token socket must not relay binary either.
       if (state?.token && this.evictIfTokenRevoked(ws, state)) return;
-      const keyed = this.roomByFrameHash(header.roomId);
+      const keyed = this.roomByFrameHash(header.roomIdHash);
       const room = keyed ?? (state?.roomId ? this.rooms.get(state.roomId) : null);
       if (!room || !room.agent || !this.isOpen(room.agent)) return;
       // Membership is mandatory — never relay into a room the sender is not in.
@@ -2051,13 +2041,11 @@ export class RelayHub {
 
     // Agent -> Controllers binary fan-out (v1..v8).
     if (ws.__role !== "agent" || !ws.__device) return;
-    const keyedRoom = this.roomByFrameHash(header.roomId);
+    const keyedRoom = this.roomByFrameHash(header.roomIdHash);
     const room = keyedRoom ?? this.rooms.byAgent(ws);
     if (!room) return;
     if (keyedRoom && room.agent !== ws) return;
-    // AUDIO_MIC_OPUS is controller->agent only; drop agent-originated copies.
     if (header.type === FrameType.AUDIO_MIC_OPUS) return;
-    void isV8AgentToController;
 
     const isKeyframe = (header.flags & FrameFlags.KEYFRAME) !== 0;
     const isTunnel = header.type === FrameType.TUNNEL_DATA;

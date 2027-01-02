@@ -113,7 +113,10 @@ static void yoyo_record_load_error(void) {
 
 static bool load_libopus(void) {
   if (g_tried_load) {
-    return p_opus_encoder_create != NULL && p_opus_encode != NULL && p_opus_decode != NULL;
+    return p_opus_encoder_create != NULL && p_opus_encode != NULL &&
+           p_opus_decoder_create != NULL && p_opus_decode != NULL &&
+           p_opus_encoder_destroy != NULL && p_opus_decoder_destroy != NULL &&
+           p_opus_get_version_string != NULL;
   }
   g_tried_load = true;
   g_load_error[0] = '\0';
@@ -180,6 +183,22 @@ static bool load_libopus(void) {
   if (p_opus_encoder_create == NULL || p_opus_encode == NULL || p_opus_decoder_create == NULL ||
       p_opus_decode == NULL || p_opus_encoder_destroy == NULL || p_opus_decoder_destroy == NULL ||
       p_opus_get_version_string == NULL) {
+    if (g_libopus != NULL) {
+#if defined(_WIN32)
+      FreeLibrary(g_libopus);
+#else
+      dlclose(g_libopus);
+#endif
+      g_libopus = NULL;
+    }
+    p_opus_encoder_create = NULL;
+    p_opus_encoder_ctl = NULL;
+    p_opus_encode = NULL;
+    p_opus_encoder_destroy = NULL;
+    p_opus_decoder_create = NULL;
+    p_opus_decode = NULL;
+    p_opus_decoder_destroy = NULL;
+    p_opus_get_version_string = NULL;
     snprintf(g_load_error, sizeof(g_load_error),
              "libopus loaded but required symbols are missing");
     return false;

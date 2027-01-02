@@ -22,7 +22,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,7 @@ function nodeIncludeDir(): string {
 function compileAddon(): void {
   const src = join(root, "packages/native-core/src/x11_hid.c");
   const out = buildX11HidAddon();
+  if (existsSync(out) && statSync(out).mtimeMs >= statSync(src).mtimeMs) return;
   const inc = nodeIncludeDir();
   const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
   try {
@@ -73,7 +74,7 @@ function compileAddon(): void {
     );
     renameSync(tmp, out);
   } catch (err) {
-    try { rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    try { rmSync(tmp, { force: true }); } catch {}
     throw err;
   }
   assert.ok(existsSync(out), `compiled addon missing at ${out}`);
@@ -192,19 +193,39 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   let helper: ChildProcess;
   let helperWinId: number;
   let workDir: string;
+  let activeDisplay = DISPLAY;
 
   before(async () => {
     compileAddon();
     workDir = mkdtempSync(join(tmpdir(), "yoyo-v12-x11-"));
-    xvfb = spawn("Xvfb", [DISPLAY, "-screen", "0", `${WIDTH}x${HEIGHT}x24`, "-nolisten", "tcp"], {
-      stdio: "ignore",
+    let stderr = "";
+    xvfb = spawn(
+      "Xvfb",
+      ["-noreset", "-displayfd", "3", "-screen", "0", `${WIDTH}x${HEIGHT}x24`, "-nolisten", "tcp"],
+      { stdio: ["ignore", "ignore", "pipe", "pipe"] },
+    );
+    xvfb.stderr?.on("data", (d) => { stderr += String(d); });
+    const fdStream = xvfb.stdio[3] as NodeJS.ReadableStream | null;
+    if (!fdStream) throw new Error("Xvfb -displayfd pipe unavailable");
+    const num = await new Promise<string>((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error(`Xvfb startup timeout: ${stderr}`)), 10_000);
+      const done = () => clearTimeout(timer);
+      xvfb.once("exit", (code, sig) => { done(); reject(new Error(`Xvfb exited early (${code}/${sig}): ${stderr}`)); });
+      xvfb.once("error", (err) => { done(); reject(err); });
+      fdStream.on("data", (chunk) => {
+        buf += String(chunk);
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) { done(); resolve(buf.slice(0, nl).trim()); }
+      });
     });
-    await waitForXvfb(DISPLAY);
+    activeDisplay = `:${num}`;
+    await waitForXvfb(activeDisplay);
 
     const helperBin = compileHelper(workDir);
     const idFile = join(workDir, "winid.txt");
     helper = spawn(helperBin, [idFile], {
-      env: { ...process.env, DISPLAY },
+      env: { ...process.env, DISPLAY: activeDisplay },
       stdio: "ignore",
     });
     const idText = await waitForFile(idFile);
@@ -239,7 +260,7 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   });
 
   it("listWindows finds the real mapped helper window with exact geometry", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       const wins = cap.listWindows();
       assert.ok(Array.isArray(wins), "listWindows must return an array");
@@ -260,7 +281,7 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   });
 
   it("grabWindowRgba captures the single window by XID (true RemoteApp path)", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       const t0 = performance.now();
       const frame = cap.grabWindowRgba(helperWinId);
@@ -283,7 +304,7 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   });
 
   it("grabWindowRgba rejects bogus window ids instead of crashing", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       assert.throws(() => cap.grabWindowRgba(4242424242), /grabWindowRgba/);
       assert.throws(() => cap.grabWindowRgba(0), /grabWindowRgba/);
@@ -293,7 +314,7 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   });
 
   it("getCursorShape returns a real RGBA cursor shape (or clean null without libXfixes)", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       const shape = cap.getCursorShape();
       if (shape === null) {
@@ -316,7 +337,7 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   });
 
   it("standalone wrappers delegate to the capture methods", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     try {
       const wins = listWindows(cap);
       assert.ok(wins.some((w) => w.windowId === helperWinId && w.title === WIN_TITLE));
@@ -331,7 +352,7 @@ describe("v12 native X11 window APIs (real Xvfb :187)", () => {
   });
 
   it("rejects use after close instead of crashing", () => {
-    const cap = new NativeX11Capture(DISPLAY);
+    const cap = new NativeX11Capture(activeDisplay);
     cap.close();
     assert.throws(() => cap.listWindows(), /closed/);
     assert.throws(() => cap.grabWindowRgba(helperWinId), /closed/);

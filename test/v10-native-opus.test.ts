@@ -369,3 +369,40 @@ test("mono 48 kHz encode/decode + destroyed-handle errors are clean", () => {
   assert.equal(enc.destroy(), false);
   assert.equal(dec.destroy(), false);
 });
+
+test("Int16Array input uses byteLength and build:false does not trigger build", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+
+  const enc = new NativeOpusEncoder({ sampleRate: SAMPLE_RATE, channels: CHANNELS, bitrateKbps: BITRATE_KBPS });
+  try {
+    const int16 = new Int16Array(FRAME_SAMPLES * CHANNELS);
+    for (let i = 0; i < FRAME_SAMPLES; i++) {
+      const s = Math.round(Math.sin((2 * Math.PI * FREQ_HZ * i) / SAMPLE_RATE) * 16384);
+      int16[i * 2] = s;
+      int16[i * 2 + 1] = s;
+    }
+    const packet = enc.encodeFrame(int16);
+    assert.ok(packet.length > 0 && packet.length < 400);
+  } finally {
+    enc.destroy();
+  }
+
+  const emptyDir = mkdtempSync(join(tmpdir(), "yoyo-opus-nobuild-"));
+  try {
+    const probe = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { isNativeOpusAvailable } from "./packages/native-core/opus.ts"; console.log(isNativeOpusAvailable({ build: false, buildDir: ${JSON.stringify(emptyDir)} }));`,
+      ],
+      { env: { ...process.env, YOYO_NATIVE_DIR: "" }, encoding: "utf8" },
+    ).trim();
+    assert.equal(probe, "false");
+  } finally {
+    rmSync(emptyDir, { recursive: true, force: true });
+  }
+});

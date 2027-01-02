@@ -1762,7 +1762,22 @@ async function handleApi(
         tags: Array.isArray(body.tags) ? (body.tags as string[]) : undefined,
         mac: typeof body.mac === "string" ? body.mac : undefined,
       });
-      return json(res, 200, { ok: true, device: updated });
+      const d = updated ?? device;
+      return json(res, 200, {
+        ok: true,
+        device: {
+          id: d.id,
+          name: d.name,
+          os: d.os,
+          online: d.online,
+          lastSeen: d.lastSeen,
+          pairingCode: d.pairingCode,
+          notes: d.notes,
+          tags: d.tags,
+          mac: d.mac,
+          lastWol: d.lastWol,
+        },
+      });
     }
     return json(res, 200, {
       ok: true,

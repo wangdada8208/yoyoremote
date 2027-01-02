@@ -471,7 +471,7 @@ export const YRM1_HEADER_SIZE = HEADER_SIZE;
  * `routeBinaryFrame` keeps its stricter exact-length arena contract.
  */
 export function parseYrm1Header(buf: Uint8Array): Yrm1FrameInfo | null {
-  if (!buf || buf.byteLength < HEADER_SIZE || u32be(buf, 0) !== MAGIC_YRM1) return null;
+  if (!buf || buf.byteLength < HEADER_SIZE || u32be(buf, 0) !== MAGIC_YRM1 || buf[4] !== 1) return null;
   const payloadLen = u32be(buf, PAYLOAD_LEN_OFFSET);
   if (HEADER_SIZE + payloadLen > buf.byteLength) return null;
   const flags = ((buf[6] << 8) | buf[7]) >>> 0;

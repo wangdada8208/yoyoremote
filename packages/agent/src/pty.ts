@@ -43,6 +43,7 @@ export function spawnShell(cols = 80, rows = 24, cwd?: string): PtySession {
         stdio: ["pipe", "pipe", "pipe"],
       }) as ChildProcessWithoutNullStreams;
     }
+    proc?.on("error", () => {});
   } catch {
     proc = null;
   }
@@ -50,7 +51,9 @@ export function spawnShell(cols = 80, rows = 24, cwd?: string): PtySession {
 }
 
 export function writePty(session: PtySession, data: Buffer): void {
-  if (session.proc?.stdin.writable) session.proc.stdin.write(data);
+  if (session.proc?.stdin.writable) {
+    try { session.proc.stdin.write(data); } catch {}
+  }
 }
 
 export function resizePty(session: PtySession, cols: number, rows: number): void {

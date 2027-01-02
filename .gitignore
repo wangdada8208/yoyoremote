@@ -15,3 +15,5 @@ apps/mobile-android/android/local.properties
 .DS_Store
 shots/
 .re/
+__pycache__/
+*.pyc

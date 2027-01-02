@@ -873,6 +873,7 @@ test("G: both WoL routes enforce device ownership (404 + zero UDP), MAC binding 
     // Bind a stored MAC on memberBoundDev.
     const patchRes = await reqJson(s.base, `/api/v1/device/${memberBoundDev}/detail`, patch({ mac: STORED_MAC }, member.token));
     assert.equal(patchRes.status, 200, `PATCH device detail failed: ${patchRes.status} ${patchRes.text}`);
+    assert.equal((patchRes.body?.device as Record<string, unknown> | undefined)?.token, undefined, "PATCH device detail must not leak device token");
 
     // (1) Unknown device ID -> HTTP 404 + zero UDP packets on BOTH routes (even for admin targeting loopback udp.port).
     for (const route of ["/api/v1/device/nonexistent-device-id/wol", "/api/v1/devices/nonexistent-device-id/wol"]) {

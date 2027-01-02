@@ -446,4 +446,25 @@ describe("EmbeddedTurnServer (live UDP loopback)", () => {
     void decodeXorAddressValue;
     void parseTurnMessage;
   });
+
+  it("blocks Send indication to unpermitted peer even after a channel is bound to another peer (RFC 5766 §7.2)", async () => {
+    const issued = broker.issueCredential("mallory-ctrl", { ttlSec: 600 });
+    const client = new TurnUdpClient({ serverPort });
+    const peerA = new UdpPeer();
+    const peerB = new UdpPeer();
+    const portA = await peerA.listen();
+    const portB = await peerB.listen();
+    try {
+      await client.allocate({ username: issued.username, credential: issued.credential });
+      await client.channelBind(CHANNEL_MIN, { address: "127.0.0.1", port: portA });
+      await client.sendIndication({ address: "127.0.0.2", port: portB }, Buffer.from("forbidden"));
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(peerB.received.length, 0, "unpermitted peer must receive zero relayed packets");
+      await client.refresh({ lifetimeSec: 0 });
+    } finally {
+      await client.close();
+      await peerA.close();
+      await peerB.close();
+    }
+  });
 });

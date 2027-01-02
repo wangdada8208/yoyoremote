@@ -639,6 +639,12 @@ export interface WsAcceptResult {
  * JSON.parse / binary decode in the hub message handler, so an
  * unauthenticated socket cannot force unbounded parsing work.
  */
+interface TimestampRing {
+  buf: Float64Array;
+  head: number;
+  count: number;
+}
+
 export class WsRateGuard {
   private readonly maxTextBytes: number;
   private readonly maxBinaryBytes: number;
@@ -646,7 +652,7 @@ export class WsRateGuard {
   private readonly windowMs: number;
   private readonly maxConnectionsPerIp?: number;
   private readonly nowFn: () => number;
-  private readonly sockets = new BoundedMap<number[]>(10_000);
+  private readonly sockets = new BoundedMap<TimestampRing>(10_000);
   private readonly connectionsByIp = new Map<string, number>();
 
   constructor(options: WsGuardOptions = {}) {
@@ -679,16 +685,37 @@ export class WsRateGuard {
     }
     const now = this.nowFn();
     const cutoff = now - this.windowMs;
-    let list = this.sockets.get(socketKey) ?? [];
-    let idx = 0;
-    while (idx < list.length && list[idx] <= cutoff) idx += 1;
-    if (idx > 0) list = list.slice(idx);
-    if (list.length >= this.maxMessagesPerWindow) {
-      this.sockets.set(socketKey, list);
-      return { allowed: false, reason: "rate-limited", retryAfterMs: Math.max(1, list[0] + this.windowMs - now) };
+    let ring = this.sockets.get(socketKey);
+    if (!ring) {
+      const initCap = Math.min(64, this.maxMessagesPerWindow);
+      ring = { buf: new Float64Array(initCap), head: 0, count: 0 };
+      this.sockets.set(socketKey, ring);
     }
-    list.push(now);
-    this.sockets.set(socketKey, list);
+    let { buf, head, count } = ring;
+    const cap = buf.length;
+    while (count > 0 && buf[head] <= cutoff) {
+      head = (head + 1) % cap;
+      count -= 1;
+    }
+    if (count >= this.maxMessagesPerWindow) {
+      ring.head = head;
+      ring.count = count;
+      return { allowed: false, reason: "rate-limited", retryAfterMs: Math.max(1, buf[head] + this.windowMs - now) };
+    }
+    if (count === cap) {
+      const nextCap = Math.min(cap * 2, this.maxMessagesPerWindow);
+      const nextBuf = new Float64Array(nextCap);
+      const firstLen = cap - head;
+      nextBuf.set(buf.subarray(head, cap), 0);
+      if (head > 0) nextBuf.set(buf.subarray(0, head), firstLen);
+      buf = nextBuf;
+      head = 0;
+      ring.buf = buf;
+    }
+    const tail = (head + count) % buf.length;
+    buf[tail] = now;
+    ring.head = head;
+    ring.count = count + 1;
     return { allowed: true };
   }
 

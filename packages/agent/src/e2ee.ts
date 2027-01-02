@@ -29,8 +29,13 @@ import {
   decodeMediaFrame,
   FrameFlags,
   FrameType,
+  HEADER_SIZE,
+  PROTOCOL_VERSION,
+  roomIdHash,
   type DecodedMediaFrame,
 } from "@yoyoremote/protocol";
+
+const YRM1_MAGIC = Buffer.from("YRM1", "ascii");
 
 const KDF_INFO = Buffer.from("yoyoremote-e2ee-v1", "utf8");
 const KEK_INFO = Buffer.from("yoyoremote-e2ee-kek-v1", "utf8");
@@ -226,37 +231,7 @@ export class E2eeSession implements E2eeFrameCipher {
       droppable?: boolean;
     },
   ): Buffer {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.key, iv);
-    const ciphertext = Buffer.concat([cipher.update(innerFrame), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    const payload = encodeE2eeWrappedPayload({ iv, tag, ciphertext });
-    const isKeyframe = Boolean(meta.keyframe);
-    let droppable: boolean;
-    if (typeof meta.droppable === "boolean") {
-      droppable = meta.droppable && !isKeyframe;
-    } else {
-      const innerHdr = decodeHeader(innerFrame);
-      droppable = Boolean(
-        innerHdr &&
-        !isKeyframe &&
-        (innerHdr.flags & FrameFlags.KEYFRAME) === 0 &&
-        isDroppableVideoFrameType(innerHdr.type),
-      );
-    }
-    return encodeMediaFrame({
-      type: FrameType.E2EE_WRAPPED,
-      payload,
-      seq: meta.seq,
-      timestampMs: meta.timestampMs,
-      roomId: this.roomId,
-      width: meta.width,
-      height: meta.height,
-      keyframe: isKeyframe,
-      lowLatency: meta.lowLatency,
-      encrypted: true,
-      droppable,
-    });
+    return wrapYrmFrameWithKey(this.key, this.roomId, innerFrame, meta);
   }
 
   /** Decrypt an E2EE_WRAPPED payload back into the inner YRM1 frame (with 1-epoch prevKey grace fallback). */
@@ -270,6 +245,63 @@ export class E2eeSession implements E2eeFrameCipher {
     }
     return null;
   }
+}
+
+function wrapYrmFrameWithKey(
+  key: Buffer,
+  roomId: string,
+  innerFrame: Buffer,
+  meta: E2eeFrameMeta,
+): Buffer {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const ctChunk = cipher.update(innerFrame);
+  const finalChunk = cipher.final();
+  const tag = cipher.getAuthTag();
+  const isKeyframe = Boolean(meta.keyframe);
+  let droppable: boolean;
+  if (typeof meta.droppable === "boolean") {
+    droppable = meta.droppable && !isKeyframe;
+  } else {
+    const innerHdr = decodeHeader(innerFrame);
+    droppable = Boolean(
+      innerHdr &&
+      !isKeyframe &&
+      (innerHdr.flags & FrameFlags.KEYFRAME) === 0 &&
+      isDroppableVideoFrameType(innerHdr.type),
+    );
+  }
+  const ctLen = ctChunk.length + finalChunk.length;
+  const payloadLen = 1 + 2 + iv.length + 2 + tag.length + ctLen;
+  let flags = FrameFlags.ENCRYPTED;
+  if (isKeyframe) flags |= FrameFlags.KEYFRAME;
+  if (meta.lowLatency) flags |= FrameFlags.LOW_LATENCY;
+  if (droppable) flags |= FrameFlags.DROPPABLE;
+  const buf = Buffer.allocUnsafe(HEADER_SIZE + payloadLen);
+  YRM1_MAGIC.copy(buf, 0);
+  buf.writeUInt8(PROTOCOL_VERSION, 4);
+  buf.writeUInt8(FrameType.E2EE_WRAPPED, 5);
+  buf.writeUInt16BE(flags, 6);
+  buf.writeUInt32BE(meta.seq >>> 0, 8);
+  buf.writeUInt32BE(meta.timestampMs >>> 0, 12);
+  buf.writeUInt32BE(roomIdHash(roomId), 16);
+  buf.writeUInt32BE(meta.width >>> 0, 20);
+  buf.writeUInt32BE(meta.height >>> 0, 24);
+  buf.writeUInt32BE(payloadLen >>> 0, 28);
+  let off = HEADER_SIZE;
+  buf.writeUInt8(1, off);
+  off += 1;
+  buf.writeUInt16BE(iv.length, off);
+  off += 2;
+  iv.copy(buf, off);
+  off += iv.length;
+  buf.writeUInt16BE(tag.length, off);
+  off += 2;
+  tag.copy(buf, off);
+  off += tag.length;
+  ctChunk.copy(buf, off);
+  if (finalChunk.length > 0) finalChunk.copy(buf, off + ctChunk.length);
+  return buf;
 }
 
 /**
@@ -387,37 +419,7 @@ export class RoomE2eeManager implements E2eeFrameCipher {
 
   /** Encrypt an inner YRM1 frame once under the active shared room media key. */
   wrapYrmFrame(innerFrame: Buffer, meta: E2eeFrameMeta): Buffer {
-    const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.roomKey, iv);
-    const ciphertext = Buffer.concat([cipher.update(innerFrame), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    const payload = encodeE2eeWrappedPayload({ iv, tag, ciphertext });
-    const isKeyframe = Boolean(meta.keyframe);
-    let droppable: boolean;
-    if (typeof meta.droppable === "boolean") {
-      droppable = meta.droppable && !isKeyframe;
-    } else {
-      const innerHdr = decodeHeader(innerFrame);
-      droppable = Boolean(
-        innerHdr &&
-        !isKeyframe &&
-        (innerHdr.flags & FrameFlags.KEYFRAME) === 0 &&
-        isDroppableVideoFrameType(innerHdr.type),
-      );
-    }
-    return encodeMediaFrame({
-      type: FrameType.E2EE_WRAPPED,
-      payload,
-      seq: meta.seq,
-      timestampMs: meta.timestampMs,
-      roomId: this.roomId,
-      width: meta.width,
-      height: meta.height,
-      keyframe: isKeyframe,
-      lowLatency: meta.lowLatency,
-      encrypted: true,
-      droppable,
-    });
+    return wrapYrmFrameWithKey(this.roomKey, this.roomId, innerFrame, meta);
   }
 
   /** Decrypt an E2EE_WRAPPED payload using the active room media key (with 1-epoch prevRoomKey grace fallback). */

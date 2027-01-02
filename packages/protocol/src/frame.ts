@@ -763,19 +763,20 @@ export function decodeFileChunkFrame(frame: DecodedMediaFrame): {
 export function encodeE2eeWrappedPayload(input: E2eeWrappedPayload): Buffer {
   const { iv, tag, ciphertext } = input;
   if (iv.length > 0xffff) throw new Error("iv too long");
+  if (tag.length > 0xffff) throw new Error("tag too long");
   const buf = Buffer.allocUnsafe(1 + 2 + iv.length + 2 + tag.length + ciphertext.length);
   let off = 0;
   buf.writeUInt8(E2EE_WIRE_VERSION, off);
   off += 1;
   buf.writeUInt16BE(iv.length, off);
   off += 2;
-  Buffer.from(iv).copy(buf, off);
+  buf.set(iv, off);
   off += iv.length;
   buf.writeUInt16BE(tag.length, off);
   off += 2;
-  Buffer.from(tag).copy(buf, off);
+  buf.set(tag, off);
   off += tag.length;
-  Buffer.from(ciphertext).copy(buf, off);
+  buf.set(ciphertext, off);
   return buf;
 }
 

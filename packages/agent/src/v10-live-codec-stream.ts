@@ -361,27 +361,28 @@ function isParamNal(codec: "h264" | "h265", t: number): boolean {
  * start code's leading zero belongs to the previous NAL's trailing zeros
  * and is trimmed (mirrors the yrp-dissector rule).
  */
-function annexBSpans(buf: Buffer): NalSpan[] {
+function annexBSpans(buf: Buffer, startFrom = 0): NalSpan[] {
   const spans: NalSpan[] = [];
-  let i = 0;
+  const startCode3 = AnnexBStartCode3;
+  let i = startFrom;
   while (i + 3 <= buf.length) {
-    let scEnd = -1;
-    for (let j = i; j + 3 <= buf.length; j++) {
-      if (buf[j] === 0 && buf[j + 1] === 0 && buf[j + 2] === 1) { scEnd = j + 3; break; }
-    }
-    if (scEnd < 0 || scEnd >= buf.length) break;
+    const sc = buf.indexOf(startCode3, i);
+    if (sc < 0) break;
+    const scEnd = sc + 3;
+    if (scEnd >= buf.length) break;
+    const nextSc = buf.indexOf(startCode3, scEnd);
     let end = buf.length;
-    for (let j = scEnd; j + 3 <= buf.length; j++) {
-      if (buf[j] === 0 && buf[j + 1] === 0 && buf[j + 2] === 1) {
-        end = j > scEnd && buf[j - 1] === 0 ? j - 1 : j;
-        break;
-      }
+    if (nextSc >= 0) {
+      end = nextSc > scEnd && buf[nextSc - 1] === 0 ? nextSc - 1 : nextSc;
     }
     if (end > scEnd) spans.push({ start: scEnd, header: scEnd, end });
-    i = scEnd;
+    if (nextSc < 0) break;
+    i = nextSc;
   }
   return spans;
 }
+
+const AnnexBStartCode3 = Buffer.from([0, 0, 1]);
 
 /** Parse OBU types of an AV1 temporal unit; reports Sequence Header presence. */
 export function av1ObuTypes(payload: Buffer): number[] {
@@ -1162,37 +1163,79 @@ export interface SplitUnit { data: Buffer; keyframe: boolean; nalTypes: number[]
  */
 class AnnexBBaseSplitter {
   protected codec: "h264" | "h265";
-  private buf: Buffer = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private totalLen = 0;
+  private scanPos = 0;
 
   constructor(codec: "h264" | "h265") { this.codec = codec; }
 
   push(chunk: Buffer): SplitUnit[] {
-    this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : Buffer.from(chunk);
+    if (chunk.length === 0) return [];
+    const startSearch = Math.max(0, this.scanPos);
+    const hasStartCode = this.totalLen === 0
+      ? chunk.indexOf(AnnexBStartCode3) >= 0
+      : this.tailHasStartCode(chunk, startSearch);
+    this.chunks.push(Buffer.from(chunk));
+    this.totalLen += chunk.length;
+    if (!hasStartCode) {
+      this.scanPos = Math.max(0, this.totalLen - 4);
+      return [];
+    }
     return this.drain(false);
   }
 
-  /** Emit the held-back final AU (end of stream). */
+  private tailHasStartCode(chunk: Buffer, startSearch: number): boolean {
+    if (chunk.indexOf(AnnexBStartCode3) >= 0) return true;
+    const maxTail = Math.min(3, Math.max(0, this.totalLen - startSearch));
+    if (maxTail === 0) return false;
+    const tail = Buffer.allocUnsafe(maxTail);
+    let pos = maxTail;
+    for (let i = this.chunks.length - 1; i >= 0 && pos > 0; i--) {
+      const c = this.chunks[i]!;
+      const take = Math.min(pos, c.length);
+      if (take > 0) {
+        pos -= take;
+        c.copy(tail, pos, c.length - take, c.length);
+      }
+    }
+    const tailLen = maxTail - pos;
+    const headLen = Math.min(chunk.length, 3);
+    if (tailLen + headLen < 3) return false;
+    const bridge = Buffer.allocUnsafe(tailLen + headLen);
+    tail.copy(bridge, 0, pos, maxTail);
+    chunk.copy(bridge, tailLen, 0, headLen);
+    return bridge.indexOf(AnnexBStartCode3) >= 0;
+  }
+
+  private flatten(): Buffer {
+    if (this.chunks.length === 0) return Buffer.alloc(0);
+    if (this.chunks.length === 1) return this.chunks[0]!;
+    const merged = Buffer.concat(this.chunks, this.totalLen);
+    this.chunks = [merged];
+    return merged;
+  }
+
   flush(): SplitUnit | null {
-    // Trim a dangling partial start code at the very end.
     const units = this.drain(true);
     return units.length ? units[units.length - 1]! : null;
   }
 
   private drain(final: boolean): SplitUnit[] {
     const out: SplitUnit[] = [];
-    if (this.buf.length < 5) return out;
-    const spans = annexBSpans(this.buf);
+    if (this.totalLen < 5) return out;
+    const buf = this.flatten();
+    const spans = annexBSpans(buf);
     if (spans.length === 0) {
-      if (final) this.buf = Buffer.alloc(0);
+      if (final) {
+        this.chunks = [];
+        this.totalLen = 0;
+        this.scanPos = 0;
+      } else {
+        this.scanPos = Math.max(0, buf.length - 4);
+      }
       return out;
     }
-    const types = spans.map((s) => typeOf(this.codec, this.buf[s.header]!));
-    // AU boundaries in NAL-index terms: index where a new AU begins.
-    // Parameter sets + the SEI that follows them are a PREFIX of the
-    // keyframe AU (x264/x265 emit SPS,PPS,SEI,IDR): a slice after
-    // params/SEI continues the current AU; a slice after a slice (or
-    // params after a slice/SEI tail) starts a new AU. Suffix SEI (H.265
-    // type 40) belongs to the preceding AU.
+    const types = spans.map((s) => typeOf(this.codec, buf[s.header]!));
     const bounds: number[] = [0];
     for (let i = 1; i < spans.length; i++) {
       const prev = types[i - 1]!;
@@ -1208,41 +1251,41 @@ class AnnexBBaseSplitter {
       } else if (curIsParamOrPrefixSei && (prevIsSlice || prev === 40)) {
         bounds.push(i);
       } else if (curIsSlice && prevIsParam) {
-        // continue current AU: params prefix the slice they precede
       } else if (curIsSlice && (this.codec === "h264" ? prev === 6 : prev === 39)) {
-        // continue current AU: prefix SEI precedes its slice
       }
     }
-    // Streaming: emit all but the last AU (held back — its slice may still
-    // be arriving / a following AU boundary not yet seen). Final: emit all.
     const emitUpTo = final ? bounds.length : Math.max(0, bounds.length - 1);
     for (let b = 0; b < emitUpTo; b++) {
       const from = bounds[b]!;
       const to = b + 1 < bounds.length ? bounds[b + 1]! : spans.length;
-      const startByte = this.startCodeStart(spans[from]!.start);
+      const startByte = this.startCodeStart(buf, spans[from]!.start);
       const endSpan = spans[to - 1]!;
-      const data = Buffer.from(this.buf.subarray(startByte, endSpan.end));
+      const data = Buffer.from(buf.subarray(startByte, endSpan.end));
       const auTypes = types.slice(from, to);
       const keyframe = auTypes.some((t) => isKeySliceNal(this.codec, t));
       out.push({ data, keyframe, nalTypes: auTypes });
     }
     if (final) {
-      this.buf = Buffer.alloc(0);
+      this.chunks = [];
+      this.totalLen = 0;
+      this.scanPos = 0;
     } else if (emitUpTo > 0) {
-      const keepFrom = this.startCodeStart(spans[bounds[emitUpTo]!]!.start);
-      this.buf = Buffer.from(this.buf.subarray(keepFrom));
+      const keepFrom = this.startCodeStart(buf, spans[bounds[emitUpTo]!]!.start);
+      const rem = Buffer.from(buf.subarray(keepFrom));
+      this.chunks = rem.length > 0 ? [rem] : [];
+      this.totalLen = rem.length;
+      this.scanPos = Math.max(0, rem.length - 4);
+    } else {
+      this.scanPos = Math.max(0, buf.length - 4);
     }
-    // emitUpTo===0 (single in-progress AU): keep the whole buffer.
     return out;
   }
 
-  /** Byte offset where the start code of the NAL at `header` begins. */
-  private startCodeStart(header: number): number {
+  private startCodeStart(buf: Buffer, header: number): number {
     let s = header;
-    // Walk back over the 00 00 01 marker (and its optional leading 00).
-    if (s >= 3 && this.buf[s - 1] === 1 && this.buf[s - 2] === 0 && this.buf[s - 3] === 0) {
+    if (s >= 3 && buf[s - 1] === 1 && buf[s - 2] === 0 && buf[s - 3] === 0) {
       s -= 3;
-      if (s >= 1 && this.buf[s - 1] === 0) s -= 1;
+      if (s >= 1 && buf[s - 1] === 0) s -= 1;
     }
     return s;
   }

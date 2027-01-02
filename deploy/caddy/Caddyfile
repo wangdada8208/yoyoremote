@@ -23,7 +23,7 @@
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(self), geolocation=()"
-		-Server "yoyo"
+		-Server
 	}
 
 	@metricsInternal path /metrics /api/metrics
@@ -38,13 +38,13 @@
 	}
 
 	# --- Health probes (safe to expose) --------------------------------------
-	handle_path /healthz* {
+	handle /healthz* {
 		reverse_proxy server:8787
 	}
-	handle_path /readyz* {
+	handle /readyz* {
 		reverse_proxy server:8787
 	}
-	handle_path /api/health* {
+	handle /api/health* {
 		reverse_proxy server:8787
 	}
 

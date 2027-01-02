@@ -239,6 +239,9 @@ export class RoomRegistry {
     this.rooms.delete(id);
     if (this.byDevice.get(s.deviceId) === id) this.byDevice.delete(s.deviceId);
     this.pendingConfirm.delete(id);
+    for (const [reqId, req] of this.pendingConfirm) {
+      if (req.roomId === id) this.pendingConfirm.delete(reqId);
+    }
     const sockets = new Set<WebSocket>();
     if (s.agent) sockets.add(s.agent);
     for (const m of s.members.values()) sockets.add(m.ws);

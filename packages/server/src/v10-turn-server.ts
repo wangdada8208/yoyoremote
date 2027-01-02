@@ -1365,8 +1365,7 @@ export class EmbeddedTurnServer {
     if (!peerBuf || !dataBuf) return;
     const peer = decodeXorAddressValue(peerBuf);
     if (!peer) return;
-    // Permission check: peer IP must have a permission (RFC 5766 §7.2).
-    if (!alloc.permissions.has(peer.address) && alloc.channels.size === 0) {
+    if (!alloc.permissions.has(peer.address)) {
       return;
     }
     alloc.peersByIpPort.set(`${peer.address}:${peer.port}`, peer);

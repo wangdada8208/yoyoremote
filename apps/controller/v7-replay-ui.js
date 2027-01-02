@@ -369,7 +369,7 @@
       else removeAttr(this.playBtnEl, "data-active");
     }
     if (this.pauseBtnEl) {
-      if (playing) attr(this.pauseBtnEl, "data-active", "true");
+      if (!playing) attr(this.pauseBtnEl, "data-active", "true");
       else removeAttr(this.pauseBtnEl, "data-active");
     }
 

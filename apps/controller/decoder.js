@@ -1662,10 +1662,14 @@
   FrameDecoder.prototype.dispose = function () {
     if (this._h264) this._h264.destroy();
     if (this._opusPlayer) {
-      try { this._opusPlayer.destroy(); } catch (e) { /* already gone */ }
+      try { this._opusPlayer.destroy(); } catch (e) {}
       this._opusPlayer = null;
     }
     if (this._audio) this._audio.close();
+    this._h264 = null;
+    this._audio = null;
+    this._fb = null;
+    this._fbImg = null;
   };
 
   /** Mute/unmute remote audio without tearing down the context. */

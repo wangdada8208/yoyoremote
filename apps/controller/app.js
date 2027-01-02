@@ -234,8 +234,12 @@ function fmtDuration(ms) {
 function tickSession() {
   if (state.roomId) {
     els.sessionDuration.textContent = fmtDuration(Date.now() - state.sessionStart);
+    sessionTimer = setTimeout(tickSession, 1000);
+    state.timerId = sessionTimer;
+  } else {
+    sessionTimer = null;
+    state.timerId = null;
   }
-  state.timerId = setTimeout(tickSession, 1000);
 }
 
 function updateNetQuality() {
@@ -2618,7 +2622,7 @@ function bindTunnelPanel() {
       if (status) status.textContent = "请输入目标端口";
       return;
     }
-    if (state.ws.readyState !== WebSocket.OPEN) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
       if (status) status.textContent = "未连接服务端";
       return;
     }
@@ -3113,7 +3117,7 @@ function bindV6Features() {
       v: 1,
       type: "privacy.config",
       roomId: state.roomId,
-      enabled: Boolean(state.privacyScreen),
+      enabled: Boolean(state.privacyOn),
       text: document.getElementById("privacy-custom-text")?.value || "已开启隐私屏，正在远控中",
       muteHostAudio: Boolean(document.getElementById("chk-privacy-mute-host")?.checked),
     });
@@ -5567,8 +5571,8 @@ function relayFrameToPopouts(opts) {
     if (v11._popoutFrameInFlight) return false;
 
     const v10 = state.v10;
-    const useGlCanvas = Boolean(v10 && v10.rendererActive && v10.glCanvas && v10.glCanvas.width > 0 && v10.glCanvas.height > 0);
-    const canvas = useGlCanvas ? v10.glCanvas : v11CanvasEl();
+    const useGlCanvas = Boolean(v10 && v10.rendererActive && v10.rendererCanvas && v10.rendererCanvas.width > 0 && v10.rendererCanvas.height > 0);
+    const canvas = useGlCanvas ? v10.rendererCanvas : v11CanvasEl();
     if (!canvas) return false;
     const width = canvas.width || state.canvasW || 0;
     const height = canvas.height || state.canvasH || 0;
@@ -6002,11 +6006,11 @@ function bindV11MultiMonPip() {
         onSend: (msg) => sendV11(msg),
         onProgress: (evt) => {
           try {
-            if (typeof showToast === "function" && evt && evt.fileName) {
+            if (typeof toast === "function" && evt && evt.fileName) {
               const pct = Math.round((evt.percent || 0) * 100);
-              if (evt.done) showToast(`已传输 ${evt.fileName} (100%)`);
-              else if (evt.ok === false) showToast(`传输失败 ${evt.fileName}: ${evt.error || "error"}`);
-              else if (evt.verified) showToast(`传输 ${evt.fileName}: ${pct}%`);
+              if (evt.done) toast(`已传输 ${evt.fileName} (100%)`);
+              else if (evt.ok === false) toast(`传输失败 ${evt.fileName}: ${evt.error || "error"}`);
+              else if (evt.verified) toast(`传输 ${evt.fileName}: ${pct}%`);
             }
           } catch {}
         },

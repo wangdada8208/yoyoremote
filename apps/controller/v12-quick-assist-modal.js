@@ -48,9 +48,18 @@
     return parts.join(" ");
   }
 
-  /** Generate a 9-digit code; first digit 1-9. random: () => [0,1) injectable. */
+  function defaultRandom() {
+    var g = typeof globalThis !== "undefined" ? globalThis : null;
+    if (g && g.crypto && typeof g.crypto.getRandomValues === "function") {
+      var arr = new Uint32Array(1);
+      g.crypto.getRandomValues(arr);
+      return arr[0] / 0x100000000;
+    }
+    return Math.random();
+  }
+
   function generateCode(random) {
-    var rnd = typeof random === "function" ? random : Math.random;
+    var rnd = typeof random === "function" ? random : defaultRandom;
     var out = String(1 + Math.floor(rnd() * 9));
     for (var i = 1; i < 9; i++) out += String(Math.floor(rnd() * 10) % 10);
     return out;

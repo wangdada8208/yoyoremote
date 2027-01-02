@@ -336,7 +336,7 @@ export function loadOpusAddon(opts: BuildOpusAddonOptions & { build?: boolean } 
   let addonPath = join(opts.buildDir ?? DEFAULT_BUILD_DIR, ADDON_NAME);
   const envOpus = process.env.YOYO_NATIVE_DIR ? join(process.env.YOYO_NATIVE_DIR, ADDON_NAME) : null;
   if (envOpus && existsSync(envOpus)) addonPath = envOpus;
-  else if (shouldBuild || !existsSync(addonPath)) {
+  else if (shouldBuild && !existsSync(addonPath)) {
     addonPath = buildOpusAddon(opts);
   }
   const mod = require(addonPath) as NativeOpusAddon;
@@ -410,7 +410,7 @@ export class NativeOpusEncoder {
   /** Encode one PCM frame. `pcm` is s16le; defaults to a full 20 ms frame. */
   encodeFrame(pcm: Buffer | Uint8Array | Int16Array, frameSamples?: number): Buffer {
     if (this.destroyed) throw new Error("NativeOpusEncoder has been destroyed");
-    const samples = frameSamples ?? pcm.length / 2 / this.channels;
+    const samples = frameSamples ?? pcm.byteLength / 2 / this.channels;
     const packet = this.addon.encodeFrame(this.handle, pcm as Buffer, Math.round(samples));
     this.framesEncoded++;
     this.bytesEncoded += packet.length;

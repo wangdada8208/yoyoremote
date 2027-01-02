@@ -571,6 +571,7 @@ TerminalMuxUI.prototype._handleChange = function (ev) {
   if (!ev || !ev.target || !this.rootEl) return;
   var target = ev.target;
   if (target.getAttribute && target.getAttribute("data-snippet-select") != null) {
+    if (target.value === "") return;
     this.runSnippetByIndex(Number(target.value));
   }
 };

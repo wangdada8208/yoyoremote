@@ -397,6 +397,7 @@
 
   FlagshipSessionCapsuleV11.prototype._emitProtocol = function (msg) {
     this._emitted.push(msg);
+    if (this._emitted.length > 500) this._emitted.splice(0, this._emitted.length - 500);
     if (this._send) {
       this._send(msg);
     }
